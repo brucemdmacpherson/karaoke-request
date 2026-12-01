@@ -6,7 +6,7 @@
     "multer": "^2.4.0",
     "nodemailer": "^6.9.14"
   },
-  "description": "Karaoke song request system (v3.6, multi-tenant)",
+  "description": "Karaoke song request system (v3.7, multi-tenant)",
   "keywords": [],
   "license": "ISC",
   "main": "server.js",
@@ -16,5 +16,5 @@
     "test": "echo \"Error: no test specified\" && exit 1"
   },
   "type": "commonjs",
-  "version": "3.6.0"
+  "version": "3.7.0"
 }

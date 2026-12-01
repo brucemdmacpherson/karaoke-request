@@ -1,9 +1,9 @@
 #!/bin/bash
 # ============================================================
-# KARAOKE REQUEST SYSTEM v3.6 - install.sh (Ubuntu)
+# KARAOKE REQUEST SYSTEM v3.7 - install.sh (Ubuntu)
 #
 # One script for install, update, rollback, and owner password
-# reset. Run it from the extracted v3.6 folder:
+# reset. Run it from the extracted v3.7 folder:
 #
 #   sudo ./install.sh                     fresh install, or update
 #                                         an existing install
@@ -16,7 +16,7 @@
 #   - Installs Node.js 20 LTS if missing or older than 18
 #     (via NodeSource on Ubuntu/Debian; otherwise it tells you
 #     to install Node 18+ from https://nodejs.org)
-#   - Copies the v3.6 files into /opt/karaoke-system
+#   - Copies the v3.7 files into /opt/karaoke-system
 #   - NEVER touches your data: songs.json, accounts.json, and
 #     hosts/ (venues, queues, history, settings) are left alone
 #   - On update, backs up the current code first, under
@@ -39,7 +39,7 @@
 # ============================================================
 set -e
 
-VERSION="3.6"
+VERSION="3.7"
 APP_DIR="${APP_DIR:-/opt/karaoke-system}"
 SRC_DIR="$(cd "$(dirname "$0")" && pwd)"
 BACKUP_ROOT="$APP_DIR/backups"
@@ -56,7 +56,7 @@ require_root() {
 
 check_files() {
     for f in "server.js" "package.json" "karaoke.service" "public/index.html" "public/admin.html" "public/queue.html" "public/setup.html"; do
-        [ -f "$SRC_DIR/$f" ] || die "Missing $SRC_DIR/$f - run this script from the extracted v3.6 folder."
+        [ -f "$SRC_DIR/$f" ] || die "Missing $SRC_DIR/$f - run this script from the extracted v3.7 folder."
     done
 }
 
@@ -242,10 +242,19 @@ setup_web() {
     if certbot "${cert_args[@]}"; then
         echo "✅ HTTPS is live: https://$domain/"
     else
-        echo "⚠️  certbot could not issue a certificate. Usually that means the"
-        echo "   domain's DNS does not point at this server yet. The site still"
-        echo "   works over http://$domain/ - check DNS, then re-run:"
-        echo "   sudo ./install.sh setup-web"
+        # v3.7 (H2): a failed certbot used to print a quiet warning
+        # and carry on as if the site was fine. HTTPS is the whole
+        # point of setup-web: fail LOUD and stop, so the operator
+        # cannot miss it. Usually the domain's DNS does not point
+        # at this server yet; fix DNS and re-run setup-web.
+        echo "==================================================" >&2
+        echo "❌❌❌ CERTBOT FAILED - NO HTTPS CERTIFICATE ❌❌❌" >&2
+        echo "==================================================" >&2
+        echo "certbot could not issue a certificate for $domain." >&2
+        echo "The site is NOT secured. Check DNS for $domain," >&2
+        echo "then re-run: sudo ./install.sh setup-web" >&2
+        echo "==================================================" >&2
+        die "setup-web failed: certbot could not issue a certificate for $domain"
     fi
 
     restart_service
@@ -391,6 +400,10 @@ do_install() {
     (cd "$APP_DIR" && npm install --omit=dev --ignore-scripts)
 
     setup_env
+    # v3.7 (H2): the server defaults to localhost-only anyway, but
+    # pin it in .env on every install/update so an old .env (or a
+    # hand-edited one) can never leave port 12345 open on the LAN.
+    set_env_value BIND_HOST 127.0.0.1
     install_service
     restart_service
 

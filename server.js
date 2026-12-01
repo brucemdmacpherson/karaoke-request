@@ -34,7 +34,7 @@ const nodemailer = require('nodemailer');
 
 const app = express();
 const port = 12345;
-const VERSION = '3.6';
+const VERSION = '3.7';
 
 // === CONFIGURATION (.ENV LOADER) ===
 const envPath = path.join(__dirname, '.env');
@@ -494,6 +494,14 @@ function ownerAccount() { return accounts.find(a => a.role === 'owner') || accou
 function publicAccount(a) {
     return { id: a.id, username: a.username, role: a.role, displayName: a.displayName };
 }
+// v3.7: a venue record carries playerTokenHash (the SHA-256 of the
+// player link token). The hash must never reach a browser: strip
+// it from every venue object the server sends out.
+function publicVenue(v) {
+    if (!v || typeof v !== 'object') return v;
+    const { playerTokenHash, ...rest } = v;
+    return rest;
+}
 
 // === ADMIN AUTH ===
 // Tokens map to accounts. A token is issued at login and lives until
@@ -951,7 +959,7 @@ app.post('/api/setup/venue', requireAdmin, (req, res) => {
         if (!h.state.activeVenueId) h.state.activeVenueId = placeholder.id;
         saveHost(h.accountId);
         rebuildVenueIndex();
-        return res.json({ success: true, venue: placeholder, renamed: true });
+        return res.json({ success: true, venue: publicVenue(placeholder), renamed: true });
     }
     const venue = {
         id: 'v' + Date.now().toString(36) + crypto.randomBytes(3).toString('hex'),
@@ -968,20 +976,27 @@ app.post('/api/setup/venue', requireAdmin, (req, res) => {
     if (!h.state.activeVenueId) h.state.activeVenueId = venue.id;
     saveHost(h.accountId);
     rebuildVenueIndex();
-    res.json({ success: true, venue });
+    res.json({ success: true, venue: publicVenue(venue) });
 });
 
 // Wizard: bulk-add songs (fresh installs start empty, so this is a
 // simple deduped add; big files belong in the dashboard import).
-app.post('/api/setup/songs', requireAdmin, (req, res) => {
+// v3.7 (H1): this endpoint is owner-only AND only while setup is
+// still incomplete. Before the fix it was requireAdmin with no
+// owner check and no setup gate, so any host could add songs at
+// any time after setup, bypassing the owner-only library rule.
+app.post('/api/setup/songs', requireAdmin, requireOwner, (req, res) => {
+    if (isSetupComplete()) {
+        return res.status(400).json({ error: 'Setup is already complete. Add songs from the dashboard (Songs menu) instead.' });
+    }
     const list = Array.isArray(req.body.songs) ? req.body.songs : [];
     if (!list.length) return res.status(400).json({ error: 'No songs provided.' });
     if (list.length > 500) return res.status(400).json({ error: 'At most 500 songs here. Use the dashboard import for bigger files.' });
     const existing = new Set(songs.map(s => foldText(s.artist) + '|' + foldText(s.title)));
     let added = 0, skipped = 0;
     list.forEach(s => {
-        const artist = String(s.artist || '').trim();
-        const title = String(s.title || '').trim();
+        const artist = String(s.artist || '').trim().slice(0, 200);
+        const title = String(s.title || '').trim().slice(0, 200);
         if (!artist || !title) { skipped++; return; }
         const key = foldText(artist) + '|' + foldText(title);
         if (existing.has(key)) { skipped++; return; }
@@ -1112,7 +1127,7 @@ app.delete('/api/admin/hosts/:id', requireAdmin, requireOwner, (req, res) => {
 // The caller's own venues (admin). The singer page uses /api/config,
 // not this endpoint.
 app.get('/api/venues', requireAdmin, (req, res) => {
-    res.json(req.hostEntry.state.venues.filter(v => !v.deleted));
+    res.json(req.hostEntry.state.venues.filter(v => !v.deleted).map(publicVenue));
 });
 
 app.post('/api/venues', requireAdmin, uploadLogo.single('logo'), (req, res) => {
@@ -1146,7 +1161,7 @@ app.post('/api/venues', requireAdmin, uploadLogo.single('logo'), (req, res) => {
     h.state.polls.push(defaultPoll(newVenue.id));
     saveHost(h.accountId);
     rebuildVenueIndex();
-    res.json({ success: true, venue: newVenue });
+    res.json({ success: true, venue: publicVenue(newVenue) });
 });
 
 app.post('/api/venues/update', requireAdmin, uploadLogo.single('logo'), (req, res) => {
@@ -1172,7 +1187,7 @@ app.post('/api/venues/update', requireAdmin, uploadLogo.single('logo'), (req, re
         venue.logo = logo;
     }
     saveHost(h.accountId);
-    res.json({ success: true, venue });
+    res.json({ success: true, venue: publicVenue(venue) });
 });
 
 app.post('/api/venues/delete', requireAdmin, (req, res) => {
@@ -1201,6 +1216,265 @@ app.post('/api/active-venue', requireAdmin, (req, res) => {
     } else res.status(404).json({ error: 'Venue not found' });
 });
 
+// ============================================================
+// ROUTES: PLAYER LINK (v3.7), karaoke player + request sync
+// ============================================================
+// The local karaoke player (built separately, same contract)
+// syncs its queue, now-playing state, and song catalog to the
+// server, and picks up singer requests + host commands in return.
+// The server NEVER holds song files: it only mirrors catalog
+// metadata (artist/title/key/genre/trackId), never audio, video,
+// or CDG. A venue without a linked player keeps working exactly
+// as before (local inbox + queue); the player paths only run
+// when the venue has a playerTokenHash set.
+// Auth: Authorization: Bearer <token>. Only the SHA-256 hash of
+// the token is stored on the venue record; the plaintext token
+// is shown once, when it is generated.
+const playersRoot = path.join(__dirname, 'players');
+function playerStateFile(venueId) { return path.join(playersRoot, String(venueId), 'player-state.json'); }
+function playerCatalogFile(venueId) { return path.join(playersRoot, String(venueId), 'player-catalog.json'); }
+function defaultPlayerState(venue) {
+    return {
+        venueId: venue.id,
+        venueCode: venue.code || '',
+        updatedAt: new Date().toISOString(),
+        lastSeen: null,
+        queue: [],
+        nowPlaying: null,
+        pitch: 0,
+        currentRotation: 1,
+        sung: [],
+        pendingRequests: [],
+        pendingCommands: []
+    };
+}
+function loadPlayerState(venue) {
+    const saved = loadJson(playerStateFile(venue.id), null);
+    if (saved && typeof saved === 'object') {
+        return {
+            ...defaultPlayerState(venue),
+            ...saved,
+            queue: Array.isArray(saved.queue) ? saved.queue : [],
+            sung: Array.isArray(saved.sung) ? saved.sung : [],
+            pendingRequests: Array.isArray(saved.pendingRequests) ? saved.pendingRequests : [],
+            pendingCommands: Array.isArray(saved.pendingCommands) ? saved.pendingCommands : []
+        };
+    }
+    return defaultPlayerState(venue);
+}
+function savePlayerState(state) { saveJson(playerStateFile(state.venueId), state); }
+function loadPlayerCatalog(venue) {
+    const saved = loadJson(playerCatalogFile(venue.id), null);
+    if (saved && typeof saved === 'object' && Array.isArray(saved.catalog)) return saved;
+    return { venueId: venue.id, venueCode: venue.code || '', updatedAt: null, catalogVersion: 0, catalog: [] };
+}
+function savePlayerCatalog(venue, catalogVersion, catalog) {
+    saveJson(playerCatalogFile(venue.id), {
+        venueId: venue.id,
+        venueCode: venue.code || '',
+        updatedAt: new Date().toISOString(),
+        catalogVersion,
+        catalog
+    });
+}
+// Timing-safe compare of a presented token against the stored
+// SHA-256 hash. Returns false (never throws) on a length mismatch,
+// exactly like verifyPassword's hash check.
+function playerTokenMatches(token, storedHash) {
+    if (!token || !storedHash || typeof token !== 'string' || typeof storedHash !== 'string') return false;
+    const hash = crypto.createHash('sha256').update(token).digest('hex');
+    try {
+        return crypto.timingSafeEqual(Buffer.from(hash, 'hex'), Buffer.from(storedHash, 'hex'));
+    } catch (e) { return false; }
+}
+// Player auth: venue code is case-insensitive (uppercased here);
+// unknown code -> 404, missing/wrong token -> 401.
+function requirePlayerToken(req, res, next) {
+    const found = findVenueByCode(req.params.venueCode);
+    if (!found) return res.status(404).json({ error: 'Venue not found' });
+    const header = req.headers['authorization'] || '';
+    const token = header.startsWith('Bearer ') ? header.slice(7) : '';
+    if (!playerTokenMatches(token, found.venue.playerTokenHash || '')) {
+        return res.status(401).json({ error: 'Invalid player token' });
+    }
+    req.playerVenue = found;
+    next();
+}
+// Bound + clean what a player sync may store. Queue and catalog
+// entries are metadata only; anything else in the payload is
+// dropped, so a sync can never smuggle a file or an unbounded
+// string onto the server.
+function cleanPlayerQueue(list) {
+    if (!Array.isArray(list)) return [];
+    return list.slice(0, 500).map(q => ({
+        queueId: String(q.queueId ?? '').slice(0, 100),
+        trackId: (q.trackId === undefined || q.trackId === null) ? null : String(q.trackId).slice(0, 100),
+        artist: String(q.artist || '').slice(0, 200),
+        title: String(q.title || '').slice(0, 200),
+        singer: String(q.singer || '').slice(0, 60),
+        kind: String(q.kind || '').slice(0, 40),
+        rotation: Math.max(1, parseInt(q.rotation) || 1),
+        paused: !!q.paused
+    }));
+}
+function cleanPlayerSung(list) {
+    if (!Array.isArray(list)) return [];
+    return list.slice(0, 500).map(x => {
+        if (typeof x === 'string' || typeof x === 'number') return String(x).slice(0, 100);
+        if (x && typeof x === 'object') {
+            return {
+                queueId: String(x.queueId ?? '').slice(0, 100),
+                trackId: (x.trackId === undefined || x.trackId === null) ? null : String(x.trackId).slice(0, 100),
+                artist: String(x.artist || '').slice(0, 200),
+                title: String(x.title || '').slice(0, 200),
+                singer: String(x.singer || '').slice(0, 60)
+            };
+        }
+        return null;
+    }).filter(x => x !== null);
+}
+function cleanPlayerCatalog(list) {
+    if (!Array.isArray(list)) return [];
+    return list.slice(0, 200000).map(c => ({
+        trackId: String(c.trackId ?? '').slice(0, 100),
+        artist: String(c.artist || '').slice(0, 200),
+        title: String(c.title || '').slice(0, 200),
+        key: (c.key === undefined || c.key === null) ? '' : String(c.key).slice(0, 20),
+        genre: (c.genre === undefined || c.genre === null) ? '' : String(c.genre).slice(0, 100)
+    }));
+}
+
+// Player pushes its state. `catalog` is optional; when present it
+// REPLACES the venue's mirrored catalog.
+app.post('/api/player/:venueCode/sync', publicLimiter, requirePlayerToken, (req, res) => {
+    const { venue } = req.playerVenue;
+    const body = req.body || {};
+    const state = loadPlayerState(venue);
+    const now = new Date().toISOString();
+    state.venueCode = venue.code || '';
+    state.queue = cleanPlayerQueue(body.queue);
+    state.nowPlaying = (body.nowPlaying === null || body.nowPlaying === undefined) ? null : String(body.nowPlaying).slice(0, 100);
+    const pitch = parseInt(body.pitch);
+    if (!isNaN(pitch)) state.pitch = Math.max(-5, Math.min(5, pitch));
+    const rot = parseInt(body.currentRotation);
+    if (!isNaN(rot)) state.currentRotation = Math.max(1, rot);
+    if (Array.isArray(body.sung)) state.sung = cleanPlayerSung(body.sung);
+    state.updatedAt = now;
+    state.lastSeen = now;
+    if (Array.isArray(body.catalog)) {
+        savePlayerCatalog(venue, parseInt(body.catalogVersion) || 0, cleanPlayerCatalog(body.catalog));
+    }
+    savePlayerState(state);
+    res.json({ success: true });
+});
+
+// Player picks up pending singer requests + host commands.
+app.get('/api/player/:venueCode/inbox', publicLimiter, requirePlayerToken, (req, res) => {
+    const { venue } = req.playerVenue;
+    const state = loadPlayerState(venue);
+    state.lastSeen = new Date().toISOString();
+    savePlayerState(state);
+    res.json({ requests: state.pendingRequests, commands: state.pendingCommands });
+});
+
+// Player confirms it received requests/commands; acked ids leave
+// the pending lists.
+app.post('/api/player/:venueCode/ack', publicLimiter, requirePlayerToken, (req, res) => {
+    const { venue } = req.playerVenue;
+    const body = req.body || {};
+    const state = loadPlayerState(venue);
+    const reqIds = new Set((Array.isArray(body.requestIds) ? body.requestIds : []).map(String));
+    const cmdIds = new Set((Array.isArray(body.commandIds) ? body.commandIds : []).map(String));
+    state.pendingRequests = state.pendingRequests.filter(r => !reqIds.has(String(r.id)));
+    state.pendingCommands = state.pendingCommands.filter(c => !cmdIds.has(String(c.id)));
+    state.lastSeen = new Date().toISOString();
+    savePlayerState(state);
+    res.json({ success: true });
+});
+
+// --- ADMIN: player link management (the venue must belong to
+// the caller's own host state, else 404, like every other venue
+// endpoint) ---
+function ownPlayerVenue(req, res) {
+    const h = req.hostEntry;
+    const venue = h.state.venues.find(v => String(v.id) === String(req.params.id));
+    if (!venue) { res.status(404).json({ error: 'Venue not found' }); return null; }
+    return { h, venue };
+}
+
+// Generate a fresh link token. The plaintext token is returned
+// ONCE, here; only its SHA-256 hash is stored on the venue.
+app.post('/api/admin/venues/:id/player-token', requireAdmin, (req, res) => {
+    const found = ownPlayerVenue(req, res);
+    if (!found) return;
+    const token = crypto.randomBytes(32).toString('hex');
+    found.venue.playerTokenHash = crypto.createHash('sha256').update(token).digest('hex');
+    saveHost(found.h.accountId);
+    res.json({ success: true, token });
+});
+
+app.post('/api/admin/venues/:id/player-token/revoke', requireAdmin, (req, res) => {
+    const found = ownPlayerVenue(req, res);
+    if (!found) return;
+    delete found.venue.playerTokenHash;
+    saveHost(found.h.accountId);
+    res.json({ success: true });
+});
+
+// The synced player state for one venue (empty defaults when the
+// player has never synced). `linked` is whether a token exists.
+app.get('/api/admin/venues/:id/player', requireAdmin, (req, res) => {
+    const found = ownPlayerVenue(req, res);
+    if (!found) return;
+    const state = loadPlayerState(found.venue);
+    res.json({
+        linked: !!found.venue.playerTokenHash,
+        lastSeen: state.lastSeen,
+        queue: state.queue,
+        nowPlaying: state.nowPlaying,
+        pitch: state.pitch,
+        currentRotation: state.currentRotation,
+        sung: state.sung,
+        pendingRequests: state.pendingRequests,
+        pendingCommands: state.pendingCommands
+    });
+});
+
+// Queue a command for the player to pick up on its next inbox poll.
+const PLAYER_COMMAND_TYPES = ['next', 'pause', 'resume', 'set-pitch'];
+app.post('/api/admin/venues/:id/player-command', requireAdmin, (req, res) => {
+    const found = ownPlayerVenue(req, res);
+    if (!found) return;
+    if (!found.venue.playerTokenHash) {
+        return res.status(400).json({ error: 'No player is linked to this venue yet. Generate a link token first.' });
+    }
+    const body = req.body || {};
+    const type = String(body.type || '');
+    if (!PLAYER_COMMAND_TYPES.includes(type)) {
+        return res.status(400).json({ error: 'Command type must be next, pause, resume, or set-pitch.' });
+    }
+    const command = { id: 'cmd-' + Date.now().toString(36) + crypto.randomBytes(4).toString('hex'), type };
+    if (type === 'set-pitch') {
+        command.semitones = Math.max(-5, Math.min(5, parseInt(body.semitones) || 0));
+    }
+    const state = loadPlayerState(found.venue);
+    state.pendingCommands.push(command);
+    state.updatedAt = new Date().toISOString();
+    savePlayerState(state);
+    res.json({ success: true, command });
+});
+
+// Drop one pending singer request (it never reaches the player).
+app.post('/api/admin/venues/:id/player-dismiss-request', requireAdmin, (req, res) => {
+    const found = ownPlayerVenue(req, res);
+    if (!found) return;
+    const requestId = String((req.body || {}).requestId || '');
+    const state = loadPlayerState(found.venue);
+    state.pendingRequests = state.pendingRequests.filter(r => String(r.id) !== requestId);
+    savePlayerState(state);
+    res.json({ success: true });
+});
+
 // --- CONFIG & STATUS ROUTES ---
 // Look up a venue by its short code (for the singer join screen and
 // for singer pages opened with ?code=XXXX). Returns found:false
@@ -1226,7 +1500,7 @@ app.post('/api/venues/code', requireAdmin, (req, res) => {
     }
     venue.code = code;
     saveHost(h.accountId);
-    res.json({ success: true, venue });
+    res.json({ success: true, venue: publicVenue(venue) });
 });
 
 // Public config for one venue: theme, requests on/off, live poll.
@@ -1235,7 +1509,7 @@ app.post('/api/venues/code', requireAdmin, (req, res) => {
 app.get('/api/config', (req, res) => {
     const { host, venue } = resolvePublicHost(req);
     res.json({
-        ...venue,
+        ...publicVenue(venue),
         requestsEnabled: host.state.requestsEnabled,
         activePoll: publicPoll(activePollFor(host, venue.id)),
         version: VERSION
@@ -1474,36 +1748,62 @@ app.post('/api/polls/vote', publicLimiter, (req, res) => {
 // ROUTES: KARAOKE SYSTEM
 // ============================================================
 
-// Song search (shared library, public).
+// Song search (public). A venue with a linked player and a
+// mirrored catalog searches THAT catalog instead of the shared
+// library (same bounded-term rules), so singers see exactly what
+// the player at their venue can play, with the trackId the player
+// needs. Otherwise the global songs.json search, unchanged.
+// `source` tells the singer page which one answered.
 app.get('/api/songs', publicLimiter, (req, res) => {
     // Bounded: a 100-char query with at most 5 terms keeps the
     // 96k-song scan short no matter what a client sends.
     const rawQuery = (req.query.q || '').trim().slice(0, 100);
+    const { venue } = resolvePublicHost(req);
+    const catalog = venue ? loadPlayerCatalog(venue) : null;
+    if (catalog && Array.isArray(catalog.catalog) && catalog.catalog.length > 0) {
+        if (!rawQuery) {
+            return res.json({ total: catalog.catalog.length, items: [], source: 'player' });
+        }
+        const terms = foldText(rawQuery).split(/\s+/).filter(Boolean).slice(0, 5);
+        if (terms.length === 0) {
+            return res.json({ total: catalog.catalog.length, items: [], source: 'player' });
+        }
+        const filtered = catalog.catalog.filter(c =>
+            terms.every(term => foldText(c.title).includes(term) || foldText(c.artist).includes(term)));
+        return res.json({
+            total: catalog.catalog.length,
+            items: filtered.slice(0, 100).map(c => ({
+                artist: c.artist, title: c.title, key: c.key || '', genre: c.genre || '', trackId: c.trackId || ''
+            })),
+            source: 'player'
+        });
+    }
     if (!rawQuery) {
-        return res.json({ total: songs.length, items: [] });
+        return res.json({ total: songs.length, items: [], source: 'library' });
     }
 
     const terms = normalizeText(rawQuery).split(/\s+/).filter(Boolean).slice(0, 5);
     if (terms.length === 0) {
-        return res.json({ total: songs.length, items: [] });
+        return res.json({ total: songs.length, items: [], source: 'library' });
     }
 
     const filtered = songs.filter(s => terms.every(term => s.nt.includes(term) || s.na.includes(term)));
     res.json({
         total: songs.length,
-        items: filtered.slice(0, 100).map(s => ({ artist: s.artist, title: s.title }))
+        items: filtered.slice(0, 100).map(s => ({ artist: s.artist, title: s.title })),
+        source: 'library'
     });
 });
 
 // A singer's request goes to the INBOX of the host who owns the
 // venue (venueId in the body). The host accepts it into the rotation.
 app.post('/api/request', publicLimiter, (req, res) => {
-    const { host } = resolvePublicHost(req);
+    const { host, venue } = resolvePublicHost(req);
     const st = host.state;
     if (!st.requestsEnabled) {
         return res.status(400).json({ error: "Song requests are currently paused by the host." });
     }
-    const { name, singers, pitch, artist, title } = req.body || {};
+    const { name, singers, pitch, artist, title, trackId } = req.body || {};
     let { initials } = req.body || {};
     if (!name || !artist || !title ||
         typeof name !== 'string' ||
@@ -1547,14 +1847,58 @@ app.post('/api/request', publicLimiter, (req, res) => {
 
     const singerCount = Math.min(4, Math.max(1, parseInt(singers) || 1));
     const pitchVal = Math.min(4, Math.max(-4, parseInt(pitch) || 0));
+    const pitchStr = pitchVal > 0 ? `+${pitchVal}` : `${pitchVal}`;
+    // v3.7: the singer page sends trackId when the song came from
+    // a player catalog result; store it when present so the player
+    // can match the request to its track.
+    const cleanTrackId = (trackId === undefined || trackId === null || String(trackId) === '')
+        ? null : String(trackId).slice(0, 100);
+
+    // v3.7: a venue with a linked player routes the request to the
+    // player's pending list instead of the local inbox. The 5-song
+    // cap and duplicate guard count the pending requests plus the
+    // player's last-synced queue (its entries carry a singer name,
+    // not initials, so they match on name only). No player linked:
+    // the local behavior below is unchanged.
+    if (venue && venue.playerTokenHash) {
+        const ps = loadPlayerState(venue);
+        const mine = [
+            ...ps.pendingRequests.map(r => ({ name: r.name, initials: r.initials, artist: r.artist, title: r.title, fromQueue: false })),
+            ...ps.queue.map(q => ({ name: q.singer || '', initials: '', artist: q.artist, title: q.title, fromQueue: true }))
+        ].filter(q => q.name.toLowerCase() === cleanName.toLowerCase() &&
+            (q.fromQueue || q.initials.toLowerCase() === initials.toLowerCase()));
+        if (mine.length >= 5) {
+            return res.status(400).json({ error: "Song cap reached! You can only have 5 songs in the queue at a time." });
+        }
+        if (mine.some(q => foldText(q.artist) === foldText(cleanArtist) && foldText(q.title) === foldText(cleanTitle))) {
+            return res.status(400).json({ error: "You already have that song in the queue." });
+        }
+        if (ps.pendingRequests.length >= 500) {
+            return res.status(400).json({ error: "The request inbox is full right now. Please try again in a bit." });
+        }
+        ps.pendingRequests.push({
+            id: 'pr-' + Date.now().toString(36) + crypto.randomBytes(4).toString('hex'),
+            name: cleanName,
+            initials,
+            singers: singerCount,
+            pitch: pitchStr,
+            artist: cleanArtist, title: cleanTitle,
+            timestamp: new Date().toISOString(),
+            ...(cleanTrackId ? { trackId: cleanTrackId } : {})
+        });
+        savePlayerState(ps);
+        return res.json({ success: true, status: 'pending', via: 'player' });
+    }
+
     st.inbox.push({
         id: st.queueIdCounter++,
         name: cleanName,
         initials,
         singers: singerCount,
-        pitch: pitchVal > 0 ? `+${pitchVal}` : `${pitchVal}`,
+        pitch: pitchStr,
         artist: cleanArtist, title: cleanTitle,
-        timestamp: new Date()
+        timestamp: new Date(),
+        ...(cleanTrackId ? { trackId: cleanTrackId } : {})
     });
     saveHost(host.accountId);
     res.json({ success: true, status: 'pending' });
@@ -2620,11 +2964,11 @@ app.use((err, req, res, next) => {
     next();
 });
 
-// BIND_HOST: 0.0.0.0 = reachable on the network (default, direct
-// :12345 access). 127.0.0.1 = localhost only (install.sh sets this
-// when nginx is configured, so the app is only reachable through
-// the proxy).
-const bindHost = process.env.BIND_HOST || '0.0.0.0';
+// BIND_HOST: 127.0.0.1 = localhost only (default since v3.7, so a
+// bare install never listens on the network by accident; nginx is
+// the public front door). Set BIND_HOST=0.0.0.0 in .env only if
+// you deliberately want direct :12345 access on the LAN.
+const bindHost = process.env.BIND_HOST || '127.0.0.1';
 app.listen(port, bindHost, () => {
     console.log(`🎤 Karaoke server v${VERSION} running on ${bindHost}:${port} (${songs.length} songs loaded)`);
     console.log(`   Accounts: ${accounts.length} (${accounts.filter(a => a.role === 'owner').length} owner, ${accounts.filter(a => a.role === 'host').length} hosts)`);
