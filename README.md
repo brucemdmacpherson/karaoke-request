@@ -9,6 +9,15 @@ Singers open the song book in a browser, request songs, and watch the
 queue. No app to install. Each venue has a short code (e.g. `K7X2`) and
 a printable QR code.
 
+## Technical review (December 2026)
+
+A technical helper has joined the project to review the code, the
+security record, and the deployment, and to plan the next cleanup.
+The review and the prioritized plan are in [docs/](docs/README.md):
+start with [docs/technical-review.md](docs/technical-review.md) and
+[docs/cleanup-plan.md](docs/cleanup-plan.md). No application code was
+changed in this review.
+
 ## Requirements
 
 - Ubuntu 20.04+ (or another Debian-based distro)
@@ -290,6 +299,8 @@ sudo ./install.sh rollback        # undo the last update
 - Venue logos are validated as real images and served with a sandbox
   policy, so a smuggled file can't run as a page.
 - Full security audit (including the PHP/SQL attack classes, rate
-  limiting, and every fix): see AUDIT.md in this package.
+  limiting, and every fix): see AUDIT.md in this package. A second
+  look at that audit, with items it does not cover yet, is in
+  [docs/audit-review.md](docs/audit-review.md).
 - There is no full Content-Security-Policy yet (the pages use inline
   scripts and the Tailwind CDN). See AUDIT.md for the accepted risks.
