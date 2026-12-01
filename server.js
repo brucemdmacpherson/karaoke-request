@@ -1,0 +1,2632 @@
+// ============================================================
+// KARAOKE REQUEST SYSTEM - server.js v3.0 (2026-12-01)
+// v3.0: MULTI-TENANT. Built to resell to other karaoke companies.
+//  - ACCOUNTS: username + password login (scrypt-hashed). One
+//    OWNER account per company, plus HOST accounts the owner
+//    creates. Each host gets their own venues, queue, inbox,
+//    sung list, singer history, polls, and settings (tip link,
+//    request fields, privacy). Hosts cannot see each other.
+//  - The owner is also a host: they run their own shows and
+//    manage host accounts from the admin dashboard.
+//  - SONG LIBRARY stays shared company-wide (songs.json): every
+//    host draws from the same songbook.
+//  - SINGER PAGES are venue-scoped: /?venue=<id> and
+//    /queue?venue=<id>. No venue param falls back to the
+//    owner's active venue, so existing links keep working.
+//  - MIGRATION: first v3 boot creates the owner account from
+//    OWNER_USERNAME / OWNER_PASSWORD (or ADMIN_PASSWORD, or
+//    'admin' with a loud warning) and moves the v2 files
+//    (state.json, venues.json, polls.json, history.json) into
+//    the owner's folder. Legacy files are left in place.
+// v2.4 features carried over unchanged in behavior:
+//  singer history + privacy (hide singer, public kill-switch),
+//  rotation system, undo sung, pause singer, drag/drop queue,
+//  song database management, export CSVs, host settings panel.
+// ============================================================
+const express = require('express');
+const multer = require('multer');
+const csv = require('csv-parser');
+const stream = require('stream');
+const path = require('path');
+const fs = require('fs');
+const crypto = require('crypto');
+const nodemailer = require('nodemailer');
+
+const app = express();
+const port = 12345;
+const VERSION = '3.6';
+
+// === CONFIGURATION (.ENV LOADER) ===
+const envPath = path.join(__dirname, '.env');
+if (fs.existsSync(envPath)) {
+    fs.readFileSync(envPath, 'utf8').split('\n').forEach(line => {
+        const parts = line.split('=');
+        if (parts.length >= 2) {
+            const key = parts[0].trim();
+            const value = parts.slice(1).join('=').trim();
+            process.env[key] = value;
+        }
+    });
+}
+
+// === PASSWORD HASHING (scrypt, Node built-in, no new deps) ===
+// Stored format: "scrypt:<saltHex>:<hashHex>"
+function hashPassword(password) {
+    const salt = crypto.randomBytes(16).toString('hex');
+    const hash = crypto.scryptSync(password, salt, 64).toString('hex');
+    return `scrypt:${salt}:${hash}`;
+}
+function verifyPassword(password, stored) {
+    if (!stored || typeof stored !== 'string') return false;
+    // Back-compat: a plain-text stored value (should not happen in v3,
+    // but lets a hand-edited accounts.json still work).
+    if (!stored.startsWith('scrypt:')) return password === stored;
+    const [, salt, hash] = stored.split(':');
+    if (!salt || !hash) return false;
+    const test = crypto.scryptSync(password, salt, 64).toString('hex');
+    // timingSafeEqual throws when the buffers differ in length (a
+    // hand-edited or truncated hash). Treat that as "no match",
+    // never as a crash.
+    try {
+        return crypto.timingSafeEqual(Buffer.from(test, 'hex'), Buffer.from(hash, 'hex'));
+    } catch (e) { return false; }
+}
+// A real scrypt hash used for the dummy check in /api/auth, so an
+// unknown username costs the same time as a real one (no timing
+// oracle for username enumeration).
+const DUMMY_HASH = hashPassword('no-such-password-' + crypto.randomBytes(8).toString('hex'));
+
+// === JSON HELPERS ===
+function saveJson(file, data) {
+    const tmp = file + '.tmp';
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(tmp, JSON.stringify(data));
+    fs.renameSync(tmp, file);
+    // Secrets at rest: account hashes and the SMTP password live in
+    // accounts.json and server-email.json. Keep them readable only
+    // by the service user (root can still read them, as needed).
+    if (file.endsWith('accounts.json') || file.endsWith('server-email.json')) {
+        try { fs.chmodSync(file, 0o600); } catch (e) { /* best effort */ }
+    }
+}
+function loadJson(file, fallback) {
+    try {
+        if (fs.existsSync(file)) return JSON.parse(fs.readFileSync(file));
+    } catch (e) { console.error(`Could not read ${file}:`, e.message); }
+    return fallback;
+}
+
+// === ACCOUNTS ===
+// accounts.json: [{id, username, passwordHash, role, displayName, createdAt}]
+// role is 'owner', 'manager', or 'host'. Exactly one owner per install.
+// Managers are hosts with extra powers: they can create host accounts
+// and reset host passwords. They cannot touch server-wide settings
+// (SMTP, footer options), the song library, or other managers.
+const accountsFile = path.join(__dirname, 'accounts.json');
+let accounts = loadJson(accountsFile, null);
+if (!Array.isArray(accounts)) accounts = null;
+
+const hostsRoot = path.join(__dirname, 'hosts');
+const DEFAULT_SETTINGS = {
+    tipEnabled: true,
+    tipUrl: '',
+    tipLabel: 'Tip the Host',
+    historyButtonEnabled: true,
+    showInitialsOnQueue: false,
+    requestShowInitials: true,
+    requestShowSingers: true,
+    requestShowPitch: true
+};
+const MONTHS = ['January', 'February', 'March', 'April', 'May', 'June',
+    'July', 'August', 'September', 'October', 'November', 'December'];
+const monthYearLabel = (month, year) => `${MONTHS[month - 1]} ${year}`;
+
+function defaultVenue(displayName) {
+    return {
+        id: 'v' + Date.now().toString(36) + crypto.randomBytes(3).toString('hex'),
+        // Venue code: short, typable, unique across the whole server.
+        // Assigned by ensureVenueCodes() at boot / host creation; a
+        // blank code here just means "not assigned yet".
+        code: '',
+        name: displayName ? `${displayName}'s Venue` : 'Default Venue',
+        color: '#4f46e5',
+        logo: '',
+        tickerText: 'Welcome to Karaoke! Ask your bartender for drink specials.',
+        subHeader: 'Tonight: Open Mic Karaoke',
+        // v3.3: tip button is per-venue now. Enabled with no link set
+        // means the button stays hidden until a link is entered.
+        tipEnabled: true,
+        tipUrl: '',
+        tipLabel: 'Tip the Host',
+        deleted: false
+    };
+}
+
+// --- VENUE CODES (v3.0) ---
+// A venue code is the singer-facing way into a venue: short enough
+// to announce from the stage and type on a phone, e.g. K7X2. The
+// alphabet skips lookalikes (0/O, 1/I/L) so a code read off a TV
+// or a printout is unambiguous. Codes are unique across ALL venues
+// on the server, all hosts included.
+const VENUE_CODE_ALPHABET = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
+function randomVenueCode() {
+    let code = '';
+    for (let i = 0; i < 4; i++) code += VENUE_CODE_ALPHABET[crypto.randomInt(VENUE_CODE_ALPHABET.length)];
+    return code;
+}
+function allVenueCodes(exceptVenueId) {
+    const codes = new Set();
+    accounts.forEach(a => {
+        const h = loadHost(a.id);
+        h.state.venues.forEach(v => {
+            if (v.code && String(v.id) !== String(exceptVenueId)) codes.add(String(v.code).toUpperCase());
+        });
+    });
+    return codes;
+}
+function uniqueVenueCode(exceptVenueId) {
+    const taken = allVenueCodes(exceptVenueId);
+    for (let i = 0; i < 100; i++) {
+        const code = randomVenueCode();
+        if (!taken.has(code)) return code;
+    }
+    return randomVenueCode() + randomVenueCode(); // vanishingly unlikely
+}
+// Give every venue a code if it lacks one, and fix duplicates.
+// Runs at boot (covers v2-migrated venues) and after host creation.
+function ensureVenueCodes() {
+    const seen = new Map(); // UPPER code -> venue id
+    accounts.forEach(a => {
+        const h = loadHost(a.id);
+        let dirty = false;
+        h.state.venues.forEach(v => {
+            const c = String(v.code || '').trim().toUpperCase();
+            if (!c || seen.has(c)) {
+                v.code = uniqueVenueCode(v.id);
+                dirty = true;
+            }
+            seen.set(String(v.code).toUpperCase(), v.id);
+        });
+        if (dirty) saveHost(a.id);
+    });
+}
+function findVenueByCode(code) {
+    const upper = String(code || '').trim().toUpperCase();
+    if (!upper) return null;
+    for (const a of accounts) {
+        const host = loadHost(a.id);
+        const venue = host.state.venues.find(v => String(v.code || '').toUpperCase() === upper && !v.deleted);
+        if (venue) return { accountId: a.id, host, venue };
+    }
+    return null;
+}
+function defaultPoll(venueId) {
+    const now = new Date();
+    return {
+        venueId,
+        month: now.getMonth() + 1,
+        year: now.getFullYear(),
+        targetMonthYear: monthYearLabel(now.getMonth() + 1, now.getFullYear()),
+        active: true,
+        options: [
+            { id: 1, text: '80s Pop & Rock', votes: 0 },
+            { id: 2, text: '90s Country Night', votes: 0 },
+            { id: 3, text: 'Movie Soundtracks', votes: 0 }
+        ]
+    };
+}
+function defaultHostState(displayName) {
+    const venue = defaultVenue(displayName);
+    return {
+        venues: [venue],
+        activeVenueId: venue.id,
+        polls: [defaultPoll(venue.id)],
+        queue: [],
+        inbox: [],
+        sung: [],
+        queueIdCounter: 1,
+        requestsEnabled: true,
+        currentRotation: 1,
+        hiddenSingers: [],
+        publicHistoryEnabled: true,
+        settings: { ...DEFAULT_SETTINGS }
+    };
+}
+
+function hostDir(accountId) { return path.join(hostsRoot, accountId); }
+function hostStateFile(accountId) { return path.join(hostDir(accountId), 'state.json'); }
+function hostHistoryFile(accountId) { return path.join(hostDir(accountId), 'history.json'); }
+function hostSuggestionsFile(accountId) { return path.join(hostDir(accountId), 'suggestions.json'); }
+function hostCommentsFile(accountId) { return path.join(hostDir(accountId), 'comments.json'); }
+
+// --- SERVER EMAIL (SMTP), v3.1 ---
+// The mail setup lives at SERVER level, not per host: whoever
+// deploys the site enters the SMTP details once, and every host's
+// message notifications go out through it. SMTP is the protocol
+// that SENDS mail; POP3/IMAP only READ mail, so they can't send
+// these. Plain server + username + password, no APIs or OAuth
+// tokens. Gmail: smtp.gmail.com, port 587, app password.
+// Source, in order: server-email.json (saved from the setup wizard
+// or the owner's dashboard) wins; otherwise SMTP_* variables from
+// .env. Nothing configured = notifications off (submissions still work).
+const serverEmailFile = path.join(__dirname, 'server-email.json');
+const DEFAULT_SERVER_EMAIL = {
+    enabled: false,
+    smtpHost: '',
+    smtpPort: 587,
+    smtpSecure: false, // true = port 465 SSL; false = port 587 STARTTLS
+    smtpUser: '',
+    smtpPass: '',
+    fromAddress: '',
+    siteUrl: '' // optional, e.g. https://karaoke.example.com (admin link in emails)
+};
+function getServerEmail() {
+    const saved = loadJson(serverEmailFile, null);
+    if (saved && typeof saved === 'object') return { ...DEFAULT_SERVER_EMAIL, ...saved };
+    // Deploy-time config via .env: SMTP_HOST, SMTP_PORT, SMTP_SECURE,
+    // SMTP_USER, SMTP_PASS, SMTP_FROM, SITE_URL.
+    const env = process.env;
+    if (!env.SMTP_HOST) return { ...DEFAULT_SERVER_EMAIL };
+    return {
+        enabled: true,
+        smtpHost: env.SMTP_HOST || '',
+        smtpPort: parseInt(env.SMTP_PORT) || 587,
+        smtpSecure: String(env.SMTP_SECURE || '').toLowerCase() === 'true',
+        smtpUser: env.SMTP_USER || '',
+        smtpPass: env.SMTP_PASS || '',
+        fromAddress: env.SMTP_FROM || '',
+        siteUrl: env.SITE_URL || ''
+    };
+}
+function saveServerEmail(cfg) {
+    saveJson(serverEmailFile, cfg);
+}
+
+// --- SERVER SETTINGS (v3.2) ---
+// Owner-controlled, company-wide display policy: which footer
+// options show on the singer pages (tip button, song suggestions,
+// comments, singer history). Stored in server-settings.json. The
+// host's own per-host settings still apply underneath: a footer
+// item shows only if the owner allows it here AND the host has it
+// on (tip link set + tipEnabled, historyButtonEnabled). Defaults:
+// everything on, so upgrading changes nothing until the owner
+// touches it.
+const serverSettingsFile = path.join(__dirname, 'server-settings.json');
+const DEFAULT_FOOTER = { showTip: true, showSuggestions: true, showComments: true, showHistory: true };
+function getFooterSettings() {
+    const saved = loadJson(serverSettingsFile, null);
+    const raw = (saved && typeof saved === 'object' && saved.footer && typeof saved.footer === 'object') ? saved.footer : {};
+    return { ...DEFAULT_FOOTER, ...raw };
+}
+function saveFooterSettings(footer) {
+    saveJson(serverSettingsFile, { footer });
+}
+// One-time upgrade: v3.0 kept SMTP settings on each host. If the
+// server has no mail config yet, adopt the OWNER's old SMTP setup
+// so nothing has to be re-entered after the upgrade. Reads the raw
+// state file (loadHost's backfill drops the old keys in memory).
+function migrateServerEmail() {
+    if (loadJson(serverEmailFile, null) || process.env.SMTP_HOST) return;
+    const owner = accounts && accounts.find(a => a.role === 'owner');
+    if (!owner) return;
+    // The old per-host SMTP block lives in the owner's state, or in
+    // the legacy root state.json left behind by the v2 migration
+    // (migrateLegacyInto only copies known fields, so check both).
+    const candidates = [
+        loadJson(hostStateFile(owner.id), null),
+        loadJson(path.join(__dirname, 'state.json'), null)
+    ];
+    let old = null;
+    for (const raw of candidates) {
+        if (raw && raw.email && raw.email.smtpHost) { old = raw.email; break; }
+    }
+    if (!old) return;
+    saveServerEmail({
+        // v3.0 had no enabled toggle: a configured host meant mail was on.
+        enabled: old.enabled !== undefined ? !!old.enabled : true,
+        smtpHost: old.smtpHost || '',
+        smtpPort: parseInt(old.smtpPort) || 587,
+        smtpSecure: !!old.smtpSecure,
+        smtpUser: old.smtpUser || '',
+        smtpPass: old.smtpPass || '',
+        fromAddress: old.fromAddress || old.smtpFrom || '',
+        siteUrl: old.siteUrl || ''
+    });
+    console.log('📧 Adopted the owner\'s previous SMTP settings as the server mail setup (v3.1 upgrade).');
+}
+
+// In-memory cache of host state + history + suggestions + comments.
+// Single Node process, so this is the live copy; every mutation
+// saves to disk immediately.
+const hostCache = new Map(); // accountId -> { accountId, state, history, suggestions, comments }
+function loadHost(accountId) {
+    if (hostCache.has(accountId)) return hostCache.get(accountId);
+    const state = loadJson(hostStateFile(accountId), null) || defaultHostState('');
+    // Backfill any fields missing from older state files.
+    if (!Array.isArray(state.venues)) state.venues = [defaultVenue('')];
+    if (!Array.isArray(state.polls)) state.polls = [defaultPoll(state.venues[0].id)];
+    if (!Array.isArray(state.queue)) state.queue = [];
+    if (!Array.isArray(state.inbox)) state.inbox = [];
+    if (!Array.isArray(state.sung)) state.sung = [];
+    if (!state.queueIdCounter) state.queueIdCounter = 1;
+    if (state.requestsEnabled === undefined) state.requestsEnabled = true;
+    if (!state.currentRotation) state.currentRotation = 1;
+    if (!Array.isArray(state.hiddenSingers)) state.hiddenSingers = [];
+    if (state.publicHistoryEnabled === undefined) state.publicHistoryEnabled = true;
+    if (!state.settings || typeof state.settings !== 'object') state.settings = { ...DEFAULT_SETTINGS };
+    else state.settings = { ...DEFAULT_SETTINGS, ...state.settings };
+    // v3.3: tip settings moved from host settings to per-venue.
+    // Venues created before v3.3 inherit the host's old tip settings
+    // so existing tip buttons keep working.
+    for (const v of state.venues) {
+        if (v.tipEnabled === undefined) v.tipEnabled = !!state.settings.tipEnabled;
+        if (typeof v.tipUrl !== 'string') v.tipUrl = String(state.settings.tipUrl || '');
+        if (typeof v.tipLabel !== 'string') v.tipLabel = String(state.settings.tipLabel || 'Tip the Host');
+    }
+    // v3.1: a host keeps ONLY their notification email address here.
+    // The SMTP server itself is server-level (server-email.json or
+    // SMTP_* in .env). Old per-host SMTP fields are ignored; the boot
+    // migration adopts the owner's old setup for the server.
+    const oldNotify = (state.email && typeof state.email === 'object' && typeof state.email.notifyEmail === 'string') ? state.email.notifyEmail : '';
+    state.email = { notifyEmail: oldNotify };
+    if (!state.activeVenueId || !state.venues.find(v => String(v.id) === String(state.activeVenueId) && !v.deleted)) {
+        const first = state.venues.find(v => !v.deleted) || state.venues[0];
+        state.activeVenueId = first.id;
+    }
+    let history = loadJson(hostHistoryFile(accountId), []);
+    if (!Array.isArray(history)) history = [];
+    let suggestions = loadJson(hostSuggestionsFile(accountId), []);
+    if (!Array.isArray(suggestions)) suggestions = [];
+    let comments = loadJson(hostCommentsFile(accountId), []);
+    if (!Array.isArray(comments)) comments = [];
+    const entry = { accountId, state, history, suggestions, comments };
+    hostCache.set(accountId, entry);
+    return entry;
+}
+function saveHost(accountId) {
+    const entry = hostCache.get(accountId);
+    if (!entry) return;
+    saveJson(hostStateFile(accountId), entry.state);
+    saveJson(hostHistoryFile(accountId), entry.history || []);
+    saveJson(hostSuggestionsFile(accountId), entry.suggestions || []);
+    saveJson(hostCommentsFile(accountId), entry.comments || []);
+}
+
+// Venue -> account index, rebuilt whenever venues change.
+let venueOwner = new Map(); // String(venueId) -> accountId
+function rebuildVenueIndex() {
+    venueOwner = new Map();
+    accounts.forEach(a => {
+        const h = loadHost(a.id);
+        h.state.venues.forEach(v => {
+            if (!v.deleted) venueOwner.set(String(v.id), a.id);
+        });
+    });
+}
+
+// Migrate v2 single-tenant files into an owner's folder, if present.
+// Legacy files are left in place as backup. Safe to call twice: the
+// second call is a no-op because the owner's host entry already exists.
+function migrateLegacyInto(ownerId) {
+    const legacyState = loadJson(path.join(__dirname, 'state.json'), null);
+    const legacyVenues = loadJson(path.join(__dirname, 'venues.json'), null);
+    const legacyPolls = loadJson(path.join(__dirname, 'polls.json'), null);
+    const legacyHistory = loadJson(path.join(__dirname, 'history.json'), null);
+    if (!legacyState && !legacyVenues && !legacyHistory) return false;
+    if (hostCache.has(ownerId)) return false;
+    const h = defaultHostState('Owner');
+    if (Array.isArray(legacyVenues) && legacyVenues.length) {
+        h.venues = legacyVenues.map(v => ({
+            ...v,
+            id: String(v.id),
+            tickerText: v.tickerText === undefined ? '' : v.tickerText,
+            subHeader: v.subHeader === undefined ? '' : v.subHeader,
+            deleted: !!v.deleted
+        }));
+    }
+    if (legacyState) {
+        h.queue = Array.isArray(legacyState.queue) ? legacyState.queue : [];
+        h.inbox = Array.isArray(legacyState.inbox) ? legacyState.inbox : [];
+        h.sung = Array.isArray(legacyState.sung) ? legacyState.sung : [];
+        h.queueIdCounter = legacyState.queueIdCounter || 1;
+        h.requestsEnabled = legacyState.requestsEnabled !== undefined ? legacyState.requestsEnabled : true;
+        h.currentRotation = legacyState.currentRotation || 1;
+        h.hiddenSingers = Array.isArray(legacyState.hiddenSingers) ? legacyState.hiddenSingers : [];
+        h.publicHistoryEnabled = legacyState.publicHistoryEnabled !== undefined ? legacyState.publicHistoryEnabled : true;
+        if (legacyState.settings) h.settings = { ...DEFAULT_SETTINGS, ...legacyState.settings };
+        if (legacyState.activeVenueId !== undefined) h.activeVenueId = String(legacyState.activeVenueId);
+        // v3.0 kept the SMTP setup on the host state. Carry the raw
+        // block over so migrateServerEmail (which runs right after
+        // this) can adopt it into the server-level config.
+        if (legacyState.email && typeof legacyState.email === 'object') h.email = { ...legacyState.email };
+    }
+    if (Array.isArray(legacyPolls) && legacyPolls.length) {
+        h.polls = legacyPolls.map(p => ({ ...p, venueId: String(p.venueId) }));
+    }
+    const entry = { accountId: ownerId, state: h, history: Array.isArray(legacyHistory) ? legacyHistory : [], suggestions: [], comments: [] };
+    hostCache.set(ownerId, entry);
+    saveHost(ownerId);
+    console.log('✅ Migrated v2 data (venues, queue, history, settings) into the owner account. Legacy files left in place as backup.');
+    return true;
+}
+
+// --- FIRST BOOT: create owner from .env, migrate v2 files ---
+// If no owner credentials are supplied (no OWNER_USERNAME /
+// OWNER_PASSWORD / ADMIN_PASSWORD in the environment), no owner is
+// created here: the first-run setup wizard creates one in the
+// browser instead. That keeps fresh installs from shipping with a
+// default 'admin' password.
+function ensureOwnerAndMigrate() {
+    if (accounts) return; // already set up
+    const envUser = process.env.OWNER_USERNAME;
+    const envPass = process.env.OWNER_PASSWORD || process.env.ADMIN_PASSWORD;
+    if (!envUser && !envPass) {
+        accounts = [];
+        console.log('ℹ️  No owner account yet. Open the setup page in a browser to create one.');
+        return;
+    }
+    const ownerUsername = (envUser || 'admin').trim().toLowerCase();
+    const ownerPassword = envPass || 'admin';
+    const ownerId = 'owner-' + crypto.randomBytes(6).toString('hex');
+    accounts = [{
+        id: ownerId,
+        username: ownerUsername,
+        passwordHash: hashPassword(ownerPassword),
+        role: 'owner',
+        displayName: 'Owner',
+        createdAt: new Date().toISOString()
+    }];
+    saveJson(accountsFile, accounts);
+    if (ownerPassword === 'admin') {
+        console.warn('⚠️  Owner account "' + ownerUsername + '" created with the DEFAULT password "admin". Change it in the admin dashboard (Account section) immediately.');
+    } else {
+        console.log(`✅ Owner account "${ownerUsername}" created.`);
+    }
+    migrateLegacyInto(ownerId);
+    rebuildVenueIndex();
+}
+ensureOwnerAndMigrate();
+migrateServerEmail(); // v3.1: adopt the owner's old per-host SMTP setup, if any
+rebuildVenueIndex();
+ensureVenueCodes();
+
+function ownerAccount() { return accounts.find(a => a.role === 'owner') || accounts[0]; }
+function publicAccount(a) {
+    return { id: a.id, username: a.username, role: a.role, displayName: a.displayName };
+}
+
+// === ADMIN AUTH ===
+// Tokens map to accounts. A token is issued at login and lives until
+// the server restarts. Admin routes resolve the caller's own host
+// state from the token, so hosts can never touch each other's data.
+const adminTokens = new Map(); // token -> accountId
+function requireAdmin(req, res, next) {
+    const header = req.headers['authorization'] || '';
+    const token = header.startsWith('Bearer ') ? header.slice(7) : req.headers['x-admin-token'];
+    const accountId = token && adminTokens.get(token);
+    const account = accountId && accounts.find(a => a.id === accountId);
+    if (!account) return res.status(401).json({ error: 'Admin login required' });
+    req.account = account;
+    req.hostEntry = loadHost(account.id);
+    next();
+}
+function requireOwner(req, res, next) {
+    if (req.account.role !== 'owner') return res.status(403).json({ error: 'Owner only' });
+    next();
+}
+// v3.3: managers can create hosts and reset host passwords. Server-wide
+// settings, the song library, and role changes stay owner-only.
+function requireManager(req, res, next) {
+    if (req.account.role !== 'owner' && req.account.role !== 'manager') return res.status(403).json({ error: 'Manager or owner only' });
+    next();
+}
+
+// Resolve the host + venue for a PUBLIC request, from a venueId
+// OR a venue code. No venueId/code (or an unknown one) falls back
+// to the owner's active venue, so existing singer links keep working.
+function resolvePublicHost(req) {
+    const raw = req.query.venueId || (req.body && req.body.venueId) || null;
+    if (raw !== null && raw !== undefined && String(raw) !== '') {
+        const accountId = venueOwner.get(String(raw));
+        if (accountId) {
+            const host = loadHost(accountId);
+            const venue = host.state.venues.find(v => String(v.id) === String(raw) && !v.deleted);
+            if (venue) return { accountId, host, venue };
+        }
+    }
+    const code = req.query.code || (req.body && req.body.code) || null;
+    if (code !== null && code !== undefined && String(code) !== '') {
+        const found = findVenueByCode(code);
+        if (found) return found;
+    }
+    const owner = ownerAccount();
+    const host = loadHost(owner.id);
+    const venue = host.state.venues.find(v => String(v.id) === String(host.state.activeVenueId) && !v.deleted)
+        || host.state.venues.find(v => !v.deleted)
+        || host.state.venues[0];
+    return { accountId: owner.id, host, venue };
+}
+
+// === SECURITY HARDENING (v3.1 audit) ===
+app.disable('x-powered-by');
+// 'simple' query parser: values stay plain strings, no qs-style
+// nested objects (the CVE-2024-51999 prototype-pollution class)
+// and no surprise object-typed query params anywhere.
+app.set('query parser', 'simple');
+// Trust X-Forwarded-For only from a loopback proxy (our nginx on
+// the same host), so req.ip is the real client for rate limiting.
+app.set('trust proxy', 'loopback');
+// Security headers. (No CSP yet: the pages use inline scripts and
+// the Tailwind CDN, which a strict CSP would break. See AUDIT.md.)
+app.use((req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('X-Frame-Options', 'DENY');
+    res.setHeader('Referrer-Policy', 'no-referrer');
+    next();
+});
+// Small in-memory rate limiter (no new deps). Per IP, per window;
+// old entries are swept when the table grows.
+function rateLimit({ windowMs, max, message }) {
+    const hits = new Map(); // ip -> { count, resetAt }
+    return (req, res, next) => {
+        const now = Date.now();
+        const key = req.ip || 'unknown';
+        let rec = hits.get(key);
+        if (!rec || now > rec.resetAt) {
+            rec = { count: 0, resetAt: now + windowMs };
+            hits.set(key, rec);
+        }
+        rec.count++;
+        if (hits.size > 5000) {
+            for (const [k, v] of hits) if (now > v.resetAt) hits.delete(k);
+        }
+        if (rec.count > max) {
+            return res.status(429).json({ error: message || 'Too many requests. Slow down and try again in a bit.' });
+        }
+        next();
+    };
+}
+// Login/owner-creation: slow enough to make brute force useless.
+const authLimiter = rateLimit({ windowMs: 15 * 60 * 1000, max: 20, message: 'Too many login attempts. Try again in 15 minutes.' });
+// Public writes: a bar full of singers still fits comfortably.
+const publicLimiter = rateLimit({ windowMs: 60 * 1000, max: 60, message: 'Too many requests. Slow down and try again in a bit.' });
+
+// 2 MB body cap: the default 100 KB rejects a big import-confirm
+// payload (~10k decisions is ~800 KB), and 2 MB still bounds abuse.
+app.use(express.json({ limit: '2mb' }));
+
+// --- FIRST-RUN SETUP: send browsers to the wizard until setup is done ---
+// Only HTML pages redirect; API calls never do. The wizard itself,
+// its status/owner endpoints, and the login endpoint are exempt.
+const SETUP_PAGES = new Set(['/', '/index.html', '/admin', '/admin.html', '/queue', '/queue.html']);
+app.use((req, res, next) => {
+    if (isSetupComplete()) return next();
+    if (req.method === 'GET' && SETUP_PAGES.has(req.path)) {
+        return res.redirect('/setup.html');
+    }
+    next();
+});
+// Before any owner exists (fresh install, wizard not done yet), only
+// the setup endpoints may be used. Everything else gets a clear 503
+// instead of crashing on a missing owner.
+app.use('/api', (req, res, next) => {
+    if (ownerExists()) return next();
+    if (req.path === '/setup-status' || req.path === '/setup/owner') return next();
+    return res.status(503).json({ error: 'Setup is not finished yet. Open the setup page in a browser to create the owner account.' });
+});
+
+// Uploaded venue logos are user-supplied files. Serve them with
+// nosniff + a sandbox CSP so a smuggled HTML/SVG file can never
+// execute as a page in this origin (stored-XSS hardening).
+// This mount MUST come before the general static mount below: the
+// general mount would serve /uploads/* itself and these headers
+// would never run.
+app.use('/uploads', (req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Content-Security-Policy', "default-src 'none'; sandbox");
+    next();
+}, express.static(path.join(__dirname, 'public', 'uploads')));
+app.use(express.static(path.join(__dirname, 'public')));
+
+// --- SHARED HELPERS ---
+const normalizeText = (text) => {
+    if (!text) return "";
+    return text.toLowerCase().replace(/[.,/#!$%^&*;:{}=\-_`~()'"\\]/g, "").trim();
+};
+function singerKey(name, initials) {
+    return `${(name || '').trim().toLowerCase()}|${(initials || '').trim().toLowerCase()}`;
+}
+function deriveInitials(name) {
+    const parts = (name || '').trim().split(/\s+/).filter(Boolean);
+    if (parts.length >= 2) return (parts[0][0] + parts[parts.length - 1][0]).toUpperCase();
+    return (parts[0] || 'X').slice(0, 2).toUpperCase();
+}
+function assignRotation(h, name, initials) {
+    const inCurrent = h.state.queue.some(q =>
+        (q.rotation || 1) === h.state.currentRotation &&
+        q.name.toLowerCase() === name.toLowerCase() &&
+        q.initials.toLowerCase() === initials.toLowerCase()
+    );
+    return inCurrent ? h.state.currentRotation + 1 : h.state.currentRotation;
+}
+function sortQueueByRotation(h) {
+    h.state.queue.sort((a, b) => (a.rotation || 1) - (b.rotation || 1));
+}
+
+// v3.5: auto-advance the rotation. When every non-paused singer in
+// the current rotation has sung and a later rotation is waiting,
+// move to the next rotation. Paused singers do not block the show:
+// they keep their old rotation number and are skipped by this
+// check. Returns true when the rotation advanced.
+function maybeAdvanceRotation(h) {
+    const st = h.state;
+    const currentLeft = st.queue.some(q => (q.rotation || 1) === st.currentRotation && !q.paused);
+    const hasNext = st.queue.some(q => (q.rotation || 1) > st.currentRotation && !q.paused);
+    if (!currentLeft && hasNext) {
+        st.currentRotation++;
+        return true;
+    }
+    return false;
+}
+function recordSungHistory(h, item, venue) {
+    h.history.push({
+        name: item.name,
+        initials: item.initials,
+        artist: item.artist,
+        title: item.title,
+        pitch: item.pitch || '0',
+        singers: item.singers || 1,
+        venueId: venue.id,
+        venueName: venue.name,
+        sungAt: new Date().toISOString()
+    });
+    saveHost(h.accountId);
+}
+function activeVenueOf(h) {
+    return h.state.venues.find(v => String(v.id) === String(h.state.activeVenueId) && !v.deleted)
+        || h.state.venues.find(v => !v.deleted)
+        || h.state.venues[0];
+}
+
+// --- MESSAGE NOTIFICATIONS (v3.1) ---
+// One short email to the host who owns the venue, saying they have
+// new messages to check in the admin dashboard. The email carries
+// NO details (no song, no comment text): the details live in the
+// dashboard's Messages section. Sent through the SERVER's SMTP
+// setup (server-email.json, or SMTP_* in .env); the host only
+// supplies their own email address (Settings > Messages).
+// Returns {ok: true} or {ok: false, error}. Never throws, so a mail
+// failure can never break a singer's form submission.
+async function sendNotificationEmail(h, kind, venueName) {
+    const to = (h.state.email && h.state.email.notifyEmail) || '';
+    if (!to) return { ok: false, error: 'No notification email address set (Settings > Messages).' };
+    const cfg = getServerEmail();
+    if (!cfg.enabled || !cfg.smtpHost) {
+        return { ok: false, error: 'Server email (SMTP) is not set up yet. The owner sets it in the setup wizard or Settings > Server Email.' };
+    }
+    try {
+        const transporter = nodemailer.createTransport({
+            host: cfg.smtpHost,
+            port: parseInt(cfg.smtpPort) || 587,
+            secure: !!cfg.smtpSecure,
+            // Only authenticate when BOTH a username and a password are
+            // set. Some servers (local relays, open relays) need no
+            // auth at all, and nodemailer rejects an empty password.
+            auth: (cfg.smtpUser && cfg.smtpPass) ? { user: cfg.smtpUser, pass: cfg.smtpPass } : undefined,
+            connectionTimeout: 10000,
+            greetingTimeout: 10000,
+            socketTimeout: 15000
+        });
+        const adminLink = cfg.siteUrl ? `${String(cfg.siteUrl).replace(/\/$/, '')}/admin` : '';
+        const text = `You have a new ${kind} for ${venueName}.\n\nCheck your messages in the admin dashboard${adminLink ? `: ${adminLink}` : ''}.\n\n(Details are in the dashboard, not in this email.)`;
+        await transporter.sendMail({
+            from: cfg.fromAddress || cfg.smtpUser,
+            to,
+            subject: `🎤 New ${kind} at ${venueName}`,
+            text
+        });
+        return { ok: true };
+    } catch (err) {
+        console.error('Notification email failed:', err.message);
+        return { ok: false, error: err.message };
+    }
+}
+const activePollFor = (h, venueId) => h.state.polls.find(p => String(p.venueId) === String(venueId) && p.active) || null;
+const pollFor = (h, venueId, month, year) =>
+    h.state.polls.find(p => String(p.venueId) === String(venueId) && p.month === month && p.year === year) || null;
+
+// --- SONGS (shared company-wide library, persisted in songs.json) ---
+const songsFile = path.join(__dirname, 'songs.json');
+let songs = [];
+function indexSongs(list) {
+    return list.map(s => ({ artist: s.artist, title: s.title, na: normalizeText(s.artist), nt: normalizeText(s.title) }));
+}
+const savedSongs = loadJson(songsFile, null);
+if (Array.isArray(savedSongs)) songs = indexSongs(savedSongs);
+
+// --- UPLOAD CONFIGURATIONS ---
+const uploadCSV = multer({
+    storage: multer.memoryStorage(),
+    limits: { fileSize: 50 * 1024 * 1024 } // 50 MB is plenty for a song CSV
+});
+const diskStorage = multer.diskStorage({
+    destination: function (req, file, cb) { cb(null, path.join(__dirname, 'public', 'uploads')) },
+    filename: function (req, file, cb) { cb(null, Date.now() + path.extname(file.originalname).toLowerCase()) }
+});
+// Logo uploads: the client-supplied mimetype is NOT trusted (an
+// .html file can claim to be image/png). The fileFilter checks the
+// extension, and saveLogoFile below checks the magic bytes of the
+// actual content before the file ever reaches the disk.
+const LOGO_EXTS = new Set(['.png', '.jpg', '.jpeg', '.gif', '.webp']);
+const LOGO_MAGIC = [
+    { ext: '.png', bytes: [0x89, 0x50, 0x4E, 0x47] },
+    { ext: '.jpg', bytes: [0xFF, 0xD8, 0xFF] },
+    { ext: '.jpeg', bytes: [0xFF, 0xD8, 0xFF] },
+    { ext: '.gif', bytes: [0x47, 0x49, 0x46, 0x38] },
+    { ext: '.webp', bytes: [0x52, 0x49, 0x46, 0x46] } // 'RIFF', plus 'WEBP' at offset 8
+];
+function logoMagicOk(buffer, ext) {
+    const sig = LOGO_MAGIC.find(m => m.ext === ext);
+    if (!sig || buffer.length < 12) return false;
+    if (!sig.bytes.every((b, i) => buffer[i] === b)) return false;
+    if (ext === '.webp') return buffer.toString('ascii', 8, 12) === 'WEBP';
+    return true;
+}
+// Validate the bytes, then write under a server-generated name.
+// Returns the public URL, or null when the file is not a real image.
+function saveLogoFile(file) {
+    const ext = path.extname(file.originalname).toLowerCase();
+    if (!LOGO_EXTS.has(ext) || !logoMagicOk(file.buffer, ext)) return null;
+    fs.mkdirSync(path.join(__dirname, 'public', 'uploads'), { recursive: true });
+    const name = Date.now() + '-' + crypto.randomBytes(4).toString('hex') + ext;
+    fs.writeFileSync(path.join(__dirname, 'public', 'uploads', name), file.buffer);
+    return `/uploads/${name}`;
+}
+// Best-effort removal of an orphaned logo (venue update/delete).
+function deleteLogoFile(logoUrl) {
+    if (!logoUrl || !logoUrl.startsWith('/uploads/')) return;
+    try { fs.unlinkSync(path.join(__dirname, 'public', logoUrl.slice(1))); } catch (e) { /* already gone */ }
+}
+const uploadLogo = multer({
+    storage: multer.memoryStorage(),
+    limits: { fileSize: 5 * 1024 * 1024 },
+    fileFilter: (req, file, cb) => {
+        const ext = path.extname(file.originalname).toLowerCase();
+        const ok = LOGO_EXTS.has(ext) && /image\/(png|jpeg|gif|webp)/.test(file.mimetype);
+        cb(ok ? null : new Error('Logo must be a PNG, JPG, GIF, or WebP image'), ok);
+    }
+});
+const validColor = (c) => /^#[0-9a-fA-F]{6}$/.test(c || '') ? c : '#4f46e5';
+
+// ============================================================
+// ROUTES: AUTH & ACCOUNT MANAGEMENT
+// ============================================================
+
+// Login with username + password. Returns a token and the account
+// (role included so the dashboard can show owner-only sections).
+app.post('/api/auth', authLimiter, (req, res) => {
+    const username = String(req.body.username || '').trim().toLowerCase();
+    const password = String(req.body.password || '');
+    const account = accounts.find(a => a.username === username);
+    // Always run the (slow) scrypt check, even for unknown users,
+    // so the response time doesn't reveal whether the username exists.
+    const ok = account ? verifyPassword(password, account.passwordHash) : verifyPassword(password, DUMMY_HASH);
+    if (!account || !ok) {
+        return res.status(401).json({ error: 'Invalid username or password' });
+    }
+    const token = crypto.randomBytes(32).toString('hex');
+    adminTokens.set(token, account.id);
+    res.json({ success: true, token, account: publicAccount(account) });
+});
+
+// Log out: invalidate this token server-side (a token that only
+// expires on restart is a token that survives a stolen laptop).
+app.post('/api/logout', requireAdmin, (req, res) => {
+    const header = req.headers['authorization'] || '';
+    const token = header.startsWith('Bearer ') ? header.slice(7) : req.headers['x-admin-token'];
+    if (token) adminTokens.delete(token);
+    res.json({ success: true });
+});
+
+// Who am I (for the dashboard header + owner-only UI), plus the
+// host's own requests toggle state for the dashboard button.
+app.get('/api/me', requireAdmin, (req, res) => {
+    res.json({ account: publicAccount(req.account), requestsEnabled: req.hostEntry.state.requestsEnabled });
+});
+
+// Change your own password.
+app.post('/api/admin/change-password', requireAdmin, (req, res) => {
+    const currentPassword = String(req.body.currentPassword || '');
+    const newPassword = String(req.body.newPassword || '');
+    if (!verifyPassword(currentPassword, req.account.passwordHash)) {
+        return res.status(400).json({ error: 'Current password is incorrect.' });
+    }
+    if (newPassword.length < 6) {
+        return res.status(400).json({ error: 'New password must be at least 6 characters.' });
+    }
+    req.account.passwordHash = hashPassword(newPassword);
+    saveJson(accountsFile, accounts);
+    // Invalidate every OTHER session for this account, so a stolen
+    // token doesn't survive a password change. This session's token
+    // stays valid.
+    const authHeader = req.headers['authorization'] || '';
+    const currentToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7) : req.headers['x-admin-token'];
+    for (const [token, accountId] of adminTokens) {
+        if (accountId === req.account.id && token !== currentToken) adminTokens.delete(token);
+    }
+    res.json({ success: true });
+});
+
+// === FIRST-RUN SETUP WIZARD ===
+// Until setup is finished, the setup page (public/setup.html) walks
+// the owner through: owner account, first venue, songs, singer
+// access (venue code + QR), and optional email notifications.
+// setup.json records the one-time completion flag.
+const setupFile = path.join(__dirname, 'setup.json');
+function isSetupComplete() {
+    const s = loadJson(setupFile, null);
+    return !!(s && s.complete);
+}
+function markSetupComplete() {
+    saveJson(setupFile, { complete: true, completedAt: new Date().toISOString() });
+}
+function ownerExists() {
+    return Array.isArray(accounts) && accounts.some(a => a.role === 'owner');
+}
+
+// What the wizard needs to adapt its steps: is setup done, is there
+// an owner, which venues exist, how many songs are loaded.
+app.get('/api/setup-status', (req, res) => {
+    const owner = ownerAccount();
+    let venues = [];
+    if (owner) {
+        const host = loadHost(owner.id);
+        venues = host.state.venues.filter(v => !v.deleted)
+            .map(v => ({ id: v.id, name: v.name, code: v.code || '', color: v.color }));
+    }
+    res.json({
+        setupComplete: isSetupComplete(),
+        ownerExists: ownerExists(),
+        venueCount: venues.length,
+        songCount: songs.length,
+        venues
+    });
+});
+
+// Create the owner account. Only works while no owner exists; after
+// that, the owner logs in instead. Also runs the v2 migration, so a
+// wizard install on top of v2 files still picks up the old data.
+app.post('/api/setup/owner', authLimiter, (req, res) => {
+    if (ownerExists()) return res.status(400).json({ error: 'An owner account already exists. Please log in.' });
+    const username = String(req.body.username || '').trim().toLowerCase();
+    const displayName = String(req.body.displayName || '').trim() || 'Owner';
+    const password = String(req.body.password || '');
+    if (!/^[a-z0-9_.-]{3,20}$/.test(username)) {
+        return res.status(400).json({ error: 'Username must be 3-20 characters: lowercase letters, numbers, _ . -' });
+    }
+    if (password.length < 6) return res.status(400).json({ error: 'Password must be at least 6 characters.' });
+    if (!Array.isArray(accounts)) accounts = [];
+    const ownerId = 'owner-' + crypto.randomBytes(6).toString('hex');
+    const account = {
+        id: ownerId,
+        username,
+        passwordHash: hashPassword(password),
+        role: 'owner',
+        displayName: displayName.slice(0, 60),
+        createdAt: new Date().toISOString()
+    };
+    accounts.push(account);
+    saveJson(accountsFile, accounts);
+    migrateLegacyInto(ownerId);
+    rebuildVenueIndex();
+    ensureVenueCodes();
+    const token = crypto.randomBytes(32).toString('hex');
+    adminTokens.set(token, ownerId);
+    res.json({ success: true, token, account: publicAccount(account) });
+});
+
+// Wizard: create a venue (same shape as the dashboard's venue
+// creation, without the logo upload).
+app.post('/api/setup/venue', requireAdmin, (req, res) => {
+    const h = req.hostEntry;
+    const name = String(req.body.name || '').trim();
+    if (!name) return res.status(400).json({ error: 'Venue name is required.' });
+    // v3.6: the wizard used to ADD a second venue here, leaving the
+    // placeholder from account creation ("Default Venue", or
+    // "<Owner>'s Venue" for a legacy migration) behind. A fresh
+    // install therefore started with two venues. If the host still
+    // has only that placeholder, rename it instead of adding one.
+    // The placeholder already has a default poll, so no second poll
+    // is created either.
+    const account = (Array.isArray(accounts) ? accounts : []).find(a => a.id === h.accountId);
+    const displayName = account && account.displayName ? String(account.displayName) : '';
+    const placeholderNames = new Set(['Default Venue', "Owner's Venue"]);
+    if (displayName) placeholderNames.add(`${displayName}'s Venue`);
+    const liveVenues = h.state.venues.filter(v => !v.deleted);
+    const placeholder = liveVenues.length === 1 && placeholderNames.has(liveVenues[0].name) ? liveVenues[0] : null;
+    if (placeholder) {
+        placeholder.name = name.slice(0, 80);
+        placeholder.color = validColor(req.body.color);
+        if (!placeholder.code) placeholder.code = uniqueVenueCode();
+        if (!h.state.activeVenueId) h.state.activeVenueId = placeholder.id;
+        saveHost(h.accountId);
+        rebuildVenueIndex();
+        return res.json({ success: true, venue: placeholder, renamed: true });
+    }
+    const venue = {
+        id: 'v' + Date.now().toString(36) + crypto.randomBytes(3).toString('hex'),
+        code: uniqueVenueCode(),
+        name: name.slice(0, 80),
+        color: validColor(req.body.color),
+        logo: '',
+        tickerText: '',
+        subHeader: '',
+        deleted: false
+    };
+    h.state.venues.push(venue);
+    h.state.polls.push(defaultPoll(venue.id));
+    if (!h.state.activeVenueId) h.state.activeVenueId = venue.id;
+    saveHost(h.accountId);
+    rebuildVenueIndex();
+    res.json({ success: true, venue });
+});
+
+// Wizard: bulk-add songs (fresh installs start empty, so this is a
+// simple deduped add; big files belong in the dashboard import).
+app.post('/api/setup/songs', requireAdmin, (req, res) => {
+    const list = Array.isArray(req.body.songs) ? req.body.songs : [];
+    if (!list.length) return res.status(400).json({ error: 'No songs provided.' });
+    if (list.length > 500) return res.status(400).json({ error: 'At most 500 songs here. Use the dashboard import for bigger files.' });
+    const existing = new Set(songs.map(s => foldText(s.artist) + '|' + foldText(s.title)));
+    let added = 0, skipped = 0;
+    list.forEach(s => {
+        const artist = String(s.artist || '').trim();
+        const title = String(s.title || '').trim();
+        if (!artist || !title) { skipped++; return; }
+        const key = foldText(artist) + '|' + foldText(title);
+        if (existing.has(key)) { skipped++; return; }
+        songs.push({ artist, title, na: normalizeText(artist), nt: normalizeText(title) });
+        existing.add(key);
+        added++;
+    });
+    saveJson(songsFile, songs.map(s => ({ artist: s.artist, title: s.title })));
+    res.json({ success: true, added, skipped, total: songs.length });
+});
+
+// Wizard: mark setup finished (owner only). The wizard never shows again.
+app.post('/api/setup/complete', requireAdmin, requireOwner, (req, res) => {
+    markSetupComplete();
+    res.json({ success: true });
+});
+
+// --- HOST MANAGEMENT (v3.3: owner + managers) ---
+// Managers need the list to reset passwords; only the owner deletes
+// hosts or changes roles.
+app.get('/api/admin/hosts', requireAdmin, requireManager, (req, res) => {
+    res.json(accounts.map(publicAccount).map(a => ({
+        ...a,
+        createdAt: accounts.find(x => x.id === a.id).createdAt
+    })));
+});
+
+app.post('/api/admin/hosts', requireAdmin, requireManager, (req, res) => {
+    const username = String(req.body.username || '').trim().toLowerCase();
+    const password = String(req.body.password || '');
+    const displayName = String(req.body.displayName || '').trim().slice(0, 60) || username;
+    // Role: only the owner can create a manager. A manager asking for a
+    // manager (or an owner) silently gets a regular host instead.
+    let role = 'host';
+    if (req.account.role === 'owner' && (req.body.role === 'host' || req.body.role === 'manager')) {
+        role = req.body.role;
+    }
+    if (!/^[a-z0-9_.-]{3,20}$/.test(username)) {
+        return res.status(400).json({ error: 'Username must be 3-20 characters: letters, numbers, _ . -' });
+    }
+    if (accounts.some(a => a.username === username)) {
+        return res.status(400).json({ error: 'That username is already taken.' });
+    }
+    if (password.length < 6) {
+        return res.status(400).json({ error: 'Password must be at least 6 characters.' });
+    }
+    const id = 'host-' + crypto.randomBytes(6).toString('hex');
+    const account = {
+        id,
+        username,
+        passwordHash: hashPassword(password),
+        role,
+        displayName,
+        createdAt: new Date().toISOString()
+    };
+    accounts.push(account);
+    saveJson(accountsFile, accounts);
+    // Create their state folder with a default venue so their singer
+    // page works immediately.
+    loadHost(id);
+    saveHost(id);
+    rebuildVenueIndex();
+    ensureVenueCodes();
+    res.json({ success: true, account: publicAccount(account) });
+});
+
+app.post('/api/admin/hosts/:id/reset-password', requireAdmin, requireManager, (req, res) => {
+    const account = accounts.find(a => a.id === req.params.id);
+    if (!account) return res.status(404).json({ error: 'Host not found' });
+    // A manager resets regular hosts only: not the owner, not another
+    // manager, not themselves in a manager role. The owner can reset anyone.
+    if (req.account.role === 'manager' && account.role !== 'host') {
+        return res.status(403).json({ error: 'Managers can only reset regular host passwords' });
+    }
+    const password = String(req.body.password || '');
+    if (password.length < 6) {
+        return res.status(400).json({ error: 'Password must be at least 6 characters.' });
+    }
+    account.passwordHash = hashPassword(password);
+    saveJson(accountsFile, accounts);
+    // Invalidate all of this host's tokens so the old password's
+    // sessions stop working.
+    for (const [token, accountId] of adminTokens) {
+        if (accountId === account.id) adminTokens.delete(token);
+    }
+    res.json({ success: true });
+});
+
+// Change a host's role between 'host' and 'manager' (owner only).
+// The owner's role can never change, and nobody can change their own
+// role through this endpoint (that would lock the server out of owner
+// functions or let someone promote themselves).
+app.post('/api/admin/hosts/:id/role', requireAdmin, requireOwner, (req, res) => {
+    const account = accounts.find(a => a.id === req.params.id);
+    if (!account) return res.status(404).json({ error: 'Host not found' });
+    if (account.role === 'owner') return res.status(400).json({ error: 'Cannot change the owner account.' });
+    if (account.id === req.account.id) return res.status(400).json({ error: 'Cannot change your own role.' });
+    const role = String(req.body.role || '');
+    if (role !== 'host' && role !== 'manager') {
+        return res.status(400).json({ error: 'Role must be host or manager.' });
+    }
+    account.role = role;
+    saveJson(accountsFile, accounts);
+    res.json({ success: true, account: publicAccount(account) });
+});
+
+app.delete('/api/admin/hosts/:id', requireAdmin, requireOwner, (req, res) => {
+    const idx = accounts.findIndex(a => a.id === req.params.id);
+    if (idx === -1) return res.status(404).json({ error: 'Host not found' });
+    const account = accounts[idx];
+    if (account.role === 'owner') return res.status(400).json({ error: 'Cannot delete the owner account.' });
+    if (account.id === req.account.id) return res.status(400).json({ error: 'Cannot delete yourself.' });
+    accounts.splice(idx, 1);
+    saveJson(accountsFile, accounts);
+    for (const [token, accountId] of adminTokens) {
+        if (accountId === account.id) adminTokens.delete(token);
+    }
+    hostCache.delete(account.id);
+    try { fs.rmSync(hostDir(account.id), { recursive: true, force: true }); } catch (e) { /* already gone */ }
+    rebuildVenueIndex();
+    res.json({ success: true });
+});
+
+// ============================================================
+// ROUTES: VENUES (per host)
+// ============================================================
+
+// The caller's own venues (admin). The singer page uses /api/config,
+// not this endpoint.
+app.get('/api/venues', requireAdmin, (req, res) => {
+    res.json(req.hostEntry.state.venues.filter(v => !v.deleted));
+});
+
+app.post('/api/venues', requireAdmin, uploadLogo.single('logo'), (req, res) => {
+    const h = req.hostEntry;
+    const { name, color, tickerText, subHeader } = req.body;
+    // v3.3: tip is per-venue. FormData sends strings; 'true' means on.
+    const tipEnabled = req.body.tipEnabled === undefined ? true : String(req.body.tipEnabled) === 'true';
+    let tipUrl = String(req.body.tipUrl || '').trim().slice(0, 500);
+    if (tipUrl && !/^https?:\/\//i.test(tipUrl)) tipUrl = '';
+    const tipLabel = String(req.body.tipLabel || 'Tip the Host').trim().slice(0, 60) || 'Tip the Host';
+    let logo = '';
+    if (req.file) {
+        logo = saveLogoFile(req.file);
+        if (!logo) return res.status(400).json({ error: 'Logo file is not a valid PNG, JPG, GIF, or WebP image.' });
+    }
+    const newVenue = {
+        id: 'v' + Date.now().toString(36) + crypto.randomBytes(3).toString('hex'),
+        code: uniqueVenueCode(),
+        name: String(name || 'Unnamed Venue').trim().slice(0, 80),
+        color: validColor(color),
+        logo,
+        tickerText: String(tickerText || '').trim().slice(0, 200),
+        subHeader: String(subHeader || '').trim().slice(0, 200),
+        tipEnabled,
+        tipUrl,
+        tipLabel,
+        deleted: false
+    };
+    h.state.venues.push(newVenue);
+    // New venues start with a default poll for the current month.
+    h.state.polls.push(defaultPoll(newVenue.id));
+    saveHost(h.accountId);
+    rebuildVenueIndex();
+    res.json({ success: true, venue: newVenue });
+});
+
+app.post('/api/venues/update', requireAdmin, uploadLogo.single('logo'), (req, res) => {
+    const h = req.hostEntry;
+    const { id, name, color, tickerText, subHeader } = req.body;
+    const venue = h.state.venues.find(v => String(v.id) === String(id));
+    if (!venue) return res.status(404).json({ error: 'Venue not found' });
+    if (name !== undefined) venue.name = String(name).trim().slice(0, 80) || venue.name;
+    if (color !== undefined) venue.color = validColor(color);
+    if (tickerText !== undefined) venue.tickerText = String(tickerText).trim().slice(0, 200);
+    if (subHeader !== undefined) venue.subHeader = String(subHeader).trim().slice(0, 200);
+    // v3.3: tip is per-venue (FormData sends strings).
+    if (req.body.tipEnabled !== undefined) venue.tipEnabled = String(req.body.tipEnabled) === 'true';
+    if (req.body.tipUrl !== undefined) {
+        const url = String(req.body.tipUrl).trim().slice(0, 500);
+        if (url === '' || /^https?:\/\//i.test(url)) venue.tipUrl = url;
+    }
+    if (req.body.tipLabel !== undefined) venue.tipLabel = String(req.body.tipLabel).trim().slice(0, 60) || 'Tip the Host';
+    if (req.file) {
+        const logo = saveLogoFile(req.file);
+        if (!logo) return res.status(400).json({ error: 'Logo file is not a valid PNG, JPG, GIF, or WebP image.' });
+        deleteLogoFile(venue.logo);
+        venue.logo = logo;
+    }
+    saveHost(h.accountId);
+    res.json({ success: true, venue });
+});
+
+app.post('/api/venues/delete', requireAdmin, (req, res) => {
+    const h = req.hostEntry;
+    const venue = h.state.venues.find(v => String(v.id) === String(req.body.id));
+    if (!venue) return res.status(404).json({ error: 'Venue not found' });
+    venue.deleted = true;
+    deleteLogoFile(venue.logo);
+    // If the deleted venue was active, switch to the first live one.
+    if (String(h.state.activeVenueId) === String(venue.id)) {
+        const first = h.state.venues.find(v => !v.deleted);
+        if (first) h.state.activeVenueId = first.id;
+    }
+    saveHost(h.accountId);
+    rebuildVenueIndex();
+    res.json({ success: true });
+});
+
+app.post('/api/active-venue', requireAdmin, (req, res) => {
+    const h = req.hostEntry;
+    const venue = h.state.venues.find(v => String(v.id) === String(req.body.id) && !v.deleted);
+    if (venue) {
+        h.state.activeVenueId = venue.id;
+        saveHost(h.accountId);
+        res.json({ success: true });
+    } else res.status(404).json({ error: 'Venue not found' });
+});
+
+// --- CONFIG & STATUS ROUTES ---
+// Look up a venue by its short code (for the singer join screen and
+// for singer pages opened with ?code=XXXX). Returns found:false
+// instead of falling back, so the join screen can say "not found".
+app.get('/api/venue-by-code', publicLimiter, (req, res) => {
+    const found = findVenueByCode(req.query.code);
+    if (!found) return res.json({ found: false });
+    res.json({ found: true, venueId: found.venue.id, name: found.venue.name, color: found.venue.color, code: found.venue.code });
+});
+
+// Change a venue's code (admin, own venues only). Codes are 3-10
+// letters/numbers, case-insensitive, unique across the whole server.
+app.post('/api/venues/code', requireAdmin, (req, res) => {
+    const h = req.hostEntry;
+    const venue = h.state.venues.find(v => String(v.id) === String((req.body || {}).id));
+    if (!venue) return res.status(404).json({ error: 'Venue not found' });
+    const code = String((req.body || {}).code || '').trim().toUpperCase();
+    if (!/^[A-Z0-9]{3,10}$/.test(code)) {
+        return res.status(400).json({ error: 'Code must be 3-10 letters or numbers.' });
+    }
+    if (allVenueCodes(venue.id).has(code)) {
+        return res.status(400).json({ error: 'That code is already in use by another venue.' });
+    }
+    venue.code = code;
+    saveHost(h.accountId);
+    res.json({ success: true, venue });
+});
+
+// Public config for one venue: theme, requests on/off, live poll.
+// venueId or code query param selects the venue; without either,
+// the owner's active venue is used.
+app.get('/api/config', (req, res) => {
+    const { host, venue } = resolvePublicHost(req);
+    res.json({
+        ...venue,
+        requestsEnabled: host.state.requestsEnabled,
+        activePoll: publicPoll(activePollFor(host, venue.id)),
+        version: VERSION
+    });
+});
+
+app.post('/api/admin/toggle-requests', requireAdmin, (req, res) => {
+    const h = req.hostEntry;
+    h.state.requestsEnabled = !h.state.requestsEnabled;
+    saveHost(h.accountId);
+    res.json({ success: true, requestsEnabled: h.state.requestsEnabled });
+});
+
+// --- HOST SETTINGS ---
+// Public read: the singer pages need these to render (tip button,
+// history button, request fields, initials on queue). Venue-scoped.
+app.get('/api/settings', (req, res) => {
+    const { host, venue } = resolvePublicHost(req);
+    // v3.3: tip lives on the venue now, not the host. The singer pages
+    // read tipEnabled/tipUrl/tipLabel from here, so they need no change.
+    // Host-level tip settings are kept only as a fallback for very old data.
+    res.json({
+        ...host.state.settings,
+        tipEnabled: venue && venue.tipEnabled !== undefined ? !!venue.tipEnabled : host.state.settings.tipEnabled,
+        tipUrl: venue && typeof venue.tipUrl === 'string' ? venue.tipUrl : (host.state.settings.tipUrl || ''),
+        tipLabel: venue && typeof venue.tipLabel === 'string' && venue.tipLabel ? venue.tipLabel : (host.state.settings.tipLabel || 'Tip the Host'),
+        footer: getFooterSettings()
+    });
+});
+
+// Admin read: settings plus the public-history kill-switch.
+app.get('/api/admin/settings', requireAdmin, (req, res) => {
+    res.json({ ...req.hostEntry.state.settings, publicHistoryEnabled: req.hostEntry.state.publicHistoryEnabled, footer: getFooterSettings() });
+});
+
+// Admin write: partial update, only known keys, validated types.
+// Accepts publicHistoryEnabled too (it lives outside settings).
+app.post('/api/admin/settings', requireAdmin, (req, res) => {
+    const h = req.hostEntry;
+    const body = req.body || {};
+    const boolKeys = ['tipEnabled', 'historyButtonEnabled', 'showInitialsOnQueue', 'requestShowInitials', 'requestShowSingers', 'requestShowPitch'];
+    boolKeys.forEach(k => {
+        if (typeof body[k] === 'boolean') h.state.settings[k] = body[k];
+    });
+    if (typeof body.tipUrl === 'string') {
+        const url = body.tipUrl.trim().slice(0, 500);
+        if (url === '' || /^https?:\/\//i.test(url)) h.state.settings.tipUrl = url;
+    }
+    if (typeof body.tipLabel === 'string') {
+        h.state.settings.tipLabel = body.tipLabel.trim().slice(0, 60) || DEFAULT_SETTINGS.tipLabel;
+    }
+    if (typeof body.publicHistoryEnabled === 'boolean') {
+        h.state.publicHistoryEnabled = body.publicHistoryEnabled;
+    }
+    saveHost(h.accountId);
+    res.json({ success: true, settings: { ...h.state.settings, publicHistoryEnabled: h.state.publicHistoryEnabled } });
+});
+
+// --- FOOTER OPTIONS (v3.2, owner only) ---
+// Which footer items show on every host's singer pages. The
+// singer pages read these through /api/settings (public) and
+// combine them with the host's own settings.
+app.get('/api/admin/footer-settings', requireAdmin, requireOwner, (req, res) => {
+    res.json({ footer: getFooterSettings() });
+});
+app.post('/api/admin/footer-settings', requireAdmin, requireOwner, (req, res) => {
+    const body = req.body || {};
+    const footer = { ...getFooterSettings() };
+    ['showTip', 'showSuggestions', 'showComments', 'showHistory'].forEach(k => {
+        if (typeof body[k] === 'boolean') footer[k] = body[k];
+    });
+    saveFooterSettings(footer);
+    res.json({ success: true, footer });
+});
+
+// ============================================================
+// ROUTES: POLLS (per host, keyed by venue + month/year)
+// ============================================================
+app.get('/api/polls', (req, res) => {
+    const { host, venue } = resolvePublicHost(req);
+    const venueId = req.query.venueId ? String(req.query.venueId) : String(venue.id);
+    const month = req.query.month ? parseInt(req.query.month) : null;
+    const year = req.query.year ? parseInt(req.query.year) : null;
+
+    if (month && year) {
+        const poll = pollFor(host, venueId, month, year);
+        if (poll) return res.json({ ...publicPoll(poll), exists: true });
+        const latest = [...host.state.polls].reverse().find(p => String(p.venueId) === venueId);
+        return res.json({
+            venueId, month, year,
+            targetMonthYear: monthYearLabel(month, year),
+            active: false,
+            exists: false,
+            options: latest ? latest.options.map(o => ({ id: o.id, text: o.text, votes: 0 })) : []
+        });
+    }
+
+    const poll = activePollFor(host, venueId);
+    if (poll) return res.json({ ...publicPoll(poll), exists: true });
+    const now = new Date();
+    return res.json({
+        venueId, month: now.getMonth() + 1, year: now.getFullYear(),
+        targetMonthYear: monthYearLabel(now.getMonth() + 1, now.getFullYear()),
+        active: false, exists: false, options: []
+    });
+});
+
+app.get('/api/polls/history', requireAdmin, (req, res) => {
+    const h = req.hostEntry;
+    // v3.4: newest first, oldest last.
+    const history = h.state.polls.map(p => {
+        const venue = h.state.venues.find(v => String(v.id) === String(p.venueId)) || { name: 'Unknown Venue' };
+        return { ...p, venueName: venue.name };
+    }).sort((a, b) => (b.year - a.year) || (b.month - a.month));
+    res.json(history);
+});
+
+// Delete one month's poll for one venue (v3.4). The poll is found by
+// its natural key (venue + month + year); polls have no id of their
+// own. Deleting the current month's live poll leaves singers with
+// no poll until the host saves a new one in Poll Manager.
+app.delete('/api/polls/:venueId/:month/:year', requireAdmin, (req, res) => {
+    const h = req.hostEntry;
+    const venueId = String(req.params.venueId);
+    const month = parseInt(req.params.month);
+    const year = parseInt(req.params.year);
+    if (!h.state.venues.some(v => String(v.id) === venueId)) {
+        return res.status(404).json({ error: 'Venue not found' });
+    }
+    if (!(month >= 1 && month <= 12) || !(year >= 2000 && year <= 2100)) {
+        return res.status(400).json({ error: 'Invalid month/year' });
+    }
+    const before = h.state.polls.length;
+    h.state.polls = h.state.polls.filter(p => !(String(p.venueId) === venueId && p.month === month && p.year === year));
+    if (h.state.polls.length === before) return res.status(404).json({ error: 'Poll not found' });
+    saveHost(h.accountId);
+    res.json({ success: true });
+});
+
+// Clear ALL poll history for the calling host (v3.4): every venue,
+// every month, including the current month's live poll. The host
+// recreates a poll by saving one in Poll Manager.
+app.post('/api/polls/clear', requireAdmin, (req, res) => {
+    const h = req.hostEntry;
+    const count = h.state.polls.length;
+    h.state.polls = [];
+    saveHost(h.accountId);
+    res.json({ success: true, cleared: count });
+});
+
+// Save a poll for one venue + month/year. Saving a month that has no
+// record yet CREATES it with all votes at zero (that is the monthly
+// rollover). Saving an existing month keeps its votes, matched by
+// option id. The saved poll becomes the venue's live poll.
+app.post('/api/polls/save', requireAdmin, (req, res) => {
+    const h = req.hostEntry;
+    const venueId = String(req.body.venueId);
+    const month = parseInt(req.body.month);
+    const year = parseInt(req.body.year);
+    const options = Array.isArray(req.body.options) ? req.body.options : null;
+    if (!venueId || !(month >= 1 && month <= 12) || !(year >= 2000 && year <= 2100) || !options) {
+        return res.status(400).json({ error: 'venueId, a valid month/year, and options are required' });
+    }
+    if (!h.state.venues.some(v => String(v.id) === venueId)) {
+        return res.status(404).json({ error: 'Venue not found' });
+    }
+
+    let poll = pollFor(h, venueId, month, year);
+    const isNew = !poll;
+    if (isNew) {
+        poll = { venueId, month, year, targetMonthYear: monthYearLabel(month, year), active: false, options: [] };
+        h.state.polls.push(poll);
+    }
+    const oldVotes = new Map((poll.options || []).map(o => [o.id, o.votes || 0]));
+    poll.options = options
+        .filter(o => o && String(o.text || '').trim())
+        .map((o, i) => {
+            const id = parseInt(o.id) || (Date.now() + i);
+            return { id, text: String(o.text).trim().slice(0, 120), votes: isNew ? 0 : (oldVotes.get(id) || 0) };
+        });
+    poll.targetMonthYear = monthYearLabel(month, year);
+
+    h.state.polls.forEach(p => { if (String(p.venueId) === venueId) p.active = (p === poll); });
+    saveHost(h.accountId);
+    res.json({ success: true, poll });
+});
+
+// One vote per browser per poll: the server sets a random voter id
+// cookie (the singer's browser keeps it); the poll stores only its
+// SHA-256 hash, never the id itself. Clearing cookies lets someone
+// vote again, but a single click can no longer stuff the ballot.
+// (Per-IP limiting would be wrong here: a whole bar shares one
+// Wi-Fi address.)
+function voterIdFrom(req) {
+    const cookie = req.headers.cookie || '';
+    const m = cookie.match(/(?:^|;\s*)karaoke_voter=([A-Za-z0-9_-]{16,64})/);
+    return m ? m[1] : null;
+}
+function voterHash(id) { return crypto.createHash('sha256').update(id).digest('hex'); }
+// Public view of a poll: the voter-hash list is server-side only.
+function publicPoll(p) {
+    if (!p) return null;
+    const { voters, ...rest } = p;
+    return rest;
+}
+app.post('/api/polls/vote', publicLimiter, (req, res) => {
+    const { host } = resolvePublicHost(req);
+    const venueId = String(req.body.venueId);
+    const poll = activePollFor(host, venueId);
+    if (!poll) return res.status(404).json({ error: 'Poll not found' });
+
+    const option = poll.options.find(o => o.id === parseInt(req.body.optionId));
+    if (!option) return res.status(404).json({ error: 'Option not found' });
+
+    let voter = voterIdFrom(req);
+    let isNewVoter = false;
+    if (!voter) {
+        voter = crypto.randomBytes(16).toString('hex');
+        isNewVoter = true;
+    }
+    if (!Array.isArray(poll.voters)) poll.voters = [];
+    const hash = voterHash(voter);
+    if (poll.voters.includes(hash)) {
+        return res.status(400).json({ error: 'You already voted in this poll.' });
+    }
+    poll.voters.push(hash);
+    option.votes = (option.votes || 0) + 1;
+    saveHost(host.accountId);
+    if (isNewVoter) {
+        res.setHeader('Set-Cookie', `karaoke_voter=${voter}; Path=/; Max-Age=${365 * 24 * 3600}; HttpOnly; SameSite=Lax`);
+    }
+    res.json({ success: true, poll: publicPoll(poll) });
+});
+
+// ============================================================
+// ROUTES: KARAOKE SYSTEM
+// ============================================================
+
+// Song search (shared library, public).
+app.get('/api/songs', publicLimiter, (req, res) => {
+    // Bounded: a 100-char query with at most 5 terms keeps the
+    // 96k-song scan short no matter what a client sends.
+    const rawQuery = (req.query.q || '').trim().slice(0, 100);
+    if (!rawQuery) {
+        return res.json({ total: songs.length, items: [] });
+    }
+
+    const terms = normalizeText(rawQuery).split(/\s+/).filter(Boolean).slice(0, 5);
+    if (terms.length === 0) {
+        return res.json({ total: songs.length, items: [] });
+    }
+
+    const filtered = songs.filter(s => terms.every(term => s.nt.includes(term) || s.na.includes(term)));
+    res.json({
+        total: songs.length,
+        items: filtered.slice(0, 100).map(s => ({ artist: s.artist, title: s.title }))
+    });
+});
+
+// A singer's request goes to the INBOX of the host who owns the
+// venue (venueId in the body). The host accepts it into the rotation.
+app.post('/api/request', publicLimiter, (req, res) => {
+    const { host } = resolvePublicHost(req);
+    const st = host.state;
+    if (!st.requestsEnabled) {
+        return res.status(400).json({ error: "Song requests are currently paused by the host." });
+    }
+    const { name, singers, pitch, artist, title } = req.body || {};
+    let { initials } = req.body || {};
+    if (!name || !artist || !title ||
+        typeof name !== 'string' ||
+        typeof artist !== 'string' || typeof title !== 'string') {
+        return res.status(400).json({ error: "Name, artist, and title are all required." });
+    }
+    // Clean + bound every field BEFORE the cap/duplicate checks, so
+    // the checks and the stored row agree (no case/whitespace
+    // bypass of the duplicate guard, no unbounded strings stored).
+    const cleanName = name.trim().slice(0, 60);
+    const cleanArtist = artist.trim().slice(0, 120);
+    const cleanTitle = title.trim().slice(0, 120);
+    if (!cleanName || !cleanArtist || !cleanTitle) {
+        return res.status(400).json({ error: "Name, artist, and title are all required." });
+    }
+    // Initials are optional: a host can hide the initials field in
+    // Settings, and the server derives them from the name instead.
+    if (!initials || typeof initials !== 'string' || !initials.trim()) {
+        initials = deriveInitials(cleanName);
+    }
+    initials = initials.trim().slice(0, 3).toUpperCase();
+
+    // The 5-song cap and the duplicate guard count BOTH the inbox
+    // (not yet accepted) and the rotation (already accepted).
+    const mine = [...st.inbox, ...st.queue].filter(q =>
+        q.name.toLowerCase() === cleanName.toLowerCase() &&
+        q.initials.toLowerCase() === initials.toLowerCase()
+    );
+
+    if (mine.length >= 5) {
+        return res.status(400).json({ error: "Song cap reached! You can only have 5 songs in the queue at a time." });
+    }
+    if (mine.some(q => foldText(q.artist) === foldText(cleanArtist) && foldText(q.title) === foldText(cleanTitle))) {
+        return res.status(400).json({ error: "You already have that song in the queue." });
+    }
+    // Safety valve: an unmoderated inbox can't grow without bound
+    // (every request costs 4 file writes on save).
+    if (st.inbox.length >= 500) {
+        return res.status(400).json({ error: "The request inbox is full right now. Please try again in a bit." });
+    }
+
+    const singerCount = Math.min(4, Math.max(1, parseInt(singers) || 1));
+    const pitchVal = Math.min(4, Math.max(-4, parseInt(pitch) || 0));
+    st.inbox.push({
+        id: st.queueIdCounter++,
+        name: cleanName,
+        initials,
+        singers: singerCount,
+        pitch: pitchVal > 0 ? `+${pitchVal}` : `${pitchVal}`,
+        artist: cleanArtist, title: cleanTitle,
+        timestamp: new Date()
+    });
+    saveHost(host.accountId);
+    res.json({ success: true, status: 'pending' });
+});
+
+// --- ROTATION ---
+// Public view for singers: position + name only. Song titles and
+// artists are deliberately NOT exposed here. Initials are included
+// only when the host enabled them in Settings (default off: they
+// are the key to the public history lookup, so they stay
+// admin-only unless the host chooses otherwise). The admin view
+// uses /api/rotation/status. Only the current rotation's singers
+// are shown; an "End of Rotation" marker is appended when more
+// rotations are waiting.
+app.get('/api/rotation', (req, res) => {
+    const { host } = resolvePublicHost(req);
+    const st = host.state;
+    // Paused singers are hidden from the public view (they stepped away).
+    const current = st.queue.filter(q => (q.rotation || 1) === st.currentRotation && !q.paused);
+    const hasNext = st.queue.some(q => (q.rotation || 1) > st.currentRotation && !q.paused);
+    const result = current.map((q, i) => st.settings.showInitialsOnQueue
+        ? { position: i + 1, name: q.name, initials: q.initials }
+        : { position: i + 1, name: q.name });
+    if (hasNext) {
+        result.push({ position: null, name: '--- End of Rotation ---', isMarker: true });
+    }
+    res.json(result);
+});
+
+// Advance to the next rotation. v3.5: stragglers from the old
+// rotation are NOT removed anymore. They move to the next rotation
+// number with the rest of the queue, so a mistaken tap can be
+// undone by moving the boundary back instead of losing singers.
+app.post('/api/rotation/next', requireAdmin, (req, res) => {
+    const h = req.hostEntry;
+    const st = h.state;
+    // Move any leftover items from the old rotation (and older) into
+    // the next rotation instead of deleting them.
+    st.queue.forEach(q => { if ((q.rotation || 1) <= st.currentRotation) q.rotation = st.currentRotation + 1; });
+    st.currentRotation++;
+    sortQueueByRotation(h);
+    saveHost(h.accountId);
+    res.json({ success: true, currentRotation: st.currentRotation, queue: st.queue });
+});
+
+// Move the rotation boundary up or down.
+// - 'up': the first song in the next rotation joins the current rotation.
+// - 'down': the last song in the current rotation moves to the next rotation.
+app.post('/api/rotation/move-boundary', requireAdmin, (req, res) => {
+    const h = req.hostEntry;
+    const st = h.state;
+    const { direction } = req.body || {};
+    if (direction === 'up') {
+        // Find the first item in the next rotation (lowest index with rotation > current)
+        const idx = st.queue.findIndex(q => (q.rotation || 1) > st.currentRotation);
+        if (idx === -1) return res.status(400).json({ error: 'No songs in the next rotation to move up.' });
+        st.queue[idx].rotation = st.currentRotation;
+    } else if (direction === 'down') {
+        // Find the last item in the current rotation (highest index with rotation === current)
+        let idx = -1;
+        for (let i = st.queue.length - 1; i >= 0; i--) {
+            if ((st.queue[i].rotation || 1) === st.currentRotation) { idx = i; break; }
+        }
+        if (idx === -1) return res.status(400).json({ error: 'No songs in the current rotation to move down.' });
+        st.queue[idx].rotation = st.currentRotation + 1;
+    } else {
+        return res.status(400).json({ error: 'Direction must be "up" or "down".' });
+    }
+    sortQueueByRotation(h);
+    saveHost(h.accountId);
+    res.json({ success: true, queue: st.queue });
+});
+
+// Move the rotation boundary to a specific position (drag and drop).
+// `index` is the queue position where the boundary should go: songs at
+// positions 0..index-1 stay in the current rotation, songs at index and
+// beyond move to the next rotation (if they were in current or next).
+// Songs in higher rotations (3+) are untouched.
+app.post('/api/rotation/move-boundary-to', requireAdmin, (req, res) => {
+    const h = req.hostEntry;
+    const st = h.state;
+    const { index } = req.body || {};
+    const targetIndex = parseInt(index);
+    if (isNaN(targetIndex) || targetIndex < 0 || targetIndex > st.queue.length) {
+        return res.status(400).json({ error: 'Invalid index.' });
+    }
+    st.queue.forEach((item, i) => {
+        const rot = item.rotation || 1;
+        if (rot !== st.currentRotation && rot !== st.currentRotation + 1) return; // leave higher rotations alone
+        if (i < targetIndex) {
+            item.rotation = st.currentRotation;
+        } else {
+            item.rotation = st.currentRotation + 1;
+        }
+    });
+    sortQueueByRotation(h);
+    saveHost(h.accountId);
+    res.json({ success: true, queue: st.queue });
+});
+
+// Get rotation status for admin: current rotation number,
+// counts per rotation, and the full queue grouped by rotation.
+app.get('/api/rotation/status', requireAdmin, (req, res) => {
+    const st = req.hostEntry.state;
+    const byRotation = {};
+    st.queue.forEach(q => {
+        const r = q.rotation || 1;
+        if (!byRotation[r]) byRotation[r] = [];
+        byRotation[r].push(q);
+    });
+    res.json({
+        currentRotation: st.currentRotation,
+        rotations: byRotation,
+        totalInQueue: st.queue.length
+    });
+});
+
+// ============================================================
+// ROUTES: INBOX & QUEUE (admin, per host)
+// ============================================================
+app.get('/api/inbox', requireAdmin, (req, res) => res.json(req.hostEntry.state.inbox));
+
+app.post('/api/inbox/:id/accept', requireAdmin, (req, res) => {
+    const h = req.hostEntry;
+    const st = h.state;
+    const id = parseInt(req.params.id);
+    const index = st.inbox.findIndex(q => q.id === id);
+    if (index === -1) return res.status(404).json({ error: 'Not found' });
+    const [item] = st.inbox.splice(index, 1);
+    // Assign rotation. If singer already has a song in the current
+    // rotation, the new song goes to the next rotation.
+    item.rotation = assignRotation(h, item.name, item.initials);
+    st.queue.push(item);
+    sortQueueByRotation(h);
+    saveHost(h.accountId);
+    res.json({ success: true, position: st.queue.length });
+});
+
+app.post('/api/inbox/:id/dismiss', requireAdmin, (req, res) => {
+    const h = req.hostEntry;
+    h.state.inbox = h.state.inbox.filter(q => q.id !== parseInt(req.params.id));
+    saveHost(h.accountId);
+    res.json({ success: true });
+});
+
+app.get('/api/queue', requireAdmin, (req, res) => res.json(req.hostEntry.state.queue));
+
+// Add a song from singer history directly to the rotation queue.
+// The host picks a song from a singer's history; it goes straight to
+// the queue (not the inbox). Uses the singer's name/initials and the
+// pitch they used last time for this song. Assigns rotation so a singer
+// doesn't sing twice in one rotation. Also used by Singer Mode for
+// host-assisted requests.
+app.post('/api/queue/add-from-history', requireAdmin, (req, res) => {
+    const h = req.hostEntry;
+    const st = h.state;
+    const { name, initials, artist, title, pitch, singers } = req.body || {};
+    if (!name || !initials || !artist || !title) {
+        return res.status(400).json({ error: 'Name, initials, artist, and title are all required.' });
+    }
+    // Clean + bound before the checks, same as /api/request.
+    const cleanName = String(name).trim().slice(0, 60);
+    const cleanInitials = String(initials).trim().slice(0, 3).toUpperCase();
+    const cleanArtist = String(artist).trim().slice(0, 120);
+    const cleanTitle = String(title).trim().slice(0, 120);
+    const cleanPitch = Math.max(-4, Math.min(4, parseInt(pitch) || 0));
+    const cleanSingers = Math.max(1, Math.min(4, parseInt(singers) || 1));
+
+    // Same 5-song cap and duplicate guard as web requests.
+    const mine = [...st.inbox, ...st.queue].filter(q =>
+        q.name.toLowerCase() === cleanName.toLowerCase() &&
+        q.initials.toLowerCase() === cleanInitials.toLowerCase()
+    );
+    if (mine.length >= 5) {
+        return res.status(400).json({ error: 'Song cap reached! This singer already has 5 songs in the queue.' });
+    }
+    if (mine.some(q => foldText(q.artist) === foldText(cleanArtist) && foldText(q.title) === foldText(cleanTitle))) {
+        return res.status(400).json({ error: 'This singer already has that song in the queue.' });
+    }
+
+    st.queue.push({
+        id: st.queueIdCounter++,
+        name: cleanName,
+        initials: cleanInitials,
+        singers: cleanSingers,
+        pitch: cleanPitch > 0 ? `+${cleanPitch}` : `${cleanPitch}`,
+        artist: cleanArtist, title: cleanTitle,
+        rotation: assignRotation(h, cleanName, cleanInitials),
+        timestamp: new Date()
+    });
+    sortQueueByRotation(h);
+    saveHost(h.accountId);
+    res.json({ success: true, position: st.queue.length });
+});
+
+app.post('/api/queue/:id/done', requireAdmin, (req, res) => {
+    // "done" means SUNG (logged, see /api/queue/:id/sung)
+    const h = req.hostEntry;
+    const st = h.state;
+    const item = st.queue.find(q => q.id === parseInt(req.params.id));
+    st.queue = st.queue.filter(q => q.id !== parseInt(req.params.id));
+    if (item) {
+        st.sung.push({ ...item, sungAt: new Date() });
+        recordSungHistory(h, item, activeVenueOf(h));
+    }
+    const advanced = maybeAdvanceRotation(h);
+    saveHost(h.accountId);
+    res.json({ success: true, currentRotation: st.currentRotation, advanced });
+});
+
+app.post('/api/queue/:id/sung', requireAdmin, (req, res) => {
+    const h = req.hostEntry;
+    const st = h.state;
+    const item = st.queue.find(q => q.id === parseInt(req.params.id));
+    if (!item) return res.status(404).json({ error: 'Not found' });
+    st.queue = st.queue.filter(q => q.id !== item.id);
+    st.sung.push({ ...item, sungAt: new Date() });
+    recordSungHistory(h, item, activeVenueOf(h));
+    const advanced = maybeAdvanceRotation(h);
+    saveHost(h.accountId);
+    res.json({ success: true, currentRotation: st.currentRotation, advanced });
+});
+
+// Undo the last "mark sung". Restores the most recently sung
+// item to the front of the queue with its original rotation, removes
+// it from tonight's sung list, and removes the history entry that
+// was just recorded for it (so a mistaken check doesn't pollute
+// the singer's history).
+app.post('/api/sung/undo', requireAdmin, (req, res) => {
+    const h = req.hostEntry;
+    const st = h.state;
+    const last = st.sung.pop();
+    if (!last) return res.status(400).json({ error: 'Nothing to undo.' });
+    // Remove the matching history entry (most recent one for this singer+song)
+    for (let i = h.history.length - 1; i >= 0; i--) {
+        const x = h.history[i];
+        if (x.name === last.name && x.initials === last.initials &&
+            x.artist === last.artist && x.title === last.title) {
+            h.history.splice(i, 1);
+            break;
+        }
+    }
+    const { sungAt, ...item } = last;
+    st.queue.unshift(item);
+    sortQueueByRotation(h);
+    saveHost(h.accountId);
+    res.json({ success: true, restored: { name: item.name, title: item.title } });
+});
+
+// Pause / resume a singer in the queue. A paused singer keeps
+// their spot but is hidden from the public rotation view and shown
+// greyed out in admin until resumed. For smoke breaks, bathroom
+// runs, or singers who stepped away.
+app.post('/api/queue/:id/pause', requireAdmin, (req, res) => {
+    const h = req.hostEntry;
+    const item = h.state.queue.find(q => q.id === parseInt(req.params.id));
+    if (!item) return res.status(404).json({ error: 'Not found' });
+    item.paused = !item.paused;
+    saveHost(h.accountId);
+    res.json({ success: true, paused: item.paused });
+});
+
+app.post('/api/queue/:id/remove', requireAdmin, (req, res) => {
+    // The X button: singer left early or changed their mind. No log entry.
+    const h = req.hostEntry;
+    h.state.queue = h.state.queue.filter(q => q.id !== parseInt(req.params.id));
+    saveHost(h.accountId);
+    res.json({ success: true });
+});
+
+// Edit a queue entry's details (singer name, initials, song,
+// singers count, pitch). Used by the admin edit modal.
+app.post('/api/queue/:id/edit', requireAdmin, (req, res) => {
+    const h = req.hostEntry;
+    const id = parseInt(req.params.id);
+    const item = h.state.queue.find(q => q.id === id);
+    if (!item) return res.status(404).json({ error: 'Not found' });
+    const { name, initials, artist, title, singers, pitch } = req.body || {};
+    if (name !== undefined) item.name = String(name).trim().slice(0, 60);
+    if (initials !== undefined) item.initials = String(initials).trim().slice(0, 3).toUpperCase();
+    if (artist !== undefined) item.artist = String(artist).trim().slice(0, 120);
+    if (title !== undefined) item.title = String(title).trim().slice(0, 120);
+    if (singers !== undefined) item.singers = Math.max(1, Math.min(10, parseInt(singers) || 1));
+    if (pitch !== undefined) {
+        // Same -4..+4 range and "+2"/"0" format as /api/request.
+        const p = Math.max(-4, Math.min(4, parseInt(pitch) || 0));
+        item.pitch = p > 0 ? `+${p}` : `${p}`;
+    }
+    saveHost(h.accountId);
+    res.json({ success: true, item });
+});
+
+app.get('/api/sung', requireAdmin, (req, res) => res.json(req.hostEntry.state.sung));
+
+app.post('/api/sung/clear', requireAdmin, (req, res) => {
+    const h = req.hostEntry;
+    h.state.sung = [];
+    saveHost(h.accountId);
+    res.json({ success: true });
+});
+
+app.post('/api/queue/:id/move', requireAdmin, (req, res) => {
+    const h = req.hostEntry;
+    const st = h.state;
+    const id = parseInt(req.params.id);
+    const { direction } = req.body;
+    const index = st.queue.findIndex(q => q.id === id);
+    if (index === -1) return res.status(404).json({ error: 'Not found' });
+    if (direction === 'up' && index > 0) {
+        // Swap positions. If crossing a rotation boundary, the moved song
+        // adopts the rotation of the song it swapped with, so it moves
+        // into that rotation.
+        const neighbor = st.queue[index - 1];
+        const moved = st.queue[index];
+        [st.queue[index - 1], st.queue[index]] = [moved, neighbor];
+        if ((moved.rotation || 1) !== (neighbor.rotation || 1)) {
+            moved.rotation = neighbor.rotation || 1;
+        }
+    } else if (direction === 'down' && index < st.queue.length - 1) {
+        const neighbor = st.queue[index + 1];
+        const moved = st.queue[index];
+        [st.queue[index + 1], st.queue[index]] = [moved, neighbor];
+        if ((moved.rotation || 1) !== (neighbor.rotation || 1)) {
+            moved.rotation = neighbor.rotation || 1;
+        }
+    }
+    sortQueueByRotation(h);
+    saveHost(h.accountId);
+    res.json({ success: true });
+});
+
+// Move a queue item to a specific position (drag and drop).
+// The moved song adopts the rotation of the song it lands next to,
+// so dragging across the rotation line moves it into that rotation.
+app.post('/api/queue/:id/move-to', requireAdmin, (req, res) => {
+    const h = req.hostEntry;
+    const st = h.state;
+    const id = parseInt(req.params.id);
+    const { index: targetIndex } = req.body || {};
+    const target = parseInt(targetIndex);
+    const fromIndex = st.queue.findIndex(q => q.id === id);
+    if (fromIndex === -1) return res.status(404).json({ error: 'Not found' });
+    if (isNaN(target) || target < 0 || target >= st.queue.length) {
+        return res.status(400).json({ error: 'Invalid target position.' });
+    }
+    if (fromIndex === target) return res.json({ success: true, queue: st.queue });
+    const [moved] = st.queue.splice(fromIndex, 1);
+    st.queue.splice(target, 0, moved);
+    // Adopt the rotation of the neighbor at the landing spot so the
+    // song joins the rotation it was dropped into.
+    const neighbor = st.queue[target + (target > fromIndex ? -1 : 1)] || st.queue[target - 1] || st.queue[target + 1];
+    if (neighbor && (moved.rotation || 1) !== (neighbor.rotation || 1)) {
+        moved.rotation = neighbor.rotation || 1;
+    }
+    sortQueueByRotation(h);
+    saveHost(h.accountId);
+    res.json({ success: true, queue: st.queue });
+});
+
+app.post('/api/queue/clear', requireAdmin, (req, res) => {
+    const h = req.hostEntry;
+    h.state.queue = [];
+    // Reset the rotation counter too, so the next night starts fresh
+    // at rotation 1 instead of continuing from wherever the last
+    // night ended. Without this, new songs would land in rotation
+    // 2+ and the public queue (which filters to the current rotation)
+    // would show nothing.
+    h.state.currentRotation = 1;
+    saveHost(h.accountId);
+    res.json({ success: true });
+});
+
+// ============================================================
+// ROUTES: SINGER HISTORY (per host)
+// ============================================================
+// GET /api/history returns aggregated singer history: each singer's
+// songs with total count, per-venue breakdown, and first/last dates.
+// Grouped by singer (name + initials), then by song (artist + title).
+app.get('/api/history', requireAdmin, (req, res) => {
+    const history = req.hostEntry.history;
+    const bySinger = {};
+    history.forEach(h => {
+        const key = `${h.name.toLowerCase()}|${h.initials.toLowerCase()}`;
+        if (!bySinger[key]) {
+            bySinger[key] = {
+                name: h.name,
+                initials: h.initials,
+                songs: {}
+            };
+        }
+        const songKey = `${h.artist}|||${h.title}`;
+        if (!bySinger[key].songs[songKey]) {
+            bySinger[key].songs[songKey] = {
+                artist: h.artist,
+                title: h.title,
+                totalCount: 0,
+                venues: {},
+                pitches: {},
+                lastPitch: h.pitch || '0',
+                lastSingers: h.singers || 1,
+                firstSung: h.sungAt,
+                lastSung: h.sungAt
+            };
+        }
+        const song = bySinger[key].songs[songKey];
+        song.totalCount++;
+        if (!song.venues[h.venueName]) song.venues[h.venueName] = 0;
+        song.venues[h.venueName]++;
+        const pitchKey = h.pitch || '0';
+        if (!song.pitches[pitchKey]) song.pitches[pitchKey] = 0;
+        song.pitches[pitchKey]++;
+        if (h.sungAt < song.firstSung) song.firstSung = h.sungAt;
+        if (h.sungAt > song.lastSung) {
+            song.lastSung = h.sungAt;
+            song.lastPitch = h.pitch || '0';
+            song.lastSingers = h.singers || 1;
+        }
+    });
+
+    // Convert to array format, sorted by singer name, then by count desc
+    const result = Object.values(bySinger).map(singer => ({
+        name: singer.name,
+        initials: singer.initials,
+        totalSongs: Object.keys(singer.songs).length,
+        totalSings: Object.values(singer.songs).reduce((sum, s) => sum + s.totalCount, 0),
+        songs: Object.values(singer.songs).sort((a, b) => b.totalCount - a.totalCount)
+    })).sort((a, b) => a.name.localeCompare(b.name));
+
+    res.json(result);
+});
+
+// Public singer history lookup. A singer enters their name and
+// initials (pre-filled from their last request on this phone) and sees
+// the songs they've sung, with counts and the pitch they used last time.
+// Venue-scoped: only the history of the host who owns the venue.
+// PRIVACY: if public history is switched off, or the host hid this
+// singer, the endpoint returns the exact same empty result as a singer
+// with no history. Indistinguishable on purpose, so nobody can probe
+// for whether a singer (e.g. the host) exists or is hidden.
+app.get('/api/my-history', (req, res) => {
+    const { host } = resolvePublicHost(req);
+    const st = host.state;
+    const name = (req.query.name || '').trim().toLowerCase();
+    const initials = (req.query.initials || '').trim().toLowerCase();
+    if (!name || !initials) return res.json({ found: false, songs: [] });
+    if (!st.publicHistoryEnabled || st.hiddenSingers.includes(singerKey(name, initials))) {
+        return res.json({ found: false, songs: [] });
+    }
+    const songs = {};
+    host.history.forEach(h => {
+        if (h.name.toLowerCase() !== name || h.initials.toLowerCase() !== initials) return;
+        const key = `${h.artist}|||${h.title}`;
+        if (!songs[key]) {
+            songs[key] = {
+                artist: h.artist,
+                title: h.title,
+                totalCount: 0,
+                lastPitch: h.pitch || '0',
+                lastSingers: h.singers || 1,
+                lastSung: h.sungAt
+            };
+        }
+        const s = songs[key];
+        s.totalCount++;
+        if (h.sungAt > s.lastSung) {
+            s.lastSung = h.sungAt;
+            s.lastPitch = h.pitch || '0';
+            s.lastSingers = h.singers || 1;
+        }
+    });
+    const list = Object.values(songs).sort((a, b) => b.totalCount - a.totalCount);
+    res.json({ found: list.length > 0, songs: list });
+});
+
+// History privacy controls (admin only).
+// Hide or unhide one singer from the public /api/my-history lookup.
+// The admin history view still shows them; only the public lookup
+// is blocked.
+app.post('/api/history/hide', requireAdmin, (req, res) => {
+    const h = req.hostEntry;
+    const { name, initials, hidden } = req.body || {};
+    if (!name || !initials) return res.status(400).json({ error: 'Name and initials are required.' });
+    const key = singerKey(name, initials);
+    if (hidden) {
+        if (!h.state.hiddenSingers.includes(key)) h.state.hiddenSingers.push(key);
+    } else {
+        h.state.hiddenSingers = h.state.hiddenSingers.filter(k => k !== key);
+    }
+    saveHost(h.accountId);
+    res.json({ success: true, hidden: !!hidden });
+});
+
+// Current privacy settings, for the admin History modal.
+app.get('/api/history/settings', requireAdmin, (req, res) => {
+    res.json({ publicHistoryEnabled: req.hostEntry.state.publicHistoryEnabled, hiddenSingers: req.hostEntry.state.hiddenSingers });
+});
+
+// Global kill-switch for the public singer history lookup.
+app.post('/api/admin/toggle-public-history', requireAdmin, (req, res) => {
+    const h = req.hostEntry;
+    h.state.publicHistoryEnabled = !h.state.publicHistoryEnabled;
+    saveHost(h.accountId);
+    res.json({ success: true, publicHistoryEnabled: h.state.publicHistoryEnabled });
+});
+
+// CSV injection: a cell starting with =, +, -, @, | or % can run as
+// a formula when the export is opened in Excel. Prefix it with a
+// single quote so the cell is treated as plain text.
+function csvCell(v) {
+    let str = String(v ?? '');
+    if (/^[=+\-@|%]/.test(str)) str = "'" + str;
+    if (/[",\n\r]/.test(str)) return '"' + str.replace(/"/g, '""') + '"';
+    return str;
+}
+
+// Export the singer history as a CSV file download, for records
+// and as a backup of the history data.
+app.get('/api/history/export', requireAdmin, (req, res) => {
+    const csv = 'Singer,Initials,Artist,Title,Pitch,Singers,Venue,Sung At\n' +
+        req.hostEntry.history.map(h => [
+            csvCell(h.name), csvCell(h.initials), csvCell(h.artist), csvCell(h.title),
+            csvCell(h.pitch || '0'), csvCell(h.singers || 1), csvCell(h.venueName || ''),
+            csvCell(h.sungAt || '')
+        ].join(',')).join('\n');
+    const date = new Date().toISOString().slice(0, 10);
+    res.setHeader('Content-Type', 'text/csv');
+    res.setHeader('Content-Disposition', `attachment; filename="karaoke-history-${date}.csv"`);
+    res.send(csv);
+});
+
+// ============================================================
+// ROUTES: SONG DATABASE MANAGEMENT (shared library, admin only)
+// ============================================================
+// Search the song database (admin only). Query params: q (search text),
+// limit (default 100), offset (default 0). Returns { total, songs: [{ index, artist, title }] }.
+app.get('/api/songs/manage', requireAdmin, requireOwner, (req, res) => {
+    const q = (req.query.q || '').toLowerCase().trim();
+    const limit = Math.min(500, parseInt(req.query.limit) || 100);
+    const offset = parseInt(req.query.offset) || 0;
+    let results = songs.map((s, index) => ({ index, artist: s.artist, title: s.title }));
+    if (q) {
+        const nq = normalizeText(q);
+        results = results.filter(s =>
+            normalizeText(s.artist).includes(nq) || normalizeText(s.title).includes(nq)
+        );
+    }
+    const total = results.length;
+    res.json({ total, songs: results.slice(offset, offset + limit) });
+});
+
+// Edit a song in the database by its index.
+app.post('/api/songs/:index/edit', requireAdmin, requireOwner, (req, res) => {
+    const index = parseInt(req.params.index);
+    if (isNaN(index) || index < 0 || index >= songs.length) {
+        return res.status(404).json({ error: 'Song not found' });
+    }
+    const { artist, title } = req.body || {};
+    if (artist !== undefined) songs[index].artist = String(artist).trim().slice(0, 200);
+    if (title !== undefined) songs[index].title = String(title).trim().slice(0, 200);
+    songs[index].na = normalizeText(songs[index].artist);
+    songs[index].nt = normalizeText(songs[index].title);
+    // Persist the raw artist/title pairs (without normalized fields)
+    saveJson(songsFile, songs.map(s => ({ artist: s.artist, title: s.title })));
+    res.json({ success: true, song: { artist: songs[index].artist, title: songs[index].title } });
+});
+
+// Delete a song from the database by its index.
+app.post('/api/songs/:index/delete', requireAdmin, requireOwner, (req, res) => {
+    const index = parseInt(req.params.index);
+    if (isNaN(index) || index < 0 || index >= songs.length) {
+        return res.status(404).json({ error: 'Song not found' });
+    }
+    const removed = songs.splice(index, 1)[0];
+    saveJson(songsFile, songs.map(s => ({ artist: s.artist, title: s.title })));
+    res.json({ success: true, removed: { artist: removed.artist, title: removed.title } });
+});
+
+// Add a single song to the database (no need to re-upload the whole CSV).
+app.post('/api/songs/add', requireAdmin, requireOwner, (req, res) => {
+    const { artist, title } = req.body || {};
+    if (!artist || !title || !String(artist).trim() || !String(title).trim()) {
+        return res.status(400).json({ error: 'Artist and title are both required.' });
+    }
+    const newArtist = String(artist).trim().slice(0, 200);
+    const newTitle = String(title).trim().slice(0, 200);
+    // Duplicate guard: accent- and punctuation-insensitive, so
+    // "Céline Dion" and "Celine Dion" count as the same artist.
+    const newKey = foldText(newArtist) + '|' + foldText(newTitle);
+    const exists = songs.some(s => foldText(s.artist) + '|' + foldText(s.title) === newKey);
+    if (exists) return res.status(400).json({ error: 'That song is already in the database.' });
+    songs.push({
+        artist: newArtist,
+        title: newTitle,
+        na: normalizeText(newArtist),
+        nt: normalizeText(newTitle)
+    });
+    saveJson(songsFile, songs.map(s => ({ artist: s.artist, title: s.title })));
+    res.json({ success: true, song: { artist: newArtist, title: newTitle }, total: songs.length });
+});
+
+// Export the song database as a CSV file download, in the same
+// Artist,Title format as the original upload, so it can be
+// re-uploaded as a cover file or kept as a backup.
+app.get('/api/songs/export', requireAdmin, requireOwner, (req, res) => {
+    // csvCell also guards against formula injection (see above).
+    const csv = 'Artist,Title\n' + songs.map(s => `${csvCell(s.artist)},${csvCell(s.title)}`).join('\n');
+    const date = new Date().toISOString().slice(0, 10);
+    res.setHeader('Content-Type', 'text/csv');
+    res.setHeader('Content-Disposition', `attachment; filename="karaoke-songs-${date}.csv"`);
+    res.send(csv);
+});
+
+// Parse a song CSV buffer into [{artist, title}]. Caps rows and
+// field lengths so a hostile file can't exhaust memory or CPU, and
+// never leaves the request hanging: every stream error and the
+// over-limit case both reach the callback exactly once.
+function parseSongsCsv(buffer, maxRows, cb) {
+    const rows = [];
+    let done = false;
+    const finish = (err, result) => {
+        if (done) return;
+        done = true;
+        cb(err, result);
+    };
+    const src = new stream.PassThrough();
+    src.end(buffer);
+    const parser = csv(['artist', 'title']);
+    src.on('error', (err) => finish(err));
+    parser.on('error', (err) => finish(err));
+    parser.on('data', (data) => {
+        if (done) return;
+        if (data.artist && data.title && String(data.artist).toLowerCase() !== 'artist') {
+            rows.push({
+                artist: String(data.artist).trim().slice(0, 200),
+                title: String(data.title).trim().slice(0, 200)
+            });
+        }
+        if (rows.length > maxRows) {
+            src.destroy();
+            finish(new Error(`File has more than ${maxRows.toLocaleString()} songs. Split it into smaller files.`));
+        }
+    });
+    parser.on('end', () => finish(null, rows));
+    src.pipe(parser);
+}
+
+app.post('/api/upload', requireAdmin, requireOwner, uploadCSV.single('file'), (req, res) => {
+    if (!req.file) return res.status(400).json({ error: 'No file uploaded' });
+    // 200,000-row cap: the library is ~96k, so this leaves headroom
+    // for growth while bounding memory on a hostile upload.
+    parseSongsCsv(req.file.buffer, 200000, (err, results) => {
+        if (err) return res.status(400).json({ error: err.message || 'Failed to parse CSV' });
+        songs = indexSongs(results);
+        saveJson(songsFile, results);
+        res.json({ success: true, count: songs.length });
+    });
+});
+
+// ============================================================
+// ROUTES: ADDITIVE SONG IMPORT (monthly updates)
+// ============================================================
+// Unlike /api/upload (which REPLACES the whole library), this flow
+// ADDS to it. Step 1 parses the cover file and classifies every row
+// against the existing library; step 2 adds only the rows the admin
+// approved, with the server re-checking duplicates at confirm time.
+//
+// Matching is accent- and punctuation-insensitive, so "Céline Dion"
+// and "Celine Dion" count as the same artist. Possible matches cover
+// the three cases that actually show up in monthly updates:
+// same title by a different artist, same artist with a near-identical
+// title (typo or version), and swapped artist/title.
+function foldText(t) {
+    return (t || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase()
+        .replace(/[.,/#!$%^&*;:{}=\-_`~()'"\\]/g, '').trim();
+}
+function levenshtein(a, b, max) {
+    if (Math.abs(a.length - b.length) > max) return max + 1;
+    const dp = Array.from({ length: b.length + 1 }, (_, i) => i);
+    for (let i = 1; i <= a.length; i++) {
+        let prev = dp[0];
+        dp[0] = i;
+        for (let j = 1; j <= b.length; j++) {
+            const tmp = dp[j];
+            dp[j] = Math.min(dp[j] + 1, dp[j - 1] + 1, prev + (a[i - 1] === b[j - 1] ? 0 : 1));
+            prev = tmp;
+        }
+    }
+    return dp[b.length];
+}
+function titlesClose(a, b) {
+    if (a === b) return true;
+    if (levenshtein(a, b, 2) <= 2) return true;
+    // One title contains the other, e.g. a remaster or version suffix.
+    if (a.length >= 6 && b.length >= 6 && (a.includes(b) || b.includes(a))) return true;
+    return false;
+}
+
+// Step 1: parse the file, classify every row. Nothing is added yet.
+app.post('/api/songs/import-preview', requireAdmin, requireOwner, uploadCSV.single('file'), (req, res) => {
+    if (!req.file) return res.status(400).json({ error: 'No file uploaded' });
+    parseSongsCsv(req.file.buffer, 10000, (err, results) => {
+        if (err) return res.status(400).json({ error: err.message || 'Failed to parse CSV' });
+        {
+            const byKey = new Map();    // fold(artist)|fold(title) -> song
+            const byTitle = new Map();  // fold(title) -> [song]
+            const byArtist = new Map(); // fold(artist) -> [song]
+            songs.forEach(s => {
+                const fa = foldText(s.artist), ft = foldText(s.title);
+                byKey.set(fa + '|' + ft, s);
+                if (!byTitle.has(ft)) byTitle.set(ft, []);
+                byTitle.get(ft).push(s);
+                if (!byArtist.has(fa)) byArtist.set(fa, []);
+                byArtist.get(fa).push(s);
+            });
+            const seenInFile = new Set();
+            const rows = results.map((r, i) => {
+                const fa = foldText(r.artist), ft = foldText(r.title);
+                const key = fa + '|' + ft;
+                const item = { id: i, artist: r.artist, title: r.title, status: 'new', matches: [] };
+                if (byKey.has(key)) {
+                    item.status = 'duplicate';
+                    const m = byKey.get(key);
+                    item.matches = [{ artist: m.artist, title: m.title }];
+                } else if (seenInFile.has(key)) {
+                    item.status = 'duplicate';
+                    item.inFileDuplicate = true;
+                    item.matches = [{ artist: r.artist, title: r.title }];
+                } else {
+                    const cands = new Map();
+                    (byTitle.get(ft) || []).forEach(s => cands.set(s.artist + '|' + s.title, s));
+                    (byArtist.get(fa) || []).forEach(s => {
+                        if (titlesClose(ft, foldText(s.title))) cands.set(s.artist + '|' + s.title, s);
+                    });
+                    // Swapped artist/title: this row's title is an existing
+                    // artist and its artist is an existing title.
+                    if (byArtist.has(ft) && byTitle.has(fa)) {
+                        (byTitle.get(fa) || []).forEach(s => cands.set(s.artist + '|' + s.title, s));
+                    }
+                    if (cands.size) {
+                        item.status = 'possible';
+                        item.matches = [...cands.values()].slice(0, 3).map(s => ({ artist: s.artist, title: s.title }));
+                    }
+                }
+                seenInFile.add(key);
+                return item;
+            });
+            res.json({
+                total: rows.length,
+                newCount: rows.filter(r => r.status === 'new').length,
+                duplicateCount: rows.filter(r => r.status === 'duplicate').length,
+                possibleCount: rows.filter(r => r.status === 'possible').length,
+                rows
+            });
+        }
+    });
+});
+
+// Step 2: add the approved rows. The server re-checks every row
+// against the library (and against rows already added in this batch),
+// so a row only gets in twice if the admin explicitly forced it.
+app.post('/api/songs/import-confirm', requireAdmin, requireOwner, (req, res) => {
+    const decisions = Array.isArray(req.body.decisions) ? req.body.decisions : [];
+    if (!decisions.length) return res.status(400).json({ error: 'Nothing to import.' });
+    if (decisions.length > 10000) return res.status(400).json({ error: 'Too many rows in one import (max 10,000).' });
+    const existing = new Set(songs.map(s => foldText(s.artist) + '|' + foldText(s.title)));
+    let added = 0, skipped = 0;
+    decisions.forEach(d => {
+        if (d.action !== 'add') { skipped++; return; }
+        const artist = String(d.artist || '').trim().slice(0, 200);
+        const title = String(d.title || '').trim().slice(0, 200);
+        if (!artist || !title) { skipped++; return; }
+        const key = foldText(artist) + '|' + foldText(title);
+        if (existing.has(key) && !d.force) { skipped++; return; }
+        songs.push({ artist, title, na: normalizeText(artist), nt: normalizeText(title) });
+        existing.add(key);
+        added++;
+    });
+    saveJson(songsFile, songs.map(s => ({ artist: s.artist, title: s.title })));
+    res.json({ success: true, added, skipped, total: songs.length });
+});
+
+// ============================================================
+// ROUTES: SONG SUGGESTIONS & COMMENTS (per host)
+// ============================================================
+// A singer suggests a song the library doesn't have. Stored in the
+// host's suggestions.json, and the host gets an email if SMTP is
+// set up. The form lives in the singer page footer.
+app.post('/api/suggestions', publicLimiter, (req, res) => {
+    const { host, venue } = resolvePublicHost(req);
+    const { name, email, phone, artist, title, url } = req.body || {};
+    if (!name || typeof name !== 'string' || !name.trim()) {
+        return res.status(400).json({ error: 'Your name is required.' });
+    }
+    if (!artist || typeof artist !== 'string' || !artist.trim()) {
+        return res.status(400).json({ error: 'Artist is required.' });
+    }
+    if (!title || typeof title !== 'string' || !title.trim()) {
+        return res.status(400).json({ error: 'Song title is required.' });
+    }
+    const cleanUrl = (url || '').trim().slice(0, 500);
+    if (cleanUrl && !/^https?:\/\//i.test(cleanUrl)) {
+        return res.status(400).json({ error: 'Song link must start with http:// or https://' });
+    }
+    const suggestion = {
+        id: 's' + Date.now().toString(36) + crypto.randomBytes(3).toString('hex'),
+        name: name.trim().slice(0, 60),
+        email: (email || '').trim().slice(0, 120),
+        phone: (phone || '').trim().slice(0, 30),
+        artist: artist.trim().slice(0, 120),
+        title: title.trim().slice(0, 120),
+        url: cleanUrl,
+        venueId: venue.id,
+        venueName: venue.name,
+        status: 'new',
+        createdAt: new Date().toISOString()
+    };
+    host.suggestions.unshift(suggestion);
+    saveHost(host.accountId);
+    // Notify the host (one short "you have messages" email; the
+    // details live in the dashboard). Don't make the singer wait on it.
+    sendNotificationEmail(host, 'song suggestion', venue.name)
+        .then(r => { if (!r.ok) console.error('Suggestion notification not sent:', r.error); });
+    res.json({ success: true });
+});
+
+// A singer leaves a comment for the host (feedback, thanks, a
+// complaint, whatever). Same pattern as suggestions.
+app.post('/api/comments', publicLimiter, (req, res) => {
+    const { host, venue } = resolvePublicHost(req);
+    const { name, email, phone, text } = req.body || {};
+    if (!name || typeof name !== 'string' || !name.trim()) {
+        return res.status(400).json({ error: 'Your name is required.' });
+    }
+    if (!text || typeof text !== 'string' || !text.trim()) {
+        return res.status(400).json({ error: 'Please write something in the comment.' });
+    }
+    const comment = {
+        id: 'c' + Date.now().toString(36) + crypto.randomBytes(3).toString('hex'),
+        name: name.trim().slice(0, 60),
+        email: (email || '').trim().slice(0, 120),
+        phone: (phone || '').trim().slice(0, 30),
+        text: text.trim().slice(0, 2000),
+        venueId: venue.id,
+        venueName: venue.name,
+        read: false,
+        createdAt: new Date().toISOString()
+    };
+    host.comments.unshift(comment);
+    saveHost(host.accountId);
+    // Notify the host (one short "you have messages" email; the
+    // details live in the dashboard). Don't make the singer wait on it.
+    sendNotificationEmail(host, 'comment', venue.name)
+        .then(r => { if (!r.ok) console.error('Comment notification not sent:', r.error); });
+    res.json({ success: true });
+});
+
+// --- Admin: read / manage suggestions & comments (own host only) ---
+// All suggestions + comments across every host (v3.3, owner only).
+// The owner reads what singers asked for at any host's venues, so
+// they can add wanted songs to the library themselves. Each item is
+// tagged with the host it came from. Newest first, capped at 500.
+app.get('/api/admin/all-messages', requireAdmin, requireOwner, (req, res) => {
+    const suggestions = [];
+    const comments = [];
+    for (const a of accounts) {
+        const h = loadHost(a.id);
+        for (const s of h.suggestions) {
+            suggestions.push({ ...s, hostId: a.id, hostUsername: a.username, hostDisplayName: a.displayName });
+        }
+        for (const c of h.comments) {
+            comments.push({ ...c, hostId: a.id, hostUsername: a.username, hostDisplayName: a.displayName });
+        }
+    }
+    suggestions.sort((x, y) => new Date(y.createdAt) - new Date(x.createdAt));
+    comments.sort((x, y) => new Date(y.createdAt) - new Date(x.createdAt));
+    res.json({ suggestions: suggestions.slice(0, 500), comments: comments.slice(0, 500) });
+});
+
+app.get('/api/admin/suggestions', requireAdmin, (req, res) => {
+    res.json(req.hostEntry.suggestions);
+});
+
+app.get('/api/admin/comments', requireAdmin, (req, res) => {
+    res.json(req.hostEntry.comments);
+});
+
+// v3.3: the owner may act on another host's message by passing hostId
+// (the All Hosts view in Messages). Anyone else always acts on their
+// own inbox, even if they pass a hostId.
+function messageHostEntry(req) {
+    const hostId = (req.body && req.body.hostId) || req.query.hostId;
+    if (hostId && req.account.role === 'owner' && String(hostId) !== req.account.id) {
+        if (!accounts.some(a => a.id === String(hostId))) return null;
+        return loadHost(String(hostId));
+    }
+    return req.hostEntry;
+}
+
+app.post('/api/admin/suggestions/:id/status', requireAdmin, (req, res) => {
+    const h = messageHostEntry(req);
+    if (!h) return res.status(404).json({ error: 'Host not found' });
+    const item = h.suggestions.find(s => s.id === req.params.id);
+    if (!item) return res.status(404).json({ error: 'Suggestion not found' });
+    const status = String((req.body || {}).status || '');
+    if (!['new', 'reviewed', 'added', 'declined'].includes(status)) {
+        return res.status(400).json({ error: 'Status must be new, reviewed, added, or declined.' });
+    }
+    item.status = status;
+    saveHost(h.accountId);
+    res.json({ success: true, suggestion: item });
+});
+
+// Add a suggested song straight into the shared song library, and
+// mark the suggestion as added. Duplicate guard like /api/songs/add.
+// Add a suggested song to the shared library (v3.3: owner only).
+// The owner can act on any host's suggestion by passing that host's
+// account id as hostId; without it, the owner's own suggestion list
+// is used. Hosts cannot add songs at all: they tell the owner, and
+// the owner adds it from the All Hosts view in Messages.
+app.post('/api/admin/suggestions/:id/add-to-library', requireAdmin, requireOwner, (req, res) => {
+    const hostId = (req.body && req.body.hostId) ? String(req.body.hostId) : req.account.id;
+    if (!accounts.some(a => a.id === hostId)) return res.status(404).json({ error: 'Host not found' });
+    const h = loadHost(hostId);
+    const item = h.suggestions.find(s => s.id === req.params.id);
+    if (!item) return res.status(404).json({ error: 'Suggestion not found' });
+    const exists = songs.some(s =>
+        foldText(s.artist) === foldText(item.artist) &&
+        foldText(s.title) === foldText(item.title)
+    );
+    if (exists) {
+        item.status = 'added';
+        saveHost(h.accountId);
+        return res.json({ success: true, alreadyThere: true });
+    }
+    songs.push({
+        artist: item.artist,
+        title: item.title,
+        na: normalizeText(item.artist),
+        nt: normalizeText(item.title)
+    });
+    saveJson(songsFile, songs.map(s => ({ artist: s.artist, title: s.title })));
+    item.status = 'added';
+    saveHost(h.accountId);
+    res.json({ success: true, total: songs.length });
+});
+
+app.delete('/api/admin/suggestions/:id', requireAdmin, (req, res) => {
+    const h = messageHostEntry(req);
+    if (!h) return res.status(404).json({ error: 'Host not found' });
+    const before = h.suggestions.length;
+    h.suggestions = h.suggestions.filter(s => s.id !== req.params.id);
+    if (h.suggestions.length === before) return res.status(404).json({ error: 'Suggestion not found' });
+    saveHost(h.accountId);
+    res.json({ success: true });
+});
+
+app.post('/api/admin/comments/:id/read', requireAdmin, (req, res) => {
+    const h = messageHostEntry(req);
+    if (!h) return res.status(404).json({ error: 'Host not found' });
+    const item = h.comments.find(c => c.id === req.params.id);
+    if (!item) return res.status(404).json({ error: 'Comment not found' });
+    item.read = !item.read;
+    saveHost(h.accountId);
+    res.json({ success: true, read: item.read });
+});
+
+app.delete('/api/admin/comments/:id', requireAdmin, (req, res) => {
+    const h = messageHostEntry(req);
+    if (!h) return res.status(404).json({ error: 'Host not found' });
+    const before = h.comments.length;
+    h.comments = h.comments.filter(c => c.id !== req.params.id);
+    if (h.comments.length === before) return res.status(404).json({ error: 'Comment not found' });
+    saveHost(h.accountId);
+    res.json({ success: true });
+});
+
+// --- Host notification email + server email (SMTP) (v3.1) ---
+// Each host only enters THEIR OWN email address here; the server's
+// SMTP setup is owner-only (below) or SMTP_* in .env.
+// GET: the host's notification address + whether the server can send.
+app.get('/api/admin/email-settings', requireAdmin, (req, res) => {
+    const e = req.hostEntry.state.email || {};
+    const cfg = getServerEmail();
+    res.json({
+        notifyEmail: e.notifyEmail || '',
+        serverEmailConfigured: !!(cfg.enabled && cfg.smtpHost)
+    });
+});
+
+app.post('/api/admin/email-settings', requireAdmin, (req, res) => {
+    const h = req.hostEntry;
+    const body = req.body || {};
+    if (typeof body.notifyEmail === 'string') {
+        h.state.email = { notifyEmail: body.notifyEmail.trim().slice(0, 200) };
+    }
+    saveHost(h.accountId);
+    res.json({ success: true });
+});
+
+// Send a test notification to the host's own address, through the
+// server's SMTP setup.
+app.post('/api/admin/email-settings/test', requireAdmin, async (req, res) => {
+    const result = await sendNotificationEmail(req.hostEntry, 'test message', activeVenueOf(req.hostEntry).name);
+    if (result.ok) return res.json({ success: true });
+    res.status(400).json({ error: result.error });
+});
+
+// --- Server email (SMTP) setup (owner only) ---
+// Whoever deploys the site enters the SMTP details once, here or
+// in .env (SMTP_*). All hosts' notifications go out through it.
+// The password is never sent back to the browser.
+app.get('/api/admin/server-email', requireAdmin, requireOwner, (req, res) => {
+    const cfg = getServerEmail();
+    res.json({
+        enabled: !!cfg.enabled,
+        smtpHost: cfg.smtpHost || '',
+        smtpPort: cfg.smtpPort || 587,
+        smtpSecure: !!cfg.smtpSecure,
+        smtpUser: cfg.smtpUser || '',
+        hasPassword: !!(cfg.smtpPass || ''),
+        fromAddress: cfg.fromAddress || '',
+        siteUrl: cfg.siteUrl || '',
+        fromEnv: !loadJson(serverEmailFile, null) && !!process.env.SMTP_HOST
+    });
+});
+
+app.post('/api/admin/server-email', requireAdmin, requireOwner, (req, res) => {
+    const body = req.body || {};
+    const cfg = getServerEmail();
+    if (typeof body.enabled === 'boolean') cfg.enabled = body.enabled;
+    if (typeof body.smtpHost === 'string') cfg.smtpHost = body.smtpHost.trim().slice(0, 200);
+    if (body.smtpPort !== undefined) {
+        const p = parseInt(body.smtpPort);
+        if (p >= 1 && p <= 65535) cfg.smtpPort = p;
+    }
+    if (typeof body.smtpSecure === 'boolean') cfg.smtpSecure = body.smtpSecure;
+    if (typeof body.smtpUser === 'string') cfg.smtpUser = body.smtpUser.trim().slice(0, 200);
+    // Empty password field = keep the saved one.
+    if (typeof body.smtpPass === 'string' && body.smtpPass !== '') cfg.smtpPass = body.smtpPass.slice(0, 500);
+    if (typeof body.fromAddress === 'string') cfg.fromAddress = body.fromAddress.trim().slice(0, 200);
+    if (typeof body.siteUrl === 'string') cfg.siteUrl = body.siteUrl.trim().replace(/\/$/, '').slice(0, 200);
+    saveServerEmail(cfg);
+    res.json({ success: true });
+});
+
+// Send a test email through the server SMTP setup to the OWNER's
+// notification address.
+app.post('/api/admin/server-email/test', requireAdmin, requireOwner, async (req, res) => {
+    const result = await sendNotificationEmail(req.hostEntry, 'test message', activeVenueOf(req.hostEntry).name);
+    if (result.ok) return res.json({ success: true });
+    res.status(400).json({ error: result.error });
+});
+
+app.get('/admin', (req, res) => res.sendFile(path.join(__dirname, 'public', 'admin.html')));
+
+// Dedicated singer queue view. The main page links here with a
+// "View Queue" button; this page polls /api/rotation every 15 seconds.
+app.get('/queue', (req, res) => res.sendFile(path.join(__dirname, 'public', 'queue.html')));
+
+// Upload errors (file too big, wrong type) land here as clean JSON.
+app.use((err, req, res, next) => {
+    if (err) return res.status(400).json({ error: err.message || 'Upload failed' });
+    next();
+});
+
+// BIND_HOST: 0.0.0.0 = reachable on the network (default, direct
+// :12345 access). 127.0.0.1 = localhost only (install.sh sets this
+// when nginx is configured, so the app is only reachable through
+// the proxy).
+const bindHost = process.env.BIND_HOST || '0.0.0.0';
+app.listen(port, bindHost, () => {
+    console.log(`🎤 Karaoke server v${VERSION} running on ${bindHost}:${port} (${songs.length} songs loaded)`);
+    console.log(`   Accounts: ${accounts.length} (${accounts.filter(a => a.role === 'owner').length} owner, ${accounts.filter(a => a.role === 'host').length} hosts)`);
+    if (!isSetupComplete()) console.log('   Setup wizard: open http://<this-server>:12345/ to finish first-run setup.');
+});

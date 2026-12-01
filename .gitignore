@@ -1,0 +1,35 @@
+# Secrets and credentials
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+credentials*.json
+*secret*
+server-email.json
+
+# Runtime data (never commit live data)
+accounts.json
+songs.json
+setup.json
+state.json
+history.json
+venues.json
+polls.json
+hosts/
+uploads/
+backups/
+
+# Dependencies and build output
+node_modules/
+venv/
+.venv/
+dist/
+build/
+*.log
+
+# OS/editor
+.DS_Store
+Thumbs.db

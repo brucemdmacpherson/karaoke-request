@@ -1,0 +1,20 @@
+{
+  "author": "",
+  "dependencies": {
+    "csv-parser": "^3.2.1",
+    "express": "^5.2.1",
+    "multer": "^2.4.0",
+    "nodemailer": "^6.9.14"
+  },
+  "description": "Karaoke song request system (v3.6, multi-tenant)",
+  "keywords": [],
+  "license": "ISC",
+  "main": "server.js",
+  "name": "karaoke-system",
+  "scripts": {
+    "start": "node server.js",
+    "test": "echo \"Error: no test specified\" && exit 1"
+  },
+  "type": "commonjs",
+  "version": "3.6.0"
+}

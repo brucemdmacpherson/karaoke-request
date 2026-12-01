@@ -1,0 +1,16 @@
+[Unit]
+Description=Karaoke Request System
+After=network.target
+
+[Service]
+Type=simple
+User=karaoke
+Group=karaoke
+WorkingDirectory=/opt/karaoke-system
+ExecStart=/usr/bin/node server.js
+Restart=on-failure
+RestartSec=5
+Environment=NODE_ENV=production
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,489 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Karaoke Setup</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
+</head>
+<body class="bg-gray-100 min-h-screen py-8 px-4">
+<div class="max-w-2xl mx-auto">
+    <div class="text-center mb-6">
+        <h1 class="text-3xl font-bold text-gray-800">🎤 Karaoke Setup</h1>
+        <p class="text-gray-500 mt-1">A few quick steps and singers can start requesting songs.</p>
+        <button id="skipSetupBtn" onclick="skipSetup()" class="hidden mt-2 text-sm text-blue-600 underline">Skip setup, I'll do it in the dashboard</button>
+    </div>
+
+    <!-- Progress -->
+    <div id="progressBar" class="flex gap-1 mb-6">
+        <div class="step-dot flex-1 h-2 rounded-full bg-blue-600" data-step="1"></div>
+        <div class="step-dot flex-1 h-2 rounded-full bg-gray-300" data-step="2"></div>
+        <div class="step-dot flex-1 h-2 rounded-full bg-gray-300" data-step="3"></div>
+        <div class="step-dot flex-1 h-2 rounded-full bg-gray-300" data-step="4"></div>
+        <div class="step-dot flex-1 h-2 rounded-full bg-gray-300" data-step="5"></div>
+        <div class="step-dot flex-1 h-2 rounded-full bg-gray-300" data-step="6"></div>
+    </div>
+    <div class="flex justify-between text-xs text-gray-400 mb-6 px-1">
+        <span>Owner</span><span>Venue</span><span>Songs</span><span>Access</span><span>Email</span><span>Done</span>
+    </div>
+
+    <div id="errorBox" class="hidden mb-4 p-3 bg-red-100 text-red-700 rounded-lg text-sm font-semibold"></div>
+
+    <!-- STEP 1: OWNER -->
+    <div id="step-1" class="step-panel bg-white rounded-xl shadow p-6">
+        <div id="ownerCreateWrap">
+            <h2 class="text-xl font-bold text-gray-800 mb-1">Step 1: Create your owner account</h2>
+            <p class="text-sm text-gray-500 mb-4">The owner runs the whole system and creates host accounts for other DJs. There is only one owner.</p>
+            <label class="block text-sm font-semibold text-gray-600 mb-1">Username</label>
+            <input id="ownerUsername" type="text" class="w-full px-3 py-2 border border-gray-300 rounded-lg mb-3" placeholder="e.g. bruce" autocomplete="off">
+            <label class="block text-sm font-semibold text-gray-600 mb-1">Display name</label>
+            <input id="ownerDisplayName" type="text" class="w-full px-3 py-2 border border-gray-300 rounded-lg mb-3" placeholder="e.g. Bruce" autocomplete="off">
+            <label class="block text-sm font-semibold text-gray-600 mb-1">Password (at least 6 characters)</label>
+            <input id="ownerPassword" type="password" class="w-full px-3 py-2 border border-gray-300 rounded-lg mb-3" autocomplete="new-password">
+            <label class="block text-sm font-semibold text-gray-600 mb-1">Confirm password</label>
+            <input id="ownerPassword2" type="password" class="w-full px-3 py-2 border border-gray-300 rounded-lg mb-4" autocomplete="new-password">
+            <button onclick="createOwner()" class="w-full py-3 bg-blue-600 hover:bg-blue-700 text-white rounded-lg font-bold">Create owner account</button>
+        </div>
+        <div id="ownerLoginWrap" class="hidden">
+            <h2 class="text-xl font-bold text-gray-800 mb-1">Step 1: Log in as the owner</h2>
+            <p class="text-sm text-gray-500 mb-4">An owner account already exists on this server. Log in to finish setup.</p>
+            <label class="block text-sm font-semibold text-gray-600 mb-1">Username</label>
+            <input id="loginUsername" type="text" class="w-full px-3 py-2 border border-gray-300 rounded-lg mb-3" autocomplete="username">
+            <label class="block text-sm font-semibold text-gray-600 mb-1">Password</label>
+            <input id="loginPassword" type="password" class="w-full px-3 py-2 border border-gray-300 rounded-lg mb-4" autocomplete="current-password">
+            <button onclick="loginOwner()" class="w-full py-3 bg-blue-600 hover:bg-blue-700 text-white rounded-lg font-bold">Log in</button>
+        </div>
+    </div>
+
+    <!-- STEP 2: VENUE -->
+    <div id="step-2" class="step-panel bg-white rounded-xl shadow p-6 hidden">
+        <h2 class="text-xl font-bold text-gray-800 mb-1">Step 2: Your first venue</h2>
+        <p class="text-sm text-gray-500 mb-4">Singers pick a venue by its code. You can add more venues later from the dashboard.</p>
+        <div id="existingVenuesWrap" class="hidden mb-4">
+            <p class="text-sm font-semibold text-gray-600 mb-2">Venues already on this server:</p>
+            <div id="existingVenuesList" class="space-y-2 mb-4"></div>
+            <button onclick="goStep(3)" class="w-full py-3 bg-blue-600 hover:bg-blue-700 text-white rounded-lg font-bold">Keep these venues, continue</button>
+            <p class="text-center text-sm text-gray-400 my-3">or add another venue</p>
+        </div>
+        <label class="block text-sm font-semibold text-gray-600 mb-1">Venue name</label>
+        <input id="venueName" type="text" class="w-full px-3 py-2 border border-gray-300 rounded-lg mb-3" placeholder="e.g. Village Idiot">
+        <label class="block text-sm font-semibold text-gray-600 mb-1">Color</label>
+        <div class="flex gap-2 mb-4" id="venueColors"></div>
+        <p class="text-xs text-gray-400 mb-4">A short venue code is generated automatically. You can change it to something memorable later (3-10 letters or numbers).</p>
+        <button onclick="createVenue()" class="w-full py-3 bg-blue-600 hover:bg-blue-700 text-white rounded-lg font-bold">Create venue</button>
+    </div>
+
+    <!-- STEP 3: SONGS -->
+    <div id="step-3" class="step-panel bg-white rounded-xl shadow p-6 hidden">
+        <h2 class="text-xl font-bold text-gray-800 mb-1">Step 3: Add songs</h2>
+        <p class="text-sm text-gray-500 mb-4"><span id="songCountText"></span> You can import a full CSV later from the dashboard. For now, paste a few songs to test with, or skip.</p>
+        <label class="block text-sm font-semibold text-gray-600 mb-1">One song per line: Artist - Title</label>
+        <textarea id="songsText" rows="6" class="w-full px-3 py-2 border border-gray-300 rounded-lg mb-2 font-mono text-sm" placeholder="Journey - Don't Stop Believin'&#10;Bon Jovi - Livin' on a Prayer"></textarea>
+        <label class="block text-sm font-semibold text-gray-600 mb-1">Or upload a CSV (Artist,Title columns)</label>
+        <input id="songsCsv" type="file" accept=".csv,text/csv" class="w-full text-sm mb-4">
+        <p id="songsMsg" class="text-sm font-semibold mb-3 hidden"></p>
+        <div class="flex gap-2">
+            <button onclick="addSongs()" class="flex-1 py-3 bg-blue-600 hover:bg-blue-700 text-white rounded-lg font-bold">Add these songs</button>
+            <button onclick="goStep(4)" class="flex-1 py-3 bg-gray-200 hover:bg-gray-300 text-gray-800 rounded-lg font-bold">Skip for now</button>
+        </div>
+    </div>
+
+    <!-- STEP 4: SINGER ACCESS -->
+    <div id="step-4" class="step-panel bg-white rounded-xl shadow p-6 hidden">
+        <h2 class="text-xl font-bold text-gray-800 mb-1">Step 4: How singers get in</h2>
+        <p class="text-sm text-gray-500 mb-4">Share the link, announce the code from the stage, or print the QR code and stick it on a table.</p>
+        <label class="block text-sm font-semibold text-gray-600 mb-1">Venue</label>
+        <select id="accessVenueSelect" class="w-full px-3 py-2 border border-gray-300 rounded-lg mb-4" onchange="renderAccess()"></select>
+        <div class="text-center">
+            <div id="accessQrBox" class="flex justify-center mb-3 min-h-[220px] items-center"></div>
+            <div id="accessCode" class="text-5xl font-bold tracking-[0.3em] text-gray-800 mb-1"></div>
+            <p class="text-xs text-gray-400 mb-3">Venue code</p>
+            <p id="accessLink" class="text-sm text-blue-600 break-all mb-4"></p>
+            <div class="flex gap-2">
+                <button onclick="copyAccessLink()" class="flex-1 py-2.5 bg-blue-600 hover:bg-blue-700 text-white rounded-lg font-semibold text-sm">Copy Link</button>
+                <button onclick="printAccessQr()" class="flex-1 py-2.5 bg-gray-800 hover:bg-gray-900 text-white rounded-lg font-semibold text-sm">Print QR Poster</button>
+            </div>
+        </div>
+        <button onclick="goStep(5)" class="w-full py-3 mt-5 bg-blue-600 hover:bg-blue-700 text-white rounded-lg font-bold">Continue</button>
+    </div>
+
+    <!-- STEP 5: EMAIL -->
+    <div id="step-5" class="step-panel bg-white rounded-xl shadow p-6 hidden">
+        <h2 class="text-xl font-bold text-gray-800 mb-1">Step 5: Email notifications (optional)</h2>
+        <p class="text-sm text-gray-500 mb-4">When a singer leaves a song suggestion or a comment, the server sends the host one short email that just says "you have messages to check". The details live in the dashboard. The mail server is set up once here, for the whole server; each host only enters their own email address. Uses plain SMTP, no APIs or tokens. Gmail works with smtp.gmail.com on port 587 and an app password. You can set this up later in Settings.</p>
+        <h3 class="font-bold text-gray-700 mb-2">Server email (SMTP)</h3>
+        <div class="flex items-center gap-2 mb-3">
+            <input id="emailEnabled" type="checkbox" class="w-4 h-4">
+            <label for="emailEnabled" class="text-sm font-semibold text-gray-600">Send notification emails</label>
+        </div>
+        <div class="grid grid-cols-2 gap-3 mb-3">
+            <div>
+                <label class="block text-sm font-semibold text-gray-600 mb-1">SMTP server</label>
+                <input id="emailHost" type="text" class="w-full px-3 py-2 border border-gray-300 rounded-lg" placeholder="smtp.gmail.com">
+            </div>
+            <div>
+                <label class="block text-sm font-semibold text-gray-600 mb-1">Port</label>
+                <input id="emailPort" type="number" class="w-full px-3 py-2 border border-gray-300 rounded-lg" value="587">
+            </div>
+        </div>
+        <div class="flex items-center gap-2 mb-3">
+            <input id="emailSecure" type="checkbox" class="w-4 h-4">
+            <label for="emailSecure" class="text-sm font-semibold text-gray-600">Use SSL (port 465)</label>
+        </div>
+        <div class="grid grid-cols-2 gap-3 mb-3">
+            <div>
+                <label class="block text-sm font-semibold text-gray-600 mb-1">SMTP username</label>
+                <input id="emailUser" type="text" class="w-full px-3 py-2 border border-gray-300 rounded-lg" autocomplete="off">
+            </div>
+            <div>
+                <label class="block text-sm font-semibold text-gray-600 mb-1">SMTP password</label>
+                <input id="emailPass" type="password" class="w-full px-3 py-2 border border-gray-300 rounded-lg" placeholder="Saved password kept if blank" autocomplete="off">
+            </div>
+        </div>
+        <label class="block text-sm font-semibold text-gray-600 mb-1">From address</label>
+        <input id="emailFrom" type="text" class="w-full px-3 py-2 border border-gray-300 rounded-lg mb-3" placeholder="karaoke@yourdomain.com">
+        <label class="block text-sm font-semibold text-gray-600 mb-1">Site URL (optional, for the admin link in the email)</label>
+        <input id="emailSiteUrl" type="text" class="w-full px-3 py-2 border border-gray-300 rounded-lg mb-3" placeholder="https://karaoke.example.com">
+        <h3 class="font-bold text-gray-700 mb-2">Your notification email</h3>
+        <label class="block text-sm font-semibold text-gray-600 mb-1">Send my notifications to</label>
+        <input id="emailNotify" type="email" class="w-full px-3 py-2 border border-gray-300 rounded-lg mb-3" placeholder="you@example.com">
+        <p id="emailMsg" class="text-sm font-semibold mb-3 hidden"></p>
+        <div class="flex gap-2">
+            <button onclick="saveEmail()" class="flex-1 py-3 bg-blue-600 hover:bg-blue-700 text-white rounded-lg font-bold">Save settings</button>
+            <button onclick="testEmail()" class="flex-1 py-3 bg-gray-800 hover:bg-gray-900 text-white rounded-lg font-bold">Send test email</button>
+            <button onclick="finishSetup()" class="flex-1 py-3 bg-gray-200 hover:bg-gray-300 text-gray-800 rounded-lg font-bold">Skip</button>
+        </div>
+    </div>
+
+    <!-- STEP 6: DONE -->
+    <div id="step-6" class="step-panel bg-white rounded-xl shadow p-6 hidden text-center">
+        <div class="text-5xl mb-3">🎉</div>
+        <h2 class="text-xl font-bold text-gray-800 mb-2">You're all set</h2>
+        <p id="doneSummary" class="text-sm text-gray-500 mb-5"></p>
+        <a href="/admin" class="block w-full py-3 bg-blue-600 hover:bg-blue-700 text-white rounded-lg font-bold">Open my dashboard</a>
+        <p class="text-xs text-gray-400 mt-4">From the dashboard you can create host accounts, manage venues and songs, and print venue QR codes anytime.</p>
+    </div>
+
+    <!-- ALREADY SET UP -->
+    <div id="alreadyDone" class="bg-white rounded-xl shadow p-6 hidden text-center">
+        <div class="text-5xl mb-3">✅</div>
+        <h2 class="text-xl font-bold text-gray-800 mb-2">Setup is already finished</h2>
+        <p class="text-sm text-gray-500 mb-5">This server was set up before. Head to the dashboard to manage it.</p>
+        <a href="/admin" class="block w-full py-3 bg-blue-600 hover:bg-blue-700 text-white rounded-lg font-bold">Open my dashboard</a>
+    </div>
+</div>
+
+<script>
+let status = null;
+let selectedColor = '#4f46e5';
+const COLORS = ['#4f46e5', '#059669', '#dc2626', '#d97706', '#7c3aed', '#db2777', '#0891b2', '#65a30d'];
+
+function showError(msg) {
+    const el = document.getElementById('errorBox');
+    el.innerText = msg;
+    el.classList.remove('hidden');
+}
+function hideError() { document.getElementById('errorBox').classList.add('hidden'); }
+
+function authHeaders(extra) {
+    return { ...(extra || {}), 'Authorization': 'Bearer ' + (sessionStorage.getItem('adminToken') || '') };
+}
+async function api(path, opts) {
+    const res = await fetch(path, { ...(opts || {}), headers: authHeaders((opts && opts.headers) || {}) });
+    if (res.status === 401) { showStep(1); document.getElementById('ownerLoginWrap').classList.remove('hidden'); document.getElementById('ownerCreateWrap').classList.add('hidden'); throw new Error('Please log in first.'); }
+    return res;
+}
+
+function showStep(n) {
+    document.querySelectorAll('.step-panel').forEach(p => p.classList.add('hidden'));
+    const panel = document.getElementById('step-' + n);
+    if (panel) panel.classList.remove('hidden');
+    document.querySelectorAll('.step-dot').forEach(d => {
+        const s = parseInt(d.dataset.step);
+        d.className = 'step-dot flex-1 h-2 rounded-full ' + (s <= n ? 'bg-blue-600' : 'bg-gray-300');
+    });
+    if (n > 1) document.getElementById('skipSetupBtn').classList.remove('hidden');
+    hideError();
+    window.scrollTo(0, 0);
+}
+function goStep(n) { showStep(n); if (n === 4) renderAccess(); if (n === 5) loadEmailSettings(); }
+
+function storeToken(data) {
+    sessionStorage.setItem('adminToken', data.token);
+    sessionStorage.setItem('adminAuth', 'true');
+    sessionStorage.setItem('adminAccount', JSON.stringify(data.account));
+}
+
+async function loadStatus() {
+    const res = await fetch('/api/setup-status');
+    status = await res.json();
+    if (status.setupComplete) {
+        document.querySelectorAll('.step-panel').forEach(p => p.classList.add('hidden'));
+        document.getElementById('progressBar').classList.add('hidden');
+        document.getElementById('alreadyDone').classList.remove('hidden');
+        return;
+    }
+    if (status.ownerExists) {
+        document.getElementById('ownerLoginWrap').classList.remove('hidden');
+        document.getElementById('ownerCreateWrap').classList.add('hidden');
+    }
+    document.getElementById('songCountText').innerText = status.songCount > 0
+        ? status.songCount + ' songs already in the library.'
+        : 'No songs in the library yet.';
+    renderVenueStep();
+    showStep(1);
+}
+
+function renderVenueStep() {
+    const wrap = document.getElementById('existingVenuesWrap');
+    const list = document.getElementById('existingVenuesList');
+    if (status.venues && status.venues.length) {
+        wrap.classList.remove('hidden');
+        list.innerHTML = status.venues.map(v => `
+            <div class="flex items-center gap-3 p-3 border border-gray-200 rounded-lg">
+                <div class="w-5 h-5 rounded-full shrink-0" style="background-color: ${v.color}"></div>
+                <span class="font-bold text-gray-800 flex-1">${escapeHtml(v.name)}</span>
+                <span class="text-xs font-bold tracking-widest bg-blue-100 text-blue-800 px-2 py-1 rounded-full">${escapeHtml(v.code || '')}</span>
+            </div>`).join('');
+    } else {
+        wrap.classList.add('hidden');
+    }
+    document.getElementById('venueColors').innerHTML = COLORS.map(c => `
+        <button type="button" onclick="pickColor('${c}')" data-color="${c}" class="venue-color w-9 h-9 rounded-full border-4 ${c === selectedColor ? 'border-gray-800' : 'border-transparent'}" style="background-color: ${c}"></button>`).join('');
+}
+function pickColor(c) {
+    selectedColor = c;
+    document.querySelectorAll('.venue-color').forEach(b => {
+        b.classList.toggle('border-gray-800', b.dataset.color === c);
+        b.classList.toggle('border-transparent', b.dataset.color !== c);
+    });
+}
+function escapeHtml(s) {
+    return String(s || '').replace(/[&<>"']/g, m => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[m]));
+}
+
+async function createOwner() {
+    hideError();
+    const username = document.getElementById('ownerUsername').value.trim();
+    const displayName = document.getElementById('ownerDisplayName').value.trim();
+    const pw = document.getElementById('ownerPassword').value;
+    const pw2 = document.getElementById('ownerPassword2').value;
+    if (pw !== pw2) return showError('The two passwords do not match.');
+    const res = await fetch('/api/setup/owner', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ username, displayName, password: pw })
+    });
+    const data = await res.json();
+    if (!res.ok) return showError(data.error || 'Could not create the owner account.');
+    storeToken(data);
+    await loadStatus();
+    showStep(2);
+}
+
+async function loginOwner() {
+    hideError();
+    const username = document.getElementById('loginUsername').value.trim();
+    const password = document.getElementById('loginPassword').value;
+    const res = await fetch('/api/auth', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ username, password })
+    });
+    const data = await res.json();
+    if (!res.ok) return showError(data.error || 'Login failed.');
+    storeToken(data);
+    await loadStatus();
+    showStep(2);
+}
+
+async function createVenue() {
+    hideError();
+    const name = document.getElementById('venueName').value.trim();
+    if (!name) return showError('Give the venue a name.');
+    const res = await api('/api/setup/venue', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name, color: selectedColor })
+    });
+    const data = await res.json();
+    if (!res.ok) return showError(data.error || 'Could not create the venue.');
+    await loadStatus();
+    goStep(3);
+}
+
+// --- Songs: parse "Artist - Title" lines or a CSV file ---
+function parseSongLines(text) {
+    const out = [];
+    text.split(/\r?\n/).forEach(line => {
+        line = line.trim();
+        if (!line) return;
+        let artist = '', title = '';
+        const dash = line.indexOf(' - ');
+        if (dash > 0) { artist = line.slice(0, dash).trim(); title = line.slice(dash + 3).trim(); }
+        else {
+            const comma = line.indexOf(',');
+            if (comma > 0) { artist = line.slice(0, comma).trim(); title = line.slice(comma + 1).trim().replace(/^"|"$/g, ''); }
+        }
+        if (artist && title && artist.toLowerCase() !== 'artist') out.push({ artist, title });
+    });
+    return out;
+}
+function parseCsv(text) {
+    const rows = [];
+    let row = [], field = '', inQuotes = false;
+    for (let i = 0; i < text.length; i++) {
+        const ch = text[i];
+        if (inQuotes) {
+            if (ch === '"') { if (text[i + 1] === '"') { field += '"'; i++; } else inQuotes = false; }
+            else field += ch;
+        } else if (ch === '"') inQuotes = true;
+        else if (ch === ',') { row.push(field); field = ''; }
+        else if (ch === '\n' || ch === '\r') {
+            if (ch === '\r' && text[i + 1] === '\n') i++;
+            row.push(field); field = ''; rows.push(row); row = [];
+        } else field += ch;
+    }
+    if (field !== '' || row.length) { row.push(field); rows.push(row); }
+    return rows.filter(r => r.length >= 2).map(r => ({ artist: (r[0] || '').trim(), title: (r[1] || '').trim() }))
+        .filter(s => s.artist && s.title && s.artist.toLowerCase() !== 'artist');
+}
+async function addSongs() {
+    hideError();
+    let list = parseSongLines(document.getElementById('songsText').value);
+    const file = document.getElementById('songsCsv').files[0];
+    if (file) {
+        const text = await file.text();
+        list = list.concat(parseCsv(text));
+    }
+    if (!list.length) return showError('Nothing to add. Paste songs as "Artist - Title", one per line, or upload a CSV.');
+    const res = await api('/api/setup/songs', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ songs: list })
+    });
+    const data = await res.json();
+    const msg = document.getElementById('songsMsg');
+    if (!res.ok) { msg.innerText = data.error || 'Could not add songs.'; msg.className = 'text-sm font-semibold mb-3 text-red-600'; msg.classList.remove('hidden'); return; }
+    msg.innerText = `Added ${data.added} songs (${data.skipped} duplicates skipped). ${data.total} songs in the library now.`;
+    msg.className = 'text-sm font-semibold mb-3 text-green-600';
+    msg.classList.remove('hidden');
+    document.getElementById('songsText').value = '';
+    document.getElementById('songsCsv').value = '';
+    await loadStatus();
+    setTimeout(() => goStep(4), 600);
+}
+
+// --- Singer access ---
+function currentAccessVenue() {
+    const sel = document.getElementById('accessVenueSelect');
+    const id = sel.value;
+    return (status.venues || []).find(v => String(v.id) === String(id)) || (status.venues || [])[0];
+}
+function renderAccess() {
+    const sel = document.getElementById('accessVenueSelect');
+    sel.innerHTML = (status.venues || []).map(v => `<option value="${v.id}">${escapeHtml(v.name)}</option>`).join('');
+    const v = currentAccessVenue();
+    if (!v) { document.getElementById('accessCode').innerText = ''; document.getElementById('accessLink').innerText = 'No venue yet. Go back and create one.'; return; }
+    const url = window.location.origin + '/?code=' + encodeURIComponent(v.code || '');
+    document.getElementById('accessCode').innerText = v.code || '';
+    document.getElementById('accessLink').innerText = url;
+    const box = document.getElementById('accessQrBox');
+    box.innerHTML = '';
+    if (typeof QRCode !== 'undefined') new QRCode(box, { text: url, width: 220, height: 220, correctLevel: QRCode.CorrectLevel.M });
+    else box.innerHTML = '<p class="text-red-600 text-sm font-semibold">QR library failed to load. Check your connection.</p>';
+}
+function copyAccessLink() {
+    const url = document.getElementById('accessLink').innerText;
+    if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(url);
+}
+function printAccessQr() {
+    const v = currentAccessVenue();
+    if (!v) return;
+    const canvas = document.querySelector('#accessQrBox canvas');
+    const img = document.querySelector('#accessQrBox img');
+    const dataUrl = canvas ? canvas.toDataURL('image/png') : (img ? img.src : '');
+    const w = window.open('', '_blank', 'width=520,height=680');
+    if (!w) return showError('Popup blocked. Allow popups to print.');
+    w.document.write(`<!DOCTYPE html><html><head><title>${escapeHtml(v.name)} - Karaoke QR</title><style>body{font-family:sans-serif;text-align:center;padding:40px}h1{font-size:28px;margin-bottom:4px}.code{font-size:56px;font-weight:bold;letter-spacing:10px;margin:20px 0}p{color:#555}</style></head><body><h1>${escapeHtml(v.name)}</h1><p>Scan to request songs</p>${dataUrl ? `<img src="${dataUrl}" style="width:280px;height:280px">` : ''}<div class="code">${escapeHtml(v.code || '')}</div><p>Or enter the code at ${escapeHtml(window.location.origin)}</p><script>window.onload=function(){window.print()}<\/script></body></html>`);
+    w.document.close();
+}
+
+// --- Email (v3.1: server SMTP + your notification address) ---
+async function loadEmailSettings() {
+    const sRes = await api('/api/admin/server-email');
+    if (sRes.ok) {
+        const s = await sRes.json();
+        document.getElementById('emailEnabled').checked = !!s.enabled;
+        document.getElementById('emailHost').value = s.smtpHost || '';
+        document.getElementById('emailPort').value = s.smtpPort || 587;
+        document.getElementById('emailSecure').checked = !!s.smtpSecure;
+        document.getElementById('emailUser').value = s.smtpUser || '';
+        document.getElementById('emailFrom').value = s.fromAddress || '';
+        document.getElementById('emailSiteUrl').value = s.siteUrl || '';
+    }
+    const res = await api('/api/admin/email-settings');
+    if (res.ok) {
+        const e = await res.json();
+        document.getElementById('emailNotify').value = e.notifyEmail || '';
+    }
+}
+async function saveEmail() {
+    hideError();
+    const msg = document.getElementById('emailMsg');
+    const serverRes = await api('/api/admin/server-email', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+            enabled: document.getElementById('emailEnabled').checked,
+            smtpHost: document.getElementById('emailHost').value.trim(),
+            smtpPort: parseInt(document.getElementById('emailPort').value) || 587,
+            smtpSecure: document.getElementById('emailSecure').checked,
+            smtpUser: document.getElementById('emailUser').value.trim(),
+            smtpPass: document.getElementById('emailPass').value,
+            fromAddress: document.getElementById('emailFrom').value.trim(),
+            siteUrl: document.getElementById('emailSiteUrl').value.trim()
+        })
+    });
+    const notifyRes = await api('/api/admin/email-settings', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ notifyEmail: document.getElementById('emailNotify').value.trim() })
+    });
+    if (!serverRes.ok || !notifyRes.ok) {
+        const data = await (serverRes.ok ? notifyRes : serverRes).json().catch(() => ({}));
+        msg.innerText = data.error || 'Could not save.';
+        msg.className = 'text-sm font-semibold mb-3 text-red-600';
+    } else {
+        msg.innerText = 'Email settings saved.';
+        msg.className = 'text-sm font-semibold mb-3 text-green-600';
+    }
+    msg.classList.remove('hidden');
+}
+async function testEmail() {
+    hideError();
+    await saveEmail();
+    const res = await api('/api/admin/server-email/test', { method: 'POST' });
+    const data = await res.json();
+    const msg = document.getElementById('emailMsg');
+    if (!res.ok) { msg.innerText = data.error || 'Test email failed.'; msg.className = 'text-sm font-semibold mb-3 text-red-600'; }
+    else { msg.innerText = 'Test email sent. Check your inbox.'; msg.className = 'text-sm font-semibold mb-3 text-green-600'; }
+    msg.classList.remove('hidden');
+}
+
+// --- Finish / skip ---
+async function finishSetup() {
+    const res = await api('/api/setup/complete', { method: 'POST' });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) return showError(data.error || 'Could not finish setup.');
+    const v = (status.venues || [])[0];
+    document.getElementById('doneSummary').innerText =
+        (v ? `Your first venue is ${v.name} (code ${v.code}). ` : '') +
+        `${status.songCount} songs in the library. Singers can start requesting right away.`;
+    showStep(6);
+}
+async function skipSetup() {
+    hideError();
+    if (!sessionStorage.getItem('adminToken')) { showStep(1); return; }
+    await finishSetup();
+}
+
+document.addEventListener('DOMContentLoaded', () => { loadStatus(); });
+</script>
+</body>
+</html>

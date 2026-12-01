@@ -1,0 +1,687 @@
+<!DOCTYPE html>
+<html lang="en">
+<!-- KARAOKE REQUEST SYSTEM - index.html v2.3 (2026-11-19): the inline
+     Tonight's Rotation panel is gone (it never refreshed; see server.js
+     v2.3 notes). Singers use the "View Queue" button to open /queue,
+     which polls the rotation every 15 seconds. -->
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Karaoke Song Book</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <style>
+        @keyframes marquee {
+            0% { transform: translateX(100%); }
+            100% { transform: translateX(-100%); }
+        }
+        .animate-marquee {
+            display: inline-block;
+            animation: marquee 25s linear infinite;
+        }
+        .animate-marquee:hover {
+            animation-play-state: paused;
+        }
+    </style>
+</head>
+<body class="bg-gray-200 min-h-screen text-gray-800 text-base antialiased">
+    
+    <div class="max-w-2xl mx-auto p-4 sm:p-6">
+        
+        <!-- PROMINENT LOGO AT THE TOP -->
+        <div id="venueLogoContainer" class="w-full sm:w-1/2 mx-auto p-[5px] mb-3 hidden">
+            <img id="venueLogoImg" class="w-full h-auto rounded-2xl shadow-md object-contain" alt="Venue Logo">
+        </div>
+
+        <!-- SUB-HEADER (Host Name / Theme Night) -->
+        <div id="subHeaderBanner" class="hidden text-center mb-3 text-lg sm:text-xl font-bold tracking-tight text-gray-700"></div>
+
+        <!-- SCROLLING TICKER BANNER (Larger text, reduced padding) -->
+        <div id="tickerBanner" class="hidden bg-gray-900 text-white overflow-hidden whitespace-nowrap py-1 px-3 rounded-xl shadow-sm mb-5 border border-gray-800">
+            <div class="animate-marquee">
+                <span id="tickerTextContent" class="text-sm sm:text-base font-semibold tracking-wide"></span>
+            </div>
+        </div>
+
+        <div id="pausedBanner" class="hidden bg-red-600 text-white text-center font-bold py-3 px-4 rounded-xl shadow-md mb-4 text-base sm:text-lg animate-pulse">
+            ⚠️ Requests are Currently Paused
+        </div>
+
+        <!-- v2.3: the queue lives on its own page (/queue) that refreshes
+             every 15 seconds. This button takes singers there. -->
+        <a id="viewQueueLink" href="/queue" class="block w-full py-3.5 mb-3 text-center text-white rounded-2xl font-bold text-lg shadow-md theme-bg transition hover:opacity-90">
+            🎤 View Queue
+        </a>
+
+        <button id="myHistoryBtn" onclick="openMyHistory()" class="block w-full py-3 mb-6 text-center bg-white border border-gray-200 rounded-2xl font-bold text-lg shadow-sm text-gray-700 transition hover:bg-gray-50">
+            🎵 My Song History
+        </button>
+
+        <div id="pollContainer" class="hidden bg-white p-5 rounded-2xl shadow-sm border border-gray-200 mb-6">
+            <h3 id="pollQuestionText" class="font-bold text-lg theme-text mb-3 text-center"></h3>
+            <div id="pollOptionsList" class="space-y-2.5 mb-4"></div>
+            <button id="submitVoteBtn" onclick="submitVote()" class="w-full py-3 text-white rounded-xl font-semibold text-base shadow-sm theme-bg transition hover:opacity-90">Submit Vote</button>
+        </div>
+
+        <!-- v2.3: Tonight's Rotation used to live here, but it never
+             refreshed (fetchRotation was only called after submitting a
+             request). It now lives on /queue, which polls every 15s. -->
+        
+        <div class="mb-6">
+            <input type="text" id="searchInput" placeholder="Search by Artist or Title (min 3 chars)..." class="w-full p-4 rounded-2xl shadow-sm border border-gray-200 focus:outline-none focus:ring-2 theme-ring text-lg sm:text-xl transition bg-white">
+        </div>
+        
+        <div id="songList" class="bg-white rounded-2xl shadow-sm divide-y divide-gray-100 border border-gray-200 overflow-hidden"></div>
+
+        <!-- TIP THE HOST (v2.4) - URL/label/visibility from Settings -->
+        <div id="tipButtonWrap" class="mt-8 mb-4 text-center">
+            <a id="tipLink" href="https://venmo.com/code?user_id=2456926596104192374&created=1796102676" target="_blank" rel="noopener" class="inline-flex items-center gap-2 px-6 py-3 bg-[#008CFF] hover:bg-[#0077d9] text-white rounded-full font-bold text-base shadow-md transition">
+                💵 <span id="tipLabel">Tip the Host</span>
+            </a>
+        </div>
+
+        <!-- FOOTER LINKS (v3.0): song suggestion + comment + venue code (v3.2: owner footer toggles) -->
+        <div class="mb-8 text-center space-x-4">
+            <span id="suggestFooterWrap"><button onclick="openSuggestModal()" class="text-sm font-semibold text-amber-600 hover:text-amber-700 hover:underline">💡 Suggest a Song</button></span>
+            <span id="suggestFooterSep" class="text-gray-300">|</span>
+            <span id="commentFooterWrap"><button onclick="openCommentModal()" class="text-sm font-semibold text-pink-600 hover:text-pink-700 hover:underline">💬 Leave a Comment</button></span>
+            <span id="commentFooterSep" class="text-gray-300">|</span>
+            <button onclick="openJoinModal()" class="text-sm font-semibold text-blue-600 hover:text-blue-700 hover:underline">🔑 Enter Venue Code</button>
+        </div>
+    </div>
+
+    <!-- VENUE CODE / JOIN MODAL (v3.0) -->
+    <div id="joinModal" class="fixed inset-0 bg-black bg-opacity-60 hidden flex items-center justify-center p-4 z-40">
+        <div class="bg-white rounded-2xl shadow-2xl p-6 sm:p-8 w-full max-w-md">
+            <h2 class="text-xl font-bold mb-1 text-gray-800">🔑 Enter Venue Code</h2>
+            <p class="text-sm text-gray-500 mb-4">The host announces the code at the show, or it's on the QR code poster. 4 letters, like K7X2.</p>
+            <div class="flex gap-2 mb-3">
+                <input id="joinCodeInput" type="text" class="flex-1 px-4 py-3 border border-gray-300 rounded-lg text-center text-xl font-bold tracking-[0.3em] uppercase" placeholder="K7X2" maxlength="10" autocomplete="off" onkeypress="if(event.key === 'Enter') submitJoinCode()">
+                <button onclick="submitJoinCode()" class="px-5 py-3 bg-blue-600 hover:bg-blue-700 text-white rounded-lg font-semibold">Join</button>
+            </div>
+            <p id="joinCodeError" class="text-red-600 text-sm font-semibold text-center hidden">That code wasn't found. Check it and try again.</p>
+            <button onclick="closeJoinModal()" class="w-full py-2.5 mt-3 bg-gray-200 text-gray-800 rounded-lg font-semibold">Cancel</button>
+        </div>
+    </div>
+
+    <!-- SONG SUGGESTION MODAL (v3.0) -->
+    <div id="suggestModal" class="fixed inset-0 bg-black bg-opacity-60 hidden flex items-center justify-center p-4 z-40">
+        <div class="bg-white rounded-2xl shadow-2xl p-6 sm:p-8 w-full max-w-md max-h-[85vh] overflow-y-auto">
+            <h2 class="text-xl font-bold mb-1 text-gray-800">💡 Suggest a Song</h2>
+            <p class="text-sm text-gray-500 mb-4">Can't find a song in the book? Tell the host and they can add it.</p>
+            <form id="suggestForm" class="space-y-4">
+                <div>
+                    <label class="block text-sm font-semibold text-gray-600 mb-1">Your Name *</label>
+                    <input id="suggName" type="text" class="w-full px-3 py-2 border border-gray-300 rounded-lg" placeholder="First name" required>
+                </div>
+                <div class="grid grid-cols-2 gap-3">
+                    <div>
+                        <label class="block text-sm font-semibold text-gray-600 mb-1">Email</label>
+                        <input id="suggEmail" type="email" class="w-full px-3 py-2 border border-gray-300 rounded-lg" placeholder="you@example.com">
+                    </div>
+                    <div>
+                        <label class="block text-sm font-semibold text-gray-600 mb-1">Phone</label>
+                        <input id="suggPhone" type="tel" class="w-full px-3 py-2 border border-gray-300 rounded-lg" placeholder="(555) 123-4567">
+                    </div>
+                </div>
+                <div>
+                    <label class="block text-sm font-semibold text-gray-600 mb-1">Artist *</label>
+                    <input id="suggArtist" type="text" class="w-full px-3 py-2 border border-gray-300 rounded-lg" placeholder="Who sings it?" required>
+                </div>
+                <div>
+                    <label class="block text-sm font-semibold text-gray-600 mb-1">Song Title *</label>
+                    <input id="suggTitle" type="text" class="w-full px-3 py-2 border border-gray-300 rounded-lg" placeholder="Song name" required>
+                </div>
+                <div>
+                    <label class="block text-sm font-semibold text-gray-600 mb-1">Link to the Song (optional)</label>
+                    <input id="suggUrl" type="url" class="w-full px-3 py-2 border border-gray-300 rounded-lg" placeholder="https://youtube.com/... or Spotify link">
+                </div>
+                <button type="submit" class="w-full py-2.5 bg-amber-600 hover:bg-amber-700 text-white rounded-lg font-semibold">Send Suggestion</button>
+            </form>
+            <button onclick="closeSuggestModal()" class="w-full py-2.5 mt-3 bg-gray-200 text-gray-800 rounded-lg font-semibold">Cancel</button>
+        </div>
+    </div>
+
+    <!-- COMMENT MODAL (v3.0) -->
+    <div id="commentModal" class="fixed inset-0 bg-black bg-opacity-60 hidden flex items-center justify-center p-4 z-40">
+        <div class="bg-white rounded-2xl shadow-2xl p-6 sm:p-8 w-full max-w-md max-h-[85vh] overflow-y-auto">
+            <h2 class="text-xl font-bold mb-1 text-gray-800">💬 Leave a Comment</h2>
+            <p class="text-sm text-gray-500 mb-4">Feedback, a thank you, a request, whatever's on your mind.</p>
+            <form id="commentForm" class="space-y-4">
+                <div>
+                    <label class="block text-sm font-semibold text-gray-600 mb-1">Your Name *</label>
+                    <input id="commentName" type="text" class="w-full px-3 py-2 border border-gray-300 rounded-lg" placeholder="First name" required>
+                </div>
+                <div class="grid grid-cols-2 gap-3">
+                    <div>
+                        <label class="block text-sm font-semibold text-gray-600 mb-1">Email</label>
+                        <input id="commentEmail" type="email" class="w-full px-3 py-2 border border-gray-300 rounded-lg" placeholder="you@example.com">
+                    </div>
+                    <div>
+                        <label class="block text-sm font-semibold text-gray-600 mb-1">Phone</label>
+                        <input id="commentPhone" type="tel" class="w-full px-3 py-2 border border-gray-300 rounded-lg" placeholder="(555) 123-4567">
+                    </div>
+                </div>
+                <div>
+                    <label class="block text-sm font-semibold text-gray-600 mb-1">Comment *</label>
+                    <textarea id="commentText" rows="4" class="w-full px-3 py-2 border border-gray-300 rounded-lg" placeholder="Write your comment here..." required></textarea>
+                </div>
+                <button type="submit" class="w-full py-2.5 bg-pink-600 hover:bg-pink-700 text-white rounded-lg font-semibold">Send Comment</button>
+            </form>
+            <button onclick="closeCommentModal()" class="w-full py-2.5 mt-3 bg-gray-200 text-gray-800 rounded-lg font-semibold">Cancel</button>
+        </div>
+    </div>
+
+    <div id="customToast" class="fixed bottom-6 left-1/2 transform -translate-x-1/2 translate-y-32 opacity-0 transition-all duration-300 z-50 w-11/12 max-w-md px-5 py-4 rounded-xl shadow-2xl font-medium text-center text-white text-base"></div>
+
+    <!-- MY HISTORY MODAL (v2.4) -->
+    <div id="myHistoryModal" class="fixed inset-0 bg-black bg-opacity-60 hidden flex items-center justify-center p-4 z-40">
+        <div class="bg-white rounded-2xl shadow-2xl px-6 sm:px-8 pt-6 sm:pt-8 pb-0 w-full max-w-md max-h-[85vh] overflow-y-auto">
+            <h2 class="text-xl font-bold mb-1 text-gray-800">🎵 My Song History</h2>
+            <p class="text-sm text-gray-500 mb-4">Songs you've sung here. Tap one to sing it again.</p>
+            <div class="grid grid-cols-3 gap-3 mb-4">
+                <div class="col-span-2">
+                    <label class="block text-sm font-semibold text-gray-600 mb-1">Your Name</label>
+                    <input id="myHistoryName" type="text" class="w-full px-3 py-2 border border-gray-300 rounded-lg" placeholder="First name">
+                </div>
+                <div>
+                    <label class="block text-sm font-semibold text-gray-600 mb-1">Initials</label>
+                    <input id="myHistoryInitials" type="text" class="w-full px-3 py-2 border border-gray-300 rounded-lg" maxlength="3" placeholder="ABC">
+                </div>
+            </div>
+            <button onclick="loadMyHistory()" class="w-full py-2.5 bg-purple-600 hover:bg-purple-700 text-white rounded-lg font-semibold mb-4">Look Up My History</button>
+            <div id="myHistoryList" class="space-y-2"></div>
+            <div class="sticky bottom-0 bg-white pt-3 pb-4 -mx-6 sm:-mx-8 px-6 sm:px-8 border-t border-gray-200 rounded-b-2xl z-10">
+                <button onclick="closeMyHistory()" class="w-full py-2.5 bg-gray-200 text-gray-800 rounded-lg font-semibold">Close</button>
+            </div>
+        </div>
+    </div>
+
+    <div id="requestModal" class="fixed inset-0 bg-black bg-opacity-60 hidden flex items-center justify-center p-4 z-40">
+        <div class="bg-white rounded-2xl shadow-2xl p-6 sm:p-8 w-full max-w-md">
+            <h2 class="text-2xl font-bold mb-1 theme-text">Request Song</h2>
+            <p id="modalSongTitle" class="text-gray-600 text-base sm:text-lg mb-6 font-semibold"></p>
+            
+            <form id="requestForm" class="space-y-5">
+                <input type="hidden" id="reqArtist"><input type="hidden" id="reqTitle">
+                <div>
+                    <label class="block text-sm sm:text-base font-semibold text-gray-700 mb-1.5">Your Name</label>
+                    <input type="text" id="reqName" required class="w-full p-3.5 border border-gray-300 rounded-xl text-base sm:text-lg focus:ring-2 theme-ring outline-none">
+                </div>
+                <div id="reqNameGrid" class="grid grid-cols-2 gap-4">
+                    <div id="reqInitialsWrap">
+                        <label class="block text-sm sm:text-base font-semibold text-gray-700 mb-1.5">Initials</label>
+                        <input type="text" id="reqInitials" required maxlength="3" class="w-full p-3.5 border border-gray-300 rounded-xl text-base sm:text-lg uppercase focus:ring-2 theme-ring outline-none">
+                    </div>
+                    <div id="reqSingersWrap">
+                        <label class="block text-sm sm:text-base font-semibold text-gray-700 mb-1.5">Total Singers</label>
+                        <select id="reqSingers" class="w-full p-3.5 border border-gray-300 rounded-xl text-base sm:text-lg bg-white focus:ring-2 theme-ring outline-none">
+                            <option value="1">1</option><option value="2">2</option><option value="3">3</option><option value="4">4 (Max)</option>
+                        </select>
+                    </div>
+                </div>
+                <div id="reqPitchWrap">
+                    <label class="block text-sm sm:text-base font-semibold text-gray-700 mb-1.5">Pitch Adjustment</label>
+                    <select id="reqPitch" class="w-full p-3.5 border border-gray-300 rounded-xl text-base sm:text-lg bg-white focus:ring-2 theme-ring outline-none">
+                        <option value="-4">-4</option><option value="-3">-3</option><option value="-2">-2</option><option value="-1">-1</option>
+                        <option value="0" selected>0 (Original)</option>
+                        <option value="+1">+1</option><option value="+2">+2</option><option value="+3">+3</option><option value="+4">+4</option>
+                    </select>
+                </div>
+                <div class="flex space-x-3 pt-3">
+                    <button type="button" onclick="closeModal()" class="w-1/2 py-3.5 bg-gray-100 hover:bg-gray-200 text-gray-800 rounded-xl font-semibold text-base sm:text-lg transition">Cancel</button>
+                    <button type="submit" class="w-1/2 py-3.5 text-white rounded-xl font-semibold text-base sm:text-lg shadow-md theme-bg transition hover:opacity-90">Submit</button>
+                </div>
+            </form>
+        </div>
+    </div>
+
+    <script>
+        let currentConfig = null;
+        let selectedPollOptionId = null;
+        // v3.0: venue-scoped singer page. ?venue=<id> picks the host's
+        // venue; ?code=<CODE> resolves the short venue code to the
+        // venue first. Without either, the server falls back to the
+        // owner's active venue. Every venue-scoped call carries it.
+        let venueParam = new URLSearchParams(location.search).get('venue') || '';
+        const codeParam = new URLSearchParams(location.search).get('code') || '';
+        let venueQuery = venueParam ? `?venueId=${encodeURIComponent(venueParam)}` : '';
+
+        // Resolve a ?code= param to a venue ID before anything else
+        // loads. Returns true when the code worked (or there was no
+        // code); false opens the join modal with an error.
+        async function resolveVenueCode() {
+            if (!codeParam) return true;
+            try {
+                const res = await fetch(`/api/venue-by-code?code=${encodeURIComponent(codeParam)}`);
+                const data = await res.json();
+                if (data.found) {
+                    venueParam = data.venueId;
+                    venueQuery = `?venueId=${encodeURIComponent(venueParam)}`;
+                    return true;
+                }
+            } catch (e) { /* lookup failed: fall through to the error */ }
+            return false;
+        }
+
+        // --- VENUE CODE / JOIN (v3.0) ---
+        function openJoinModal() {
+            document.getElementById('joinCodeError').classList.add('hidden');
+            document.getElementById('joinModal').classList.remove('hidden');
+            setTimeout(() => document.getElementById('joinCodeInput').focus(), 50);
+        }
+        function closeJoinModal() { document.getElementById('joinModal').classList.add('hidden'); }
+
+        async function submitJoinCode() {
+            const code = document.getElementById('joinCodeInput').value.trim().toUpperCase();
+            if (!code) return;
+            const res = await fetch(`/api/venue-by-code?code=${encodeURIComponent(code)}`);
+            const data = await res.json().catch(() => ({ found: false }));
+            if (data.found) {
+                // Keep the code in the URL so a refresh stays on this venue.
+                location.href = `/?code=${encodeURIComponent(code)}`;
+            } else {
+                document.getElementById('joinCodeError').classList.remove('hidden');
+            }
+        }
+
+        // v3.0: host settings (tip button, history button, request
+        // dialog fields). Loaded once on page load.
+        let hostSettings = null;
+        function deriveInitials(name) {
+            const parts = (name || '').trim().split(/\s+/).filter(Boolean);
+            if (parts.length >= 2) return (parts[0][0] + parts[parts.length - 1][0]).toUpperCase();
+            return (parts[0] || 'X').slice(0, 2).toUpperCase();
+        }
+        async function loadHostSettings() {
+            try {
+                const res = await fetch('/api/settings' + venueQuery);
+                if (!res.ok) return;
+                hostSettings = await res.json();
+                // v3.2: owner footer toggles are a master switch. The
+                // host's own settings still apply underneath.
+                const footer = hostSettings.footer || {};
+                // Tip button: owner on + host on + link set.
+                const tipWrap = document.getElementById('tipButtonWrap');
+                if (footer.showTip !== false && hostSettings.tipEnabled && hostSettings.tipUrl) {
+                    document.getElementById('tipLink').href = hostSettings.tipUrl;
+                    document.getElementById('tipLabel').innerText = hostSettings.tipLabel || 'Tip the Host';
+                    tipWrap.classList.remove('hidden');
+                } else {
+                    tipWrap.classList.add('hidden');
+                }
+                // Suggest a Song / Leave a Comment footer links: owner only.
+                const showSuggest = footer.showSuggestions !== false;
+                const showComment = footer.showComments !== false;
+                document.getElementById('suggestFooterWrap').classList.toggle('hidden', !showSuggest);
+                document.getElementById('suggestFooterSep').classList.toggle('hidden', !showSuggest);
+                document.getElementById('commentFooterWrap').classList.toggle('hidden', !showComment);
+                document.getElementById('commentFooterSep').classList.toggle('hidden', !showComment);
+                // My Song History button: owner on + host on.
+                document.getElementById('myHistoryBtn').classList.toggle('hidden', footer.showHistory === false || !hostSettings.historyButtonEnabled);
+                // Request dialog fields.
+                const showInitials = hostSettings.requestShowInitials !== false;
+                const showSingers = hostSettings.requestShowSingers !== false;
+                const showPitch = hostSettings.requestShowPitch !== false;
+                document.getElementById('reqInitialsWrap').classList.toggle('hidden', !showInitials);
+                document.getElementById('reqSingersWrap').classList.toggle('hidden', !showSingers);
+                document.getElementById('reqPitchWrap').classList.toggle('hidden', !showPitch);
+                document.getElementById('reqInitials').required = showInitials;
+                // The initials/singers row is a 2-col grid; if only one
+                // of them shows, let it take the full width.
+                const grid = document.getElementById('reqNameGrid');
+                grid.classList.toggle('grid-cols-2', showInitials && showSingers);
+                grid.classList.toggle('grid-cols-1', !(showInitials && showSingers));
+                grid.classList.toggle('hidden', !showInitials && !showSingers);
+            } catch (e) { /* settings fail = defaults stay in place */ }
+        }
+
+        async function loadThemeAndConfig() {
+            const res = await fetch('/api/config' + venueQuery);
+            if (res.ok) {
+                const prevRequestsEnabled = currentConfig ? currentConfig.requestsEnabled : true;
+                currentConfig = await res.json();
+
+                if (prevRequestsEnabled && !currentConfig.requestsEnabled) {
+                    closeModal();
+                    showToast('The request queue has been closed by the host.', true);
+                }
+
+                // v2.0: reuse one style element instead of appending a new
+                // one every 3 seconds (v1 leaked thousands of style tags).
+                let style = document.getElementById('themeStyle');
+                if (!style) {
+                    style = document.createElement('style');
+                    style.id = 'themeStyle';
+                    document.head.appendChild(style);
+                }
+                style.innerHTML = `
+                    .theme-bg { background-color: ${currentConfig.color} !important; }
+                    .theme-text { color: ${currentConfig.color} !important; }
+                    .theme-ring:focus { --tw-ring-color: ${currentConfig.color} !important; }
+                `;
+
+                const logoContainer = document.getElementById('venueLogoContainer');
+                const logoImg = document.getElementById('venueLogoImg');
+                if (currentConfig.logo) {
+                    logoImg.src = currentConfig.logo;
+                    logoContainer.classList.remove('hidden');
+                } else {
+                    logoContainer.classList.add('hidden');
+                }
+
+                const subHeaderBanner = document.getElementById('subHeaderBanner');
+                if (currentConfig.subHeader && currentConfig.subHeader.trim() !== '') {
+                    subHeaderBanner.innerText = currentConfig.subHeader;
+                    subHeaderBanner.classList.remove('hidden');
+                } else {
+                    subHeaderBanner.classList.add('hidden');
+                }
+
+                const tickerBanner = document.getElementById('tickerBanner');
+                const tickerTextContent = document.getElementById('tickerTextContent');
+                if (currentConfig.tickerText && currentConfig.tickerText.trim() !== '') {
+                    tickerTextContent.innerText = currentConfig.tickerText;
+                    tickerBanner.classList.remove('hidden');
+                } else {
+                    tickerBanner.classList.add('hidden');
+                }
+
+                const pausedBanner = document.getElementById('pausedBanner');
+                if (!currentConfig.requestsEnabled) {
+                    pausedBanner.classList.remove('hidden');
+                } else {
+                    pausedBanner.classList.add('hidden');
+                }
+
+                checkAndRenderPoll(currentConfig);
+            }
+        }
+
+        function checkAndRenderPoll(config) {
+            const pollContainer = document.getElementById('pollContainer');
+            if (!config.requestsEnabled || !config.activePoll || !config.activePoll.options || config.activePoll.options.length === 0) {
+                pollContainer.classList.add('hidden');
+                return;
+            }
+
+            const pollKey = `voted_poll_${config.id}_${config.activePoll.targetMonthYear}`;
+            if (localStorage.getItem(pollKey) === 'true') {
+                pollContainer.classList.add('hidden');
+                return;
+            }
+
+            document.getElementById('pollQuestionText').innerText = `What theme night would you like for ${config.activePoll.targetMonthYear}?`;
+            const optionsList = document.getElementById('pollOptionsList');
+            optionsList.innerHTML = config.activePoll.options.map(opt => `
+                <label class="flex items-center gap-3 p-3 border border-gray-200 rounded-xl hover:bg-gray-50 cursor-pointer transition">
+                    <input type="radio" name="pollOption" value="${opt.id}" onchange="selectedPollOptionId = ${opt.id}" class="w-5 h-5 text-indigo-600">
+                    <span class="font-medium text-gray-800 text-base">${escapeHTML(opt.text)}</span>
+                </label>
+            `).join('');
+
+            pollContainer.classList.remove('hidden');
+        }
+
+        async function submitVote() {
+            if (!selectedPollOptionId) {
+                showToast('Please select an option to vote.', true);
+                return;
+            }
+
+            const res = await fetch('/api/polls/vote', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ venueId: currentConfig.id, optionId: selectedPollOptionId })
+            });
+
+            if (res.ok) {
+                const pollKey = `voted_poll_${currentConfig.id}_${currentConfig.activePoll.targetMonthYear}`;
+                localStorage.setItem(pollKey, 'true');
+                document.getElementById('pollContainer').classList.add('hidden');
+                showToast('Vote submitted successfully! Thank you.');
+            } else {
+                showToast('Failed to submit vote.', true);
+            }
+        }
+
+        function showToast(message, isError = false) {
+            const toast = document.getElementById('customToast');
+            toast.innerText = message;
+            toast.className = `fixed bottom-6 left-1/2 transform -translate-x-1/2 z-50 w-11/12 max-w-md px-5 py-4 rounded-xl shadow-2xl font-semibold text-center text-white text-base sm:text-lg transition-all duration-300 ${isError ? 'bg-red-600' : 'bg-green-600'}`;
+            toast.classList.remove('translate-y-32', 'opacity-0');
+            setTimeout(() => {
+                toast.classList.add('translate-y-32', 'opacity-0');
+            }, 3500);
+        }
+
+        const searchInput = document.getElementById('searchInput');
+        const songList = document.getElementById('songList');
+        const requestModal = document.getElementById('requestModal');
+        const requestForm = document.getElementById('requestForm');
+
+        document.addEventListener('DOMContentLoaded', async () => {
+            const codeOk = await resolveVenueCode();
+            if (!codeOk) {
+                openJoinModal();
+                document.getElementById('joinCodeError').classList.remove('hidden');
+            }
+            loadThemeAndConfig();
+            loadHostSettings();
+            setInterval(loadThemeAndConfig, 3000);
+            // Carry the venue through to the queue page.
+            if (venueParam) {
+                document.getElementById('viewQueueLink').href = '/queue?venue=' + encodeURIComponent(venueParam);
+            }
+            document.getElementById('reqName').value = localStorage.getItem('k_name') || '';
+            document.getElementById('reqInitials').value = localStorage.getItem('k_initials') || '';
+            fetchSongs('');
+        });
+
+        let timeout = null;
+        searchInput.addEventListener('input', (e) => {
+            clearTimeout(timeout);
+            timeout = setTimeout(() => fetchSongs(e.target.value.trim()), 300);
+        });
+
+        async function fetchSongs(query = '') {
+            if (query.length > 0 && query.length < 3) {
+                songList.innerHTML = '<div class="p-6 text-center text-gray-400 font-medium text-base sm:text-lg">Type at least 3 characters to search...</div>';
+                return;
+            }
+
+            const res = await fetch(`/api/songs?q=${encodeURIComponent(query)}`);
+            const data = await res.json();
+            const songs = data.items;
+            const totalCount = data.total.toLocaleString();
+
+            if (!query) {
+                songList.innerHTML = `
+                    <div class="p-10 text-center text-gray-500">
+                        <span class="text-4xl block mb-3 opacity-50">🎶</span>
+                        Search our library of <br>
+                        <b class="text-gray-800 text-xl sm:text-2xl">${totalCount}</b> songs!
+                    </div>`;
+                return;
+            }
+
+            songList.innerHTML = songs.length === 0 
+                ? '<div class="p-6 text-center text-gray-500 text-base sm:text-lg">No songs found.</div>' 
+                : songs.map(song => `
+                    <div class="p-4 sm:p-5 hover:bg-gray-50 cursor-pointer flex justify-between items-center transition" data-artist="${escapeHTML(song.artist)}" data-title="${escapeHTML(song.title)}" onclick="openModal(this.dataset.artist, this.dataset.title)">
+                        <div>
+                            <div class="font-bold text-gray-900 text-base sm:text-lg">${escapeHTML(song.title)}</div>
+                            <div class="text-sm sm:text-base text-gray-500">${escapeHTML(song.artist)}</div>
+                        </div>
+                        <span class="text-2xl sm:text-3xl font-bold theme-text opacity-80 pl-2">+</span>
+                    </div>
+                `).join('');
+
+            if (songs.length === 100) {
+                songList.innerHTML += `
+                    <div class="p-4 text-center text-sm sm:text-base text-gray-400 bg-gray-50 border-t border-gray-100 font-medium">
+                        Showing top 100 results. Keep typing to narrow down your search.
+                    </div>`;
+            }
+        }
+
+        // --- MY HISTORY (v2.4) ---
+        function openMyHistory() {
+            // Pre-fill from the last request on this phone, if any.
+            document.getElementById('myHistoryName').value = localStorage.getItem('k_name') || '';
+            document.getElementById('myHistoryInitials').value = localStorage.getItem('k_initials') || '';
+            document.getElementById('myHistoryList').innerHTML = '';
+            document.getElementById('myHistoryModal').classList.remove('hidden');
+            // Auto-load if we already know who they are.
+            if (document.getElementById('myHistoryName').value && document.getElementById('myHistoryInitials').value) {
+                loadMyHistory();
+            }
+        }
+        function closeMyHistory() { document.getElementById('myHistoryModal').classList.add('hidden'); }
+        async function loadMyHistory() {
+            const name = document.getElementById('myHistoryName').value.trim();
+            const initials = document.getElementById('myHistoryInitials').value.trim();
+            const list = document.getElementById('myHistoryList');
+            if (!name || !initials) {
+                list.innerHTML = '<div class="p-4 text-center text-gray-500 text-sm">Enter your name and initials above.</div>';
+                return;
+            }
+            list.innerHTML = '<div class="p-4 text-center text-gray-400 text-sm">Looking up your history...</div>';
+            try {
+                const res = await fetch(`/api/my-history?name=${encodeURIComponent(name)}&initials=${encodeURIComponent(initials)}${venueParam ? '&venueId=' + encodeURIComponent(venueParam) : ''}`);
+                const data = await res.json();
+                if (!data.found || !data.songs.length) {
+                    list.innerHTML = '<div class="p-4 text-center text-gray-500 text-sm">No songs found for that name. Check the spelling, or sing something first!</div>';
+                    return;
+                }
+                list.innerHTML = data.songs.map(s => {
+                    const pitchLabel = s.lastPitch && s.lastPitch !== '0' ? `Pitch ${s.lastPitch > 0 ? '+' : ''}${s.lastPitch}` : 'Original pitch';
+                    const dateLabel = s.lastSung ? new Date(s.lastSung).toLocaleDateString() : '';
+                    return `
+                        <div class="p-3 bg-gray-50 border border-gray-200 rounded-xl flex justify-between items-center gap-2">
+                            <div class="flex-1 min-w-0">
+                                <div class="font-bold text-gray-800 truncate">${escapeHTML(s.title)}</div>
+                                <div class="text-sm text-gray-500 truncate">${escapeHTML(s.artist)}</div>
+                                <div class="text-xs text-gray-400">Sung ${s.totalCount}x &bull; ${pitchLabel}${dateLabel ? ' &bull; Last: ' + dateLabel : ''}</div>
+                            </div>
+                            <button data-artist="${escapeHTML(s.artist)}" data-title="${escapeHTML(s.title)}" data-pitch="${escapeHTML(s.lastPitch || '0')}" onclick="singAgain(this.dataset.artist, this.dataset.title, this.dataset.pitch)" class="px-3 py-2 bg-green-500 hover:bg-green-600 text-white rounded-lg text-sm font-bold whitespace-nowrap">Sing Again</button>
+                        </div>
+                    `;
+                }).join('');
+            } catch (e) {
+                list.innerHTML = '<div class="p-4 text-center text-red-500 text-sm">Could not load history. Try again.</div>';
+            }
+        }
+        function singAgain(artist, title, pitch) {
+            closeMyHistory();
+            openModal(artist, title);
+            // Pre-set the pitch to what they used last time.
+            if (pitch) document.getElementById('reqPitch').value = pitch;
+        }
+
+        function openModal(artist, title) {
+            if (currentConfig && !currentConfig.requestsEnabled) {
+                showToast('Requests are currently paused by the host.', true);
+                return;
+            }
+            document.getElementById('modalSongTitle').innerText = `${title} by ${artist}`;
+            document.getElementById('reqArtist').value = artist;
+            document.getElementById('reqTitle').value = title;
+            requestModal.classList.remove('hidden');
+        }
+
+        function closeModal() { requestModal.classList.add('hidden'); }
+
+        requestForm.addEventListener('submit', async (e) => {
+            e.preventDefault();
+            const name = document.getElementById('reqName').value;
+            // If the host hid the initials field, derive them from the
+            // name so the singer's history key still works.
+            let initials = document.getElementById('reqInitials').value.trim();
+            if (!initials) initials = deriveInitials(name);
+            const payload = {
+                name, initials,
+                singers: document.getElementById('reqSingers').value, pitch: document.getElementById('reqPitch').value,
+                artist: document.getElementById('reqArtist').value, title: document.getElementById('reqTitle').value,
+                venueId: venueParam || undefined,
+            };
+
+            localStorage.setItem('k_name', payload.name);
+            localStorage.setItem('k_initials', payload.initials);
+
+            const res = await fetch('/api/request', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
+            const data = await res.json();
+            
+            if (res.ok) {
+                closeModal();
+                showToast('Request sent to the host! Once you are added, check your spot on the View Queue page.');
+                document.getElementById('reqPitch').value = '0'; 
+                document.getElementById('reqSingers').value = '1';
+            } else {
+                showToast(data.error || 'Failed to add request.', true);
+            }
+        });
+
+        // --- SONG SUGGESTION & COMMENT FORMS (v3.0) ---
+        function openSuggestModal() {
+            document.getElementById('suggName').value = localStorage.getItem('k_name') || '';
+            document.getElementById('suggestModal').classList.remove('hidden');
+        }
+        function closeSuggestModal() { document.getElementById('suggestModal').classList.add('hidden'); }
+
+        function openCommentModal() {
+            document.getElementById('commentName').value = localStorage.getItem('k_name') || '';
+            document.getElementById('commentModal').classList.remove('hidden');
+        }
+        function closeCommentModal() { document.getElementById('commentModal').classList.add('hidden'); }
+
+        document.getElementById('suggestForm').addEventListener('submit', async (e) => {
+            e.preventDefault();
+            const payload = {
+                name: document.getElementById('suggName').value.trim(),
+                email: document.getElementById('suggEmail').value.trim(),
+                phone: document.getElementById('suggPhone').value.trim(),
+                artist: document.getElementById('suggArtist').value.trim(),
+                title: document.getElementById('suggTitle').value.trim(),
+                url: document.getElementById('suggUrl').value.trim(),
+                venueId: venueParam || undefined
+            };
+            const res = await fetch('/api/suggestions', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
+            const data = await res.json();
+            if (res.ok) {
+                closeSuggestModal();
+                document.getElementById('suggestForm').reset();
+                showToast('Suggestion sent! The host will take a look.');
+            } else {
+                showToast(data.error || 'Failed to send suggestion.', true);
+            }
+        });
+
+        document.getElementById('commentForm').addEventListener('submit', async (e) => {
+            e.preventDefault();
+            const payload = {
+                name: document.getElementById('commentName').value.trim(),
+                email: document.getElementById('commentEmail').value.trim(),
+                phone: document.getElementById('commentPhone').value.trim(),
+                text: document.getElementById('commentText').value.trim(),
+                venueId: venueParam || undefined
+            };
+            const res = await fetch('/api/comments', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
+            const data = await res.json();
+            if (res.ok) {
+                closeCommentModal();
+                document.getElementById('commentForm').reset();
+                showToast('Comment sent! Thanks for the feedback.');
+            } else {
+                showToast(data.error || 'Failed to send comment.', true);
+            }
+        });
+
+        // escapeHTML is for TEXT content and DOUBLE-QUOTED attribute values only.
+        // NEVER interpolate it into a single-quoted JS string inside onclick:
+        // the browser HTML-decodes &#39; back to ' before JS runs, so a quote
+        // in the data breaks out of the string (stored XSS). Pass user data
+        // via data-* attributes and this.dataset instead.
+        function escapeHTML(str) { return str.replace(/[&<>'"]/g, tag => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', "'": '&#39;', '"': '&quot;' }[tag] || tag)); }
+    </script>
+</body>
+</html>

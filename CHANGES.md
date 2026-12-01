@@ -1,0 +1,190 @@
+# Karaoke Request System v3.6 - Changes (2026-12-01)
+
+## NEW in v3.6: Setup wizard renames the placeholder venue
+
+- **One venue after setup, not two.** A fresh install used to start with a placeholder venue called "Default Venue", and the wizard's venue step added the venue you typed as a second one, so a new owner had a spare venue (and a spare current-month poll) to delete by hand. The wizard step now renames the placeholder instead: if you still have only the placeholder, it takes the name and color you type, keeps its venue code and its default poll, and no second venue is created. If the placeholder is already gone (renamed, deleted, or a v2 upgrade with real venues), the step creates a venue as before.
+
+## NEW in v3.5: Rotation auto-advance, keep singers on next rotation, Add Rotation, Singer Mode one-tap add, sticky footer fix
+
+- **Rotation advances itself.** When every singer in the current rotation has sung (marked Sung) and a later rotation is waiting, the dashboard moves to the next rotation on its own. No more tapping Start Next Rotation after the last singer of the night. Paused singers don't block it: they keep their old rotation number and are skipped by the check. If nobody is waiting in a later rotation, it stays put.
+- **Start Next Rotation keeps your singers.** It used to delete anyone still left in the current rotation. Now it moves them into the next rotation instead, so a mistaken tap costs nothing: move the boundary back and they're where they were. The confirm dialog says so now.
+- **Add Rotation button.** The purple "Next Rotation" divider bar can disappear if every next-rotation song gets moved up with the arrow. When it's gone and the current rotation has at least 2 singers, an **＋ Add Rotation** button appears under the queue: it splits the last singer of the current rotation into a new next rotation, which brings the bar back. From there the arrows and drag work as before.
+- **Singer Mode adds in one tap.** In the dashboard's Singer Mode, tapping a song in the search results now adds it to the rotation and closes the dialog right away, the way singers adding their own songs works. The green "+ Add to Rotation" button at the bottom is gone. If the singer's name and initials aren't filled in yet, tapping a song shows a hint to fill them in first, then tap the song again.
+- **Sticky footer gap fixed.** The pinned buttons at the bottom of the long dialogs sat a few pixels above the bottom edge, with scrolling list items visible underneath them. The dialog boxes no longer have bottom padding under the button bar, so the bar sits flush at the very bottom. Same 13 dashboard dialogs plus the singer's My Song History dialog.
+
+## NEW in v3.4: Poll history delete + clear, newest first, sticky dialog buttons
+
+- **Poll history: delete one month, or clear it all.** In the dashboard, **Theme Poll > View Poll History**, every month now has its own 🗑️ Delete button, and the bottom of the list has a **Clear All History** button. Both ask for confirmation first: deleting one month names the month and venue ("Delete the poll for December 2026 at Village Idiot?"), and clearing all names the count and says it covers all venues including the current month's live poll. Deleting a month removes that month's poll and its votes; clearing all removes every poll, and the host recreates one by saving a poll in Poll Manager. Both are per-host: a host can only delete their own polls.
+- **Poll history is newest first now.** The list used to run oldest first, so the most recent poll was at the bottom. It now lists the most recent month at the top and the oldest at the bottom.
+- **Dialog buttons stay at the bottom.** Every long dialog box in the dashboard (Songs, Database import, Settings, Owner portal, Messages, Hosts, Singer History, Poll Manager, Poll History, venue form, QR, Singer Mode, singer detail) and the singer's My Song History dialog now pins its buttons to the bottom of the box, so Close / Save / Load More are always visible while the list above scrolls. Short dialogs (change password, add/edit song, edit queue entry) already fit on screen and are unchanged.
+- **v3.3 was superseded before install.** v3.3 was packaged but never installed; v3.4 includes everything in v3.3 (manager role, Owner portal, per-venue tips, owner-only song adds) plus the changes above. Install v3.4, not v3.3.
+
+## NEW in v3.3: Manager role, Owner portal, per-venue tips, owner-only song adds
+
+- **Manager role.** The owner can designate a host as a **Manager** (or back to Host) in the Hosts screen, or pick the role when creating an account. Managers can create other host accounts and reset host passwords. They cannot delete hosts, change roles, touch the song library, or touch any server-wide setting. Managers always create regular hosts, never other managers. A manager can only reset a regular host's password, never the owner's or another manager's.
+- **Owner portal.** SMTP (Server Email) and the server-wide footer options moved out of the shared Settings screen into a dedicated **👑 Owner** portal in the nav, owner-only. You checked under a test account and confirmed hosts never saw the SMTP settings, the v3.2 gating was working. The move is still worth doing: it puts owner-only settings in their own place instead of inside the screen hosts use, and it removes a latent weakness in how the section was shown (a one-way un-hide that never re-hid it). The portal is a separate modal that only the owner can open, and both endpoints refuse non-owners server-side.
+- **Tips are per venue now.** The tip link, label, and on/off switch moved from host settings into the Venue screen (Modify Current Venue / Create New Venue), so each venue decides for itself whether singers see a tip button. Some venues don't want tips: leave the link blank there and no button shows. Existing venues keep their old tip settings automatically (they inherit the host's previous tip setup on first boot after the upgrade). The owner's footer toggle for tips is still the master switch on top of each venue's setting.
+- **Only the owner adds songs, even from Messages.** The v3.2 exception is closed: hosts can no longer add a singer-suggested song to the library from the Messages section (the button is hidden for them and the endpoint refuses non-owners). Instead, the owner's Messages screen has a **My venues / All hosts** switch: All hosts shows every host's suggestions and comments, tagged with the host and venue, and the owner can add any of them to the library from there. The owner's Messages badge counts new messages across all hosts, so a singer asking for a song at any venue shows up. Hosts still manage their own messages (mark reviewed, decline, delete, mark read); the owner can do the same on a host's messages from All hosts.
+- **What didn't change:** suggestion and comment links stay server-wide (owner footer toggles, in the Owner portal now). Hosts keep their notification email, singer request options, and history settings.
+
+## NEW in v3.2: Owner vs host permissions + footer options
+
+- **Hosts no longer see the song library.** The 📁 Database menu and the 🎵 Songs button are owner-only in the dashboard, and the server now rejects hosts on every song-library endpoint (browse, add, edit, delete, export, replace, import preview/confirm) with a 403. Hiding the buttons is not the only protection; a host who knows the API addresses still gets refused.
+- **SMTP stays owner-only** (it already was: the Server Email section and its endpoints are owner-only). Hosts keep their own notification email address and singer request options. (v3.3: tip settings moved to per-venue; SMTP moved to the 👑 Owner portal.)
+- **Owner footer toggles.** The owner-only "Footer options (all hosts)" section has four switches: Tip the Host button, Suggest a Song link, Leave a Comment link, and My Song History button. These are company-wide and act as a master switch: off here hides the item on every host's singer pages even if that host has it on; on here does not force it on for a host who has it off. Everything defaults to on, so upgrading changes nothing until the owner touches it. Stored in `server-settings.json` (backed up and restored by install.sh). (v3.3: the toggles moved to the 👑 Owner portal.)
+- **Closed in v3.3:** the v3.2 exception that let a host add a singer-suggested song to the shared library from Messages. Only the owner can add songs now; the owner's Messages screen has an All Hosts view for that.
+- **Install note:** while making these changes, a file edit in the middle of the work corrupted server.js (a function got duplicated with a mangled line, and one edit was silently lost). The file was restored from the verified v3.1 package and the changes re-applied one at a time, then diffed against v3.1 to confirm the only differences are the intended ones, and the full test suite re-ran clean. See AUDIT.md v3.2 addendum.
+
+## NEW in v3.1: Messages — one email, one dashboard section
+
+- **One short email per message, no details in it.** When a singer leaves a song suggestion or a comment, the host for that venue gets a single email that only says they have messages and to check the admin dashboard. Song titles, artist names, and comment text never leave the server in email.
+- **Server email is set up once, for the whole server.** Whoever deploys the site enters the SMTP details (host, port, SSL, username, password, from address, site URL) in the setup wizard or in the 👑 Owner portal (owner only). It lives in `server-email.json`. If you upgrade from v3.0, your old per-host SMTP setup is adopted automatically on first boot, so nothing has to be re-entered.
+- **Each host only enters their own email address** in Settings > Message Notifications. A host cannot see or change the server SMTP settings.
+- **One Messages section in the dashboard** replaces the two separate Suggestions and Comments buttons. It has a single badge (new suggestions + unread comments) and one modal with a Song Suggestions section and a Comments section, with status / read / delete controls. (v3.3: adding a suggested song to the library is owner-only; the owner gets an All Hosts view.)
+
+## SECURITY AUDIT in v3.1 (full report: AUDIT.md)
+
+Before this release, the whole package was reviewed as if by a top-tier programmer, including the latest PHP and SQL attack classes. PHP and SQL don't apply directly (no PHP, no SQL database — storage is JSON files), and the equivalents were checked anyway. What was found and fixed:
+
+- **CRITICAL — stored XSS, singer to admin.** A singer's name could break out of an `onclick` handler and run code in the admin's browser, stealing the login token. Every affected spot now uses `data-*` attributes instead of interpolating data into JS strings.
+- **HIGH — logo upload stored XSS.** An `.html` file claiming to be an image could be stored and served same-origin. Logos are now validated by extension *and* magic bytes, saved under server-generated names, and served with `nosniff` + a sandbox CSP.
+- **HIGH — no rate limiting.** Login (20 attempts / 15 min) and public writes (60 / min) are now limited, and the request inbox caps at 500.
+- **HIGH — first-boot takeover window.** A non-interactive install no longer leaves the server ownerless: it generates owner credentials and prints them. The installer also warns to run the setup wizard right away when no owner exists.
+- **MEDIUM —** security headers added; the 100 KB JSON body limit raised to 2 MB (big import confirms used to fail with a 413); login timing oracle closed (unknown usernames cost the same as real ones); logout now invalidates the token server-side and a password change invalidates other sessions; CSV exports neutralize formula injection; song search is bounded; request/queue/song fields are capped and duplicate guards are accent-insensitive; import parsing is capped and can't crash the server; poll votes are one per browser (cookie).
+- **LOW —** Express query parser set to `simple` (prototype-pollution class); `verifyPassword` no longer crashes on a malformed hash; `setup-web` asks for the SSH port instead of assuming 22 (no more UFW lockouts) and validates the domain; backups now include `server-email.json` and `setup.json`; `.env` and secret files are 0600; `npm install` runs with `--ignore-scripts`.
+- **Two more bugs the live tests caught:** the v3.0-to-v3.1 SMTP migration was silently dropping the old settings (fixed), and the `/uploads` security headers never ran because of middleware ordering (fixed).
+- **Live-tested:** 60 automated checks against a fresh server, all passing (wizard, migration, auth + rate limits, logo validation, CSV guard, polls, email flow, import caps, logout/token invalidation). Details in AUDIT.md.
+
+Accepted risks (documented in AUDIT.md): no full CSP yet (inline scripts + Tailwind CDN), no file locking, tokens never expire except on restart (now mitigated by logout/change invalidation), SMTP password at rest in `server-email.json` (0600, owner-only), no automated test suite in the package.
+
+## NEW in v3.0: Easy deploy (install.sh, systemd, wizard, HTTPS)
+
+- **One script installs or updates everything:** `sudo ./install.sh` from the extracted folder. It installs Node 20 LTS if needed (via NodeSource on Ubuntu/Debian), copies the code to `/opt/karaoke-system`, installs the `karaoke` systemd service, and starts it. It never touches your data (`songs.json`, `accounts.json`, `hosts/`). On update it backs up the current code first, under `backups/<timestamp>/`.
+- **Rollback and password reset:** `sudo ./install.sh rollback` restores the last backup. `sudo ./install.sh reset-owner-password` sets a new owner password.
+- **First-run setup wizard:** after install, opening the server in a browser walks through owner account, first venue, songs, singer access (venue code + QR code), and optional email notifications. Until setup finishes, pages redirect to the wizard. If no owner credentials are given at install, the wizard creates the owner, so a fresh install never ships with a default password. Upgrades from v2 log in with the existing admin password and keep their venues.
+- **Public web access:** `sudo ./install.sh setup-web` sets up nginx as a reverse proxy, the UFW firewall (SSH 22, HTTP 80, HTTPS 443, SSH allowed first so you cannot lock yourself out), and a free Let's Encrypt HTTPS certificate for your domain. The app then listens on localhost only (`BIND_HOST=127.0.0.1`). If the domain's DNS is not pointing at the server yet, certbot fails gracefully, the site still works over HTTP, and you re-run `setup-web` once DNS is ready.
+- **README.md** in the package documents install, update, rollback, troubleshooting, and where everything lives.
+
+## NEW in v3.0: Additive song import (monthly updates)
+
+- **Database menu > "Import Songs (add to DB)"** uploads a cover file (CSV) and ADDS to the library. Nothing is replaced. The old "Update / Replace DB" still exists for full replacements.
+- **Review screen before anything is added:** every row is classified as New, Already in library, or Possible match, with the matching existing song shown. Possible matches cover same title by a different artist, same artist with a near-identical title (typo or version), and swapped artist/title. Matching ignores accents and punctuation.
+- **Per-row decisions:** Add, Edit (fix the artist/title, then add), or Ignore. Bulk buttons: Add all new, Ignore all duplicates, Ignore all possible matches. The server re-checks every approved row at confirm time, so a song only lands twice if you explicitly add it anyway.
+- **Result:** a count of added vs skipped songs, and the library total.
+
+## FIXED in v3.0: Admin dashboard layout
+
+- The toolbar and the body now share one container width, so their left and right edges always line up however wide the window is (previously the dark toolbar bar stretched edge to edge while the body stopped at a fixed width).
+- Toolbar buttons never wrap their labels or shrink into multi-line mush. The button row wraps to a second row as a whole instead, and every button stays single-line and readable.
+- The page has a minimum layout width of 900px: a narrower browser window scrolls sideways instead of crushing the dashboard. (A web page cannot resize the browser window, so a minimum width plus scrolling is the fix.)
+
+## NEW in v3.0: Venue Codes & QR Codes (how singers get in)
+
+- **Every venue gets a short code** (4 characters, auto-generated, e.g. `K7X2`). The alphabet skips lookalikes (no 0/O, 1/I/L) so a code read off a TV or a printout is unambiguous. Codes are unique across the whole server, all hosts included.
+- **Singer link:** `yourserver.com/?code=K7X2`. The host announces the code from the stage, or singers tap "🔑 Enter Venue Code" in the footer of the song book or queue page and type it in. A wrong code says "not found" instead of silently landing on the wrong venue.
+- **QR generator in the admin dashboard:** each venue has a 📱 button on the venue picker. It shows a QR code encoding the full singer link, the venue code big underneath, a copy-link button, and a print button (prints a clean poster: venue name, QR, code). The link starts with the address the dashboard was opened on, so no configuration is needed; the host can override it if singers reach the server on a different address.
+- **Custom codes:** a host can change a venue's code to something memorable (3-10 letters/numbers, e.g. `BRUCE`), as long as no other venue on the server uses it. The old code stops working when it changes.
+- **No domain or DNS changes.** Codes and QR codes work on whatever domain the server already uses. Subdomains were deliberately NOT used: they would need wildcard DNS and wildcard certificates from every customer, which is too much setup for a self-hosted package.
+- **Your existing QR still works.** A bare link with no code falls back to the owner's active venue, exactly as before.
+- **Migration:** existing venues get a code automatically on first v3 boot. New venues get one on creation.
+
+## NEW in v3.0: Song Suggestions & Comments (with email notifications)
+
+- **Footer links on the singer pages** (song book and queue): "💡 Suggest a Song" and "💬 Leave a Comment".
+- **Song suggestion form:** name, email, phone, artist, song title, and a link to the song (YouTube, Spotify, etc.). Name, artist, and title are required. Suggestions are stored in the host's `suggestions.json` database, newest first.
+- **Comment form:** name, email, phone, and a text field. Name and comment are required. Stored in the host's `comments.json`.
+- **Admin review:** new **💡 Suggestions** and **💬 Comments** buttons in the nav, with count badges (new suggestions, unread comments). Suggestions show the song, who suggested it, clickable email/phone links, the song link, venue, and date, with buttons to **Add to Song Library** (puts the song straight into the shared songbook, duplicate-safe), Mark Reviewed, Decline, or Delete. Comments show the text with Mark Read/Unread and Delete.
+- **Email notifications (SMTP):** when a singer submits a suggestion or comment, the host gets an email with all the details and a link to the admin dashboard. Settings live in the Settings panel under "Email Notifications": SMTP server, port, SSL toggle (port 465) vs STARTTLS (port 587), username, password, from address, notification email, and optional site URL for the dashboard link. A **Send Test Email** button proves the settings work. Plain server + username + password, no APIs or OAuth tokens. Gmail: `smtp.gmail.com`, port 587, and an app password (Google Account > Security > App passwords), not your normal Gmail password.
+- **Why SMTP, not POP or IMAP:** POP3 and IMAP only *read* mail from a mailbox. They cannot send mail. SMTP is the protocol that *sends* it, so the settings form collects SMTP details. The SMTP password is stored on the server and never sent back to the browser (the dashboard only gets a "saved" flag).
+- **Per host:** suggestions, comments, and email settings are all per-host, like everything else in v3.0. Each host gets their own notifications.
+
+## NEW in v3.0: Multi-Tenant Accounts (built to resell)
+
+## NEW in v3.0: Multi-Tenant Accounts (built to resell)
+
+- **Username + password login.** The admin dashboard now asks for a username and a password. Passwords are scrypt-hashed (Node built-in, no new dependencies). The old single `ADMIN_PASSWORD` login is gone.
+- **Owner + host accounts.** One OWNER account per company, created on first boot from `OWNER_USERNAME` / `OWNER_PASSWORD` in `.env` (falls back to `ADMIN_PASSWORD`, then `admin` with a loud warning). The owner creates HOST accounts from the new **👥 Hosts** button in the admin nav (owner only): username, display name, temporary password. The owner can reset a host's password (logs out their sessions) or delete a host entirely (venues, queue, and history included).
+- **Every host is fully separate.** Each host gets their own venues, queue, inbox, sung list, singer history, polls, privacy settings, and host settings (tip link, request fields). Hosts cannot see each other's data: the server scopes every admin call to the logged-in account's token. The owner is also a host and runs their own shows.
+- **Song library stays shared.** All hosts in a company draw from the same `songs.json` songbook. Song management (add/edit/delete/upload/export) is available to any logged-in host.
+- **Venue-scoped singer pages.** The song book and queue pages take `?venue=<id>`: `/ ?venue=<id>` and `/queue?venue=<id>`. Requests, rotation, history lookup, polls, and settings all resolve to the host who owns that venue. Without a venue param, pages fall back to the owner's active venue, so existing links and QR codes keep working.
+- **Change your own password** from the account menu (top right of the dashboard).
+- **Automatic v2 migration.** First v3 boot moves your v2 files (`state.json`, `venues.json`, `polls.json`, `history.json`) into the owner's folder. Your venues, queue, history, and settings carry over. The legacy files are left in place as backup. The updater never touches `songs.json`, `accounts.json`, or `hosts/`.
+
+## NEW in v3.0: Settings Panel (finishes the v2.4 settings work)
+
+- **⚙️ Settings button** in the admin nav opens a per-host settings panel. Everything here applies to your venues and singer pages only.
+- **Tip the Host:** show/hide the button, set any tip URL (Venmo, Cash App, PayPal, etc.), and set the button label. Each host has their own tip link.
+- **Singer pages:** show/hide the "My Song History" button, turn the public singer history lookup on/off, show/hide initials on the public queue (default off; initials are the history lookup key).
+- **Song request dialog:** show/hide the Initials, Total Singers, and Pitch Adjustment fields. If Initials is hidden, initials are auto-derived from the singer's name (first + last initial) so history and the 5-song cap still work.
+- **Settings are per host and persist** in that host's `state.json`.
+
+## Carried over from v2.4 (behavior unchanged)
+
+- Singer history with per-song counts, per-venue breakdown, pitch, and "+ Add to Queue" from history.
+- Public "My Song History" lookup with "Sing Again" (pre-fills the request form with the last pitch used).
+- History privacy: hide individual singers from the public lookup (indistinguishable from no history), global public-history kill-switch.
+- Rotation system (rotation numbers, Next Rotation divider, Start Next Rotation, movable boundary, drag-and-drop queue songs, edit queue entries).
+- Undo Sung, Pause singer, Tip the Host footer button.
+- Song database management (search, edit, delete, add, export CSV) and history export CSV.
+- Polls per venue per month, with vote tracking and history.
+
+---
+
+# Karaoke Request System v2.4 - Changes (2026-11-30)
+
+## NEW in v2.4: Singer History
+
+- **Every song marked SUNG is now recorded in a persistent history** (`history.json`). Each record includes the singer's name and initials, the song artist and title, pitch, number of singers, venue ID and name where it was sung, and timestamp.
+- **New "History" button in the admin nav bar** (purple, next to Venue). Opens a modal showing all singers who have sung, with their total unique songs and total sings.
+- **Click a singer to see their songs.** Each song shows:
+  - Title and artist
+  - Total count (how many times they sang that specific song)
+  - Per-venue breakdown (e.g., "Village Idiot (3x), Another Venue (1x)")
+  - Date range (first sung to last sung)
+  - Pitch they used last time (e.g., "Pitch: +2")
+  - **"+ Add to Queue" button** to put that song back in the rotation for that singer, using the same pitch and singer count as last time
+- **Add to Queue from history:** Clicking the button adds the song directly to the rotation queue (not the inbox), using the singer's name/initials and pitch from history. The same 5-song cap and duplicate-song guard apply as web requests.
+- **Search singers:** The history modal has a search box to filter by singer name or initials.
+- **API:** New endpoint `GET /api/history` returns aggregated data grouped by singer, then by song, sorted by singer name and song count. New endpoint `POST /api/queue/add-from-history` adds a song from history to the queue.
+
+## NEW in v2.4: Rotation System
+
+- **Rotation numbers:** Each song in the queue now has a rotation number. When a singer adds a second song while they already have one in the current rotation, the new song goes to the next rotation. This keeps singers from singing twice in one rotation and preserves the order.
+- **Admin queue shows rotation dividers:** The queue list groups songs by rotation. Songs in the next rotation appear under a "Next Rotation" divider with a purple border. A "Start Next Rotation" button appears at the bottom when there are singers waiting in the next rotation.
+- **Public queue shows only the current rotation:** Singers viewing the live queue (`/queue`) only see the current rotation's singers. If there are singers waiting in the next rotation, an "--- End of Rotation ---" marker appears at the bottom.
+- **Start Next Rotation:** Clicking the button in admin advances to the next rotation, clearing any leftover singers from the old rotation. The next rotation's singers become the active queue.
+- **API:** `GET /api/rotation` now filters to the current rotation only, plus an end-of-rotation marker if more rotations exist. `POST /api/rotation/next` advances the rotation. `GET /api/rotation/status` returns the current rotation number and queue grouped by rotation.
+
+## How history works
+
+- History is append-only. Every time you mark a song as SUNG (via the checkbox in the rotation or the "done" endpoint), it records a new entry in `history.json`, including pitch and singer count.
+- The history file persists across restarts and updates. The updater never touches `history.json`, just like `songs.json` and `state.json`.
+- If you clear tonight's sung list, the history is NOT cleared. History is permanent until you manually delete `history.json`.
+- Venue names are captured at sung time. If you rename a venue later, old history entries keep the old name.
+
+## How to install
+
+1. Unzip this package anywhere on the server, e.g. `~/karaoke-v2.4`.
+2. Run `sudo ./update-v2.4.sh`
+   It backs up the current version to `/opt/karaoke-system/backups/<timestamp>/`
+   (with `latest` pointing at it), copies the v2.4 files in, restarts
+   the `karaoke` service. Rollback: `sudo ./update-v2.4.sh rollback`.
+3. Log in to the admin page again. v2 uses login tokens, and your old
+   browser session will not carry over.
+4. History starts empty. Songs sung after the update will appear. Past
+   songs (from before v2.4) are not backfilled.
+5. Rotation starts at 1. Existing queue items (from before v2.4) are treated as rotation 1.
+
+Nothing else changes: venues.json, polls.json, songs.json, and
+state.json stay where they are, and tonight's queue survives the
+update (it's in state.json, which the updater never touches).
+
+## Tested
+
+- Booted the v2.4 server locally: `/api/history` returns empty array
+  when no history exists, `/api/queue/add-from-history` adds to queue
+  with correct position and rotation, admin page shows History button in nav bar.
+- Verified the history modal opens, search filters singers, singer
+  detail shows songs with counts, venues, and pitch, and Add to Queue works.
+- Verified rotation assignment: second song from same singer goes to next rotation.
+- Verified public queue shows only current rotation plus End of Rotation marker.
