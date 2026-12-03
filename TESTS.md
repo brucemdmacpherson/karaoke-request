@@ -14,7 +14,7 @@ npm ci        # or npm install
 npm test
 ```
 
-Needs Node 18 or newer (developed on Node 24). No network, no SMTP
+Needs Node 20 or newer (nodemailer 10 requires it; developed on Node 24). No network, no SMTP
 server and no real data are needed.
 
 How it works:
@@ -34,12 +34,14 @@ How it works:
 |---|---|
 | `tests/xmlwrite.test.js` | LYRX `database.xml` write-back (v3.9.7 fix). |
 | `tests/server-smoke.test.js` | Server starts; `/`, `/admin` and `/player/` serve HTML; `/api/config` answers; wrong password gets 401, right password gets a token; admin routes need a token; a request with missing or wrong-typed fields gets 400; a good request lands in the owner's inbox; malformed JSON gets 400. |
+| `tests/email.test.js` | nodemailer is 10.x or newer; through the real nodemailer transport and a local SMTP sink (`tests/helpers/smtp-sink.js`, no real mail server): the owner's Server Email test, a host's test-email button, the song-suggestion and comment notices (with SMTP login), and a clean 400 with the server still up when SMTP is unreachable. |
 
 Change log for this file:
 
 | Date | Person | Harness | Model | Change |
 |---|---|---|---|---|
 | 2026-12-03 | Ken | Claude Code | Claude Opus 5.5 | Added the automated test suite section (cleanup plan 1.1). Title made version-neutral; the v3.7 record below is unchanged. |
+| 2026-12-03 | Ken | Claude Code | Claude Opus 5.5 | Added `tests/email.test.js` and the SMTP sink (cleanup plan 1.3). Node minimum is now 20. |
 
 ---
 

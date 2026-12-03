@@ -4,7 +4,7 @@
     "csv-parser": "^3.2.1",
     "express": "^5.2.1",
     "multer": "^2.4.0",
-    "nodemailer": "^6.9.14"
+    "nodemailer": "^10.6.3"
   },
   "description": "Karaoke song request system (v3.8, multi-tenant)",
   "keywords": [],
