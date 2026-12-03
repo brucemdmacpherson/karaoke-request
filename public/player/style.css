@@ -140,10 +140,34 @@ main {
     padding: 12px;
     text-align: center;
 }
+#singerMirror {
+    /* Live mirror of the singer display (v3.9.14): the embedded
+       singer.html page, scaled to the stage. The singer page's own
+       layout fills the frame, so this is exactly what the singers
+       see, at preview size. */
+    width: 100%;
+    aspect-ratio: 16 / 9;
+    border: none;
+    border-radius: 6px;
+    background: #000;
+    display: block;
+}
+.offscreen-media {
+    /* The operator's own media surfaces (v3.9.14): kept in the
+       DOM and rendering, but invisible. Offscreen, not
+       display:none, so the video element keeps playing audio. */
+    position: absolute;
+    width: 2px;
+    height: 2px;
+    overflow: hidden;
+    opacity: 0;
+    pointer-events: none;
+}
 #cdgCanvas {
-    /* Quadrant-sized preview (v3.9.4): the canvas height is capped
-       at about a third of the viewport so the whole stage fits in
-       the top-left quadrant instead of dominating the page. */
+    /* The operator's own CDG canvas is hidden now (v3.9.14): the
+       preview is the singer mirror above. The canvas stays in the
+       DOM (inside a hidden wrapper) because app.js still renders
+       into it. */
     width: min(100%, calc(34vh * 300 / 216));
     aspect-ratio: 300 / 216;
     background: #000;

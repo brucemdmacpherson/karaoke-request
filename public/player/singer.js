@@ -41,6 +41,30 @@
     function settingKey(name) { return window.KaraokeDB.venueSettingKey(venueId, name); }
     function mediaKey(kind) { return window.KaraokeDB.venueMediaKey(venueId, kind); }
     var bc = ('BroadcastChannel' in window) ? new BroadcastChannel('karaoke-browser-player') : null;
+    // Embedded preview (v3.9.14): the operator tab embeds this
+    // page as a live mirror of the singer display
+    // (singer.html?embed=1). The mirror has no Full screen button
+    // of its own; the separate singer window keeps it.
+    var embed = false;
+    try { embed = new URLSearchParams(location.search).get('embed') === '1'; } catch (e) { embed = false; }
+    // Whether the current song has a visual to show (v3.9.14).
+    // A CDG with no graphics (cdgEmpty, from the operator, or an
+    // empty/failed fetch) has none, so the song title stays visible
+    // instead of a black canvas.
+    var cdgEmpty = false;
+    function hasVisual() {
+        if (kind === 'video') return true;
+        if (kind === 'audio') return !!(lyrics && lyrics.length);
+        if (kind === 'cdg') return !cdgEmpty && !!cdgData && window.CdgDecoder.countGraphicsPackets(cdgData) > 0;
+        return false;
+    }
+    // While a song is playing and there is a visual, the lyrics
+    // fill the screen and the background and info text hide (the
+    // body.playing-visual rules in singer.html). Idle, paused, or
+    // no-visual songs show the background and info as before.
+    function updatePlayingClass() {
+        document.body.classList.toggle('playing-visual', !!(playing && hasVisual()));
+    }
     // --- local clock -----------------------------------------------------
     // BC state messages arrive on operator actions, not continuously,
     // so the singer window keeps its own clock: wall time since the
@@ -99,6 +123,8 @@
     }
     function updateFsButton() {
         if (!fsBtn) return;
+        // Embedded preview (v3.9.14): no Full screen button at all.
+        if (embed) { fsBtn.style.display = 'none'; return; }
         if (document.fullscreenElement) {
             fsBtn.style.display = 'none';
         } else {
@@ -121,6 +147,7 @@
     }
     if (fsBtn) fsBtn.addEventListener('click', toggleFullscreen);
     document.addEventListener('fullscreenchange', updateFsButton);
+    updateFsButton(); // hides the button in the embedded preview
     document.addEventListener('keydown', function (ev) {
         if ((ev.key === 'f' || ev.key === 'F') && !ev.ctrlKey && !ev.metaKey && !ev.altKey) {
             toggleFullscreen();
@@ -316,6 +343,8 @@
         kind = null;
         playing = false;
         songStartedAt = 0;
+        cdgEmpty = false;
+        updatePlayingClass();
         $('waiting').style.display = 'none';
         $('nextSingersWrap').style.display = 'block';
         canvas.style.display = 'none';
@@ -422,6 +451,9 @@
         songPausedAt = null;
         lastBcPosition = 0;
         lastBcAt = Date.now();
+        // v3.9.14: the operator says when the .cdg has no graphics;
+        // the fetch below confirms it once the bytes arrive.
+        cdgEmpty = !!msg.cdgEmpty;
         $('waiting').style.display = 'none';
         $('nextSingersWrap').style.display = 'none';
         $('singerName').textContent = msg.singer ? msg.singer : '';
@@ -435,14 +467,28 @@
         $('lyricsBox').style.display = 'none';
         if (kind === 'cdg') {
             videoEl.style.display = 'none';
-            canvas.style.display = 'block';
             // The operator broadcasts a blob URL for the .cdg file;
-            // same origin, so it fetches directly.
-            if (msg.cdgUrl) {
+            // same origin, so it fetches directly. When the
+            // operator already knows the file has no graphics
+            // (cdgEmpty), the canvas stays hidden and the song
+            // title stays up instead of a black screen.
+            canvas.style.display = cdgEmpty ? 'none' : 'block';
+            if (msg.cdgUrl && !cdgEmpty) {
                 fetch(msg.cdgUrl).then(function (r) { return r.arrayBuffer(); }).then(function (buf) {
                     cdgData = new Uint8Array(buf);
                     lastPacket = 0;
-                }).catch(function () { cdgData = null; });
+                    // No graphics in the file: no visual to show,
+                    // so the song title stays up instead of a black
+                    // canvas (the operator shows the same status).
+                    if (window.CdgDecoder.countGraphicsPackets(cdgData) === 0) {
+                        cdgEmpty = true;
+                        canvas.style.display = 'none';
+                    }
+                    updatePlayingClass();
+                }).catch(function () { cdgData = null; cdgEmpty = true; canvas.style.display = 'none'; updatePlayingClass(); });
+            } else if (!msg.cdgUrl) {
+                cdgEmpty = true;
+                canvas.style.display = 'none';
             }
             decoder.render(ctx);
         } else if (kind === 'video') {
@@ -455,6 +501,7 @@
             loadLyrics(msg.lyricsText);
         }
         updateTicker();
+        updatePlayingClass();
     }
 
     function applyState(msg) {
@@ -465,6 +512,7 @@
         // Re-anchor the local clock to the operator's position.
         songStartedAt = Date.now() - lastBcPosition * 1000 - songPausedTotal;
         songPausedAt = playing ? null : Date.now();
+        updatePlayingClass();
         if (msg.singer !== undefined) {
             $('singerName').textContent = msg.singer ? msg.singer : '';
         }

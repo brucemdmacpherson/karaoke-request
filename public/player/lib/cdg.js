@@ -23,6 +23,21 @@
         return [r * 17, g * 17, b * 17];
     }
 
+    // Count the graphics packets in a .cdg byte stream: a packet is
+    // 24 bytes and a graphics packet has first byte 0x09. Module
+    // level (not just on the decoder) so the player and the singer
+    // display can validate a .cdg without building a decoder:
+    // a .cdg with no graphics packets plays music with no lyrics
+    // (v3.9.14: Bruce's CDG tracks played music with a black
+    // screen and no message); the player surfaces that instead
+    // of a silent black canvas.
+    function countGraphicsPackets(data) {
+        if (!data) return 0;
+        var total = Math.floor(data.length / 24), n = 0;
+        for (var i = 0; i < total; i++) if (data[i * 24] === 0x09) n++;
+        return n;
+    }
+
     function createDecoder() {
         var pixels = new Uint8Array(WIDTH * HEIGHT);
         var palette = [];
@@ -146,6 +161,8 @@
             return Math.max(0, toPacket - fromPacket);
         }
 
+        // Count the graphics packets (first byte 0x09) in a CDG
+        // byte array. A .cdg file with no graphics packets has no
         function reset() {
             pixels.fill(0);
             for (var i = 0; i < 16; i++) palette[i] = [0, 0, 0];
@@ -180,11 +197,12 @@
             palette: palette,
             processPacket: processPacket,
             processRange: processRange,
+            countGraphicsPackets: countGraphicsPackets,
             render: render,
             reset: reset,
             isDirty: function () { return dirty; }
         };
     }
 
-    return { createDecoder: createDecoder, decodeColor: decodeColor };
+    return { createDecoder: createDecoder, decodeColor: decodeColor, countGraphicsPackets: countGraphicsPackets };
 });

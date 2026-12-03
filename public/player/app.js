@@ -214,7 +214,10 @@ function broadcastSong() {
         cdgUrl: c.cdgUrl || null,
         videoUrl: c.videoUrl || null,
         duration: state.duration,
-        lyricsText: c.lyricsText || null
+        lyricsText: c.lyricsText || null,
+        // v3.9.14: the singer shows the song title instead of a
+        // black canvas when the .cdg has no graphics.
+        cdgEmpty: !!c.cdgEmpty
     });
 }
 
@@ -343,6 +346,21 @@ function resolveVenueId() {
     } catch (e) {}
     try { state.venueId = sessionStorage.getItem('playerVenueId') || null; } catch (e) { state.venueId = null; }
     return state.venueId;
+}
+
+// Point the preview mirror (the embedded singer display, v3.9.14)
+// at this venue, so it reads the same per-venue settings,
+// background, and overlays as the separate singer window. The
+// embed flag hides the mirror's own Full screen button. Only
+// reloads the frame when the URL actually changes.
+function updateSingerMirror() {
+    const frame = $('singerMirror');
+    if (!frame) return;
+    const url = 'singer.html?venue=' + encodeURIComponent(state.venueId || '') + '&embed=1';
+    if (frame.getAttribute('data-src') !== url) {
+        frame.setAttribute('data-src', url);
+        frame.src = url;
+    }
 }
 
 async function loadSettings() {
@@ -1400,6 +1418,24 @@ async function skipBadZipTrack(item, track, reason, depth) {
     return loadTrack(next, true, (depth || 0) + 1);
 }
 
+// Validate a loaded .cdg file (v3.9.14): count its graphics
+// packets. A file with none (empty, or not a CDG at all) has no
+// lyrics to show; the track still plays its music, but the host
+// gets a clear status instead of a silent black screen, and the
+// singer display is told (cdgEmpty) so it shows the song title
+// instead of a black canvas. Returns true when the file has
+// graphics to show.
+function checkCdgData(current) {
+    const n = window.CdgDecoder.countGraphicsPackets(current.cdgData);
+    current.cdgGraphics = n;
+    current.cdgEmpty = n === 0;
+    if (n === 0) {
+        const label = (current.artist ? current.artist + ' - ' : '') + current.title;
+        setStatus('No CDG graphics in ' + label + ': the .cdg file is empty or not a CDG file. The music plays without lyrics.');
+    }
+    return n > 0;
+}
+
 async function loadTrack(item, autoplay, depth) {
     // A singer track always wins over filler, but it fades the
     // filler out instead of cutting it off (v3.9.12). A filler
@@ -1447,22 +1483,40 @@ async function loadTrack(item, autoplay, depth) {
                 }
                 let audioEntry = track.audioEntry ? zip.file(track.audioEntry) : null;
                 let cdgEntry = track.graphicsEntry ? zip.file(track.graphicsEntry) : null;
-                if (!audioEntry || !cdgEntry) {
-                    if (!track.audioEntry || !track.graphicsEntry) {
-                        // Unverified at import (v3.9.10): discover
-                        // the pair from the zip listing now. The
-                        // zip is already loaded, so this costs
-                        // nothing extra.
-                        const pair = ResolveLib.findZipPair(Object.keys(zip.files));
-                        if (pair) {
-                            track.audioEntry = pair.audioEntry;
-                            track.graphicsEntry = pair.graphicsEntry;
+                // v3.9.14: the pair must belong to THIS track. The
+                // old code took the first mp3+cdg pair in the zip,
+                // which plays the wrong song when a zip holds
+                // several (the screen shows the right title, the
+                // speakers and the lyrics are another song). The
+                // zip is already loaded, so matching costs nothing.
+                // A pair that matches the track wins, even over
+                // stored entries (which the old first-pair rule may
+                // have resolved to the wrong song); with no title
+                // match, stored entries stand, and an unverified
+                // track takes the discovered pair as before.
+                const matched = ResolveLib.findZipPairForTrack(Object.keys(zip.files), track);
+                if (matched && ResolveLib.zipPairMatchesTrack(matched, track)) {
+                    const mAudio = zip.file(matched.audioEntry);
+                    const mCdg = zip.file(matched.graphicsEntry);
+                    if (mAudio && mCdg) {
+                        if (track.audioEntry !== matched.audioEntry || track.graphicsEntry !== matched.graphicsEntry) {
+                            track.audioEntry = matched.audioEntry;
+                            track.graphicsEntry = matched.graphicsEntry;
                             track.zipUnverified = false;
                             try { await DB.putTrack(sanitiseTrack(track)); } catch (e) {}
-                            audioEntry = zip.file(pair.audioEntry);
-                            cdgEntry = zip.file(pair.graphicsEntry);
                         }
+                        audioEntry = mAudio;
+                        cdgEntry = mCdg;
                     }
+                } else if ((!audioEntry || !cdgEntry) && matched) {
+                    // Unverified at import (v3.9.10): discover the
+                    // pair from the zip listing now.
+                    track.audioEntry = matched.audioEntry;
+                    track.graphicsEntry = matched.graphicsEntry;
+                    track.zipUnverified = false;
+                    try { await DB.putTrack(sanitiseTrack(track)); } catch (e) {}
+                    audioEntry = zip.file(matched.audioEntry);
+                    cdgEntry = zip.file(matched.graphicsEntry);
                 }
                 if (!audioEntry || !cdgEntry) {
                     // No mp3+cdg pair in this zip (or the stored
@@ -1529,6 +1583,10 @@ async function loadTrack(item, autoplay, depth) {
     // A singer request can carry its own pitch: apply it for this
     // song. A song without one keeps the current global pitch.
     if (typeof item.pitch === 'number') applyPitch(item.pitch);
+    // v3.9.14: a .cdg file with no graphics packets has no lyrics
+    // to show. Say so (and tell the singer display via cdgEmpty)
+    // instead of playing the music against a silent black screen.
+    if (current.kind === 'cdg' && current.cdgData) checkCdgData(current);
     return finishLoad(current, autoplay);
 }
 
@@ -1638,6 +1696,7 @@ async function loadManualFiles(fileList) {
         setStatus('Could not load file: ' + e.message);
         return false;
     }
+    if (current.kind === 'cdg' && current.cdgData) checkCdgData(current);
     return finishLoad(current, true);
 }
 
@@ -3505,6 +3564,7 @@ async function init() {
         };
     }
     resolveVenueId();
+    updateSingerMirror();
     await migrateVenueSettings();
     await loadSettings();
     await loadOverlays();
@@ -3590,7 +3650,7 @@ async function init() {
         setFiller, startFillerTrack, writeBackXml, restoreBackup,
         backupNow, resumePlayback, bumpCatalogVersion,
         loadOverlays, saveOverlays, migrateLogoOverlay, broadcastOverlays,
-        resolveVenueId, migrateVenueSettings,
+        resolveVenueId, migrateVenueSettings, updateSingerMirror,
         saveSetting, setFillerStatus, fadeOutFiller, autoMusicOn,
         isFillerCurrent, onTrackEnded,
         setFillerFolderHandleForTest: function (handle, name) {
