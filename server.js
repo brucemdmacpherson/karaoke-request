@@ -1439,6 +1439,48 @@ app.post('/api/admin/venues/:id/player-token/revoke', requireAdmin, (req, res) =
     res.json({ success: true });
 });
 
+// Link a local player by owner login (v3.7, player v2.3.0 link
+// flow). The player posts the owner's username + password and
+// gets the owner's venue list; it posts again with a venueId to
+// be issued that venue's player token. Same login check as
+// /api/auth (scrypt via verifyPassword, DUMMY_HASH for unknown
+// users so the timing doesn't reveal whether the username
+// exists), owner-only, and rate-limited like the other public
+// endpoints plus the login limiter, since a password travels
+// here. The password is never logged or stored; only the
+// token's SHA-256 hash is stored, exactly like the admin token
+// endpoint above.
+app.post('/api/player/link', publicLimiter, authLimiter, (req, res) => {
+    const username = String((req.body || {}).username || '').trim().toLowerCase();
+    const password = String((req.body || {}).password || '');
+    const account = accounts.find(a => a.username === username);
+    const ok = account ? verifyPassword(password, account.passwordHash) : verifyPassword(password, DUMMY_HASH);
+    if (!account || !ok) {
+        return res.status(401).json({ error: 'Invalid username or password' });
+    }
+    if (account.role !== 'owner') {
+        return res.status(403).json({ error: 'Owner only' });
+    }
+    const host = loadHost(account.id);
+    const venues = host.state.venues.filter(v => !v.deleted);
+    const venueId = String((req.body || {}).venueId || '').trim();
+    if (!venueId) {
+        return res.json({
+            success: true,
+            account: publicAccount(account),
+            venues: venues.map(v => Object.assign(publicVenue(v), { linked: !!v.playerTokenHash }))
+        });
+    }
+    const venue = venues.find(v => String(v.id) === venueId);
+    if (!venue) {
+        return res.status(404).json({ error: 'Venue not found' });
+    }
+    const token = crypto.randomBytes(32).toString('hex');
+    venue.playerTokenHash = crypto.createHash('sha256').update(token).digest('hex');
+    saveHost(account.id);
+    res.json({ success: true, token, venue: publicVenue(venue) });
+});
+
 // The synced player state for one venue (empty defaults when the
 // player has never synced). `linked` is whether a token exists.
 app.get('/api/admin/venues/:id/player', requireAdmin, (req, res) => {

@@ -210,6 +210,34 @@ modal JS was not changed, only the server matching); a 96k-song
 library for timing (the shared helper is the same O(n) scan the
 songbook already did).
 
+## K. Player link by owner login (Dec 3, 2026; player v2.3.0 link flow)
+
+Endpoint: `POST /api/player/link`, server.js. Same login check as
+`/api/auth` (scrypt via `verifyPassword`, `DUMMY_HASH` for unknown
+users), owner-only, rate-limited with `publicLimiter` plus
+`authLimiter` (a password travels here). No `venueId` in the body
+returns the owner's venue list (`publicVenue` + `linked` flag);
+with `venueId` it issues a 64-hex token and stores only its
+SHA-256 hash, exactly like the admin token endpoint. The password
+is never logged or stored.
+
+Throwaway instance (fresh data dir, port 12345, owner created via
+`OWNER_USERNAME`/`OWNER_PASSWORD` env): harness in
+`/tmp/link-test/` (copy of the repo + `npm install`).
+- Correct login, no venueId: 200, venue list with the Default
+  Venue (code RZG5, `linked: false`), no `playerTokenHash` in the
+  response.
+- Wrong password: 401. Unknown username: 401.
+- With venueId: 200, token 64 hex chars; `POST
+  /api/player/RZG5/sync` with that token: 200; with a bad token:
+  401.
+
+Not tested here: the player-side link UI (separate build), a
+second venue token, revoke stopping sync (revoke endpoint
+unchanged; covered by the player's end-to-end test), and a
+non-owner account hitting the endpoint (no host accounts exist in
+the throwaway setup).
+
 ## What was NOT tested here
 
 - **The real player.** All player behavior above is a
