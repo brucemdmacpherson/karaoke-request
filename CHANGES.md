@@ -1,3 +1,11 @@
+# Karaoke Request System v3.9.1 - Changes (2026-12-03)
+
+## FIXED in v3.9.1: the installer now copies the player and vendored libraries
+
+- **install.sh skipped `public/player/` and `public/vendor/`.** The v3.9 update installed the new server and admin page but never copied the browser player files or the vendored Tailwind/qrcodejs libraries to `/opt/karaoke-system`, so `/player/` and `/vendor/*` 404'd on a server updated from v3.7: the player button opened nothing and the admin page loaded without styling or QR code generation. The installer now copies both directories on install/update (replaced wholesale, so no stale files survive), backs them up before an update, restores them on rollback, and fails loudly if they are missing from the source folder. If you updated to v3.9.0 already, just run the update again: `git pull && sudo ./install.sh`.
+
+---
+
 # Karaoke Request System v3.9 - Changes (2026-12-03)
 
 ## NEW in v3.9: the browser-only karaoke player
