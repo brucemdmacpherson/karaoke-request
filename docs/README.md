@@ -49,3 +49,4 @@ Several people and AI tools work on this project, and they do not share a memory
 | 2026-12-03 | Ken | Claude Code | Claude (model not recorded) | Added the v3.9 follow-up review. Marked resale-only findings as roadmap (personal use for now). |
 | 2026-12-03 | Ken | Claude Code | Claude Sonnet 5.5 | Added this section on who edits these files and how to record changes. |
 | 2026-12-03 | Ken | Claude Code | Claude Sonnet 5.5 | Added docker.md describing the first Docker setup and its design decisions. |
+| 2026-12-03 | Ken | Claude Code | Claude Opus 5.5 | Phase 1 code fixes on branch `fixes-phase1` (approved by Buddy): 1.1 test suite, 1.2 lock file, 1.3 nodemailer 10, 1.4 venue routing (H1), 1.6 generic errors (M6), 3.1 session timeout (M3). Released as v3.9.8; see CHANGES.md, AUDIT.md and TESTS.md. Docs in this folder were not edited. |
