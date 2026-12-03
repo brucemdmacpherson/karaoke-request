@@ -2349,12 +2349,33 @@ async function backupNow() {
     setBackupStatus('Backing up the library to the server...');
     const res = await state.link.pushBackupNow();
     if (res.ok && !res.skipped) setBackupStatus('Library backup saved to the server.');
+    else if (res.ok && res.skipped && res.inFlight) setBackupStatus('A backup is already running.');
     else if (!res.ok) setBackupStatus('Backup failed: ' + (res.error || 'server error'));
 }
 
 function setBackupStatus(text) {
     const el = $('backupStatus');
     if (el) el.textContent = text || '';
+}
+
+// v3.9.16: the library backup is a big chunked upload, so the
+// backup status area shows a progress bar and "chunk X of Y"
+// while a push is running. The bar is hidden until the first
+// push (total 0) and reaches full when the last chunk lands;
+// onBackupPushed then flips the text to "saved".
+function setBackupProgress(done, total) {
+    const bar = $('backupProgress');
+    if (bar) {
+        if (total > 0) {
+            bar.max = total;
+            bar.value = done;
+            bar.style.display = '';
+        } else {
+            bar.value = 0;
+            bar.style.display = 'none';
+        }
+    }
+    if (total > 0 && done < total) setBackupStatus('Backing up... chunk ' + done + ' of ' + total + '.');
 }
 
 // Apply one host command from the server queue. Every command id
@@ -3373,7 +3394,11 @@ async function initServerLink() {
         },
         getCatalog: catalogForPush,
         onCatalogPushed: (version) => { state.catalogSyncedVersion = version; DB.setMeta('catalogSyncedVersion', version).catch(() => {}); },
+        onCatalogProgress: (done, total) => {
+            if (done < total) setLinkStatus('Uploading catalog... chunk ' + done + ' of ' + total + '.');
+        },
         getBackup: backupForPush,
+        onBackupProgress: (done, total) => { setBackupProgress(done, total); },
         onBackupPushed: (version) => {
             state.backupDirty = false;
             state.backupVersion = version;
