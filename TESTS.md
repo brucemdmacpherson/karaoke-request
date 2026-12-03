@@ -387,6 +387,105 @@ poll interval; production poll is 5s (~12/min), and the harness
 waits out the 60s window before the singer section on re-run
 (34/34). Do not set a 1s poll interval on a live show.
 
+## N. v3.8: mediums M1-M5 + QR save (2026-12-03)
+
+Fixes the five medium-severity items from the v3.6 pre-deploy
+review plus a QR improvement (5px white border baked into the
+image, Save QR Image button). Version 3.8.0.
+
+Method: throwaway copy of the package in
+`~/workspace/v38test/app` (fresh install via the wizard, port
+12345, its own data directory, `npm install` from the package's
+own `package.json`). Harnesses `~/workspace/v38test/test-v38.js`
+(**76 checks, 76 passed**) and `~/workspace/v38test/test-qr.js`
+(**24 checks, 24 passed**), both on a final clean run from a
+fresh data directory (exit 0, no failures). The harnesses live
+outside the package and are not shipped. (They were first built
+in `/tmp/v38test`; a `/tmp` cleanup wiped that directory
+mid-session, so they were rebuilt under `~/workspace/v38test`,
+which survives.)
+
+One real product bug found by the harness and fixed before the
+final run: the M2 SMTP throttle set its timestamp only after
+`sendMail` completed, so a burst of near-simultaneous
+suggestions all passed the check before the first send finished
+(first run: 6 SMTP connections for a burst of 10). Fixed by
+claiming the throttle slot synchronously before the send starts
+and releasing it on failure. The other first-run failures were
+harness-expectation errors, not product bugs: A30 expected the
+setup-songs endpoint to refuse while setup was still incomplete
+(it legitimately accepts songs during setup; the gate is
+owner-only + setup-complete, now tested that way); C5 expected
+the restored library to contain the last imported song (the
+latest backup is by design the state *before* that import);
+D4/D6/D8 "restored" the `.corrupt-*` file itself, which just
+re-introduced the corruption (restore from `backups/` instead).
+
+- M1 (corrupt data): C2/C3/D1/D2/D5/D7: corrupting songs.json,
+  accounts.json, setup.json, or a host state.json makes the
+  server refuse to start with a loud `DATA PROBLEM` banner and
+  preserves the corrupt file aside as `<file>.corrupt-<ts>`
+  (never silently reset, never re-opened owner registration:
+  D3, the server is not listening at all, so no re-registration
+  is possible). C4/C5/D4/D8/D10: restoring from `backups/`
+  starts the server and the data is back (songs present, owner
+  can log in). D6: `setup.json` is written exactly once
+  (`markSetupComplete`), so no backup of it can exist; the
+  validator already moved the corrupt file aside, the server
+  starts with setup incomplete and the owner account intact,
+  and re-completing setup works (D6b/D6c). D9: deleting
+  accounts.json while host data exists refuses to start.
+- M2 (unbounded messages + SMTP flood): A18/A19: 600
+  suggestions leave exactly the newest 500 stored, newest
+  first. A20/A21/A22: same for 600 comments; a 5,000-char
+  comment is accepted and stored capped at exactly 2,000
+  chars. B3/B4 (mini SMTP server on 127.0.0.1:2525): a burst
+  of 10 suggestions makes exactly 1 SMTP connection, a second
+  burst makes 0 more. B5: all 20 burst suggestions are still
+  stored.
+- M3 (backups): A32/A33/A34: backups exist after the Phase A
+  writes (accounts backed up, at most 10 per file). C1: 12
+  forced import-confirms leave exactly 10 songs backups
+  (rotation). C4/C5 and D4/D8/D10: restores from backup work
+  (see M1).
+- M4 (CDN + CSP): A23/A24/A25: all five pages (`/`,
+  `/admin.html`, `/index.html`, `/queue.html`, `/setup.html`)
+  serve 200 with no CDN host in the HTML
+  (`cdn.tailwindcss.com`, `unpkg.com`, `cdn.jsdelivr.net`,
+  `cdnjs.cloudflare.com`) and a CSP header containing
+  `default-src 'self'`. A26/A27: `/vendor/tailwind.js` and
+  `/vendor/qrcode.min.js` serve 200 from the app.
+- M5 (passwords + login throttle): A3/A4/A5: 6- and 7-char
+  owner passwords rejected (400), 8-char accepted. A8/A9:
+  same at the change-password site. A10/A11: same at host
+  creation. A12/A13: 2-char reset rejected, 10-char accepted.
+  A14/A15/A16/A17: 10 failed logins for one account return
+  401; the 11th from a *fresh IP* returns 429 (per-account
+  throttle, IP rotation does not help); a different account
+  from that same fresh IP is not throttled (401) and logs in
+  fine with the right password (200).
+- QR (test-qr.js, DOM stubs running the shipped
+  `borderedQrCanvas` + save functions extracted from the
+  pages): admin.html and setup.html both produce a 230x230
+  canvas (220 QR + 5px border each side), white fill over the
+  full canvas, QR drawn at offset (5,5) sized 220x220, so the
+  outer 5px ring is white on all four sides; the Save button
+  triggers a download of a `data:image/png` URL named
+  `karaoke-<venue-code>-qr.png`.
+- Regression re-run in the same harness: A28/A29 (shared song
+  search, "queen bohemian" finds Bohemian Rhapsody in both
+  `/api/songs` and `/api/songs/manage`), A30/A30a/A30b (H1:
+  setup-songs 400 after setup completes, host gets 403),
+  A31 (player link rejects a bad login, 401).
+
+Not tested: a real browser session clicking Save QR Image or
+printing the QR poster (verified by running the shipped JS
+against DOM stubs, not a DOM run); a real SMTP server (a
+minimal stub SMTP server counted connections); a real Ubuntu
+server / systemd install (`install.sh` not run end to end);
+the v3.1-v3.5 suites in full (only the regression areas
+touched by v3.8 were re-run).
+
 ## What was NOT tested here
 
 - **The real player.** All player behavior above is a

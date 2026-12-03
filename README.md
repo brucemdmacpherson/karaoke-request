@@ -1,4 +1,4 @@
-# Karaoke Request System v3.6
+# Karaoke Request System v3.8
 
 Multi-tenant karaoke song request system. One server, one owner account,
 plus host accounts the owner creates. Each host has their own venues,
@@ -106,6 +106,9 @@ allows port 12345 instead.
 - Each venue's code and QR code are in the admin dashboard: pick a
   venue, tap the 📱 button. Codes are 3-10 letters/numbers, unique
   across the server, and can be changed to something memorable.
+  Every QR code has a 5px white border baked into the image, and a
+  Save QR Image button downloads it as a PNG
+  (`karaoke-<venue-code>-qr.png`).
 
 ## Hosts (owner and managers)
 
@@ -323,12 +326,39 @@ You can also change it from the dashboard (Account section).
   commands, the player's base URL) and
   `players/<venue-id>/player-catalog.json` (mirrored catalog
   metadata only, never song files)
-- Backups: `/opt/karaoke-system/backups/<timestamp>/`
+- Backups: `/opt/karaoke-system/backups/<timestamp>/` holds the
+  installer rollback copies of the *code*. Automatic *data* backups
+  live in `/opt/karaoke-system/backups/` as
+  `<file>.<timestamp>.json` (see "Backups" below).
 - Service: `/etc/systemd/system/karaoke.service`
 - Web: `/etc/nginx/sites-available/karaoke` (when setup-web ran)
 
 Back up `songs.json`, `accounts.json`, and `hosts/` yourself; the
-installer never deletes them, but a disk failure would.
+installer never deletes them, but a disk failure would. The server
+also makes automatic data backups (see "Backups" below).
+
+## Backups (v3.8)
+
+Every data write first copies the current file into `backups/`:
+`songs.json`, `accounts.json`, `setup.json`, `server-email.json`,
+`server-settings.json`, each host's `state.json` / `history.json` /
+`suggestions.json` / `comments.json`, and the player sync files.
+At most one backup per file per hour; the newest 10 per file are
+kept, older ones are deleted automatically. Bulk library imports
+and host deletion force a backup first.
+
+To restore a file:
+
+```bash
+sudo systemctl stop karaoke
+cp /opt/karaoke-system/backups/accounts.2026-12-03T00-00-00.json /opt/karaoke-system/accounts.json
+sudo systemctl start karaoke
+```
+
+A corrupt data file is preserved next to the live file with a
+`.corrupt-<timestamp>` suffix instead of being overwritten; the
+server refuses to start until you restore a good copy (see
+Troubleshooting).
 
 ## Useful commands
 
@@ -354,6 +384,14 @@ sudo ./install.sh rollback        # undo the last update
 - **Locked out of the firewall:** UFW allows SSH before it is
   enabled, but if you are locked out anyway, you need console
   access to the server to run `ufw disable`.
+- **Server refuses to start with a DATA PROBLEM message:** a data
+  file is corrupt or inconsistent (for example setup is complete
+  but the owner account is gone). The message names the file; the
+  corrupt file is preserved next to the live one with a
+  `.corrupt-<timestamp>` suffix. Restore a good copy from
+  `backups/` (see "Backups" above) and start the server again.
+  Never delete `accounts.json` by hand: with host data still
+  present, the server treats that as damage, not a fresh install.
 - **Forgot the owner password:** `sudo ./install.sh reset-owner-password`.
 - **Songs missing after an upgrade:** they live in `songs.json`,
   which updates never touch. If the file is gone, restore it from
@@ -366,8 +404,10 @@ sudo ./install.sh rollback        # undo the last update
   restart, so everyone logs in again after a restart. Logging out
   invalidates the token immediately, and changing your password
   invalidates your other sessions.
-- Login is rate-limited (20 attempts per 15 minutes per IP) and
-  public writes are limited too (60 per minute per IP).
+- Login is rate-limited (20 attempts per 15 minutes per IP, plus 10
+  failed attempts per 15 minutes per account) and public writes are
+  limited too (60 per minute per IP). New or changed passwords need
+  at least 8 characters; existing passwords stay valid.
 - The app itself serves plain HTTP on port 12345. Use nginx +
   certbot (above) for HTTPS in production.
 - Email: the server SMTP setup lives in `server-email.json`
@@ -381,5 +421,8 @@ sudo ./install.sh rollback        # undo the last update
   limiting, and every fix): see AUDIT.md in this package. A second
   look at that audit, with items it does not cover yet, is in
   [docs/audit-review.md](docs/audit-review.md).
-- There is no full Content-Security-Policy yet (the pages use inline
-  scripts and the Tailwind CDN). See AUDIT.md for the accepted risks.
+- The app serves its own pages with a Content-Security-Policy
+  (`default-src 'self'`; inline scripts and styles are still allowed
+  because the pages use them). Tailwind and the QR library are
+  vendored in `public/vendor/`, so no page loads anything from an
+  outside host.

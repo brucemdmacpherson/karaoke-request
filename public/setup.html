@@ -4,8 +4,9 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Karaoke Setup</title>
-    <script src="https://cdn.tailwindcss.com"></script>
-    <script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
+    <!-- v3.8 (M4): Tailwind + QR libraries are vendored locally now (public/vendor/), no CDN loads. -->
+    <script src="/vendor/tailwind.js"></script>
+    <script src="/vendor/qrcode.min.js"></script>
 </head>
 <body class="bg-gray-100 min-h-screen py-8 px-4">
 <div class="max-w-2xl mx-auto">
@@ -39,7 +40,7 @@
             <input id="ownerUsername" type="text" class="w-full px-3 py-2 border border-gray-300 rounded-lg mb-3" placeholder="e.g. bruce" autocomplete="off">
             <label class="block text-sm font-semibold text-gray-600 mb-1">Display name</label>
             <input id="ownerDisplayName" type="text" class="w-full px-3 py-2 border border-gray-300 rounded-lg mb-3" placeholder="e.g. Bruce" autocomplete="off">
-            <label class="block text-sm font-semibold text-gray-600 mb-1">Password (at least 6 characters)</label>
+            <label class="block text-sm font-semibold text-gray-600 mb-1">Password (at least 8 characters)</label>
             <input id="ownerPassword" type="password" class="w-full px-3 py-2 border border-gray-300 rounded-lg mb-3" autocomplete="new-password">
             <label class="block text-sm font-semibold text-gray-600 mb-1">Confirm password</label>
             <input id="ownerPassword2" type="password" class="w-full px-3 py-2 border border-gray-300 rounded-lg mb-4" autocomplete="new-password">
@@ -102,6 +103,7 @@
             <p id="accessLink" class="text-sm text-blue-600 break-all mb-4"></p>
             <div class="flex gap-2">
                 <button onclick="copyAccessLink()" class="flex-1 py-2.5 bg-blue-600 hover:bg-blue-700 text-white rounded-lg font-semibold text-sm">Copy Link</button>
+                <button onclick="saveAccessQrImage()" class="flex-1 py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg font-semibold text-sm">Save QR Image</button>
                 <button onclick="printAccessQr()" class="flex-1 py-2.5 bg-gray-800 hover:bg-gray-900 text-white rounded-lg font-semibold text-sm">Print QR Poster</button>
             </div>
         </div>
@@ -377,6 +379,26 @@ function currentAccessVenue() {
     const id = sel.value;
     return (status.venues || []).find(v => String(v.id) === String(id)) || (status.venues || [])[0];
 }
+// QR with a 5px white quiet-zone border, baked into the image
+// itself (v3.8). The border is part of the canvas, so it survives
+// download and print. Returns the bordered canvas, or null when
+// the QR library didn't load.
+const QR_BORDER_PX = 5;
+let accessQrCanvas = null; // bordered QR canvas, for Print and Save
+function borderedQrCanvas(url, size) {
+    const tmp = document.createElement('div');
+    new QRCode(tmp, { text: url, width: size, height: size, correctLevel: QRCode.CorrectLevel.M });
+    const src = tmp.querySelector('canvas') || tmp.querySelector('img');
+    if (!src) return null;
+    const c = document.createElement('canvas');
+    c.width = size + QR_BORDER_PX * 2;
+    c.height = size + QR_BORDER_PX * 2;
+    const ctx = c.getContext('2d');
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, c.width, c.height);
+    ctx.drawImage(src, QR_BORDER_PX, QR_BORDER_PX, size, size);
+    return c;
+}
 function renderAccess() {
     const sel = document.getElementById('accessVenueSelect');
     sel.innerHTML = (status.venues || []).map(v => `<option value="${v.id}">${escapeHtml(v.name)}</option>`).join('');
@@ -387,8 +409,24 @@ function renderAccess() {
     document.getElementById('accessLink').innerText = url;
     const box = document.getElementById('accessQrBox');
     box.innerHTML = '';
-    if (typeof QRCode !== 'undefined') new QRCode(box, { text: url, width: 220, height: 220, correctLevel: QRCode.CorrectLevel.M });
+    accessQrCanvas = null;
+    if (typeof QRCode !== 'undefined') {
+        accessQrCanvas = borderedQrCanvas(url, 220);
+        if (accessQrCanvas) box.appendChild(accessQrCanvas);
+        else box.innerHTML = '<p class="text-red-600 text-sm font-semibold">Could not render the QR code.</p>';
+    }
     else box.innerHTML = '<p class="text-red-600 text-sm font-semibold">QR library failed to load. Check your connection.</p>';
+}
+function saveAccessQrImage() {
+    if (!accessQrCanvas) { showError('No QR code to save yet.'); return; }
+    const v = currentAccessVenue();
+    const code = (v && v.code ? String(v.code) : 'venue').replace(/[^A-Za-z0-9_-]/g, '');
+    const a = document.createElement('a');
+    a.download = `karaoke-${code}-qr.png`;
+    a.href = accessQrCanvas.toDataURL('image/png');
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
 }
 function copyAccessLink() {
     const url = document.getElementById('accessLink').innerText;
@@ -397,7 +435,7 @@ function copyAccessLink() {
 function printAccessQr() {
     const v = currentAccessVenue();
     if (!v) return;
-    const canvas = document.querySelector('#accessQrBox canvas');
+    const canvas = accessQrCanvas || document.querySelector('#accessQrBox canvas');
     const img = document.querySelector('#accessQrBox img');
     const dataUrl = canvas ? canvas.toDataURL('image/png') : (img ? img.src : '');
     const w = window.open('', '_blank', 'width=520,height=680');

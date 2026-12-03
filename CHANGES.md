@@ -1,3 +1,20 @@
+# Karaoke Request System v3.8 - Changes (2026-12-03)
+
+## FIXED in v3.8: the five mediums (M1-M5) from the pre-deploy review
+
+- **M1: a corrupt data file can no longer silently reset data or re-open owner registration.** The server validates every data file at boot (it must parse and have the expected shape) and refuses to start with a loud message when one doesn't. A corrupt file is preserved next to the original with a `.corrupt-<timestamp>` suffix instead of being overwritten. A finished setup with no owner account, and host data without an accounts file, also refuse to start. The setup wizard's owner creation stays gated on "no owner exists".
+- **M2: suggestions and comments are capped, and notification emails are throttled.** Each host keeps only the newest 500 suggestions and 500 comments (older ones drop). Notification emails are throttled to at most one per host per kind every 15 minutes; the items are still stored and visible in the dashboard Messages section. Per-field length caps already existed (name 60, artist/title 120, comment text 2000).
+- **M3: automatic data backups.** Every data write first copies the current file into `backups/` (at most one backup per file per hour; the newest 10 per file are kept). Bulk library imports and host deletion force a backup first. Restore is manual: stop the server, copy the backup over the live file, restart. See README "Backups" and `backups/README.txt`.
+- **M4: no more CDN loads; Content-Security-Policy added.** Tailwind (Play CDN 3.4.17) and qrcodejs 1.0.0 are vendored into `public/vendor/` and served by the app. The server now sends a CSP header (`default-src 'self'`, plus `'unsafe-inline'` for scripts and styles, which the inline scripts and Tailwind's runtime style injection require). No page loads anything from an outside host any more; the only remaining `https://` URLs in the pages are plain links (Venmo, YouTube), not loads.
+- **M5: passwords need 8 characters now, and logins are throttled per account.** New or changed passwords (setup, change-password, host creation, host reset) need at least 8 characters; existing passwords stay valid. Failed logins are throttled per account (10 failures in 15 minutes) in addition to the existing per-IP limit (20 in 15 minutes), so rotating IPs doesn't help a brute force. Unknown usernames are throttled the same way, so the throttle can't reveal whether a username exists.
+
+## NEW in v3.8: QR codes with a white border + Save as PNG
+
+- **Every QR code now has a 5px white border baked into the image** (the quiet zone), so it scans reliably even when downloaded or printed. The border is part of the PNG, not just on-screen padding.
+- **Save QR Image button** next to each QR code (venue QR modal in the dashboard, singer-access step in the setup wizard). Downloads the bordered QR as a PNG named `karaoke-<venue-code>-qr.png`. The Print QR / Print QR Poster views use the same bordered image.
+
+---
+
 # Karaoke Request System v3.7 - Changes (2026-12-01)
 
 ## NEW in v3.7: Karaoke player sync (server side)
