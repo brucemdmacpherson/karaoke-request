@@ -29,16 +29,6 @@
     }
     if (!Files) throw new Error('KaraokeFiles (lib/files.js) must load before lib/resolve.js');
 
-    function getJSZip() {
-        try {
-            if (typeof JSZip !== 'undefined') return JSZip;
-        } catch (e) {}
-        if (typeof require === 'function') {
-            try { return require('../vendor/jszip.min.js'); } catch (e) { return null; }
-        }
-        return null;
-    }
-
     // Yield to the event loop so a long walk does not freeze the
     // page. Called every N entries.
     function tick() {
@@ -192,27 +182,34 @@
         return hit;
     };
 
-    // List the entry names of a zip File. Returns [] on any error.
-    FileResolver.prototype.getZipEntries = async function (file) {
-        var JSZipLib = getJSZip();
-        if (!JSZipLib) return [];
-        try {
-            var zip = await JSZipLib.loadAsync(file);
-            return Object.keys(zip.files);
-        } catch (e) {
-            return [];
+    // Find the first mp3+cdg pair in a zip's entry-name list (the
+    // same pairing rule the import used to apply): the first .mp3
+    // whose stem has a matching .cdg. Returns {audioEntry,
+    // graphicsEntry} (the names as listed) or null. Pure: no file
+    // reads, so the player can call it on a zip it already loaded
+    // at playback time.
+    function findZipPair(names) {
+        var lower = (names || []).map(function (n) { return String(n).toLowerCase(); });
+        for (var i = 0; i < names.length; i++) {
+            if (!lower[i].endsWith('.mp3')) continue;
+            var stem = names[i].replace(/\.mp3$/i, '');
+            var cdgIdx = lower.indexOf(stem.toLowerCase() + '.cdg');
+            if (cdgIdx < 0) continue;
+            return { audioEntry: names[i], graphicsEntry: names[cdgIdx] };
         }
-    };
+        return null;
+    }
 
     // Resolve one library track's file and fill in the source
     // fields, mirroring the Node player's buildLyrixTrack. The
     // track record is mutated and returned. Fields set: dir
     // (relative dir, '' for the root), path (file name), missing,
     // pathResolved ('as-is' | 'suffix' | 'fallback' | 'missing'),
-    // source ('zip' | 'file'), audioEntry/graphicsEntry for zips,
-    // audioPath/graphicsPath for loose CDG pairs, audioPath for
-    // plain audio. A zip with no mp3+cdg pair, or a file that does
-    // not resolve, is marked missing (kind stays cdg for zips).
+    // source ('zip' | 'file'), audioEntry/graphicsEntry for zips
+    // (left empty at import: the pair is verified at playback,
+    // see findZipPair), audioPath/graphicsPath for loose CDG
+    // pairs, audioPath for plain audio. A file that does not
+    // resolve is marked missing (kind stays cdg for zips).
     FileResolver.prototype.resolveTrackFiles = async function (track) {
         var fnam = track.lyrxPath || '';
         var base = fnam.split('/').filter(Boolean).pop() || '';
@@ -249,22 +246,17 @@
         // IndexedDB cannot clone it.
         track._rel = hit.rel.slice();
         if (ext === '.zip') {
-            var file = await hit.handle.getFile();
-            var names = await this.getZipEntries(file);
-            var lower = names.map(function (n) { return n.toLowerCase(); });
-            for (var i = 0; i < names.length; i++) {
-                if (!lower[i].endsWith('.mp3')) continue;
-                var stem = names[i].replace(/\.mp3$/i, '');
-                var cdgIdx = lower.indexOf(stem.toLowerCase() + '.cdg');
-                if (cdgIdx < 0) continue;
-                track.source = 'zip';
-                track.audioEntry = names[i];
-                track.graphicsEntry = names[cdgIdx];
-                track.kind = 'cdg';
-                return track;
-            }
-            track.missing = true;
+            // Lazy zip check (v3.9.10): do NOT open or parse the
+            // zip during import. Reading every zip was the whole
+            // cost of the import (one file read + JSZip parse per
+            // zip track, ~750 tracks/min on the real library).
+            // The file's presence is verified by path only; the
+            // mp3+cdg pair inside is checked at playback time,
+            // when the zip has to be read anyway, and a track
+            // whose contents turn out bad is marked missing then.
+            track.source = 'zip';
             track.kind = 'cdg';
+            track.zipUnverified = true;
             return track;
         }
         if (kind === 'cdg') {
@@ -282,5 +274,5 @@
         return track;
     };
 
-    return { FileResolver: FileResolver };
+    return { FileResolver: FileResolver, findZipPair: findZipPair };
 });
