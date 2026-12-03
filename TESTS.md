@@ -37,6 +37,20 @@ How it works:
 | `tests/email.test.js` | nodemailer is 10.x or newer; through the real nodemailer transport and a local SMTP sink (`tests/helpers/smtp-sink.js`, no real mail server): the owner's Server Email test, a host's test-email button, the song-suggestion and comment notices (with SMTP login), and a clean 400 with the server still up when SMTP is unreachable. |
 | `tests/routing.test.js` | Public venue routing (H1): no venueId and no code falls back to the owner venue; a valid venueId or code reaches that venue's host; a bogus or deleted venueId or code (in body or query, and a bogus venueId even with a valid code) gets 404 and changes neither the owner's nor the host's inbox; suggestions and comments with a bad venue reach no inbox; every public read (`config`, `settings`, `polls`, `rotation`, `songs`, `my-history`, `polls/vote`) gets 404 for a bogus venueId. 8 of these tests fail on the code before the fix. |
 | `tests/errors.test.js` | Generic errors (M6): malformed JSON, a JSON string body and an unsupported charset get `400 Bad request.`; a body over 2 MB gets 413; POSTs with no body or a `text/plain` body reach the route's own checks instead of a TypeError; an unexpected error (repeated `?q=` on song search) gets a generic 500 and is logged on the server; the logo type and size messages still reach the user. 7 of these tests fail on the code before the fix. |
+| `tests/session.test.js` | Admin session timeout (M3): the default `ADMIN_IDLE_TIMEOUT_MS` is a named constant between 8 and 12 hours; with a 1.5 s test timeout (`KARAOKE_ADMIN_IDLE_MS`), an idle token gets 401 and a fresh login works; dashboard polling and browser-player sync (same token) keep a session alive for 3x the timeout; a password change ends the other sessions and keeps the current one; an owner reset of a host password ends that host's sessions; logout ends the session. The first two fail on the code before the fix; the rest guard behavior that was already there. |
+
+Browser check for 3.1 (2026-12-03, run once by hand, not part of
+`npm test`; needs Python Playwright and Chromium). A throwaway server
+ran with an 8 s idle timeout. In headless Chromium: owner logs in on
+`/admin`, picks the venue, and the dashboard shows; the dashboard left
+open stays logged in for 24 s; `/player/?venue=<id>` gets the token
+from the dashboard by the BroadcastChannel handoff and links; with the
+dashboard tab closed, the player alone stays linked for 24 s (its 5 s
+sync refreshes the token) and does not show its login form; with all
+tabs closed the token gets 401 after the timeout; a fresh dashboard
+login then works; no page script errors. 9 of 9 checks passed. With a
+4 s timeout the player alone was logged out, because its 5 s sync is
+longer than that timeout; at the real 12 hours this cannot happen.
 
 Change log for this file:
 
@@ -46,6 +60,7 @@ Change log for this file:
 | 2026-12-03 | Ken | Claude Code | Claude Opus 5.5 | Added `tests/email.test.js` and the SMTP sink (cleanup plan 1.3). Node minimum is now 20. |
 | 2026-12-03 | Ken | Claude Code | Claude Opus 5.5 | Added `tests/routing.test.js` (cleanup plan 1.4). |
 | 2026-12-03 | Ken | Claude Code | Claude Opus 5.5 | Added `tests/errors.test.js` (cleanup plan 1.6). |
+| 2026-12-03 | Ken | Claude Code | Claude Opus 5.5 | Added `tests/session.test.js` and the browser check notes (cleanup plan 3.1). |
 
 ---
 

@@ -693,16 +693,49 @@ function publicVenue(v) {
 }
 
 // === ADMIN AUTH ===
-// Tokens map to accounts. A token is issued at login and lives until
-// the server restarts. Admin routes resolve the caller's own host
-// state from the token, so hosts can never touch each other's data.
-const adminTokens = new Map(); // token -> accountId
+// Tokens map to accounts. A token is issued at login. Admin routes
+// resolve the caller's own host state from the token, so hosts can
+// never touch each other's data.
+// v3.9.8 (M3): a token expires after ADMIN_IDLE_TIMEOUT_MS without
+// use. Every admin call refreshes it, so an open dashboard (polls
+// every 3 s) or a linked browser player (syncs every 5 s) keeps the
+// login alive for a whole show; only a session nobody has used for
+// 12 hours ends. Tokens also end on logout, on a password change or
+// reset, when the account is deleted, and when the server restarts.
+const ADMIN_IDLE_TIMEOUT_MS = 12 * 60 * 60 * 1000; // 12 hours
+// KARAOKE_ADMIN_IDLE_MS is for the test suite only (a short timeout
+// so a test can watch a token expire). Leave it unset.
+const adminIdleTimeoutMs = Number(process.env.KARAOKE_ADMIN_IDLE_MS) > 0
+    ? Number(process.env.KARAOKE_ADMIN_IDLE_MS)
+    : ADMIN_IDLE_TIMEOUT_MS;
+const adminTokens = new Map(); // token -> { accountId, lastUsed }
+function issueAdminToken(accountId) {
+    const now = Date.now();
+    // Drop expired tokens so the table does not grow.
+    for (const [t, entry] of adminTokens) {
+        if (now - entry.lastUsed > adminIdleTimeoutMs) adminTokens.delete(t);
+    }
+    const token = crypto.randomBytes(32).toString('hex');
+    adminTokens.set(token, { accountId, lastUsed: now });
+    return token;
+}
+// End every session of an account, except keepToken if given.
+function revokeAdminTokens(accountId, keepToken) {
+    for (const [t, entry] of adminTokens) {
+        if (entry.accountId === accountId && t !== keepToken) adminTokens.delete(t);
+    }
+}
 function requireAdmin(req, res, next) {
     const header = req.headers['authorization'] || '';
     const token = header.startsWith('Bearer ') ? header.slice(7) : req.headers['x-admin-token'];
-    const accountId = token && adminTokens.get(token);
-    const account = accountId && accounts.find(a => a.id === accountId);
+    const entry = token ? adminTokens.get(token) : null;
+    if (entry && Date.now() - entry.lastUsed > adminIdleTimeoutMs) {
+        adminTokens.delete(token);
+        return res.status(401).json({ error: 'Your session timed out. Please log in again.' });
+    }
+    const account = entry && accounts.find(a => a.id === entry.accountId);
     if (!account) return res.status(401).json({ error: 'Admin login required' });
+    entry.lastUsed = Date.now();
     req.account = account;
     // v3.8 (M1): a corrupt host file must never silently reset the
     // host's data. loadJson throws on corrupt files; answer 503
@@ -1133,8 +1166,7 @@ app.post('/api/auth', authLimiter, (req, res) => {
         return res.status(401).json({ error: 'Invalid username or password' });
     }
     loginFailures.delete(username);
-    const token = crypto.randomBytes(32).toString('hex');
-    adminTokens.set(token, account.id);
+    const token = issueAdminToken(account.id);
     res.json({ success: true, token, account: publicAccount(account) });
 });
 
@@ -1170,9 +1202,7 @@ app.post('/api/admin/change-password', requireAdmin, (req, res) => {
     // stays valid.
     const authHeader = req.headers['authorization'] || '';
     const currentToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7) : req.headers['x-admin-token'];
-    for (const [token, accountId] of adminTokens) {
-        if (accountId === req.account.id && token !== currentToken) adminTokens.delete(token);
-    }
+    revokeAdminTokens(req.account.id, currentToken);
     res.json({ success: true });
 });
 
@@ -1239,8 +1269,7 @@ app.post('/api/setup/owner', authLimiter, (req, res) => {
     migrateLegacyInto(ownerId);
     rebuildVenueIndex();
     ensureVenueCodes();
-    const token = crypto.randomBytes(32).toString('hex');
-    adminTokens.set(token, ownerId);
+    const token = issueAdminToken(ownerId);
     res.json({ success: true, token, account: publicAccount(account) });
 });
 
@@ -1395,9 +1424,7 @@ app.post('/api/admin/hosts/:id/reset-password', requireAdmin, requireManager, (r
     saveJson(accountsFile, accounts);
     // Invalidate all of this host's tokens so the old password's
     // sessions stop working.
-    for (const [token, accountId] of adminTokens) {
-        if (accountId === account.id) adminTokens.delete(token);
-    }
+    revokeAdminTokens(account.id);
     res.json({ success: true });
 });
 
@@ -1432,9 +1459,7 @@ app.delete('/api/admin/hosts/:id', requireAdmin, requireOwner, (req, res) => {
     }
     accounts.splice(idx, 1);
     saveJson(accountsFile, accounts);
-    for (const [token, accountId] of adminTokens) {
-        if (accountId === account.id) adminTokens.delete(token);
-    }
+    revokeAdminTokens(account.id);
     hostCache.delete(account.id);
     try { fs.rmSync(hostDir(account.id), { recursive: true, force: true }); } catch (e) { /* already gone */ }
     rebuildVenueIndex();
