@@ -727,22 +727,29 @@ function requireManager(req, res, next) {
 }
 
 // Resolve the host + venue for a PUBLIC request, from a venueId
-// OR a venue code. No venueId/code (or an unknown one) falls back
-// to the owner's active venue, so existing singer links keep working.
+// OR a venue code.
+// v3.9.8 (H1): an explicit venueId or code that does not match a
+// live venue (unknown, or deleted) returns null, and the route
+// answers 404. Before, it fell back to the owner's venue, so a
+// stale QR code or a mistyped link put a singer's request, comment
+// or suggestion in the owner's inbox. Only a request that names
+// neither a venueId nor a code still falls back to the owner's
+// active venue, so the plain singer link keeps working.
 function resolvePublicHost(req) {
+    const given = (v) => v !== null && v !== undefined && String(v) !== '';
     const raw = req.query.venueId || (req.body && req.body.venueId) || null;
-    if (raw !== null && raw !== undefined && String(raw) !== '') {
+    if (given(raw)) {
         const accountId = venueOwner.get(String(raw));
         if (accountId) {
             const host = loadHost(accountId);
             const venue = host.state.venues.find(v => String(v.id) === String(raw) && !v.deleted);
             if (venue) return { accountId, host, venue };
         }
+        return null;
     }
     const code = req.query.code || (req.body && req.body.code) || null;
-    if (code !== null && code !== undefined && String(code) !== '') {
-        const found = findVenueByCode(code);
-        if (found) return found;
+    if (given(code)) {
+        return findVenueByCode(code) || null;
     }
     const owner = ownerAccount();
     const host = loadHost(owner.id);
@@ -750,6 +757,14 @@ function resolvePublicHost(req) {
         || host.state.venues.find(v => !v.deleted)
         || host.state.venues[0];
     return { accountId: owner.id, host, venue };
+}
+const VENUE_NOT_FOUND = 'This venue link is not valid any more. Ask the host for the venue code.';
+// For public routes: resolve the venue, or send a 404 and return
+// null (the route then returns without doing anything).
+function publicHostOr404(req, res) {
+    const found = resolvePublicHost(req);
+    if (!found) res.status(404).json({ error: VENUE_NOT_FOUND });
+    return found;
 }
 
 // === SECURITY HARDENING (v3.1 audit) ===
@@ -2022,7 +2037,9 @@ app.post('/api/venues/code', requireAdmin, (req, res) => {
 // venueId or code query param selects the venue; without either,
 // the owner's active venue is used.
 app.get('/api/config', (req, res) => {
-    const { host, venue } = resolvePublicHost(req);
+    const pub = publicHostOr404(req, res);
+    if (!pub) return;
+    const { host, venue } = pub;
     res.json({
         ...publicVenue(venue),
         requestsEnabled: host.state.requestsEnabled,
@@ -2042,7 +2059,9 @@ app.post('/api/admin/toggle-requests', requireAdmin, (req, res) => {
 // Public read: the singer pages need these to render (tip button,
 // history button, request fields, initials on queue). Venue-scoped.
 app.get('/api/settings', (req, res) => {
-    const { host, venue } = resolvePublicHost(req);
+    const pub = publicHostOr404(req, res);
+    if (!pub) return;
+    const { host, venue } = pub;
     // v3.3: tip lives on the venue now, not the host. The singer pages
     // read tipEnabled/tipUrl/tipLabel from here, so they need no change.
     // Host-level tip settings are kept only as a fallback for very old data.
@@ -2104,7 +2123,9 @@ app.post('/api/admin/footer-settings', requireAdmin, requireOwner, (req, res) =>
 // ROUTES: POLLS (per host, keyed by venue + month/year)
 // ============================================================
 app.get('/api/polls', (req, res) => {
-    const { host, venue } = resolvePublicHost(req);
+    const pub = publicHostOr404(req, res);
+    if (!pub) return;
+    const { host, venue } = pub;
     const venueId = req.query.venueId ? String(req.query.venueId) : String(venue.id);
     const month = req.query.month ? parseInt(req.query.month) : null;
     const year = req.query.year ? parseInt(req.query.year) : null;
@@ -2231,7 +2252,9 @@ function publicPoll(p) {
     return rest;
 }
 app.post('/api/polls/vote', publicLimiter, (req, res) => {
-    const { host } = resolvePublicHost(req);
+    const pub = publicHostOr404(req, res);
+    if (!pub) return;
+    const { host } = pub;
     const venueId = String(req.body.venueId);
     const poll = activePollFor(host, venueId);
     if (!poll) return res.status(404).json({ error: 'Poll not found' });
@@ -2273,7 +2296,9 @@ app.get('/api/songs', publicLimiter, (req, res) => {
     // Bounded: a 100-char query with at most 5 terms keeps the
     // 96k-song scan short no matter what a client sends.
     const rawQuery = (req.query.q || '').trim().slice(0, 100);
-    const { venue } = resolvePublicHost(req);
+    const pub = publicHostOr404(req, res);
+    if (!pub) return;
+    const { venue } = pub;
     const catalog = venue ? loadPlayerCatalog(venue) : null;
     if (catalog && Array.isArray(catalog.catalog) && catalog.catalog.length > 0) {
         if (!rawQuery) {
@@ -2307,7 +2332,9 @@ app.get('/api/songs', publicLimiter, (req, res) => {
 // A singer's request goes to the INBOX of the host who owns the
 // venue (venueId in the body). The host accepts it into the rotation.
 app.post('/api/request', publicLimiter, (req, res) => {
-    const { host, venue } = resolvePublicHost(req);
+    const pub = publicHostOr404(req, res);
+    if (!pub) return;
+    const { host, venue } = pub;
     const st = host.state;
     if (!st.requestsEnabled) {
         return res.status(400).json({ error: "Song requests are currently paused by the host." });
@@ -2423,7 +2450,9 @@ app.post('/api/request', publicLimiter, (req, res) => {
 // are shown; an "End of Rotation" marker is appended when more
 // rotations are waiting.
 app.get('/api/rotation', (req, res) => {
-    const { host } = resolvePublicHost(req);
+    const pub = publicHostOr404(req, res);
+    if (!pub) return;
+    const { host } = pub;
     const st = host.state;
     // Paused singers are hidden from the public view (they stepped away).
     const current = st.queue.filter(q => (q.rotation || 1) === st.currentRotation && !q.paused);
@@ -2848,7 +2877,9 @@ app.get('/api/history', requireAdmin, (req, res) => {
 // with no history. Indistinguishable on purpose, so nobody can probe
 // for whether a singer (e.g. the host) exists or is hidden.
 app.get('/api/my-history', (req, res) => {
-    const { host } = resolvePublicHost(req);
+    const pub = publicHostOr404(req, res);
+    if (!pub) return;
+    const { host } = pub;
     const st = host.state;
     const name = (req.query.name || '').trim().toLowerCase();
     const initials = (req.query.initials || '').trim().toLowerCase();
@@ -3201,7 +3232,9 @@ app.post('/api/songs/import-confirm', requireAdmin, requireOwner, (req, res) => 
 // host's suggestions.json, and the host gets an email if SMTP is
 // set up. The form lives in the singer page footer.
 app.post('/api/suggestions', publicLimiter, (req, res) => {
-    const { host, venue } = resolvePublicHost(req);
+    const pub = publicHostOr404(req, res);
+    if (!pub) return;
+    const { host, venue } = pub;
     const { name, email, phone, artist, title, url } = req.body || {};
     if (!name || typeof name !== 'string' || !name.trim()) {
         return res.status(400).json({ error: 'Your name is required.' });
@@ -3244,7 +3277,9 @@ app.post('/api/suggestions', publicLimiter, (req, res) => {
 // A singer leaves a comment for the host (feedback, thanks, a
 // complaint, whatever). Same pattern as suggestions.
 app.post('/api/comments', publicLimiter, (req, res) => {
-    const { host, venue } = resolvePublicHost(req);
+    const pub = publicHostOr404(req, res);
+    if (!pub) return;
+    const { host, venue } = pub;
     const { name, email, phone, text } = req.body || {};
     if (!name || typeof name !== 'string' || !name.trim()) {
         return res.status(400).json({ error: 'Your name is required.' });
