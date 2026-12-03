@@ -752,6 +752,24 @@ function indexSongs(list) {
 const savedSongs = loadJson(songsFile, null);
 if (Array.isArray(savedSongs)) songs = indexSongs(savedSongs);
 
+// ONE shared library search, used by the singers' songbook
+// (GET /api/songs) and the admin Songs modal (GET /api/songs/manage).
+// The modal used to match the whole query as one phrase, so
+// multi-word searches missed songs the singers' search found; both
+// now split the query into terms and require every term to appear
+// in the artist or the title, in any order. Bounded exactly like
+// /api/songs: 100-char query cap, 5-term cap. Returns { terms,
+// matches } where matches are the indexed songs in library order.
+// An empty query (or one with no terms) returns terms [] and every
+// song as matches, so the modal can still list the whole library.
+function searchLibrary(rawQuery) {
+    const q = (rawQuery || '').trim().slice(0, 100);
+    const terms = normalizeText(q).split(/\s+/).filter(Boolean).slice(0, 5);
+    if (terms.length === 0) return { terms, matches: songs };
+    const matches = songs.filter(s => terms.every(term => s.nt.includes(term) || s.na.includes(term)));
+    return { terms, matches };
+}
+
 // --- UPLOAD CONFIGURATIONS ---
 const uploadCSV = multer({
     storage: multer.memoryStorage(),
@@ -1778,19 +1796,13 @@ app.get('/api/songs', publicLimiter, (req, res) => {
             source: 'player'
         });
     }
-    if (!rawQuery) {
-        return res.json({ total: songs.length, items: [], source: 'library' });
-    }
-
-    const terms = normalizeText(rawQuery).split(/\s+/).filter(Boolean).slice(0, 5);
+    const { terms, matches } = searchLibrary(rawQuery);
     if (terms.length === 0) {
         return res.json({ total: songs.length, items: [], source: 'library' });
     }
-
-    const filtered = songs.filter(s => terms.every(term => s.nt.includes(term) || s.na.includes(term)));
     res.json({
         total: songs.length,
-        items: filtered.slice(0, 100).map(s => ({ artist: s.artist, title: s.title })),
+        items: matches.slice(0, 100).map(s => ({ artist: s.artist, title: s.title })),
         source: 'library'
     });
 });
@@ -2435,16 +2447,19 @@ app.get('/api/history/export', requireAdmin, (req, res) => {
 // Search the song database (admin only). Query params: q (search text),
 // limit (default 100), offset (default 0). Returns { total, songs: [{ index, artist, title }] }.
 app.get('/api/songs/manage', requireAdmin, requireOwner, (req, res) => {
-    const q = (req.query.q || '').toLowerCase().trim();
     const limit = Math.min(500, parseInt(req.query.limit) || 100);
     const offset = parseInt(req.query.offset) || 0;
-    let results = songs.map((s, index) => ({ index, artist: s.artist, title: s.title }));
-    if (q) {
-        const nq = normalizeText(q);
-        results = results.filter(s =>
-            normalizeText(s.artist).includes(nq) || normalizeText(s.title).includes(nq)
-        );
-    }
+    // Same search as the singers' songbook (GET /api/songs): the
+    // query is split into terms and every term must appear in the
+    // artist or the title, in any order. The modal used to match the
+    // whole query as one phrase, so multi-word searches missed songs
+    // the singers' search found.
+    const { terms, matches } = searchLibrary(req.query.q || '');
+    const matched = terms.length === 0 ? null : new Set(matches);
+    const results = [];
+    songs.forEach((s, index) => {
+        if (matched === null || matched.has(s)) results.push({ index, artist: s.artist, title: s.title });
+    });
     const total = results.length;
     res.json({ total, songs: results.slice(offset, offset + limit) });
 });
