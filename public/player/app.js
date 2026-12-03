@@ -54,7 +54,15 @@ const state = {
     backupDirty: false,     // library changed since the last backup push
     lastBackupPushAt: 0,
     filler: false,          // filler-music mode (random audio tracks when nothing is queued)
-    overlays: []            // video overlays for the singer display (v3.9.5, LYRX-style)
+    overlays: [],            // video overlays for the singer display (v3.9.5, LYRX-style)
+    // --- Spotify filler (v3.9.6, PKCE, no secret) ------------------
+    spotifyTokens: null,     // {accessToken, refreshToken, expiresAt} from IndexedDB ('meta' store)
+    spotifyProfile: null,    // {displayName, email, product} from the Web API
+    spotifyPlayer: null,     // KaraokeSpotify SDK wrapper (null until connected)
+    spotifyDeviceId: null,
+    spotifyFillerPlaying: false,  // a Spotify track is the current filler
+    spotifyPauseIntentional: false, // the pause came from us (yield/stop), not the user/app
+    spotifyLastTrackUri: ''  // current Spotify track, to spot track changes
 };
 
 let audioCtx = null, gainNode = null;
@@ -209,7 +217,14 @@ const DEFAULT_SETTINGS = {
     // so the singer window knows something changed.
     backgroundImageName: '',
     backgroundVideoName: '',
-    logoName: ''
+    logoName: '',
+    // Filler music (v3.9.6). 'local' plays random audio tracks
+    // from the library; 'spotify' plays from the linked Spotify
+    // account (Premium required). spotifyPlaylistId '' means
+    // Liked Songs.
+    fillerSource: 'local',
+    spotifyClientId: '',
+    spotifyPlaylistId: ''
 };
 
 async function loadSettings() {
@@ -246,6 +261,9 @@ function applySettingsToUI() {
     const setName = (id, v) => { const el = $(id); if (el) el.textContent = v ? v : 'none'; };
     setName('bgImageName', s.backgroundImageName);
     setName('bgVideoName', s.backgroundVideoName);
+    set('fillerSourceSel', s.fillerSource);
+    set('spotifyClientIdInput', s.spotifyClientId);
+    set('spotifyPlaylistSel', s.spotifyPlaylistId);
 }
 
 // --- singer-display media (v3.9.3) ----------------------------------------
@@ -926,6 +944,9 @@ function stopPlayback() {
 }
 
 async function loadTrack(item, autoplay) {
+    // A singer track always wins over Spotify filler (the local
+    // filler is a queue item and is handled by isFillerCurrent).
+    if (state.spotifyFillerPlaying) pauseSpotifyFiller();
     state.loadingQueueId = item.queueId;
     const track = state.libraryById.get(item.trackId);
     if (!track || track.missing) {
@@ -1703,6 +1724,9 @@ function isFillerCurrent() {
 
 async function startFillerTrack() {
     if (!state.filler || state.current) return false;
+    if ((state.settings && state.settings.fillerSource) === 'spotify') {
+        return startSpotifyFiller();
+    }
     const candidates = state.library.filter(t => t.kind === 'audio' && !t.missing);
     if (!candidates.length) return false;
     const track = candidates[Math.floor(Math.random() * candidates.length)];
@@ -1720,20 +1744,350 @@ function setFiller(on) {
         // Filler is dead-air music: it only starts when no singer
         // is waiting. If the queue has singers, they take the stage.
         const waiting = state.queue.state.queue.some(x => !x.paused);
-        if (!state.current && !waiting) startFillerTrack();
-    } else if (isFillerCurrent()) {
-        stopPlayback();
-        state.current = null;
-        $('nowLine').textContent = 'Nothing playing';
-        $('lyricsBox').style.display = 'none';
-        broadcastQueue();
+        if (!state.current && !waiting && !state.spotifyFillerPlaying) startFillerTrack();
+    } else {
+        if (isFillerCurrent()) {
+            stopPlayback();
+            state.current = null;
+            $('nowLine').textContent = 'Nothing playing';
+            $('lyricsBox').style.display = 'none';
+            broadcastQueue();
+        }
+        if (state.spotifyFillerPlaying) pauseSpotifyFiller();
     }
+}
+
+// --- Spotify filler (v3.9.6) -------------------------------------------------
+// Authorization Code flow with PKCE (client ID only, no secret).
+// Tokens live in IndexedDB ('meta' store, keys 'spotifyTokens'
+// and 'spotifyProfile'); they never leave this browser except to
+// Spotify itself. The redirect URI is fixed (the player page on
+// the public domain) and must be registered in the Spotify
+// developer app. Playback needs a Premium account.
+let spotifyPlaylists = [];
+
+function spotifySetStatus(text) {
+    const el = $('spotifyStatusLine');
+    if (el) el.textContent = text || '';
+}
+
+function spotifyClient() {
+    return window.KaraokeSpotify.createClient({
+        clientId: (state.settings.spotifyClientId || '').trim(),
+        getTokens: async () => state.spotifyTokens,
+        saveTokens: spotifySaveTokens,
+        fetchFn: fetch
+    });
+}
+
+async function spotifySaveTokens(tokens) {
+    state.spotifyTokens = tokens;
+    try { await DB.setMeta('spotifyTokens', tokens || null); } catch (e) {}
+}
+
+function spotifyPremiumOk() {
+    return !!(state.spotifyProfile && state.spotifyProfile.product === 'premium');
+}
+
+function updateSpotifyUI() {
+    const linked = !!state.spotifyTokens;
+    const profile = state.spotifyProfile;
+    const line = $('spotifyAccountLine');
+    const linkBtn = $('spotifyLinkBtn');
+    const unlinkBtn = $('spotifyUnlinkBtn');
+    const sel = $('spotifyPlaylistSel');
+    if (line) {
+        if (linked && profile) {
+            line.textContent = 'Linked as ' + (profile.displayName || profile.email || 'Spotify user') +
+                (profile.email && profile.displayName ? ' (' + profile.email + ')' : '') +
+                ' - ' + (profile.product === 'premium' ? 'Premium' : 'free account (playback needs Premium)');
+        } else if (linked) {
+            line.textContent = 'Spotify is linked.';
+        } else {
+            line.textContent = 'Spotify is not linked.';
+        }
+    }
+    if (linkBtn) linkBtn.style.display = linked ? 'none' : '';
+    if (unlinkBtn) unlinkBtn.style.display = linked ? '' : 'none';
+    if (sel) sel.disabled = !linked;
+}
+
+async function refreshSpotifyProfile() {
+    try {
+        const client = spotifyClient();
+        const me = await client.getProfile();
+        state.spotifyProfile = { displayName: me.display_name || '', email: me.email || '', product: me.product || '' };
+        await DB.setMeta('spotifyProfile', state.spotifyProfile);
+    } catch (e) {
+        state.spotifyProfile = null;
+    }
+    updateSpotifyUI();
+}
+
+async function linkSpotify() {
+    const clientId = (state.settings.spotifyClientId || '').trim();
+    if (!clientId) {
+        spotifySetStatus('Enter your Spotify Client ID first (from your Spotify developer app).');
+        return;
+    }
+    const verifier = window.KaraokeSpotify.generateVerifier();
+    const stateParam = window.KaraokeSpotify.generateState();
+    let challenge;
+    try {
+        challenge = await window.KaraokeSpotify.challengeFor(verifier);
+    } catch (e) {
+        spotifySetStatus('Spotify login needs a secure (HTTPS) page: ' + (e && e.message ? e.message : e));
+        return;
+    }
+    try {
+        sessionStorage.setItem('spotify-pkce-verifier', verifier);
+        sessionStorage.setItem('spotify-oauth-state', stateParam);
+    } catch (e) {}
+    location.href = window.KaraokeSpotify.buildAuthUrl({ clientId, state: stateParam, challenge });
+}
+
+async function handleSpotifyCallback() {
+    const params = new URLSearchParams(location.search);
+    const code = params.get('code');
+    const returnedState = params.get('state');
+    const error = params.get('error');
+    if (!code && !error) return false;
+    const cleanUrl = () => {
+        try { history.replaceState(null, '', location.pathname + location.hash); } catch (e) {}
+    };
+    if (error) {
+        cleanUrl();
+        spotifySetStatus('Spotify login failed: ' + error + '.');
+        updateSpotifyUI();
+        return true;
+    }
+    let verifier = null, expectedState = null;
+    try {
+        verifier = sessionStorage.getItem('spotify-pkce-verifier');
+        expectedState = sessionStorage.getItem('spotify-oauth-state');
+    } catch (e) {}
+    try {
+        sessionStorage.removeItem('spotify-pkce-verifier');
+        sessionStorage.removeItem('spotify-oauth-state');
+    } catch (e) {}
+    if (!verifier || returnedState !== expectedState) {
+        cleanUrl();
+        spotifySetStatus('Spotify login did not complete (the login session expired). Try linking again.');
+        updateSpotifyUI();
+        return true;
+    }
+    const clientId = (state.settings.spotifyClientId || '').trim();
+    if (!clientId) {
+        cleanUrl();
+        spotifySetStatus('Spotify login returned, but no Client ID is saved. Enter the Client ID and link again.');
+        updateSpotifyUI();
+        return true;
+    }
+    try {
+        const ex = await window.KaraokeSpotify.exchangeCode({
+            clientId, code, verifier,
+            redirectUri: window.KaraokeSpotify.REDIRECT_URI
+        });
+        await spotifySaveTokens(window.KaraokeSpotify.tokensFromExchange(ex, ''));
+        await refreshSpotifyProfile();
+        cleanUrl();
+        spotifySetStatus('Spotify account linked.');
+        await refreshSpotifyPlaylists();
+    } catch (e) {
+        cleanUrl();
+        spotifySetStatus('Spotify login failed: ' + (e && e.message ? e.message : e));
+    }
+    updateSpotifyUI();
+    return true;
+}
+
+async function unlinkSpotify() {
+    if (state.spotifyFillerPlaying) pauseSpotifyFiller();
+    if (state.spotifyPlayer) {
+        try { await state.spotifyPlayer.disconnect(); } catch (e) {}
+        state.spotifyPlayer = null;
+        state.spotifyDeviceId = null;
+    }
+    state.spotifyTokens = null;
+    state.spotifyProfile = null;
+    try { await DB.setMeta('spotifyTokens', null); } catch (e) {}
+    try { await DB.setMeta('spotifyProfile', null); } catch (e) {}
+    spotifyPlaylists = [];
+    updateSpotifyUI();
+    spotifySetStatus('Spotify account unlinked.');
+}
+
+async function refreshSpotifyPlaylists() {
+    const sel = $('spotifyPlaylistSel');
+    if (!state.spotifyTokens) { if (sel) sel.disabled = true; return; }
+    try {
+        const client = spotifyClient();
+        const data = await client.getPlaylists(50);
+        spotifyPlaylists = (data && data.items) || [];
+        if (sel) {
+            const current = state.settings.spotifyPlaylistId || '';
+            sel.innerHTML = '';
+            const liked = document.createElement('option');
+            liked.value = '';
+            liked.textContent = 'Liked Songs';
+            sel.appendChild(liked);
+            for (const p of spotifyPlaylists) {
+                const opt = document.createElement('option');
+                opt.value = p.id;
+                opt.textContent = p.name || 'Untitled playlist';
+                sel.appendChild(opt);
+            }
+            sel.value = current;
+            sel.disabled = false;
+        }
+    } catch (e) {
+        spotifySetStatus('Could not load Spotify playlists: ' + (e && e.message ? e.message : e));
+    }
+}
+
+function spotifyPlaylistName(id) {
+    const p = spotifyPlaylists.find(x => x.id === id);
+    return p ? (p.name || '') : '';
+}
+
+function shuffleArray(arr) {
+    for (let i = arr.length - 1; i > 0; i--) {
+        const j = Math.floor(Math.random() * (i + 1));
+        const tmp = arr[i]; arr[i] = arr[j]; arr[j] = tmp;
+    }
+    return arr;
+}
+
+function spotifyTrackLabel(track) {
+    if (!track) return '';
+    const artists = (track.artists || []).map(a => a.name).filter(Boolean).join(', ');
+    return artists ? artists + ' - ' + (track.name || '') : (track.name || '');
+}
+
+async function ensureSpotifyPlayer() {
+    if (state.spotifyPlayer && state.spotifyDeviceId) return state.spotifyDeviceId;
+    const client = spotifyClient();
+    const sdk = window.KaraokeSpotify.createSdkPlayer({
+        getOAuthToken: async () => {
+            const token = await client.ensureToken();
+            return token || '';
+        },
+        volume: state.volume,
+        onReady: (deviceId) => { state.spotifyDeviceId = deviceId; },
+        onStateChange: onSpotifyPlayerState,
+        onError: (msg) => { spotifySetStatus('Spotify player: ' + msg); }
+    });
+    const deviceId = await sdk.connect();
+    state.spotifyPlayer = sdk;
+    return deviceId;
+}
+
+async function startSpotifyFiller() {
+    if (!state.spotifyTokens) {
+        spotifySetStatus('Link your Spotify account to use Spotify filler.');
+        return false;
+    }
+    if (!spotifyPremiumOk()) {
+        spotifySetStatus('Spotify playback needs a Premium account.');
+        return false;
+    }
+    const client = spotifyClient();
+    try {
+        const deviceId = await ensureSpotifyPlayer();
+        if (!deviceId) {
+            spotifySetStatus('Spotify player is not ready yet.');
+            return false;
+        }
+        await client.transferPlayback(deviceId, false);
+        await client.setShuffle(deviceId, true);
+        await client.setRepeat(deviceId, 'context');
+        const playlistId = state.settings.spotifyPlaylistId || '';
+        let label;
+        if (playlistId) {
+            await client.playOn(deviceId, { context_uri: 'spotify:playlist:' + playlistId });
+            label = spotifyPlaylistName(playlistId) || 'Spotify playlist';
+        } else {
+            const uris = await client.getLikedTrackUris(50);
+            if (!uris.length) {
+                spotifySetStatus('No Liked Songs found on this Spotify account.');
+                return false;
+            }
+            shuffleArray(uris);
+            await client.playOn(deviceId, { uris });
+            label = 'Liked Songs';
+        }
+        state.spotifyFillerPlaying = true;
+        state.spotifyPauseIntentional = false;
+        state.spotifyLastTrackUri = '';
+        $('nowLine').textContent = 'Filler music (Spotify): ' + label;
+        return true;
+    } catch (e) {
+        spotifySetStatus('Spotify filler could not start: ' + (e && e.message ? e.message : e));
+        return false;
+    }
+}
+
+function pauseSpotifyFiller() {
+    if (!state.spotifyFillerPlaying && !state.spotifyPlayer) return;
+    state.spotifyPauseIntentional = true;
+    state.spotifyFillerPlaying = false;
+    state.spotifyLastTrackUri = '';
+    if (state.spotifyPlayer) state.spotifyPlayer.pause().catch(() => {});
+    if ($('nowLine').textContent.indexOf('Filler music (Spotify)') === 0) {
+        $('nowLine').textContent = 'Nothing playing';
+    }
+}
+
+// The SDK reports every playback state change. A track change is
+// the filler boundary: if a singer is waiting they go next,
+// exactly like a local filler track ending. A pause that we did
+// not ask for (playlist ended, or the account paused it) resumes
+// the filler unless a singer is waiting.
+function onSpotifyPlayerState(s) {
+    if (!s || !state.spotifyFillerPlaying) return;
+    const track = s.track_window && s.track_window.current_track;
+    const uri = track ? track.uri : '';
+    if (uri && state.spotifyLastTrackUri && uri !== state.spotifyLastTrackUri) {
+        state.spotifyLastTrackUri = uri;
+        if (track) $('nowLine').textContent = 'Filler music (Spotify): ' + spotifyTrackLabel(track);
+        const waiting = state.queue.state.queue.some(x => !x.paused);
+        if (waiting) {
+            pauseSpotifyFiller();
+            loadNowPlaying(true);
+        }
+        return;
+    }
+    if (uri) state.spotifyLastTrackUri = uri;
+    if (s.paused && !state.spotifyPauseIntentional) {
+        const waiting = state.queue.state.queue.some(x => !x.paused);
+        if (waiting) {
+            pauseSpotifyFiller();
+            loadNowPlaying(true);
+        } else if (state.spotifyPlayer) {
+            state.spotifyPlayer.resume().catch(() => {});
+        }
+    }
+}
+
+async function initSpotify() {
+    try { state.spotifyTokens = await DB.getMeta('spotifyTokens'); } catch (e) { state.spotifyTokens = null; }
+    try { state.spotifyProfile = await DB.getMeta('spotifyProfile'); } catch (e) { state.spotifyProfile = null; }
+    updateSpotifyUI();
+    await handleSpotifyCallback();
+    if (state.spotifyTokens && !state.spotifyProfile) await refreshSpotifyProfile();
+    if (state.spotifyTokens && spotifyPremiumOk()) await refreshSpotifyPlaylists();
+    updateSpotifyUI();
 }
 
 // Resume the current track (the Play button and the dashboard's
 // resume command share this). A filler track playing means "no
 // singer is singing": stop it and start the next singer instead.
 async function resumePlayback() {
+    if (state.spotifyFillerPlaying) {
+        pauseSpotifyFiller();
+        await loadNowPlaying(true);
+        return;
+    }
     if (isFillerCurrent()) {
         stopPlayback();
         state.current = null;
@@ -2048,6 +2402,7 @@ function wireUI() {
     $('volumeSlider').addEventListener('input', () => {
         state.volume = Number($('volumeSlider').value) / 100;
         if (gainNode) gainNode.gain.value = state.volume;
+        if (state.spotifyPlayer) state.spotifyPlayer.setVolume(state.volume).catch(() => {});
     });
     $('pitchDownBtn').addEventListener('click', () => setPitch(state.pitch - 1));
     $('pitchUpBtn').addEventListener('click', () => setPitch(state.pitch + 1));
@@ -2072,6 +2427,27 @@ function wireUI() {
     bindSetting('tickerIncludeNextChk', 'tickerIncludeNext', el => el.checked);
     bindSetting('tickerCountInput', 'tickerCount', el => Number(el.value));
     bindSetting('tickerFormatSel', 'tickerFormat');
+    bindSetting('fillerSourceSel', 'fillerSource');
+    bindSetting('spotifyClientIdInput', 'spotifyClientId');
+    bindSetting('spotifyPlaylistSel', 'spotifyPlaylistId');
+    $('spotifyLinkBtn').addEventListener('click', linkSpotify);
+    $('spotifyUnlinkBtn').addEventListener('click', unlinkSpotify);
+    $('spotifyRefreshPlaylistsBtn').addEventListener('click', refreshSpotifyPlaylists);
+    // Switching the filler source while filler is on swaps the
+    // music over immediately; the dashboard on/off switch is
+    // unchanged.
+    const fillerSourceSel = $('fillerSourceSel');
+    if (fillerSourceSel) fillerSourceSel.addEventListener('change', () => {
+        if (state.filler) {
+            if (isFillerCurrent()) {
+                stopPlayback();
+                state.current = null;
+                $('nowLine').textContent = 'Nothing playing';
+            }
+            if (state.spotifyFillerPlaying) pauseSpotifyFiller();
+            startFillerTrack();
+        }
+    });
     // Singer-display media (v3.9.3): file inputs store the blob in
     // IndexedDB; the input is cleared after each pick so picking
     // the same file again still fires a change.
@@ -2136,6 +2512,7 @@ async function init() {
     await loadSettings();
     await loadOverlays();
     await migrateLogoOverlay();
+    await initSpotify();
     state.queue.state.placement = state.settings.placement || 'bottom';
     // Keep the placement rule in the queue in sync with settings.
     const placementSel = $('placementSel');
@@ -2196,7 +2573,21 @@ async function init() {
         syncBody, catalogForPush, backupForPush,
         setFiller, startFillerTrack, writeBackXml, restoreBackup,
         backupNow, resumePlayback, bumpCatalogVersion,
-        loadOverlays, saveOverlays, migrateLogoOverlay, broadcastOverlays
+        loadOverlays, saveOverlays, migrateLogoOverlay, broadcastOverlays,
+        spotify: {
+            buildAuthUrl: (opts) => window.KaraokeSpotify.buildAuthUrl(opts),
+            exchangeCode: (opts) => window.KaraokeSpotify.exchangeCode(opts),
+            challengeFor: (v) => window.KaraokeSpotify.challengeFor(v),
+            link: linkSpotify, unlink: unlinkSpotify,
+            startFiller: startSpotifyFiller, pauseFiller: pauseSpotifyFiller,
+            refreshPlaylists: refreshSpotifyPlaylists,
+            getTokens: () => state.spotifyTokens,
+            getProfile: () => state.spotifyProfile,
+            isPremium: spotifyPremiumOk,
+            isPlaying: () => state.spotifyFillerPlaying,
+            setTokensForTest: (tokens) => { state.spotifyTokens = tokens; updateSpotifyUI(); return true; },
+            setProfileForTest: (profile) => { state.spotifyProfile = profile; updateSpotifyUI(); return true; }
+        }
     };
 }
 

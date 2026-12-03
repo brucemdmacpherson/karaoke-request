@@ -1,0 +1,345 @@
+// Spotify filler for the browser player (window.KaraokeSpotify).
+// Plain browser script, no dependencies; also loads in Node for
+// tests (module.exports when available). Auth is the Authorization
+// Code flow with PKCE: client ID only, no client secret anywhere
+// (the browser player has no server side of its own to keep one).
+// The Web Playback SDK plays through its own device in this tab;
+// filler yields to a waiting singer at the next track boundary,
+// exactly like the local-folder filler does.
+//
+// Redirect URI (fixed): the player page on the public domain. Bruce
+// must register exactly this URI in his Spotify developer app, or
+// Spotify refuses the login.
+//   https://karaokesinger.bmacpherson.ddns.net/player/
+//
+// Playback needs a Spotify Premium account: the SDK cannot play
+// on a free account, and the player says so instead of failing
+// silently.
+(function (root, factory) {
+    if (typeof module !== 'undefined' && module.exports) module.exports = factory();
+    else root.KaraokeSpotify = factory();
+})(typeof self !== 'undefined' ? self : this, function () {
+    'use strict';
+
+    var AUTH_URL = 'https://accounts.spotify.com/authorize';
+    var TOKEN_URL = 'https://accounts.spotify.com/api/token';
+    var API_BASE = 'https://api.spotify.com/v1';
+    var SDK_PATH = 'vendor/spotify-player.js';
+    var REDIRECT_URI = 'https://karaokesinger.bmacpherson.ddns.net/player/';
+    var SCOPES = [
+        'streaming',
+        'user-read-playback-state',
+        'user-modify-playback-state',
+        'user-read-email',
+        'playlist-read-private',
+        'user-library-read'
+    ];
+
+    function defaultFetch() {
+        if (typeof fetch !== 'undefined') return fetch;
+        throw new Error('fetch is not available');
+    }
+
+    function base64Url(bytes) {
+        var bin = '';
+        for (var i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+        var b64 = (typeof btoa !== 'undefined') ? btoa(bin) : Buffer.from(bin, 'binary').toString('base64');
+        return b64.replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+    }
+
+    function randomBytes(n) {
+        var bytes = new Uint8Array(n);
+        if (typeof crypto !== 'undefined' && crypto.getRandomValues) {
+            crypto.getRandomValues(bytes);
+        } else {
+            for (var i = 0; i < n; i++) bytes[i] = Math.floor(Math.random() * 256);
+        }
+        return bytes;
+    }
+
+    // PKCE code verifier: 43-128 URL-safe characters.
+    function generateVerifier() {
+        return base64Url(randomBytes(64));
+    }
+
+    function generateState() {
+        return base64Url(randomBytes(32));
+    }
+
+    function subtleCrypto() {
+        if (typeof crypto !== 'undefined' && crypto.subtle) return crypto.subtle;
+        throw new Error('Web Crypto is not available; Spotify login needs a secure (HTTPS) page.');
+    }
+
+    // S256 code challenge for a verifier.
+    async function challengeFor(verifier) {
+        var data = new TextEncoder().encode(verifier);
+        var hash = await subtleCrypto().digest('SHA-256', data);
+        return base64Url(new Uint8Array(hash));
+    }
+
+    function buildAuthUrl(opts) {
+        var q = new URLSearchParams({
+            response_type: 'code',
+            client_id: opts.clientId,
+            scope: SCOPES.join(' '),
+            redirect_uri: opts.redirectUri || REDIRECT_URI,
+            state: opts.state,
+            code_challenge_method: 'S256',
+            code_challenge: opts.challenge
+        });
+        return AUTH_URL + '?' + q.toString();
+    }
+
+    async function postToken(params, fetchFn) {
+        var f = fetchFn || defaultFetch();
+        var res = await f(TOKEN_URL, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+            body: new URLSearchParams(params).toString()
+        });
+        var data = null;
+        try { data = await res.json(); } catch (e) {}
+        if (!res.ok) {
+            throw new Error('Spotify token request failed (' + res.status + '): ' +
+                ((data && data.error_description) || (data && data.error) || 'unknown error'));
+        }
+        return data;
+    }
+
+    // Exchange an authorization code for tokens.
+    // Returns { accessToken, refreshToken, expiresIn }.
+    async function exchangeCode(opts) {
+        var data = await postToken({
+            grant_type: 'authorization_code',
+            code: opts.code,
+            redirect_uri: opts.redirectUri || REDIRECT_URI,
+            client_id: opts.clientId,
+            code_verifier: opts.verifier
+        }, opts.fetchFn);
+        return {
+            accessToken: data.access_token,
+            refreshToken: data.refresh_token,
+            expiresIn: data.expires_in || 3600
+        };
+    }
+
+    // Refresh an access token. Spotify may rotate the refresh
+    // token; when it does not return one, keep the old one.
+    async function refreshTokens(opts) {
+        var data = await postToken({
+            grant_type: 'refresh_token',
+            refresh_token: opts.refreshToken,
+            client_id: opts.clientId
+        }, opts.fetchFn);
+        return {
+            accessToken: data.access_token,
+            refreshToken: data.refresh_token || opts.refreshToken,
+            expiresIn: data.expires_in || 3600
+        };
+    }
+
+    function tokensFromExchange(ex, refreshToken) {
+        return {
+            accessToken: ex.accessToken,
+            refreshToken: ex.refreshToken || refreshToken || '',
+            expiresAt: Date.now() + (ex.expiresIn || 3600) * 1000
+        };
+    }
+
+    // Web API client bound to a token store. getTokens returns the
+    // stored tokens ({accessToken, refreshToken, expiresAt}) or
+    // null; saveTokens persists them (or clears them with null).
+    // All API calls go through ensureToken, which refreshes the
+    // access token when it is about to expire, and a 401 retries
+    // once after a forced refresh.
+    function createClient(opts) {
+        var clientId = opts.clientId;
+        var getTokens = opts.getTokens;
+        var saveTokens = opts.saveTokens;
+        var fetchFn = opts.fetchFn || defaultFetch();
+
+        async function ensureToken(forceRefresh) {
+            var tokens = await getTokens();
+            if (!tokens || !tokens.accessToken) return null;
+            if (!forceRefresh && tokens.expiresAt && tokens.expiresAt - Date.now() > 60000) {
+                return tokens.accessToken;
+            }
+            if (!tokens.refreshToken) return null;
+            try {
+                var ex = await refreshTokens({ clientId: clientId, refreshToken: tokens.refreshToken, fetchFn: fetchFn });
+                var next = tokensFromExchange(ex, tokens.refreshToken);
+                await saveTokens(next);
+                return next.accessToken;
+            } catch (e) {
+                await saveTokens(null);
+                return null;
+            }
+        }
+
+        async function api(path, options) {
+            options = options || {};
+            var token = await ensureToken(false);
+            if (!token) throw new Error('Spotify is not linked.');
+            var res = await fetchFn(API_BASE + path, {
+                method: options.method || 'GET',
+                headers: {
+                    'Authorization': 'Bearer ' + token,
+                    'Content-Type': 'application/json'
+                },
+                body: options.body !== undefined ? JSON.stringify(options.body) : undefined
+            });
+            if (res.status === 401 && !options._retried) {
+                token = await ensureToken(true);
+                if (!token) throw new Error('Spotify is not linked.');
+                res = await fetchFn(API_BASE + path, {
+                    method: options.method || 'GET',
+                    headers: {
+                        'Authorization': 'Bearer ' + token,
+                        'Content-Type': 'application/json'
+                    },
+                    body: options.body !== undefined ? JSON.stringify(options.body) : undefined
+                });
+            }
+            if (!res.ok) {
+                throw new Error('Spotify API error ' + res.status + ' on ' + path);
+            }
+            if (res.status === 204) return null;
+            return res.json();
+        }
+
+        return {
+            ensureToken: ensureToken,
+            api: api,
+            getProfile: function () { return api('/me'); },
+            getPlaylists: function (limit) {
+                return api('/me/playlists?limit=' + (limit || 50));
+            },
+            // Liked Songs, newest first. One page (50) is the
+            // filler pool; the URIs are shuffled client-side.
+            getLikedTrackUris: async function (limit) {
+                var data = await api('/me/tracks?limit=' + (limit || 50));
+                var uris = [];
+                var items = (data && data.items) || [];
+                for (var i = 0; i < items.length; i++) {
+                    if (items[i].track && items[i].track.uri) uris.push(items[i].track.uri);
+                }
+                return uris;
+            },
+            transferPlayback: function (deviceId, play) {
+                return api('/me/player', {
+                    method: 'PUT',
+                    body: { device_ids: [deviceId], play: !!play }
+                });
+            },
+            setShuffle: function (deviceId, on) {
+                return api('/me/player/shuffle?state=' + (on ? 'true' : 'false') + '&device_id=' + encodeURIComponent(deviceId), { method: 'PUT' });
+            },
+            setRepeat: function (deviceId, mode) {
+                return api('/me/player/repeat?state=' + encodeURIComponent(mode || 'context') + '&device_id=' + encodeURIComponent(deviceId), { method: 'PUT' });
+            },
+            playOn: function (deviceId, body) {
+                return api('/me/player/play?device_id=' + encodeURIComponent(deviceId), {
+                    method: 'PUT',
+                    body: body
+                });
+            }
+        };
+    }
+
+    // Web Playback SDK wrapper. The SDK loader is vendored
+    // (vendor/spotify-player.js, same origin); it builds an
+    // iframe at https://sdk.scdn.co/embedded/index.html, so the
+    // server CSP allows that frame host for /player/ only.
+    // getOAuthToken is called by the SDK whenever it needs a
+    // token; it must call back with a fresh access token.
+    function createSdkPlayer(opts) {
+        var getOAuthToken = opts.getOAuthToken;
+        var volume = (opts.volume === undefined) ? 0.9 : opts.volume;
+        var onReady = opts.onReady || function () {};
+        var onStateChange = opts.onStateChange || function () {};
+        var onError = opts.onError || function () {};
+        var player = null;
+        var deviceId = null;
+        var sdkPromise = null;
+
+        function loadSdk() {
+            if (sdkPromise) return sdkPromise;
+            sdkPromise = new Promise(function (resolve, reject) {
+                if (typeof window !== 'undefined' && window.Spotify && window.Spotify.Player) { resolve(); return; }
+                var done = false;
+                function ok() { if (!done) { done = true; resolve(); } }
+                function fail(msg) { if (!done) { done = true; reject(new Error(msg)); } }
+                window.onSpotifyWebPlaybackSDKReady = ok;
+                var s = document.createElement('script');
+                s.src = SDK_PATH;
+                s.onerror = function () { fail('Could not load the Spotify SDK.'); };
+                document.head.appendChild(s);
+                setTimeout(function () { fail('Spotify SDK timed out.'); }, 15000);
+            });
+            return sdkPromise;
+        }
+
+        async function connect() {
+            if (player && deviceId) return deviceId;
+            await loadSdk();
+            player = new window.Spotify.Player({
+                name: 'Karaoke Player Filler',
+                getOAuthToken: function (cb) {
+                    Promise.resolve()
+                        .then(function () { return getOAuthToken(); })
+                        .then(function (t) { cb(t || ''); })
+                        .catch(function () { cb(''); });
+                },
+                volume: volume
+            });
+            player.addListener('ready', function (e) {
+                deviceId = e.device_id;
+                onReady(deviceId);
+            });
+            player.addListener('not_ready', function () { deviceId = null; });
+            player.addListener('initialization_error', function (e) { onError('initialization_error: ' + (e && e.message ? e.message : '')); });
+            player.addListener('authentication_error', function (e) { onError('authentication_error: ' + (e && e.message ? e.message : '')); });
+            player.addListener('player_state_changed', function (s) { onStateChange(s); });
+            var ok = await player.connect();
+            if (!ok) throw new Error('Could not connect the Spotify player.');
+            // The 'ready' event delivers the device id; wait
+            // briefly for it before returning.
+            for (var i = 0; i < 50 && !deviceId; i++) {
+                await new Promise(function (r) { setTimeout(r, 100); });
+            }
+            if (!deviceId) throw new Error('Spotify player did not become ready.');
+            return deviceId;
+        }
+
+        return {
+            connect: connect,
+            getDeviceId: function () { return deviceId; },
+            pause: function () { if (player) return player.pause().catch(function () {}); return Promise.resolve(); },
+            resume: function () { if (player) return player.resume().catch(function () {}); return Promise.resolve(); },
+            setVolume: function (v) { if (player) return player.setVolume(v).catch(function () {}); return Promise.resolve(); },
+            disconnect: function () {
+                if (player) { player.disconnect(); player = null; deviceId = null; }
+                return Promise.resolve();
+            }
+        };
+    }
+
+    return {
+        AUTH_URL: AUTH_URL,
+        TOKEN_URL: TOKEN_URL,
+        API_BASE: API_BASE,
+        SDK_PATH: SDK_PATH,
+        REDIRECT_URI: REDIRECT_URI,
+        SCOPES: SCOPES,
+        generateVerifier: generateVerifier,
+        generateState: generateState,
+        challengeFor: challengeFor,
+        buildAuthUrl: buildAuthUrl,
+        exchangeCode: exchangeCode,
+        refreshTokens: refreshTokens,
+        tokensFromExchange: tokensFromExchange,
+        createClient: createClient,
+        createSdkPlayer: createSdkPlayer
+    };
+});

@@ -34,7 +34,7 @@ const nodemailer = require('nodemailer');
 
 const app = express();
 const port = 12345;
-const VERSION = '3.9.5';
+const VERSION = '3.9.6';
 
 // === CONFIGURATION (.ENV LOADER) ===
 const envPath = path.join(__dirname, '.env');
@@ -773,17 +773,27 @@ app.use((req, res, next) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('X-Frame-Options', 'DENY');
     res.setHeader('Referrer-Policy', 'no-referrer');
+    // v3.9.6: the browser player links Spotify (PKCE auth + Web API
+    // + the Web Playback SDK, whose vendored loader builds an iframe
+    // at https://sdk.scdn.co). Only /player/ gets those hosts; the
+    // rest of the site keeps the strict policy.
+    let connectSrc = "'self'";
+    let frameSrc = '';
+    if (req.path && req.path.indexOf('/player') === 0) {
+        connectSrc = "'self' https://api.spotify.com https://accounts.spotify.com";
+        frameSrc = " frame-src https://sdk.scdn.co;";
+    }
     res.setHeader('Content-Security-Policy',
         "default-src 'self'; " +
         "script-src 'self' 'unsafe-inline'; " +
         "style-src 'self' 'unsafe-inline'; " +
         "img-src 'self' data: blob:; " +
         "media-src 'self' blob:; " +
-        "connect-src 'self'; " +
+        "connect-src " + connectSrc + "; " +
         "font-src 'self'; " +
         "object-src 'none'; " +
         "base-uri 'self'; " +
-        "frame-ancestors 'none'");
+        "frame-ancestors 'none';" + frameSrc);
     next();
 });
 // Small in-memory rate limiter (no new deps). Per IP, per window;

@@ -127,6 +127,26 @@
                         <option value="song">Song only</option>
                     </select></label></div>
             </div>
+            <div>
+                <h3>Filler music</h3>
+                <div class="field"><label>Filler source
+                    <select id="fillerSourceSel">
+                        <option value="local">Local folder (audio tracks from the library)</option>
+                        <option value="spotify">Spotify</option>
+                    </select></label></div>
+                <p class="hint">Filler plays when no singer is singing and yields to a waiting singer at the next track boundary. The dashboard's Start filler button turns it on and off.</p>
+                <div class="field"><label>Spotify Client ID <input type="text" id="spotifyClientIdInput" placeholder="Your Spotify app client ID" autocomplete="off"></label></div>
+                <div class="row">
+                    <button id="spotifyLinkBtn" type="button" class="primary">Link Spotify account</button>
+                    <button id="spotifyUnlinkBtn" type="button" style="display:none">Unlink</button>
+                </div>
+                <p class="hint" id="spotifyAccountLine">Spotify is not linked.</p>
+                <div class="field"><label>Spotify playlist
+                    <select id="spotifyPlaylistSel"><option value="">Liked Songs</option></select></label>
+                    <button id="spotifyRefreshPlaylistsBtn" type="button">Refresh playlists</button></div>
+                <p class="hint">Spotify playback needs a Premium account. Register this redirect URI in your Spotify developer app (Dashboard, your app, Edit Settings, Redirect URIs): <code>https://karaokesinger.bmacpherson.ddns.net/player/</code></p>
+                <p class="hint" id="spotifyStatusLine"></p>
+            </div>
         </div>
     </section>
     <section class="panel" style="grid-column: 1 / -1" id="folderSection">
@@ -183,6 +203,7 @@
 <script src="lib/resolve.js"></script>
 <script src="lib/db.js"></script>
 <script src="lib/overlays.js"></script>
+<script src="lib/spotify.js"></script>
 <script src="lib/serverlink.js"></script>
 <script src="lib/xmlwrite.js"></script>
 <script type="module" src="app.js"></script>
