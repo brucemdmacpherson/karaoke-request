@@ -34,7 +34,7 @@ const nodemailer = require('nodemailer');
 
 const app = express();
 const port = 12345;
-const VERSION = '3.7';
+const VERSION = '3.8';
 
 // === CONFIGURATION (.ENV LOADER) ===
 const envPath = path.join(__dirname, '.env');
@@ -76,8 +76,98 @@ function verifyPassword(password, stored) {
 // oracle for username enumeration).
 const DUMMY_HASH = hashPassword('no-such-password-' + crypto.randomBytes(8).toString('hex'));
 
+// v3.8 (M5): new or changed passwords need at least 8 characters.
+// Existing passwords stay valid; nothing re-checks a stored hash.
+const MIN_PASSWORD_LENGTH = 8;
+
+// v3.8 (M5): failed-login tracking PER ACCOUNT, in addition to the
+// per-IP authLimiter. An attacker rotating IPs still gets throttled
+// after too many failures against one username. Unknown usernames
+// are tracked the same way so the throttle itself can't be used to
+// tell whether a username exists.
+const LOGIN_FAILURE_WINDOW_MS = 15 * 60 * 1000;
+const LOGIN_FAILURE_MAX = 10;
+const loginFailures = new Map(); // username -> { count, resetAt }
+function recordLoginFailure(username) {
+    const now = Date.now();
+    let rec = loginFailures.get(username);
+    if (!rec || now > rec.resetAt) rec = { count: 0, resetAt: now + LOGIN_FAILURE_WINDOW_MS };
+    rec.count++;
+    loginFailures.set(username, rec);
+    if (loginFailures.size > 5000) {
+        for (const [k, v] of loginFailures) if (now > v.resetAt) loginFailures.delete(k);
+    }
+}
+function loginFailuresExceeded(username) {
+    const rec = loginFailures.get(username);
+    if (!rec) return false;
+    if (Date.now() > rec.resetAt) { loginFailures.delete(username); return false; }
+    return rec.count >= LOGIN_FAILURE_MAX;
+}
+
 // === JSON HELPERS ===
+// === DATA BACKUPS (v3.8, M3) ===
+// Every data write first copies the current file into backups/.
+// At most one backup per file per hour (writes are frequent; the
+// copy is throttled), the newest 10 per file are kept, and
+// destructive operations force a backup first. Restore is manual:
+// stop the server, copy the backup over the live file, restart.
+// See README "Backups" and backups/README.txt.
+const backupsDir = path.join(__dirname, 'backups');
+const BACKUP_KEEP_PER_FILE = 10;
+const BACKUP_MIN_INTERVAL_MS = 60 * 60 * 1000;
+const backupLastAt = new Map(); // file -> timestamp ms of last backup
+function backupDataFile(file, force) {
+    if (!fs.existsSync(file)) return null;
+    const now = Date.now();
+    const last = backupLastAt.get(file) || 0;
+    if (!force && now - last < BACKUP_MIN_INTERVAL_MS) return null;
+    try {
+        fs.mkdirSync(backupsDir, { recursive: true });
+        const readme = path.join(backupsDir, 'README.txt');
+        if (!fs.existsSync(readme)) {
+            fs.writeFileSync(readme, [
+                'Karaoke Request System - automatic data backups',
+                '',
+                'Each file here is a copy of a data file (songs.json, accounts.json,',
+                'a host\'s state/history/suggestions/comments, server-email.json,',
+                'server-settings.json, setup.json) taken before it was overwritten.',
+                'At most one backup per file per hour; the newest 10 per file are kept.',
+                '',
+                'TO RESTORE A FILE:',
+                '  1. Stop the server (sudo systemctl stop karaoke).',
+                '  2. Copy the backup over the live file, e.g.:',
+                '       cp backups/accounts.2026-12-03T00-00-00.json accounts.json',
+                '  3. Start the server again (sudo systemctl start karaoke).',
+                '',
+                'The corrupt file, if any, is preserved next to the live file',
+                'with a .corrupt-<timestamp> suffix, not in here.',
+                ''
+            ].join('\n'));
+        }
+        const rel = path.relative(__dirname, file).split(path.sep).join('-').replace(/\.json$/, '');
+        const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+        const dest = path.join(backupsDir, `${rel}.${stamp}.json`);
+        fs.copyFileSync(file, dest);
+        backupLastAt.set(file, now);
+        // Rotation: keep the newest 10 backups per file.
+        const files = fs.readdirSync(backupsDir)
+            .filter(f => f.startsWith(rel + '.') && f.endsWith('.json'))
+            .map(f => ({ f, t: fs.statSync(path.join(backupsDir, f)).mtimeMs }))
+            .sort((a, b) => b.t - a.t);
+        for (const extra of files.slice(BACKUP_KEEP_PER_FILE)) {
+            try { fs.unlinkSync(path.join(backupsDir, extra.f)); } catch (e) { /* already gone */ }
+        }
+        return dest;
+    } catch (e) {
+        console.error(`Backup failed for ${file}:`, e.message);
+        return null;
+    }
+}
+
 function saveJson(file, data) {
+    // v3.8 (M3): back up the current file before overwriting it.
+    backupDataFile(file, false);
     const tmp = file + '.tmp';
     fs.mkdirSync(path.dirname(file), { recursive: true });
     fs.writeFileSync(tmp, JSON.stringify(data));
@@ -90,11 +180,104 @@ function saveJson(file, data) {
     }
 }
 function loadJson(file, fallback) {
+    if (!fs.existsSync(file)) return fallback;
+    try {
+        return JSON.parse(fs.readFileSync(file));
+    } catch (e) {
+        // The file exists but is not valid JSON. NEVER return the
+        // fallback here: that silently reset the data, and for
+        // accounts.json it re-opened owner registration (M1). Preserve
+        // the corrupt file for recovery and fail loud instead.
+        const aside = preserveCorruptFile(file);
+        const err = new Error(`Corrupt data file: ${file}${aside ? ` (preserved as ${aside})` : ''}: ${e.message}`);
+        err.corruptFile = file;
+        err.preservedAs = aside;
+        throw err;
+    }
+}
+// Lenient read for legacy migration sources only (v2 state.json,
+// venues.json, polls.json, history.json). A corrupt legacy file is
+// skipped, not fatal: the originals are left in place anyway, and
+// the migration is best-effort.
+function loadJsonLenient(file, fallback) {
     try {
         if (fs.existsSync(file)) return JSON.parse(fs.readFileSync(file));
-    } catch (e) { console.error(`Could not read ${file}:`, e.message); }
+    } catch (e) { console.error(`Could not read legacy file ${file} (skipped):`, e.message); }
     return fallback;
 }
+// Move a corrupt file aside so it can be recovered by hand, and
+// return the path it was moved to (null when the move failed).
+function preserveCorruptFile(file) {
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+    const aside = file + '.corrupt-' + stamp;
+    try { fs.renameSync(file, aside); return aside; }
+    catch (e) { return null; }
+}
+// === BOOT DATA VALIDATION (v3.8, M1) ===
+// Runs before any data file is loaded. Every data file on disk must
+// parse and have the expected shape; a finished setup must still
+// have an owner, and host data without an accounts file is not a
+// fresh install. Any problem refuses to start with a loud message
+// instead of silently resetting data or re-opening registration.
+function validateDataFiles() {
+    const problems = [];
+    const checkFile = (file, shape) => {
+        if (!fs.existsSync(file)) return;
+        let parsed;
+        try { parsed = JSON.parse(fs.readFileSync(file)); }
+        catch (e) {
+            const aside = preserveCorruptFile(file);
+            problems.push(`Corrupt data file: ${file}${aside ? ` (preserved as ${aside})` : ''}: ${e.message}`);
+            return;
+        }
+        if (shape === 'array' && !Array.isArray(parsed)) problems.push(`Bad data file (expected a list): ${file}`);
+        if (shape === 'object' && (!parsed || typeof parsed !== 'object' || Array.isArray(parsed))) problems.push(`Bad data file (expected an object): ${file}`);
+    };
+    checkFile(path.join(__dirname, 'accounts.json'), 'array');
+    checkFile(path.join(__dirname, 'setup.json'), 'object');
+    checkFile(path.join(__dirname, 'songs.json'), 'array');
+    checkFile(path.join(__dirname, 'server-email.json'), 'object');
+    checkFile(path.join(__dirname, 'server-settings.json'), 'object');
+    const hostsDir = path.join(__dirname, 'hosts');
+    if (fs.existsSync(hostsDir)) {
+        for (const dir of fs.readdirSync(hostsDir)) {
+            const d = path.join(hostsDir, dir);
+            try { if (!fs.statSync(d).isDirectory()) continue; } catch (e) { continue; }
+            for (const f of fs.readdirSync(d)) {
+                if (!f.endsWith('.json')) continue;
+                const shape = (f === 'state.json' || f.startsWith('player-')) ? 'object'
+                    : (f === 'history.json' || f === 'suggestions.json' || f === 'comments.json') ? 'array' : null;
+                checkFile(path.join(d, f), shape);
+            }
+        }
+    }
+    // Consistency: a finished setup must still have an owner, and
+    // host data without an accounts file is not a fresh install.
+    if (problems.length === 0) {
+        const readOk = (file) => { try { return JSON.parse(fs.readFileSync(file)); } catch (e) { return null; } };
+        const setup = fs.existsSync(path.join(__dirname, 'setup.json')) ? readOk(path.join(__dirname, 'setup.json')) : null;
+        const accts = fs.existsSync(path.join(__dirname, 'accounts.json')) ? readOk(path.join(__dirname, 'accounts.json')) : null;
+        const hasOwner = Array.isArray(accts) && accts.some(a => a.role === 'owner');
+        const hasHostDirs = fs.existsSync(hostsDir) && fs.readdirSync(hostsDir).some(d => {
+            try { return fs.statSync(path.join(hostsDir, d)).isDirectory(); } catch (e) { return false; }
+        });
+        if (setup && setup.complete && !hasOwner) {
+            problems.push('Setup is marked complete but no owner account exists (accounts.json is missing or has no owner). Restore accounts.json from a backup in backups/ and restart.');
+        }
+        if (!fs.existsSync(path.join(__dirname, 'accounts.json')) && hasHostDirs) {
+            problems.push('Host data exists but accounts.json is missing. This is not a fresh install; restore accounts.json from a backup in backups/ and restart.');
+        }
+    }
+    if (problems.length) {
+        console.error('');
+        console.error('⛔  DATA PROBLEM - the server will not start:');
+        for (const p of problems) console.error('   • ' + p);
+        console.error('   Restore the file from a backup in backups/ (see README) and restart.');
+        console.error('');
+        process.exit(1);
+    }
+}
+validateDataFiles();
 
 // === ACCOUNTS ===
 // accounts.json: [{id, username, passwordHash, role, displayName, createdAt}]
@@ -314,7 +497,7 @@ function migrateServerEmail() {
     // (migrateLegacyInto only copies known fields, so check both).
     const candidates = [
         loadJson(hostStateFile(owner.id), null),
-        loadJson(path.join(__dirname, 'state.json'), null)
+        loadJsonLenient(path.join(__dirname, 'state.json'), null)
     ];
     let old = null;
     for (const raw of candidates) {
@@ -408,10 +591,10 @@ function rebuildVenueIndex() {
 // Legacy files are left in place as backup. Safe to call twice: the
 // second call is a no-op because the owner's host entry already exists.
 function migrateLegacyInto(ownerId) {
-    const legacyState = loadJson(path.join(__dirname, 'state.json'), null);
-    const legacyVenues = loadJson(path.join(__dirname, 'venues.json'), null);
-    const legacyPolls = loadJson(path.join(__dirname, 'polls.json'), null);
-    const legacyHistory = loadJson(path.join(__dirname, 'history.json'), null);
+    const legacyState = loadJsonLenient(path.join(__dirname, 'state.json'), null);
+    const legacyVenues = loadJsonLenient(path.join(__dirname, 'venues.json'), null);
+    const legacyPolls = loadJsonLenient(path.join(__dirname, 'polls.json'), null);
+    const legacyHistory = loadJsonLenient(path.join(__dirname, 'history.json'), null);
     if (!legacyState && !legacyVenues && !legacyHistory) return false;
     if (hostCache.has(ownerId)) return false;
     const h = defaultHostState('Owner');
@@ -515,7 +698,15 @@ function requireAdmin(req, res, next) {
     const account = accountId && accounts.find(a => a.id === accountId);
     if (!account) return res.status(401).json({ error: 'Admin login required' });
     req.account = account;
-    req.hostEntry = loadHost(account.id);
+    // v3.8 (M1): a corrupt host file must never silently reset the
+    // host's data. loadJson throws on corrupt files; answer 503
+    // instead of crashing or serving a fresh empty state.
+    try {
+        req.hostEntry = loadHost(account.id);
+    } catch (e) {
+        console.error('Refusing admin request: host data unreadable:', e.message);
+        return res.status(503).json({ error: 'Host data is unreadable (the corrupt file was preserved). Restore from a backup and restart the server.' });
+    }
     next();
 }
 function requireOwner(req, res, next) {
@@ -564,12 +755,29 @@ app.set('query parser', 'simple');
 // Trust X-Forwarded-For only from a loopback proxy (our nginx on
 // the same host), so req.ip is the real client for rate limiting.
 app.set('trust proxy', 'loopback');
-// Security headers. (No CSP yet: the pages use inline scripts and
-// the Tailwind CDN, which a strict CSP would break. See AUDIT.md.)
+// Security headers. v3.8 (M4): Content-Security-Policy added now
+// that Tailwind and qrcodejs are vendored locally, so no page loads
+// anything from an outside host. 'unsafe-inline' is still needed:
+// the pages use inline scripts, and the Tailwind Play build injects
+// <style> elements at runtime. The policy still blocks all external
+// loads (scripts, styles, images, fonts, connections), which is the
+// point: a compromised or unreachable CDN can no longer affect the
+// pages. Uploaded files get a stricter sandbox CSP of their own
+// (see the /uploads mount below).
 app.use((req, res, next) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('X-Frame-Options', 'DENY');
     res.setHeader('Referrer-Policy', 'no-referrer');
+    res.setHeader('Content-Security-Policy',
+        "default-src 'self'; " +
+        "script-src 'self' 'unsafe-inline'; " +
+        "style-src 'self' 'unsafe-inline'; " +
+        "img-src 'self' data: blob:; " +
+        "connect-src 'self'; " +
+        "font-src 'self'; " +
+        "object-src 'none'; " +
+        "base-uri 'self'; " +
+        "frame-ancestors 'none'");
     next();
 });
 // Small in-memory rate limiter (no new deps). Per IP, per window;
@@ -697,6 +905,16 @@ function activeVenueOf(h) {
 }
 
 // --- MESSAGE NOTIFICATIONS (v3.1) ---
+// v3.8 (M2): suggestions and comments are capped per host (newest
+// kept, oldest dropped) so a flood can't grow the files without
+// bound, and notification emails are throttled: at most one per
+// host per kind every 15 minutes. The details live in the dashboard
+// Messages section; the email is only a nudge, so skipping repeats
+// loses nothing. Length caps per field already existed (name 60,
+// artist/title 120, comment text 2000); the count cap is new.
+const MAX_STORED_MESSAGES = 500;
+const NOTIFY_THROTTLE_MS = 15 * 60 * 1000;
+const notifyLastSent = new Map(); // `${accountId}:${kind}` -> timestamp ms
 // One short email to the host who owns the venue, saying they have
 // new messages to check in the admin dashboard. The email carries
 // NO details (no song, no comment text): the details live in the
@@ -708,10 +926,24 @@ function activeVenueOf(h) {
 async function sendNotificationEmail(h, kind, venueName) {
     const to = (h.state.email && h.state.email.notifyEmail) || '';
     if (!to) return { ok: false, error: 'No notification email address set (Settings > Messages).' };
+    // v3.8 (M2): one SMTP attempt per flood is enough. If this host
+    // already got a notification of this kind in the last 15 minutes,
+    // skip the attempt entirely (the new items are still stored and
+    // visible in the dashboard). The slot is claimed (timestamp set)
+    // BEFORE the send starts, so a burst of near-simultaneous calls
+    // can't all slip past the check while the first send is still in
+    // flight; a failed send releases the slot so a down SMTP server
+    // doesn't suppress later tries.
+    const throttleKey = `${h.accountId}:${kind}`;
+    const lastSent = notifyLastSent.get(throttleKey) || 0;
+    if (Date.now() - lastSent < NOTIFY_THROTTLE_MS) {
+        return { ok: false, error: 'Notification throttled (one was already sent recently).' };
+    }
     const cfg = getServerEmail();
     if (!cfg.enabled || !cfg.smtpHost) {
         return { ok: false, error: 'Server email (SMTP) is not set up yet. The owner sets it in the setup wizard or Settings > Server Email.' };
     }
+    notifyLastSent.set(throttleKey, Date.now());
     try {
         const transporter = nodemailer.createTransport({
             host: cfg.smtpHost,
@@ -735,6 +967,9 @@ async function sendNotificationEmail(h, kind, venueName) {
         });
         return { ok: true };
     } catch (err) {
+        // Failed send releases the slot, so the next message retries
+        // instead of being suppressed for 15 minutes by a dead server.
+        notifyLastSent.delete(throttleKey);
         console.error('Notification email failed:', err.message);
         return { ok: false, error: err.message };
     }
@@ -833,13 +1068,20 @@ const validColor = (c) => /^#[0-9a-fA-F]{6}$/.test(c || '') ? c : '#4f46e5';
 app.post('/api/auth', authLimiter, (req, res) => {
     const username = String(req.body.username || '').trim().toLowerCase();
     const password = String(req.body.password || '');
+    // v3.8 (M5): per-account throttle, checked before the password
+    // so rotating IPs doesn't help a brute force against one account.
+    if (loginFailuresExceeded(username)) {
+        return res.status(429).json({ error: 'Too many failed logins for this account. Try again in 15 minutes.' });
+    }
     const account = accounts.find(a => a.username === username);
     // Always run the (slow) scrypt check, even for unknown users,
     // so the response time doesn't reveal whether the username exists.
     const ok = account ? verifyPassword(password, account.passwordHash) : verifyPassword(password, DUMMY_HASH);
     if (!account || !ok) {
+        recordLoginFailure(username);
         return res.status(401).json({ error: 'Invalid username or password' });
     }
+    loginFailures.delete(username);
     const token = crypto.randomBytes(32).toString('hex');
     adminTokens.set(token, account.id);
     res.json({ success: true, token, account: publicAccount(account) });
@@ -867,8 +1109,8 @@ app.post('/api/admin/change-password', requireAdmin, (req, res) => {
     if (!verifyPassword(currentPassword, req.account.passwordHash)) {
         return res.status(400).json({ error: 'Current password is incorrect.' });
     }
-    if (newPassword.length < 6) {
-        return res.status(400).json({ error: 'New password must be at least 6 characters.' });
+    if (newPassword.length < MIN_PASSWORD_LENGTH) {
+        return res.status(400).json({ error: `New password must be at least ${MIN_PASSWORD_LENGTH} characters.` });
     }
     req.account.passwordHash = hashPassword(newPassword);
     saveJson(accountsFile, accounts);
@@ -930,7 +1172,7 @@ app.post('/api/setup/owner', authLimiter, (req, res) => {
     if (!/^[a-z0-9_.-]{3,20}$/.test(username)) {
         return res.status(400).json({ error: 'Username must be 3-20 characters: lowercase letters, numbers, _ . -' });
     }
-    if (password.length < 6) return res.status(400).json({ error: 'Password must be at least 6 characters.' });
+    if (password.length < MIN_PASSWORD_LENGTH) return res.status(400).json({ error: `Password must be at least ${MIN_PASSWORD_LENGTH} characters.` });
     if (!Array.isArray(accounts)) accounts = [];
     const ownerId = 'owner-' + crypto.randomBytes(6).toString('hex');
     const account = {
@@ -1022,9 +1264,14 @@ app.post('/api/setup/songs', requireAdmin, requireOwner, (req, res) => {
         existing.add(key);
         added++;
     });
+    // v3.8 (M3): back up the library before a bulk song add changes it.
+    backupDataFile(songsFile, true);
     saveJson(songsFile, songs.map(s => ({ artist: s.artist, title: s.title })));
     res.json({ success: true, added, skipped, total: songs.length });
 });
+
+// ============================================================
+// ROUTES: SONG SUGGESTIONS & COMMENTS (per host)
 
 // Wizard: mark setup finished (owner only). The wizard never shows again.
 app.post('/api/setup/complete', requireAdmin, requireOwner, (req, res) => {
@@ -1058,8 +1305,8 @@ app.post('/api/admin/hosts', requireAdmin, requireManager, (req, res) => {
     if (accounts.some(a => a.username === username)) {
         return res.status(400).json({ error: 'That username is already taken.' });
     }
-    if (password.length < 6) {
-        return res.status(400).json({ error: 'Password must be at least 6 characters.' });
+    if (password.length < MIN_PASSWORD_LENGTH) {
+        return res.status(400).json({ error: `Password must be at least ${MIN_PASSWORD_LENGTH} characters.` });
     }
     const id = 'host-' + crypto.randomBytes(6).toString('hex');
     const account = {
@@ -1090,8 +1337,8 @@ app.post('/api/admin/hosts/:id/reset-password', requireAdmin, requireManager, (r
         return res.status(403).json({ error: 'Managers can only reset regular host passwords' });
     }
     const password = String(req.body.password || '');
-    if (password.length < 6) {
-        return res.status(400).json({ error: 'Password must be at least 6 characters.' });
+    if (password.length < MIN_PASSWORD_LENGTH) {
+        return res.status(400).json({ error: `Password must be at least ${MIN_PASSWORD_LENGTH} characters.` });
     }
     account.passwordHash = hashPassword(password);
     saveJson(accountsFile, accounts);
@@ -1127,6 +1374,11 @@ app.delete('/api/admin/hosts/:id', requireAdmin, requireOwner, (req, res) => {
     const account = accounts[idx];
     if (account.role === 'owner') return res.status(400).json({ error: 'Cannot delete the owner account.' });
     if (account.id === req.account.id) return res.status(400).json({ error: 'Cannot delete yourself.' });
+    // v3.8 (M3): back up the account list and the host's files before deleting them.
+    backupDataFile(accountsFile, true);
+    for (const f of ['state.json', 'history.json', 'suggestions.json', 'comments.json']) {
+        backupDataFile(path.join(hostDir(account.id), f), true);
+    }
     accounts.splice(idx, 1);
     saveJson(accountsFile, accounts);
     for (const [token, accountId] of adminTokens) {
@@ -2820,6 +3072,8 @@ app.post('/api/songs/import-confirm', requireAdmin, requireOwner, (req, res) => 
         existing.add(key);
         added++;
     });
+    // v3.8 (M3): back up the library before a bulk import changes it.
+    backupDataFile(songsFile, true);
     saveJson(songsFile, songs.map(s => ({ artist: s.artist, title: s.title })));
     res.json({ success: true, added, skipped, total: songs.length });
 });
@@ -2860,6 +3114,9 @@ app.post('/api/suggestions', publicLimiter, (req, res) => {
         createdAt: new Date().toISOString()
     };
     host.suggestions.unshift(suggestion);
+    // v3.8 (M2): keep only the newest 500 per host; older ones are
+    // dropped instead of growing the file without bound.
+    if (host.suggestions.length > MAX_STORED_MESSAGES) host.suggestions.length = MAX_STORED_MESSAGES;
     saveHost(host.accountId);
     // Notify the host (one short "you have messages" email; the
     // details live in the dashboard). Don't make the singer wait on it.
@@ -2891,6 +3148,9 @@ app.post('/api/comments', publicLimiter, (req, res) => {
         createdAt: new Date().toISOString()
     };
     host.comments.unshift(comment);
+    // v3.8 (M2): keep only the newest 500 per host; older ones are
+    // dropped instead of growing the file without bound.
+    if (host.comments.length > MAX_STORED_MESSAGES) host.comments.length = MAX_STORED_MESSAGES;
     saveHost(host.accountId);
     // Notify the host (one short "you have messages" email; the
     // details live in the dashboard). Don't make the singer wait on it.
