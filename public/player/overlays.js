@@ -1,14 +1,24 @@
-// Edit Video Overlays editor window (browser player, v3.9.5).
-// Mirrors LYRX's Edit Video Overlays dialog: a list of overlays
-// with enable checkboxes, Add/Remove/Up/Down/Clear, Load and
-// Save as for named presets, and a Details panel (type Text or
-// Image or Video, name, font/color for text, file picker for
-// image/video, 3x3 position grid, size/rotation/opacity sliders).
-// The overlay list lives in IndexedDB ('settings:overlays');
-// image/video blobs live in the 'media' store under the overlay's
-// mediaKey ('overlay:<id>'). Every change is saved and broadcast
-// on the player BroadcastChannel, so the singer display updates
-// live. Nothing is uploaded to the server.
+// Edit Video Overlays dialog controller (browser player, v3.9.5
+// editor, v3.9.8 in-page dialog). Mirrors LYRX's Edit Video
+// Overlays dialog: a list of overlays with enable checkboxes,
+// Add/Remove/Up/Down/Clear, Load and Save as for named presets,
+// and a Details panel (type Text or Image or Video, name, font
+// and color for text, file picker for image/video, 3x3 position
+// grid, size/rotation/opacity sliders).
+//
+// v3.9.8: the editor is a <dialog> in the operator tab, not a
+// separate window. This script is loaded by index.html; the
+// operator opens it with KaraokeOverlaysEditor.open(venueId).
+// The overlay list, presets, and blobs are per-venue (v3.9.8):
+// the keys are namespaced by the venue passed to open(), and
+// without a venue they fall back to the old global keys.
+//
+// Every change is saved and the operator is told through the
+// onChanged callback, so the operator can keep its in-memory copy
+// fresh and broadcast to the singer display, which updates live.
+// With no callback set, the change is broadcast directly on the
+// player BroadcastChannel instead. Nothing is uploaded to the
+// server.
 (function () {
     'use strict';
     var $ = function (id) { return document.getElementById(id); };
@@ -20,6 +30,11 @@
     var overlays = [];
     var presets = {};
     var selectedId = null;
+    var venueId = null;
+    var onChanged = null;
+
+    function settingKey(name) { return DB.venueSettingKey(venueId, name); }
+    function overlayKey(id) { return DB.venueOverlayKey(venueId, id); }
 
     function setStatus(text) { $('editorStatus').textContent = text || ''; }
 
@@ -32,12 +47,16 @@
 
     async function persist() {
         overlays = Overlays.normalizeList(overlays);
-        try { await DB.setSetting('settings:overlays', overlays); } catch (e) {}
-        if (bc) bc.postMessage({ type: 'overlays', overlays: overlays });
+        try { await DB.setSetting(settingKey('overlays'), overlays); } catch (e) {}
+        // Tell the operator (same tab) so it can keep its copy
+        // fresh and broadcast to the singer display; without a
+        // callback, broadcast to the singer directly.
+        if (onChanged) { try { onChanged(overlays); } catch (e) {} }
+        else if (bc) bc.postMessage({ type: 'overlays', overlays: overlays });
     }
 
     async function persistPresets() {
-        try { await DB.setSetting('settings:overlayPresets', presets); } catch (e) {}
+        try { await DB.setSetting(settingKey('overlayPresets'), presets); } catch (e) {}
     }
 
     // --- list rendering ---------------------------------------------------
@@ -126,7 +145,7 @@
         sizeRange.value = ov.size;
         $('rotationRange').value = ov.rotation;
         $('rotationValue').textContent = ov.rotation + ' deg';
-        $('opacityRange').value = ov.opacity;
+        $('opacityRange').value = ov.rotation + ' deg';
         $('opacityValue').textContent = ov.opacity + '%';
     }
 
@@ -311,7 +330,7 @@
             if (!f || !ov) return;
             var isVideo = /^video\//.test(f.type || '') || /\.(mp4|mov|webm|m4v)$/i.test(f.name);
             var hadMedia = !!ov.mediaKey;
-            if (!ov.mediaKey) ov.mediaKey = 'overlay:' + ov.id;
+            if (!ov.mediaKey) ov.mediaKey = overlayKey(ov.id);
             try {
                 await DB.setMedia(ov.mediaKey, { name: f.name, type: f.type, blob: f });
             } catch (e) {
@@ -350,47 +369,63 @@
         $('clearOverlaysBtn').addEventListener('click', clearAll);
         $('savePresetBtn').addEventListener('click', savePreset);
         $('loadPresetBtn').addEventListener('click', loadPreset);
+        $('closeOverlaysBtn').addEventListener('click', closeDialog);
     }
 
-    // --- load ---------------------------------------------------------------
-    async function load() {
+    // --- load / open / close --------------------------------------------------
+    // The dialog loads its venue's list and presets fresh on every
+    // open, so it always shows the venue the operator is running.
+    async function load(id) {
+        venueId = id || null;
         try {
-            var list = await DB.getSetting('settings:overlays', undefined);
+            var list = await DB.getSetting(settingKey('overlays'), undefined);
             overlays = Overlays.normalizeList(Array.isArray(list) ? list : []);
         } catch (e) { overlays = []; }
         try {
-            var p = await DB.getSetting('settings:overlayPresets', undefined);
+            var p = await DB.getSetting(settingKey('overlayPresets'), undefined);
             presets = (p && typeof p === 'object') ? p : {};
         } catch (e) { presets = {}; }
         selectedId = overlays.length ? overlays[0].id : null;
-        buildPosGrid();
-        wireDetails();
         renderAll();
-        // Another window (the operator's logo migration, or a second
-        // editor) changed the list: reload and re-render. This
-        // window's own posts are not delivered back to it.
-        if (bc) {
-            bc.onmessage = function (ev) {
-                var msg = ev.data || {};
-                if (msg.type === 'overlays' && Array.isArray(msg.overlays)) {
-                    overlays = Overlays.normalizeList(msg.overlays);
-                    if (selectedId && !selected()) selectedId = overlays.length ? overlays[0].id : null;
-                    renderAll();
-                }
-            };
-        }
     }
+
+    async function openDialog(id) {
+        await load(id);
+        var dlg = $('overlaysDialog');
+        if (dlg && !dlg.open) {
+            try { dlg.showModal(); } catch (e) { dlg.setAttribute('open', ''); }
+        }
+        return true;
+    }
+
+    function closeDialog() {
+        var dlg = $('overlaysDialog');
+        if (dlg && dlg.open) dlg.close();
+    }
+
+    // Wire the static controls once: the dialog markup lives in
+    // this document, so the elements exist at script load.
+    buildPosGrid();
+    wireDetails();
+
+    window.KaraokeOverlaysEditor = {
+        open: openDialog,
+        close: closeDialog,
+        load: load,
+        get venueId() { return venueId; },
+        get onChanged() { return onChanged; },
+        set onChanged(fn) { onChanged = (typeof fn === 'function') ? fn : null; }
+    };
 
     // Test hook (used by the automated tests only).
     window.__overlays = {
         get overlays() { return overlays; },
         get presets() { return presets; },
         get selectedId() { return selectedId; },
+        get venueId() { return venueId; },
         load: load,
-        persist: persist
+        persist: persist,
+        open: openDialog,
+        close: closeDialog
     };
-
-    load().catch(function (e) {
-        setStatus('Overlays editor failed to start: ' + (e && e.message ? e.message : e));
-    });
 })();

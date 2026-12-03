@@ -28,6 +28,18 @@
     var settings = null;
     var nextSingers = [];
     var lyrics = null;
+    // Per-venue display settings (v3.9.8): the ticker, background,
+    // logo, and overlays follow the venue. The operator opens this
+    // window as singer.html?venue=<id>; without a venue it falls
+    // back to the old global keys (and to sessionStorage, which the
+    // operator's tab copies into this window at open time).
+    var venueId = null;
+    try {
+        venueId = new URLSearchParams(location.search).get('venue');
+        if (!venueId) venueId = sessionStorage.getItem('playerVenueId') || null;
+    } catch (e) { venueId = null; }
+    function settingKey(name) { return window.KaraokeDB.venueSettingKey(venueId, name); }
+    function mediaKey(kind) { return window.KaraokeDB.venueMediaKey(venueId, kind); }
     var bc = ('BroadcastChannel' in window) ? new BroadcastChannel('karaoke-browser-player') : null;
     // --- local clock -----------------------------------------------------
     // BC state messages arrive on operator actions, not continuously,
@@ -170,9 +182,9 @@
         var seq = ++mediaSeq;
         var rows = {};
         try {
-            rows.backgroundImage = await DB.getMedia('backgroundImage');
-            rows.backgroundVideo = await DB.getMedia('backgroundVideo');
-            rows.logo = await DB.getMedia('logo');
+            rows.backgroundImage = await DB.getMedia(mediaKey('backgroundImage'));
+            rows.backgroundVideo = await DB.getMedia(mediaKey('backgroundVideo'));
+            rows.logo = await DB.getMedia(mediaKey('logo'));
         } catch (e) { return; }
         if (seq !== mediaSeq) return; // a newer read started; let it win
         applyMediaRow('backgroundVideo', rows.backgroundVideo);
@@ -295,7 +307,7 @@
         var DB = window.KaraokeDB;
         if (!DB) return;
         var list = [];
-        try { list = await DB.getSetting('settings:overlays', []); } catch (e) { return; }
+        try { list = await DB.getSetting(settingKey('overlays'), []); } catch (e) { return; }
         applyOverlays(list);
     }
 

@@ -6,6 +6,71 @@
 <link rel="icon" href="data:,">
 <title>Karaoke Browser Player</title>
 <link rel="stylesheet" href="style.css">
+<style>
+    /* Edit Video Overlays dialog (v3.9.8: in-page dialog, was a
+       separate window). Scoped under #overlaysDialog so none of
+       these rules touch the operator page. */
+    #overlaysDialog {
+        background: #1a1a1a; color: #eee; border: 1px solid #555;
+        border-radius: 10px; padding: 0; width: min(1000px, 96vw);
+        max-height: 92vh;
+    }
+    #overlaysDialog::backdrop { background: rgba(0, 0, 0, 0.6); }
+    #overlaysDialog header {
+        display: flex; align-items: center; gap: 12px;
+        padding: 12px 16px; background: #222; border-bottom: 1px solid #444;
+    }
+    #overlaysDialog header h1 { font-size: 18px; margin: 0; color: #ffd23f; flex: 1; }
+    #overlaysDialog main { padding: 14px 16px; display: grid; grid-template-columns: 1fr 1.2fr; gap: 16px; align-items: start; }
+    #overlaysDialog h2 { font-size: 15px; color: #ffd23f; margin: 0 0 10px; }
+    #overlaysDialog button {
+        background: #2a2a2a; color: #eee; border: 1px solid #555; border-radius: 6px;
+        padding: 8px 14px; font-size: 15px; cursor: pointer;
+    }
+    #overlaysDialog button:hover { background: #3a3a3a; }
+    #overlaysDialog button.primary { background: #ffd23f; color: #111; border-color: #ffd23f; font-weight: bold; }
+    #overlaysDialog button.danger { background: #7a1f1f; border-color: #a03030; }
+    #overlaysDialog button:disabled { opacity: 0.4; cursor: default; }
+    #overlaysDialog button.active { background: #ffd23f; color: #111; border-color: #ffd23f; font-weight: bold; }
+    #overlaysDialog #overlayList {
+        list-style: none; margin: 0 0 10px; padding: 0; min-height: 220px; max-height: 46vh;
+        overflow-y: auto; background: #111; border: 2px solid #4a90d9; border-radius: 6px;
+    }
+    #overlaysDialog #overlayList li {
+        display: flex; gap: 10px; align-items: center; padding: 10px 12px;
+        border-bottom: 1px solid #2a2a2a; cursor: pointer; font-size: 15px;
+    }
+    #overlaysDialog #overlayList li.selected { background: #2456a6; }
+    #overlaysDialog #overlayList li .ov-name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    #overlaysDialog #overlayList li .ov-kind { color: #999; font-size: 13px; white-space: nowrap; }
+    #overlaysDialog #overlayList li.empty { color: #777; cursor: default; justify-content: center; }
+    #overlaysDialog .btn-row { display: flex; gap: 8px; flex-wrap: wrap; }
+    #overlaysDialog .details { background: #222; border: 1px solid #444; border-radius: 8px; padding: 12px; }
+    #overlaysDialog .field { margin-bottom: 12px; }
+    #overlaysDialog .field label { display: block; font-size: 14px; color: #ccc; margin-bottom: 4px; }
+    #overlaysDialog .field input[type="text"], #overlaysDialog .field select {
+        width: 100%; background: #111; color: #eee; border: 1px solid #555;
+        border-radius: 6px; padding: 8px 10px; font-size: 15px;
+    }
+    #overlaysDialog .field input[type="color"] { width: 56px; height: 34px; padding: 2px; background: #111; border: 1px solid #555; border-radius: 6px; }
+    #overlaysDialog .field input[type="range"] { width: min(320px, 100%); accent-color: #ffd23f; }
+    #overlaysDialog .field .val { color: #ffd23f; font-weight: bold; margin-left: 8px; }
+    #overlaysDialog .radio-row { display: flex; gap: 16px; font-size: 15px; }
+    #overlaysDialog .radio-row label { display: flex; gap: 6px; align-items: center; }
+    #overlaysDialog .pos-grid { display: grid; grid-template-columns: repeat(3, 34px); gap: 6px; }
+    #overlaysDialog .pos-grid button { width: 34px; height: 34px; padding: 0; border-radius: 50%; }
+    #overlaysDialog .pos-grid button.active { background: #4a90d9; border-color: #4a90d9; color: #fff; }
+    #overlaysDialog .hint { color: #888; font-size: 13px; margin-top: 8px; }
+    /* The Spotify redirect URI is one long unbreakable string; let
+       it wrap so the operator page has no horizontal overflow. */
+    .hint code { overflow-wrap: anywhere; }
+    #overlaysDialog #editorStatus { color: #ffd23f; font-size: 14px; min-height: 20px; margin-top: 10px; }
+    #overlaysDialog .preset-row { display: flex; gap: 8px; align-items: center; margin-top: 12px; }
+    #overlaysDialog .preset-row select {
+        flex: 1; background: #111; color: #eee; border: 1px solid #555;
+        border-radius: 6px; padding: 8px 10px; font-size: 15px;
+    }
+</style>
 </head>
 <body>
 <header>
@@ -192,6 +257,76 @@
         <p class="hint">Sync changes to LYRX XML writes your edited tracks back into the local database.xml (a timestamped backup is kept first). The dashboard drives this player, and singer requests arrive here, once it is linked.</p>
     </section>
 </main>
+<dialog id="overlaysDialog">
+    <header><h1>Edit Video Overlays</h1><button id="closeOverlaysBtn" type="button">Close</button></header>
+    <main>
+        <section>
+            <h2>Activate video overlays</h2>
+            <ul id="overlayList"></ul>
+            <div class="btn-row">
+                <button id="addOverlayBtn" type="button" title="Add overlay">+</button>
+                <button id="removeOverlayBtn" type="button" title="Remove selected overlay">-</button>
+                <button id="upOverlayBtn" type="button">Up</button>
+                <button id="downOverlayBtn" type="button">Down</button>
+                <button id="clearOverlaysBtn" type="button">Clear</button>
+                <button id="savePresetBtn" type="button">Save as</button>
+            </div>
+            <div class="preset-row">
+                <select id="presetSelect" aria-label="Saved overlay preset"></select>
+                <button id="loadPresetBtn" type="button">Load</button>
+            </div>
+            <p class="hint">Overlays show on the singer display, above the background and below the message bar and ticker. Changes apply live. Overlays are stored in this browser only and are never uploaded to the server.</p>
+            <div id="editorStatus"></div>
+        </section>
+        <section class="details" id="detailsPanel">
+            <h2>Details</h2>
+            <div class="field">
+                <label>Overlay type</label>
+                <div class="radio-row">
+                    <label><input type="radio" name="overlayType" id="typeTextRadio" value="text"> Text</label>
+                    <label><input type="radio" name="overlayType" id="typeImageRadio" value="image" checked> Image or Video</label>
+                </div>
+            </div>
+            <div class="field">
+                <label for="overlayNameInput">Text (name)</label>
+                <input type="text" id="overlayNameInput" placeholder="QR Code RIGHT">
+            </div>
+            <div class="field" id="textFields" style="display:none">
+                <label for="fontFamilySel">Font</label>
+                <select id="fontFamilySel"></select>
+                <label for="fontSizeRange" style="margin-top:8px">Font size <span class="val" id="fontSizeValue"></span></label>
+                <input type="range" id="fontSizeRange" min="12" max="120" step="1" value="48">
+                <label for="textColorInput" style="margin-top:8px">Text color</label>
+                <input type="color" id="textColorInput" value="#ffffff">
+            </div>
+            <div class="field" id="mediaFields">
+                <label>Image or video</label>
+                <div class="btn-row">
+                    <button id="chooseMediaBtn" type="button">Choose file</button>
+                    <span class="hint" id="mediaFileName" style="margin-top:0">none</span>
+                </div>
+                <input type="file" id="mediaFileInput" accept="image/*,video/*" style="display:none">
+                <p class="hint">Pick an image or a video file. Videos play muted on a loop on the singer display.</p>
+            </div>
+            <div class="field">
+                <label>Position</label>
+                <div class="pos-grid" id="posGrid"></div>
+            </div>
+            <div class="field">
+                <label for="sizeRange">Size <span class="val" id="sizeValue"></span></label>
+                <input type="range" id="sizeRange" min="5" max="50" step="1" value="15">
+            </div>
+            <div class="field">
+                <label for="rotationRange">Rotation <span class="val" id="rotationValue"></span></label>
+                <input type="range" id="rotationRange" min="-180" max="180" step="1" value="0">
+            </div>
+            <div class="field">
+                <label for="opacityRange">Opacity <span class="val" id="opacityValue"></span></label>
+                <input type="range" id="opacityRange" min="0" max="100" step="1" value="100">
+            </div>
+        </section>
+    </main>
+</dialog>
 <script src="vendor/jszip.min.js"></script>
 <script src="lib/cdg.js"></script>
 <script src="lib/lrc.js"></script>
@@ -206,6 +341,7 @@
 <script src="lib/spotify.js"></script>
 <script src="lib/serverlink.js"></script>
 <script src="lib/xmlwrite.js"></script>
+<script src="overlays.js"></script>
 <script type="module" src="app.js"></script>
 </body>
 </html>
