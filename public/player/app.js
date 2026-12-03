@@ -191,7 +191,13 @@ const DEFAULT_SETTINGS = {
     tickerText: '',
     tickerIncludeNext: true,
     tickerCount: 3,
-    tickerFormat: 'name-song'
+    tickerFormat: 'name-song',
+    // Singer-display media file names (v3.9.3). The blobs live in
+    // IndexedDB ('media' store); only the names travel in settings
+    // so the singer window knows something changed.
+    backgroundImageName: '',
+    backgroundVideoName: '',
+    logoName: ''
 };
 
 async function loadSettings() {
@@ -225,6 +231,51 @@ function applySettingsToUI() {
     setChecked('tickerIncludeNextChk', s.tickerIncludeNext);
     set('tickerCountInput', s.tickerCount);
     set('tickerFormatSel', s.tickerFormat);
+    const setName = (id, v) => { const el = $(id); if (el) el.textContent = v ? v : 'none'; };
+    setName('bgImageName', s.backgroundImageName);
+    setName('bgVideoName', s.backgroundVideoName);
+    setName('logoName', s.logoName);
+}
+
+// --- singer-display media (v3.9.3) ----------------------------------------
+// Background image/video and logo for the singer display. The file
+// blob is stored in IndexedDB ('media' store) and the file name in
+// settings; saveSetting broadcasts the settings, so the singer
+// window re-reads the store and updates live. Nothing is uploaded
+// to the server.
+const SINGER_MEDIA_KINDS = {
+    backgroundImage: 'backgroundImageName',
+    backgroundVideo: 'backgroundVideoName',
+    logo: 'logoName'
+};
+
+async function setSingerMedia(kind, file) {
+    try {
+        await DB.setMedia(kind, { name: file.name, type: file.type, blob: file });
+    } catch (e) {
+        setStatus('Could not save ' + file.name + ': ' + (e && e.message ? e.message : e));
+        return;
+    }
+    await saveSetting(SINGER_MEDIA_KINDS[kind], file.name);
+    updateMediaNameSpans();
+    setStatus('Singer display media set: ' + file.name);
+}
+
+async function clearSingerMedia(kind) {
+    try { await DB.clearMedia(kind); } catch (e) {}
+    await saveSetting(SINGER_MEDIA_KINDS[kind], '');
+    updateMediaNameSpans();
+    setStatus('Singer display media cleared.');
+}
+
+// The name spans are not refreshed by saveSetting (it only
+// broadcasts), so update them directly after a media change.
+function updateMediaNameSpans() {
+    const s = state.settings || {};
+    const setName = (id, v) => { const el = $(id); if (el) el.textContent = v ? v : 'none'; };
+    setName('bgImageName', s.backgroundImageName);
+    setName('bgVideoName', s.backgroundVideoName);
+    setName('logoName', s.logoName);
 }
 
 // --- folder pick + retention ----------------------------------------------
@@ -1952,6 +2003,29 @@ function wireUI() {
     bindSetting('tickerIncludeNextChk', 'tickerIncludeNext', el => el.checked);
     bindSetting('tickerCountInput', 'tickerCount', el => Number(el.value));
     bindSetting('tickerFormatSel', 'tickerFormat');
+    // Singer-display media (v3.9.3): file inputs store the blob in
+    // IndexedDB; the input is cleared after each pick so picking
+    // the same file again still fires a change.
+    const bindMediaInput = (id, kind) => {
+        const el = $(id);
+        if (!el) return;
+        el.addEventListener('change', async ev => {
+            const f = ev.target.files && ev.target.files[0];
+            ev.target.value = '';
+            if (f) await setSingerMedia(kind, f);
+        });
+    };
+    bindMediaInput('bgImageInput', 'backgroundImage');
+    bindMediaInput('bgVideoInput', 'backgroundVideo');
+    bindMediaInput('logoInput', 'logo');
+    const bindMediaClear = (id, kind) => {
+        const el = $(id);
+        if (!el) return;
+        el.addEventListener('click', () => clearSingerMedia(kind));
+    };
+    bindMediaClear('bgImageClearBtn', 'backgroundImage');
+    bindMediaClear('bgVideoClearBtn', 'backgroundVideo');
+    bindMediaClear('logoClearBtn', 'logo');
     // --- show link (v3.9) -------------------------------------------------
     const loginForm = $('serverLogin');
     if (loginForm) loginForm.addEventListener('submit', async (ev) => {

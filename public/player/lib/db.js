@@ -13,6 +13,13 @@
 //              handles (see lib/resolve.js, track._rel).
 //   settings - small key/value settings (placement, ticker, show
 //              name, ...), keyed by setting name.
+//   media    - singer-display media blobs (background image,
+//              background video, logo), keyed by kind
+//              ('backgroundImage', 'backgroundVideo', 'logo').
+//              Each row is { key, name, type, blob }. Blobs are
+//              structured-cloneable, so IndexedDB stores them as
+//              is; the singer window reads them back from the
+//              same database. Media never leaves this browser.
 //   meta     - import stats and bookkeeping, keyed by name.
 // The library lives in IndexedDB: that is the retention. The
 // player itself is just the page; closing the tab ends the
@@ -21,7 +28,7 @@
     'use strict';
 
     var DB_NAME = 'karaoke-browser-player';
-    var DB_VERSION = 1;
+    var DB_VERSION = 2;
     var dbPromise = null;
 
     function open() {
@@ -40,6 +47,9 @@
                 }
                 if (!db.objectStoreNames.contains('settings')) {
                     db.createObjectStore('settings', { keyPath: 'key' });
+                }
+                if (!db.objectStoreNames.contains('media')) {
+                    db.createObjectStore('media', { keyPath: 'key' });
                 }
                 if (!db.objectStoreNames.contains('meta')) {
                     db.createObjectStore('meta', { keyPath: 'key' });
@@ -143,6 +153,15 @@
         },
         setSetting: function (key, value) {
             return put('settings', { key: key, value: value });
+        },
+        getMedia: function (key) {
+            return get('media', key);
+        },
+        setMedia: function (key, row) {
+            return put('media', { key: key, name: row.name, type: row.type || '', blob: row.blob });
+        },
+        clearMedia: function (key) {
+            return del('media', key);
         },
         getMeta: function (key) {
             return get('meta', key).then(function (row) {

@@ -1,3 +1,12 @@
+# Karaoke Request System v3.9.3 - Changes (2026-12-03)
+
+## NEW in v3.9.3: singer display full screen and background/logo
+
+- **Full screen button on the singer display.** Making the singer window full screen from the browser menu still left the address bar visible; the new "Full screen" button uses the Fullscreen API, which is what actually hides the browser chrome, so the singer sees only the video display. While full screen the button fades out a few seconds after the last mouse move and comes back on mouse move; the F key toggles too, and the button label follows the full screen state. If full screen is refused, the singer screen says so instead of failing silently.
+- **Singer display background and overlays, set from the operator Settings.** The Singer display section now has a background image, a background video, and a logo/overlay image. Each is picked from a file input and stored as a blob in the player's IndexedDB, so it survives reloads and never leaves the browser (nothing is uploaded to the server). The singer display shows the background full-bleed behind the stage (video wins over the image when both are set, and plays muted on a loop) and the logo in the top-left corner, capped so it never crowds the lyrics. Each input shows the currently-set file name (or "none") and has a Clear button. Changes apply live to an open singer window and show in a fresh singer window even with no operator tab open.
+
+---
+
 # Karaoke Request System v3.9.2 - Changes (2026-12-03)
 
 ## FIXED in v3.9.2: the database.xml picker could silently fail to open

@@ -139,6 +139,16 @@
                 <div class="field"><label>Show name <input type="text" id="showNameInput" placeholder="Village Idiot Karaoke"></label></div>
                 <div class="field"><label>Announcement <input type="text" id="announcementInput" placeholder="Sign up at the bar"></label></div>
                 <p class="hint">Shown in the message bar on the singer display.</p>
+                <div class="field"><label>Background image <input type="file" id="bgImageInput" accept="image/*"></label>
+                    <span class="hint" id="bgImageName">none</span>
+                    <button id="bgImageClearBtn" type="button">Clear</button></div>
+                <div class="field"><label>Background video <input type="file" id="bgVideoInput" accept="video/*"></label>
+                    <span class="hint" id="bgVideoName">none</span>
+                    <button id="bgVideoClearBtn" type="button">Clear</button></div>
+                <div class="field"><label>Logo / overlay image <input type="file" id="logoInput" accept="image/*"></label>
+                    <span class="hint" id="logoName">none</span>
+                    <button id="logoClearBtn" type="button">Clear</button></div>
+                <p class="hint">Background video wins over the background image. The logo sits in the top-left corner of the singer display. Files are stored in this browser only and are never uploaded to the server.</p>
             </div>
             <div>
                 <h3>Ticker</h3>

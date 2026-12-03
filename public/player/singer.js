@@ -7,9 +7,13 @@
 // must stay open; the singer window is a second window of the
 // same browser session. CDG graphics and video arrive as blob
 // URLs broadcast by the operator (same origin, so they load).
-// v2 features that need files (logo, background image/video) are
-// not in Phase 1; the message bar and ticker work from settings
-// broadcast by the operator.
+// v3.9.3 adds the two things Phase 1 left out: a Full screen
+// button (the Fullscreen API hides the browser chrome; the
+// window.open call alone cannot) and the background image/video
+// and logo overlay, read from the same IndexedDB the operator
+// tab stores them in, so they show even with no operator tab
+// open. The message bar and ticker work from settings broadcast
+// by the operator.
 (function () {
     'use strict';
     var $ = function (id) { return document.getElementById(id); };
@@ -58,6 +62,149 @@
             bar.style.display = 'none';
         }
         updateTicker();
+        // The operator just saved or cleared a media file; re-read
+        // IndexedDB so the background/logo update live.
+        applyMedia();
+    }
+
+    // --- full screen ----------------------------------------------------
+    // The Fullscreen API is the only way to hide the browser chrome
+    // (address bar included); a maximised window still shows it.
+    // The click (or the F key) is the user gesture the API needs.
+    var fsBtn = $('fsBtn');
+    var fsStatusEl = $('fsStatus');
+    var fsHideTimer = null;
+    var fsStatusTimer = null;
+    function showFsStatus(text) {
+        if (!fsStatusEl) return;
+        fsStatusEl.textContent = text;
+        fsStatusEl.style.display = 'block';
+        clearTimeout(fsStatusTimer);
+        fsStatusTimer = setTimeout(function () { fsStatusEl.style.display = 'none'; }, 4000);
+    }
+    function updateFsButton() {
+        if (!fsBtn) return;
+        fsBtn.textContent = document.fullscreenElement ? 'Exit full screen' : 'Full screen';
+    }
+    function scheduleFsHide() {
+        clearTimeout(fsHideTimer);
+        if (!document.fullscreenElement) return;
+        fsHideTimer = setTimeout(function () {
+            if (fsBtn) fsBtn.classList.add('fs-hidden');
+        }, 3000);
+    }
+    function fsShowButton() {
+        if (!fsBtn) return;
+        fsBtn.classList.remove('fs-hidden');
+        scheduleFsHide();
+    }
+    async function toggleFullscreen() {
+        try {
+            if (document.fullscreenElement) {
+                await document.exitFullscreen();
+            } else if (document.documentElement.requestFullscreen) {
+                await document.documentElement.requestFullscreen();
+            } else {
+                showFsStatus('Full screen is not supported in this browser.');
+            }
+        } catch (e) {
+            showFsStatus('Could not go full screen: ' + (e && e.message ? e.message : e));
+        }
+    }
+    if (fsBtn) fsBtn.addEventListener('click', toggleFullscreen);
+    document.addEventListener('fullscreenchange', function () {
+        updateFsButton();
+        if (document.fullscreenElement) {
+            scheduleFsHide();
+        } else {
+            clearTimeout(fsHideTimer);
+            if (fsBtn) fsBtn.classList.remove('fs-hidden');
+        }
+    });
+    document.addEventListener('mousemove', function () {
+        if (document.fullscreenElement) fsShowButton();
+    });
+    document.addEventListener('keydown', function (ev) {
+        if ((ev.key === 'f' || ev.key === 'F') && !ev.ctrlKey && !ev.metaKey && !ev.altKey) {
+            toggleFullscreen();
+        }
+    });
+
+    // --- singer-display background + logo -------------------------------
+    // Media lives in IndexedDB ('media' store, same database the
+    // operator tab uses), so a fresh singer window shows the stored
+    // background/logo even with no operator tab open. The operator
+    // broadcasts a settings message whenever media changes, which
+    // re-reads the store. Object URLs are revoked when replaced or
+    // cleared. Video wins over the image when both are set.
+    var appliedMedia = { backgroundImage: null, backgroundVideo: null, logo: null };
+    var mediaSeq = 0;
+    function setMediaEl(kind, url) {
+        if (kind === 'backgroundVideo') {
+            var v = $('bgVideo');
+            v.src = url;
+            v.play().catch(function () {});
+        } else if (kind === 'backgroundImage') {
+            $('bgImage').style.backgroundImage = 'url("' + url + '")';
+        } else if (kind === 'logo') {
+            var img = $('logoImg');
+            img.src = url;
+            img.style.display = 'block';
+        }
+    }
+    function clearMediaEl(kind) {
+        if (kind === 'backgroundVideo') {
+            var v = $('bgVideo');
+            v.removeAttribute('src');
+            v.load();
+        } else if (kind === 'backgroundImage') {
+            $('bgImage').style.backgroundImage = '';
+        } else if (kind === 'logo') {
+            var img = $('logoImg');
+            img.removeAttribute('src');
+            img.style.display = 'none';
+        }
+    }
+    function applyMediaRow(kind, row) {
+        var cur = appliedMedia[kind];
+        var name = row ? row.name : null;
+        if (cur && cur.name === name) return; // unchanged, keep the URL
+        if (cur && cur.url) URL.revokeObjectURL(cur.url);
+        if (!row || !row.blob) {
+            appliedMedia[kind] = null;
+            clearMediaEl(kind);
+            return;
+        }
+        var url = URL.createObjectURL(row.blob);
+        appliedMedia[kind] = { name: name, url: url };
+        setMediaEl(kind, url);
+    }
+    async function applyMedia() {
+        var DB = window.KaraokeDB;
+        if (!DB) return;
+        var seq = ++mediaSeq;
+        var rows = {};
+        try {
+            rows.backgroundImage = await DB.getMedia('backgroundImage');
+            rows.backgroundVideo = await DB.getMedia('backgroundVideo');
+            rows.logo = await DB.getMedia('logo');
+        } catch (e) { return; }
+        if (seq !== mediaSeq) return; // a newer read started; let it win
+        applyMediaRow('backgroundVideo', rows.backgroundVideo);
+        applyMediaRow('backgroundImage', rows.backgroundImage);
+        applyMediaRow('logo', rows.logo);
+        var bgVideoEl = $('bgVideo');
+        var bgImageEl = $('bgImage');
+        if (appliedMedia.backgroundVideo) {
+            bgVideoEl.style.display = 'block';
+            bgImageEl.style.display = 'none';
+        } else if (appliedMedia.backgroundImage) {
+            bgVideoEl.style.display = 'none';
+            bgImageEl.style.display = 'block';
+        } else {
+            bgVideoEl.style.display = 'none';
+            bgImageEl.style.display = 'none';
+        }
     }
 
     // --- next singers + ticker --------------------------------------------
@@ -275,6 +422,10 @@
         // was busy when the first hello arrived.
         setTimeout(function () { bc.postMessage({ type: 'hello' }); }, 1000);
     }
+
+    // Load the stored background/logo on start, so a fresh singer
+    // window shows them even with no operator tab open.
+    applyMedia();
 
     requestAnimationFrame(tick);
 })();
