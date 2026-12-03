@@ -1,9 +1,9 @@
 #!/bin/bash
 # ============================================================
-# KARAOKE REQUEST SYSTEM v3.8 - install.sh (Ubuntu)
+# KARAOKE REQUEST SYSTEM v3.9.1 - install.sh (Ubuntu)
 #
 # One script for install, update, rollback, and owner password
-# reset. Run it from the extracted v3.8 folder:
+# reset. Run it from the extracted v3.9.1 folder:
 #
 #   sudo ./install.sh                     fresh install, or update
 #                                         an existing install
@@ -16,7 +16,7 @@
 #   - Installs Node.js 20 LTS if missing or older than 18
 #     (via NodeSource on Ubuntu/Debian; otherwise it tells you
 #     to install Node 18+ from https://nodejs.org)
-#   - Copies the v3.8 files into /opt/karaoke-system
+#   - Copies the v3.9.1 files into /opt/karaoke-system
 #   - NEVER touches your data: songs.json, accounts.json, and
 #     hosts/ (venues, queues, history, settings) are left alone
 #   - On update, backs up the current code first, under
@@ -39,7 +39,7 @@
 # ============================================================
 set -e
 
-VERSION="3.9"
+VERSION="3.9.1"
 APP_DIR="${APP_DIR:-/opt/karaoke-system}"
 SRC_DIR="$(cd "$(dirname "$0")" && pwd)"
 BACKUP_ROOT="$APP_DIR/backups"
@@ -55,8 +55,8 @@ require_root() {
 }
 
 check_files() {
-    for f in "server.js" "package.json" "karaoke.service" "public/index.html" "public/admin.html" "public/queue.html" "public/setup.html"; do
-        [ -f "$SRC_DIR/$f" ] || die "Missing $SRC_DIR/$f - run this script from the extracted v3.8 folder."
+    for f in "server.js" "package.json" "karaoke.service" "public/index.html" "public/admin.html" "public/queue.html" "public/setup.html" "public/player/index.html" "public/vendor/tailwind.js" "public/vendor/qrcode.min.js"; do
+        [ -f "$SRC_DIR/$f" ] || die "Missing $SRC_DIR/$f - run this script from the extracted v3.9.1 folder."
     done
 }
 
@@ -362,6 +362,8 @@ backup_current() {
     [ -f "$APP_DIR/public/index.html" ] && cp "$APP_DIR/public/index.html" "$backup_dir/public/index.html"
     [ -f "$APP_DIR/public/queue.html" ] && cp "$APP_DIR/public/queue.html" "$backup_dir/public/queue.html"
     [ -f "$APP_DIR/public/setup.html" ] && cp "$APP_DIR/public/setup.html" "$backup_dir/public/setup.html"
+    [ -d "$APP_DIR/public/player" ] && cp -r "$APP_DIR/public/player" "$backup_dir/public/player"
+    [ -d "$APP_DIR/public/vendor" ] && cp -r "$APP_DIR/public/vendor" "$backup_dir/public/vendor"
     [ -f "$APP_DIR/.env" ] && cp "$APP_DIR/.env" "$backup_dir/.env"
     [ -f "$APP_DIR/server-email.json" ] && cp "$APP_DIR/server-email.json" "$backup_dir/server-email.json"
     [ -f "$APP_DIR/server-settings.json" ] && cp "$APP_DIR/server-settings.json" "$backup_dir/server-settings.json"
@@ -395,6 +397,12 @@ do_install() {
     cp "$SRC_DIR/public/admin.html" "$APP_DIR/public/admin.html"
     cp "$SRC_DIR/public/queue.html" "$APP_DIR/public/queue.html"
     cp "$SRC_DIR/public/setup.html" "$APP_DIR/public/setup.html"
+    # v3.9.1: the browser player (public/player/) and the vendored
+    # libraries (public/vendor/) are code dirs, replaced wholesale
+    # so no stale files survive an update.
+    rm -rf "$APP_DIR/public/player" "$APP_DIR/public/vendor"
+    cp -r "$SRC_DIR/public/player" "$APP_DIR/public/player"
+    cp -r "$SRC_DIR/public/vendor" "$APP_DIR/public/vendor"
 
     echo "📥 Installing node dependencies ..."
     (cd "$APP_DIR" && npm install --omit=dev --ignore-scripts)
@@ -467,6 +475,13 @@ do_rollback() {
     [ -f "$BACKUP_ROOT/latest/public/index.html" ] && cp "$BACKUP_ROOT/latest/public/index.html" "$APP_DIR/public/index.html"
     [ -f "$BACKUP_ROOT/latest/public/queue.html" ] && cp "$BACKUP_ROOT/latest/public/queue.html" "$APP_DIR/public/queue.html"
     [ -f "$BACKUP_ROOT/latest/public/setup.html" ] && cp "$BACKUP_ROOT/latest/public/setup.html" "$APP_DIR/public/setup.html"
+    [ -d "$BACKUP_ROOT/latest/public/player" ] && { rm -rf "$APP_DIR/public/player"; cp -r "$BACKUP_ROOT/latest/public/player" "$APP_DIR/public/player"; }
+    [ -d "$BACKUP_ROOT/latest/public/vendor" ] && { rm -rf "$APP_DIR/public/vendor"; cp -r "$BACKUP_ROOT/latest/public/vendor" "$APP_DIR/public/vendor"; }
+    # If the backup predates the player/vendor dirs, remove them so
+    # the rollback restores the previous state instead of leaving
+    # orphaned files behind.
+    [ -d "$BACKUP_ROOT/latest/public/player" ] || rm -rf "$APP_DIR/public/player"
+    [ -d "$BACKUP_ROOT/latest/public/vendor" ] || rm -rf "$APP_DIR/public/vendor"
     [ -f "$BACKUP_ROOT/latest/.env" ] && cp "$BACKUP_ROOT/latest/.env" "$APP_DIR/.env"
     [ -f "$BACKUP_ROOT/latest/server-email.json" ] && cp "$BACKUP_ROOT/latest/server-email.json" "$APP_DIR/server-email.json"
     [ -f "$BACKUP_ROOT/latest/server-settings.json" ] && cp "$BACKUP_ROOT/latest/server-settings.json" "$APP_DIR/server-settings.json"
