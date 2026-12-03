@@ -1263,7 +1263,15 @@ function defaultPlayerState(venue) {
         currentRotation: 1,
         sung: [],
         pendingRequests: [],
-        pendingCommands: []
+        pendingCommands: [],
+        // v3.7 dashboard hub: the player's own base URL (e.g.
+        // http://127.0.0.1:12346), sent by the player in its sync
+        // body so the dashboard can open the player's pages in a
+        // new window. Null until the player reports one. fillerOn
+        // mirrors the player's filler-music state back to the
+        // dashboard; the player reports it in its sync body.
+        playerBaseUrl: null,
+        fillerOn: false
     };
 }
 function loadPlayerState(venue) {
@@ -1377,6 +1385,19 @@ app.post('/api/player/:venueCode/sync', publicLimiter, requirePlayerToken, (req,
     const rot = parseInt(body.currentRotation);
     if (!isNaN(rot)) state.currentRotation = Math.max(1, rot);
     if (Array.isArray(body.sung)) state.sung = cleanPlayerSung(body.sung);
+    // v3.7 dashboard hub: optional additive fields. playerBaseUrl
+    // is only stored when present and a plausible http(s) URL
+    // (host, optional port, optional path); anything else is
+    // ignored so a bad value can never turn the dashboard's
+    // "Open player" button into a link somewhere else. fillerOn
+    // is only stored when a real boolean arrives. Neither field
+    // is cleared by a sync that omits it, so older players that
+    // do not send them keep working.
+    if (typeof body.playerBaseUrl === 'string' && body.playerBaseUrl.trim()) {
+        const candidate = body.playerBaseUrl.trim().slice(0, 200);
+        if (/^https?:\/\/[^\s/]+(:\d+)?(\/.*)?$/.test(candidate)) state.playerBaseUrl = candidate;
+    }
+    if (typeof body.fillerOn === 'boolean') state.fillerOn = body.fillerOn;
     state.updatedAt = now;
     state.lastSeen = now;
     if (Array.isArray(body.catalog)) {
@@ -1496,12 +1517,24 @@ app.get('/api/admin/venues/:id/player', requireAdmin, (req, res) => {
         currentRotation: state.currentRotation,
         sung: state.sung,
         pendingRequests: state.pendingRequests,
-        pendingCommands: state.pendingCommands
+        pendingCommands: state.pendingCommands,
+        playerBaseUrl: state.playerBaseUrl || null,
+        fillerOn: !!state.fillerOn
     });
 });
 
 // Queue a command for the player to pick up on its next inbox poll.
-const PLAYER_COMMAND_TYPES = ['next', 'pause', 'resume', 'set-pitch'];
+// Contract types (the player implements handlers for each):
+//   next, pause, resume (Play = resume; there is no 'play' type),
+//   set-pitch {semitones}, queue-add {trackId, singer},
+//   rotation-next, rotation-add, pause-singer {queueId, paused},
+//   filler {on}.
+// Extra, dashboard-only type (server-side only for now; the player
+// handler lands in integration, see README "Dashboard hub"):
+//   ticker {enabled?, text?, includeNext?, count?, format?}.
+// Every payload field is validated and capped here; a bad payload
+// is a 400 and nothing is queued.
+const PLAYER_COMMAND_TYPES = ['next', 'pause', 'resume', 'set-pitch', 'queue-add', 'rotation-next', 'rotation-add', 'pause-singer', 'filler', 'ticker'];
 app.post('/api/admin/venues/:id/player-command', requireAdmin, (req, res) => {
     const found = ownPlayerVenue(req, res);
     if (!found) return;
@@ -1511,13 +1544,67 @@ app.post('/api/admin/venues/:id/player-command', requireAdmin, (req, res) => {
     const body = req.body || {};
     const type = String(body.type || '');
     if (!PLAYER_COMMAND_TYPES.includes(type)) {
-        return res.status(400).json({ error: 'Command type must be next, pause, resume, or set-pitch.' });
+        return res.status(400).json({ error: 'Command type must be next, pause, resume, set-pitch, queue-add, rotation-next, rotation-add, pause-singer, filler, or ticker.' });
     }
     const command = { id: 'cmd-' + Date.now().toString(36) + crypto.randomBytes(4).toString('hex'), type };
     if (type === 'set-pitch') {
         command.semitones = Math.max(-5, Math.min(5, parseInt(body.semitones) || 0));
+    } else if (type === 'queue-add') {
+        const trackId = String(body.trackId || '').trim().slice(0, 100);
+        const singer = String(body.singer || '').trim().slice(0, 60);
+        if (!trackId || !singer) {
+            return res.status(400).json({ error: 'queue-add needs a trackId and a singer name.' });
+        }
+        command.trackId = trackId;
+        command.singer = singer;
+    } else if (type === 'pause-singer') {
+        const queueId = String(body.queueId || '').trim().slice(0, 100);
+        if (!queueId || typeof body.paused !== 'boolean') {
+            return res.status(400).json({ error: 'pause-singer needs a queueId and a paused boolean.' });
+        }
+        command.queueId = queueId;
+        command.paused = body.paused;
+    } else if (type === 'filler') {
+        if (typeof body.on !== 'boolean') {
+            return res.status(400).json({ error: 'filler needs an on boolean.' });
+        }
+        command.on = body.on;
+    } else if (type === 'ticker') {
+        // All fields optional, but at least one must be present;
+        // each present field is type-checked and capped.
+        const hasField = body.enabled !== undefined || body.text !== undefined ||
+            body.includeNext !== undefined || body.count !== undefined || body.format !== undefined;
+        if (!hasField) {
+            return res.status(400).json({ error: 'ticker needs at least one of enabled, text, includeNext, count, or format.' });
+        }
+        if (body.enabled !== undefined) {
+            if (typeof body.enabled !== 'boolean') return res.status(400).json({ error: 'ticker enabled must be a boolean.' });
+            command.enabled = body.enabled;
+        }
+        if (body.text !== undefined) {
+            if (typeof body.text !== 'string') return res.status(400).json({ error: 'ticker text must be a string.' });
+            command.text = body.text.slice(0, 500);
+        }
+        if (body.includeNext !== undefined) {
+            if (typeof body.includeNext !== 'boolean') return res.status(400).json({ error: 'ticker includeNext must be a boolean.' });
+            command.includeNext = body.includeNext;
+        }
+        if (body.count !== undefined) {
+            const count = parseInt(body.count);
+            if (isNaN(count)) return res.status(400).json({ error: 'ticker count must be a number.' });
+            command.count = Math.max(1, Math.min(10, count));
+        }
+        if (body.format !== undefined) {
+            if (!['name', 'song', 'name-song'].includes(body.format)) {
+                return res.status(400).json({ error: 'ticker format must be name, song, or name-song.' });
+            }
+            command.format = body.format;
+        }
     }
     const state = loadPlayerState(found.venue);
+    if (state.pendingCommands.length >= 500) {
+        return res.status(400).json({ error: 'Too many un-acked player commands are queued. Wait for the player to pick them up.' });
+    }
     state.pendingCommands.push(command);
     state.updatedAt = new Date().toISOString();
     savePlayerState(state);

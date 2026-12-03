@@ -199,6 +199,80 @@ in the search results adds it to the rotation and closes the
 dialog right away. Fill in the singer's name and initials first;
 if they're missing, tapping a song says so instead of adding it.
 
+## Dashboard hub: the linked karaoke player (v3.7)
+
+The admin dashboard is the hub for the whole show. The karaoke
+player runs on Bruce's Mac as the audio engine and file source;
+the dashboard drives it from anywhere, and the player windows
+are Mac-local.
+
+**How it links.** In the dashboard, Venue > Modify Current
+Venue > Player link generates a 64-hex link token (only its
+SHA-256 hash is stored). The player links itself with the
+owner's login (`POST /api/player/link`) or by pasting the token
+into its config. The player then pushes its state (queue, now
+playing, pitch, rotation, catalog) to the server every second
+when anything changes, and polls the server inbox for singer
+requests and host commands. The server never holds song files:
+it only mirrors catalog metadata (artist/title/key/genre/
+trackId) for the singer songbook.
+
+**What lives in the dashboard (Player panel).** Play, Pause,
+Next, pitch (-5 to +5, current value shown), add songs from the
+mirrored player catalog (search + singer name, only songs the
+Mac player can actually play), rotation controls (Start Next
+Rotation, Add Rotation, pause/resume per singer in the queue),
+filler music start/stop, the singer-display ticker (text,
+on/off, next singers, count, format), and the queue grouped by
+rotation with now playing highlighted. The panel polls the
+synced player state every 10 seconds and mirrors it back. Play
+sends the `resume` command; there is no separate `play` type.
+
+**What opens the player's own page in a new window.** Library
+work (LYRX XML import, library search, metadata editing),
+player settings (karaoke folder, LYRX path, filler source and
+Spotify, new-singer placement, singer-display background and
+branding), and per-track key detection, stems, and lyrics all
+need the Mac's local files, so they open from the dashboard's
+"Open player" button (`<player address>/`) instead of living in
+the dashboard. The singer display opens the same way
+(`<player address>/singer.html`). The split rule is simple:
+anything that can work remotely through the sync command
+channel lives directly in the dashboard; anything that needs
+local file access opens the player's page in a new window, so
+it is still one click from the dashboard.
+
+**Mac constraint.** Sound still comes from the Mac: the player
+operator page must stay open in a background tab on the Mac
+for sound, and the player windows above open on the Mac, so
+the dashboard must be open in the Mac's browser on show night
+for those buttons to work. Queue and request management in the
+dashboard works from anywhere; the player windows are
+Mac-local. The panel says the same thing in a hint above the
+controls.
+
+**Unlinked or offline.** When no player is linked to the venue,
+the panel says so and the venue works as before (local inbox
+and rotation). When a linked player has not synced in the last
+~60 seconds, the panel says it is offline, shows a hint to
+open the player on the Mac, and the controls are disabled, not
+dead. The "Open player" and "Open singer display" buttons are
+also disabled until the player reports its own address
+(`playerBaseUrl`) in a sync.
+
+**Commands the dashboard can send** (`POST
+/api/admin/venues/:id/player-command`, admin only, queued for
+the player to pick up on its next inbox poll): `next`, `pause`,
+`resume`, `set-pitch` (semitones, clamped -5 to 5),
+`queue-add` (trackId, singer), `rotation-next`,
+`rotation-add`, `pause-singer` (queueId, paused boolean),
+`filler` (on boolean), and `ticker` (enabled, text,
+includeNext, count 1-10, format name/song/name-song). The
+`ticker` type is server-side only for now: the dashboard sends
+it, and the player-side handler for it lands in integration.
+All payload fields are validated and capped on the server; a
+bad payload is a 400 and nothing is queued.
+
 ## Updating
 
 ```bash
@@ -235,6 +309,11 @@ You can also change it from the dashboard (Account section).
 - Data: `songs.json` (shared library), `accounts.json` (logins),
   `hosts/<account-id>/` (venues, queue, history, settings, feedback),
   `setup.json` (first-run wizard state)
+- Player sync state: `players/<venue-id>/player-state.json`
+  (synced queue/now playing/pitch/rotation, pending requests and
+  commands, the player's base URL) and
+  `players/<venue-id>/player-catalog.json` (mirrored catalog
+  metadata only, never song files)
 - Backups: `/opt/karaoke-system/backups/<timestamp>/`
 - Service: `/etc/systemd/system/karaoke.service`
 - Web: `/etc/nginx/sites-available/karaoke` (when setup-web ran)
