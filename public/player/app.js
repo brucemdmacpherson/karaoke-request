@@ -252,6 +252,10 @@ function updateFolderUI() {
         if (pickBtn) pickBtn.disabled = true;
         if (changeBtn) changeBtn.disabled = true;
         if (reconnectBtn) reconnectBtn.style.display = 'none';
+        const xmlBtn = $('pickXmlBtn');
+        const importBtn = $('importXmlBtn');
+        if (xmlBtn) xmlBtn.disabled = true;
+        if (importBtn) importBtn.disabled = true;
         if (folderNo) folderNo.style.display = '';
         if (folderYes) folderYes.style.display = 'none';
         return;
@@ -503,15 +507,14 @@ async function importXml() {
     setImportStatus('Looking for database.xml...');
     let handle = await findXmlFileHandle();
     if (!handle) {
-        setImportStatus('database.xml is not at the folder root. Pick the LYRX database file.');
-        handle = await pickXmlFile();
-        if (handle) {
-            try { await DB.setMeta('lyrxXmlHandle', { handle: handle, name: handle.name }); } catch (e) {}
-        }
-    }
-    if (!handle) {
+        // Do NOT open the file picker here: the folder lookup above
+        // is async, so by now the click's user gesture has expired
+        // and Chrome refuses to open a picker (SecurityError) with
+        // nothing visibly happening. The user picks the file with
+        // the "Pick database.xml file..." button instead, which
+        // calls the picker straight from the click.
         importRunning = false;
-        setImportStatus('No database.xml selected. Import cancelled.');
+        setImportStatus('database.xml is not at the folder root. Click "Pick database.xml file..." to choose it, then click "Import LYRX database" again.');
         return;
     }
     let file;

@@ -1,9 +1,9 @@
 #!/bin/bash
 # ============================================================
-# KARAOKE REQUEST SYSTEM v3.9.1 - install.sh (Ubuntu)
+# KARAOKE REQUEST SYSTEM v3.9.2 - install.sh (Ubuntu)
 #
 # One script for install, update, rollback, and owner password
-# reset. Run it from the extracted v3.9.1 folder:
+# reset. Run it from the extracted v3.9.2 folder:
 #
 #   sudo ./install.sh                     fresh install, or update
 #                                         an existing install
@@ -16,7 +16,7 @@
 #   - Installs Node.js 20 LTS if missing or older than 18
 #     (via NodeSource on Ubuntu/Debian; otherwise it tells you
 #     to install Node 18+ from https://nodejs.org)
-#   - Copies the v3.9.1 files into /opt/karaoke-system
+#   - Copies the v3.9.2 files into /opt/karaoke-system
 #   - NEVER touches your data: songs.json, accounts.json, and
 #     hosts/ (venues, queues, history, settings) are left alone
 #   - On update, backs up the current code first, under
@@ -39,7 +39,7 @@
 # ============================================================
 set -e
 
-VERSION="3.9.1"
+VERSION="3.9.2"
 APP_DIR="${APP_DIR:-/opt/karaoke-system}"
 SRC_DIR="$(cd "$(dirname "$0")" && pwd)"
 BACKUP_ROOT="$APP_DIR/backups"
@@ -56,7 +56,7 @@ require_root() {
 
 check_files() {
     for f in "server.js" "package.json" "karaoke.service" "public/index.html" "public/admin.html" "public/queue.html" "public/setup.html" "public/player/index.html" "public/vendor/tailwind.js" "public/vendor/qrcode.min.js"; do
-        [ -f "$SRC_DIR/$f" ] || die "Missing $SRC_DIR/$f - run this script from the extracted v3.9.1 folder."
+        [ -f "$SRC_DIR/$f" ] || die "Missing $SRC_DIR/$f - run this script from the extracted v3.9.2 folder."
     done
 }
 
