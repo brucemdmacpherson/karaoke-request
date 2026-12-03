@@ -1,3 +1,15 @@
+# Karaoke Request System v3.9.10 - Changes (2026-12-03)
+
+Change record: `2026-12-03 | Buddy | Muse | Muse Spark | Lazy zip check at playback; renumbered from v3.9.9 because Ken's fixes-phase1 branch took that number.`
+
+## NEW in v3.9.10: the LYRX import is fast (lazy zip check at playback)
+
+- **Import no longer opens zip files.** Resolving a zip track used to mean reading the whole .zip and parsing its entries with JSZip to confirm the mp3+cdg pair, one file read per zip track, about 750 tracks a minute on the real 373k-track library, so a full import took roughly 8 hours. Import now resolves a zip track by path only (the XML fnam, falling back to the existing filename search) and records it as found. The import produces the same library records (same ids, artist, title, genre, file paths) and the same progress reporting, just without the per-zip reads.
+- **The zip contents are checked at playback time instead.** When a zip track loads, the player opens the zip (it has to read it anyway to play it) and finds the first mp3+cdg pair. A track whose zip is missing the pair, or cannot be opened at all, is marked missing right then, the status line names the track, and the queue moves on to the next song the way the Next button does. A track whose pair is found has its entries saved, so later loads use them directly. Tracks imported before this version already carry their entries and play exactly as before.
+- **Non-zip tracks are unchanged.** Plain audio, video, and loose mp3+cdg pairs keep their existing existence checks.
+
+---
+
 # Karaoke Request System v3.9.8 - Changes (2026-12-03)
 
 ## NEW in v3.9.8: the ticker and singer-display look follow the venue

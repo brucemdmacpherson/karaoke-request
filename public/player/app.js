@@ -675,6 +675,7 @@ function trackRecordFromXml(attrs) {
         graphicsEntry: '',
         audioPath: '',
         graphicsPath: '',
+        zipUnverified: false,
         key: null,
         edited: false,
         _rel: null
@@ -1065,7 +1066,39 @@ function stopPlayback() {
     broadcastState();
 }
 
-async function loadTrack(item, autoplay) {
+// A zip track whose contents fail the lazy check at playback
+// time (no mp3+cdg pair inside, or the zip cannot be opened):
+// mark it missing in the library (persisted, so singer requests
+// and the catalog stop offering it), tell the host which track
+// failed, and move on to the next queue item the way the Next
+// button does (queue.next() + load the next item). Returns the
+// result of loading the next item, or false when the queue is
+// exhausted. `depth` bounds the chain when several bad zips sit
+// in a row.
+async function skipBadZipTrack(item, track, reason, depth) {
+    track.missing = true;
+    track.zipUnverified = false;
+    try { await DB.putTrack(sanitiseTrack(track)); } catch (e) {}
+    bumpCatalogVersion();
+    state.backupDirty = true;
+    setStatus(reason + ' Marked missing.');
+    const nextId = state.queue.nextPlayableId(item.queueId);
+    if (!nextId || (depth || 0) >= 50) {
+        state.loadingQueueId = null;
+        return false;
+    }
+    const next = state.queue.state.queue.find(q => q.queueId === nextId);
+    if (!next) {
+        state.loadingQueueId = null;
+        return false;
+    }
+    state.queue.play(nextId);
+    saveQueueSession();
+    refreshQueue();
+    return loadTrack(next, true, (depth || 0) + 1);
+}
+
+async function loadTrack(item, autoplay, depth) {
     // A singer track always wins over Spotify filler (the local
     // filler is a queue item and is handled by isFillerCurrent).
     if (state.spotifyFillerPlaying) pauseSpotifyFiller();
@@ -1091,10 +1124,44 @@ async function loadTrack(item, autoplay) {
             if (track.source === 'zip') {
                 const file = await fileForTrack(track);
                 if (!file) throw new Error('File is no longer on the drive.');
-                const zip = await JSZip.loadAsync(file);
-                const audioEntry = zip.file(track.audioEntry);
-                const cdgEntry = zip.file(track.graphicsEntry);
-                if (!audioEntry || !cdgEntry) throw new Error('Zip is missing its mp3 or cdg.');
+                const label = (track.artist ? track.artist + ' - ' : '') + track.title;
+                let zip;
+                try {
+                    zip = await JSZip.loadAsync(file);
+                } catch (e) {
+                    // Unreadable/corrupt zip: the lazy check fails
+                    // here, before any entry is read.
+                    state.loadingQueueId = null;
+                    return await skipBadZipTrack(item, track,
+                        'Could not open the zip for ' + label + ': ' +
+                        (e && e.message ? e.message : String(e)), depth);
+                }
+                let audioEntry = track.audioEntry ? zip.file(track.audioEntry) : null;
+                let cdgEntry = track.graphicsEntry ? zip.file(track.graphicsEntry) : null;
+                if (!audioEntry || !cdgEntry) {
+                    if (!track.audioEntry || !track.graphicsEntry) {
+                        // Unverified at import (v3.9.10): discover
+                        // the pair from the zip listing now. The
+                        // zip is already loaded, so this costs
+                        // nothing extra.
+                        const pair = ResolveLib.findZipPair(Object.keys(zip.files));
+                        if (pair) {
+                            track.audioEntry = pair.audioEntry;
+                            track.graphicsEntry = pair.graphicsEntry;
+                            track.zipUnverified = false;
+                            try { await DB.putTrack(sanitiseTrack(track)); } catch (e) {}
+                            audioEntry = zip.file(pair.audioEntry);
+                            cdgEntry = zip.file(pair.graphicsEntry);
+                        }
+                    }
+                }
+                if (!audioEntry || !cdgEntry) {
+                    // No mp3+cdg pair in this zip (or the stored
+                    // entries are gone): the track cannot play.
+                    state.loadingQueueId = null;
+                    return await skipBadZipTrack(item, track,
+                        'That zip has no mp3+cdg pair inside: ' + label + '.', depth);
+                }
                 current.audioUrl = trackBlobUrl(await audioEntry.async('blob'));
                 current.cdgUrl = trackBlobUrl(await cdgEntry.async('blob'));
                 audioBuf = await audioEntry.async('arraybuffer');
@@ -1426,8 +1493,12 @@ async function onTrackEnded() {
         if (res && res.nowPlaying) {
             const next = state.queue.state.queue.find(q => q.queueId === res.nowPlaying);
             if (next) {
-                await loadTrack(next, true);
-                return;
+                // loadTrack returns false when the next item cannot
+                // be loaded (file missing, corrupt zip): fall through
+                // to the idle state instead of leaving the finished
+                // track as the stale current track.
+                const ok = await loadTrack(next, true);
+                if (ok) return;
             }
         }
         state.current = null;
