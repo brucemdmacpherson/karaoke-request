@@ -47,6 +47,36 @@ Small, high-value fixes. Each one should land as its own commit with a test (see
 
 **Exit criteria for Phase 1:** tests pass, dependency audit is clean, the routing probe is fixed, and the owner password is no longer kept in plain text.
 
+### Phase 1 status (2026-12-03)
+
+Done on branch `fixes-phase1` (approved by Buddy), not yet merged into `main`. Details are in CHANGES.md, AUDIT.md (v3.9.8 addendum) and TESTS.md.
+
+| # | Status | Notes |
+|---|---|---|
+| 1.1 | Done | `npm test` runs 43 tests from `tests/`. Each test file starts its own throwaway copy of the server in a temp folder, so real data is never touched. The server reads `KARAOKE_PORT` (tests only) so tests can run next to a live server. |
+| 1.2 | Done | `package-lock.json` committed. Use `npm ci` for a clean install. |
+| 1.3 | Done | nodemailer 10.6.3, `npm audit --omit=dev` clean. **Node 20 is now the minimum** (`install.sh` updated). Email tests use a local SMTP stand-in (`tests/helpers/smtp-sink.js`), not a real mail server. |
+| 1.4 | Done | Unknown or deleted `venueId`/`code` gets 404 on all 10 public routes. See follow-up 1.8 for the singer-page side. |
+| 1.5 | Open | Not in this batch. |
+| 1.6 | Done | Generic error messages; real errors logged. See follow-up 1.9. |
+| 1.7 | Open | Not in this batch. |
+| 3.1 | Done (early) | 12-hour idle timeout (`ADMIN_IDLE_TIMEOUT_MS`), refreshed by every admin call, so an open dashboard or linked player never logs out mid-show. Expiry on password change was already in place. `KARAOKE_ADMIN_IDLE_MS` shortens it for tests only. |
+
+How "a test that would have failed before the fix" was checked: each new test file was also run once against the previous `server.js`. Routing: 8 tests failed there; errors: 7; session: 2. All pass on the fixed code. Those failures are the proof, not open problems.
+
+Not tested: real SMTP delivery, a real `install.sh` or Docker install, a real 12-hour wait, real Chrome on the show Mac. A one-off browser check (Playwright, headless Chromium) of dashboard login and the player handoff passed 9 of 9; it is described in TESTS.md and is not part of `npm test`.
+
+### Follow-ups found during Phase 1 (ready to pick up, need Buddy's approval)
+
+| # | Item | Found in | Effort | Done when |
+|---|---|---|---|---|
+| 1.8 | **Old `?venue=` links: show the venue-code box.** Since 1.4, a link or QR code for a deleted venue gets 404 from `/api/config` and `/api/songs`. `public/index.html` does not handle that: the song list stays on its loading state and the singer gets no message. Fix in the page only: when `/api/config` answers 404, open the existing join (venue code) box with a short message ("This venue link is out of date. Enter the code shown at the bar.") and stop loading. Make `fetchSongs` check `res.ok` and show "Couldn't load songs" instead of failing. Same pattern in `public/queue.html`. No server change. | 1.4 | S | Browser test: `/?venue=<deleted id>` shows the code box; entering a valid code loads that venue. Current links unchanged. |
+| 1.9 | **Repeated query keys crash some routes.** With the `simple` query parser, `?q=a&q=b` arrives as an array, and code that calls `.trim()` on it throws. Affected: `GET /api/songs` (`q`), `GET /api/my-history` (`name`, `initials`), and the owner's song list search (`q`). Since 1.6 this is a generic 500 that is logged, so nothing leaks, but anyone can fill the log. Fix: one small middleware in `server.js`, next to the `req.body` guard, that keeps the first value when a query key arrives as an array. That covers every route, including future ones. | 1.6 testing | S | Added to `tests/errors.test.js`: `?q=a&q=b` on `/api/songs` and a repeated `name` on `/api/my-history` return 200. Both fail on the current code. |
+
+Suggested order: 1.9 first (one middleware, very low risk), then 1.8 (small, but check it on a phone afterward).
+
+Version note: this batch was numbered v3.9.8 on the branch, but Buddy's PR #12 (per-venue player settings) also shipped as v3.9.8 on `main` the same day. When the branch is merged, the phase 1 release should be renumbered (v3.9.9) and the `server.js`, `package.json`, `install.sh`, `CHANGES.md`, `AUDIT.md` and `README.md` version lines resolved.
+
 ---
 
 ## Phase 2: Must (run it safely)
@@ -150,3 +180,9 @@ Optional. Not needed to fix the Must items. Suggested as a Phase 4 item, with th
 3. Do item 1.4 (the routing fix). It is the one bug a singer can trigger by accident.
 4. Do item 1.5 (remove the owner password from `.env`).
 5. Schedule a backup test (item 2.2) before anything else changes on the live machine.
+
+## Change log
+
+| Date | Person | Harness | Model | Change |
+|---|---|---|---|---|
+| 2026-12-03 | Ken | Claude Code | Claude Opus 5.5 | Added Phase 1 status, follow-ups 1.8 and 1.9 with recommended fixes, and the version note about the v3.9.8 clash with Buddy's PR #12. Earlier rows of this plan were not changed. |
