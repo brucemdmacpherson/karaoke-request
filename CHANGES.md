@@ -1,3 +1,12 @@
+# Karaoke Request System v3.9.2 - Changes (2026-12-03)
+
+## FIXED in v3.9.2: the database.xml picker could silently fail to open
+
+- **"Import LYRX database" no longer tries to open the file picker itself.** When `database.xml` is not at the folder root, the import first looks the folder up (an async step), and by the time it opened the picker the click's user gesture had expired, so Chrome refused to open the dialog with nothing visibly happening. The import now stops and tells you to click "Pick database.xml file..." instead, which opens the picker straight from the click, then click "Import LYRX database" again. If the XML is at the folder root, import still finds it directly and no picker is needed.
+- **Non-Chrome browsers now show the player buttons as disabled.** Safari and Firefox cannot pick a folder or a file, but the "Pick database.xml file..." and "Import LYRX database" buttons stayed enabled and did nothing when clicked. They are now disabled with the "Use Chrome" notice, like the folder button already was. The player is Chrome-only.
+
+---
+
 # Karaoke Request System v3.9.1 - Changes (2026-12-03)
 
 ## FIXED in v3.9.1: the installer now copies the player and vendored libraries
