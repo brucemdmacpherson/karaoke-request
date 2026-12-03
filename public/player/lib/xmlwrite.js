@@ -56,10 +56,15 @@
 
     // Replace one attribute's value in a <track ... /> line, or add
     // the attribute just before the closing '/>' when it is absent.
+    // The replacement is passed as a function, not a string: a string
+    // replacement treats "$$", "$&", "$'" and "$`" in a song title as
+    // special patterns and corrupts the line. \b keeps "titl" from
+    // matching inside a longer attribute name.
     function setAttr(line, name, value) {
-        var re = new RegExp(name + '="[^"]*"');
-        if (re.test(line)) return line.replace(re, name + '="' + escapeXmlAttr(value) + '"');
-        return line.replace(/\/>\s*$/, ' ' + name + '="' + escapeXmlAttr(value) + '" />');
+        var attr = name + '="' + escapeXmlAttr(value) + '"';
+        var re = new RegExp('\\b' + name + '="[^"]*"');
+        if (re.test(line)) return line.replace(re, function () { return attr; });
+        return line.replace(/\/>\s*$/, function () { return ' ' + attr + ' />'; });
     }
 
     // Transform one complete <track ... /> element (possibly

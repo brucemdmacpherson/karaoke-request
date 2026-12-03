@@ -1,3 +1,13 @@
+# Karaoke Request System v3.9.7 - Changes (2026-12-03)
+
+## FIXED in v3.9.7: "Sync changes to LYRX XML" could corrupt database.xml
+
+- **Song titles with a dollar sign could be written wrong.** When an edited title, artist, or genre contained `$$`, `$'`, `$&`, or `` $` ``, the write-back treated those as special codes: `Cash $$ Money` lost a `$`, and `Song $' Title` broke the whole `<track>` line (duplicate attributes), which LYRX may refuse to load. The value is now written exactly as typed. The attribute match also checks the whole name, so `titl` can never match inside a longer attribute name.
+- **First automated tests in the repo.** `npm test` now runs `tests/xmlwrite.test.js` (dollar-sign titles, XML special characters, other tracks left untouched). Found in the v3.9 review (docs/v3.9-review.md, finding 1).
+- Still recommended: try a write-back on a copy of the real `database.xml` before using it on the live one.
+
+---
+
 # Karaoke Request System v3.9.6 - Changes (2026-12-03)
 
 ## NEW in v3.9.6: Spotify filler music

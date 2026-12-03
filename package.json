@@ -13,8 +13,8 @@
   "name": "karaoke-system",
   "scripts": {
     "start": "node server.js",
-    "test": "echo \"Error: no test specified\" && exit 1"
+    "test": "node --test tests/*.test.js"
   },
   "type": "commonjs",
-  "version": "3.9.6"
+  "version": "3.9.7"
 }
