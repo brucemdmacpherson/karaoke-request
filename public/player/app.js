@@ -1,0 +1,2050 @@
+// Karaoke Player (browser-only engine), operator window.
+// No server, no install: this page IS the player. It runs in a
+// Chrome tab, reads the LYRX database.xml and the song files
+// straight from the karaoke folder Bruce picks (File System Access
+// API), plays CDG (mp3+g) and video from File handles via blob
+// URLs, pitch shifts with SoundTouch, and drives the singer
+// display window over a BroadcastChannel. The library lives in
+// IndexedDB; the folder handle is retained there too, so the
+// folder re-attaches night to night without a new picker. Closing
+// the tab ends the session; nothing runs in the background.
+// Reuses the Node player's browser code: cdg.js (CDG decoder),
+// vendor/soundtouch.js (pitch), vendor/jszip.min.js (zip CDG),
+// lrc.js (synced lyrics), ticker.js (singer ticker), and the
+// queue/rotation rules (lib/queue.js). Server-only features are
+// not here: no request-server sync, no Spotify, no stems, no key
+// detection, no filler. Those are future phases.
+import { SoundTouch, SimpleFilter, WebAudioBufferSource, getWebAudioNode } from './vendor/soundtouch.js';
+
+const $ = id => document.getElementById(id);
+const BC_NAME = 'karaoke-browser-player';
+const bc = ('BroadcastChannel' in window) ? new BroadcastChannel(BC_NAME) : null;
+const DB = window.KaraokeDB;
+const LyrixXml = window.LyrixXml;
+const Search = window.KaraokeSearch;
+const QueueLib = window.KaraokeQueue;
+const Files = window.KaraokeFiles;
+const ResolveLib = window.KaraokeResolve;
+const ServerLink = window.KaraokeServerLink;
+const XmlWrite = window.KaraokeXmlWrite;
+
+// --- state -------------------------------------------------------------
+const state = {
+    library: [],            // track records from IndexedDB (with _hay)
+    libraryById: new Map(),
+    queue: null,            // KaraokeQueue instance (its state.nowPlaying is the source of truth)
+    pitch: 0,
+    volume: 0.9,
+    playing: false,
+    position: 0,
+    duration: 0,
+    current: null,          // {item, kind, artist, title, singer, trackId, audioBuffer, cdgData, videoUrl, audioUrl, cdgUrl, lyrics, lyricsText}
+    seeking: false,
+    settings: null,
+    currentRotation: 1,
+    loadingQueueId: null,
+    blobUrls: [],           // blob URLs to revoke on track change
+    // --- show link (v3.9, request server) -------------------------
+    venueId: null,          // venue this tab is running the show for
+    link: null,             // KaraokeServerLink instance (null until linked)
+    linkAuthed: false,      // an admin token is available
+    catalogVersion: 0,      // bumped on import/edit; pushed when ahead of catalogSyncedVersion
+    catalogSyncedVersion: 0,
+    backupVersion: 0,       // bumped on each backup push
+    backupDirty: false,     // library changed since the last backup push
+    lastBackupPushAt: 0,
+    filler: false           // filler-music mode (random audio tracks when nothing is queued)
+};
+
+let audioCtx = null, gainNode = null;
+let soundTouch = null, filter = null, webNode = null;
+let decoder = window.CdgDecoder.createDecoder();
+let lastCdgPacket = 0;
+let singerWindow = null;
+let editingTrackId = null;
+
+// Stage elements (module scripts run after the DOM is parsed, so
+// these exist at load time).
+const cdgCanvas = $('cdgCanvas');
+const cdgCtx = cdgCanvas.getContext('2d');
+const videoEl = $('videoEl');
+
+let rootHandle = null;      // FileSystemDirectoryHandle (retained)
+let rootName = '';
+let resolver = null;        // FileResolver for the picked folder
+let xmlFileHandle = null;   // FileSystemFileHandle for database.xml (when picked separately)
+let folderAttached = false;
+
+const SESSION_QUEUE_KEY = 'karaoke-browser-player-queue-v1';
+
+function fmtTime(s) {
+    if (!isFinite(s) || s < 0) s = 0;
+    const m = Math.floor(s / 60), sec = Math.floor(s % 60);
+    return m + ':' + String(sec).padStart(2, '0');
+}
+
+function setStatus(text) { $('statusLine').textContent = text; }
+function setFolderStatus(text) { $('folderLine').textContent = text; }
+
+// --- audio ---------------------------------------------------------------
+function ensureAudio() {
+    if (!audioCtx) {
+        audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+        gainNode = audioCtx.createGain();
+        gainNode.gain.value = state.volume;
+        gainNode.connect(audioCtx.destination);
+    }
+    if (audioCtx.state === 'suspended') audioCtx.resume();
+    return audioCtx;
+}
+
+function currentPosition() {
+    if (state.playing && filter && state.current && state.current.audioBuffer) {
+        return filter.sourcePosition / state.current.audioBuffer.sampleRate;
+    }
+    return state.position;
+}
+
+// --- broadcast to the singer window --------------------------------------
+function nextSingers(count) {
+    const q = state.queue.state.queue;
+    const idx = q.findIndex(item => item.queueId === state.queue.state.nowPlaying);
+    const out = [];
+    for (let i = idx + 1; i < q.length && out.length < (count || 3); i++) {
+        if (!q[i].paused) out.push(q[i]);
+    }
+    return out;
+}
+
+function nextSingerName() {
+    const next = nextSingers(1);
+    return next.length ? (next[0].singer || 'Next singer') : '';
+}
+
+function broadcastSong() {
+    if (!bc || !state.current) return;
+    const c = state.current;
+    bc.postMessage({
+        type: 'song',
+        kind: c.kind,
+        artist: c.artist,
+        title: c.title,
+        singer: c.singer,
+        nextSinger: nextSingerName(),
+        trackId: c.trackId || (c.item && c.item.trackId ? c.item.trackId : null),
+        audioUrl: c.audioUrl || null,
+        cdgUrl: c.cdgUrl || null,
+        videoUrl: c.videoUrl || null,
+        duration: state.duration,
+        lyricsText: c.lyricsText || null
+    });
+}
+
+function broadcastState() {
+    if (!bc || !state.current) return;
+    const c = state.current;
+    bc.postMessage({
+        type: 'state',
+        position: currentPosition(),
+        duration: state.duration,
+        playing: state.playing,
+        pitch: state.pitch,
+        singer: c.singer,
+        nextSinger: nextSingerName(),
+        kind: c.kind
+    });
+}
+
+function broadcastQueue() {
+    if (!bc) return;
+    bc.postMessage({
+        type: 'queue',
+        nextSingers: nextSingers(10).map(q => ({ singer: q.singer, artist: q.artist, title: q.title })),
+        idle: !state.current,
+        currentRotation: state.currentRotation,
+        settings: state.settings
+    });
+}
+
+function broadcastSettings() {
+    if (!bc) return;
+    bc.postMessage({ type: 'settings', settings: state.settings });
+}
+
+if (bc) {
+    bc.onmessage = ev => {
+        if (ev.data && ev.data.type === 'hello') {
+            broadcastSong();
+            broadcastState();
+            broadcastQueue();
+            broadcastSettings();
+        }
+    };
+}
+
+// --- settings --------------------------------------------------------------
+const DEFAULT_SETTINGS = {
+    placement: 'bottom',
+    showName: '',
+    announcement: '',
+    tickerEnabled: false,
+    tickerText: '',
+    tickerIncludeNext: true,
+    tickerCount: 3,
+    tickerFormat: 'name-song'
+};
+
+async function loadSettings() {
+    state.settings = Object.assign({}, DEFAULT_SETTINGS);
+    try {
+        for (const key of Object.keys(DEFAULT_SETTINGS)) {
+            const v = await DB.getSetting('settings:' + key, undefined);
+            if (v !== undefined) state.settings[key] = v;
+        }
+    } catch (e) { /* settings stay default */ }
+    applySettingsToUI();
+}
+
+async function saveSetting(key, value) {
+    state.settings[key] = value;
+    try { await DB.setSetting('settings:' + key, value); } catch (e) {}
+    broadcastSettings();
+    broadcastQueue();
+}
+
+function applySettingsToUI() {
+    const s = state.settings;
+    if (!s) return;
+    const set = (id, v) => { const el = $(id); if (el) el.value = v; };
+    const setChecked = (id, v) => { const el = $(id); if (el) el.checked = !!v; };
+    set('placementSel', s.placement);
+    set('showNameInput', s.showName);
+    set('announcementInput', s.announcement);
+    setChecked('tickerEnabledChk', s.tickerEnabled);
+    set('tickerTextInput', s.tickerText);
+    setChecked('tickerIncludeNextChk', s.tickerIncludeNext);
+    set('tickerCountInput', s.tickerCount);
+    set('tickerFormatSel', s.tickerFormat);
+}
+
+// --- folder pick + retention ----------------------------------------------
+// The picked folder handle is stored in IndexedDB. On load, the
+// handle is restored and queryPermission() is checked: 'granted'
+// re-attaches with no prompt at all; 'prompt' shows a one-click
+// "Reconnect folder" button (requestPermission needs a user
+// gesture); 'denied' or a missing handle falls back to the picker.
+// The folder does not change night to night, so once it is stored
+// Bruce never picks it again unless permission was revoked.
+function folderSupported() {
+    return typeof window.showDirectoryPicker === 'function' &&
+        typeof window.indexedDB !== 'undefined';
+}
+
+function updateFolderUI() {
+    const nameEl = $('folderName');
+    const pickBtn = $('pickFolderBtn');
+    const changeBtn = $('changeFolderBtn');
+    const reconnectBtn = $('reconnectFolderBtn');
+    const folderNo = $('folderNo');
+    const folderYes = $('folderYes');
+    if (!folderSupported()) {
+        if (nameEl) nameEl.textContent = 'This browser cannot pick a folder. Use Chrome.';
+        if (pickBtn) pickBtn.disabled = true;
+        if (changeBtn) changeBtn.disabled = true;
+        if (reconnectBtn) reconnectBtn.style.display = 'none';
+        if (folderNo) folderNo.style.display = '';
+        if (folderYes) folderYes.style.display = 'none';
+        return;
+    }
+    if (folderAttached && rootName) {
+        if (nameEl) nameEl.textContent = 'Folder: ' + rootName + ' (retained)';
+        if (pickBtn) pickBtn.style.display = 'none';
+        if (changeBtn) changeBtn.style.display = '';
+        if (reconnectBtn) reconnectBtn.style.display = 'none';
+        if (folderNo) folderNo.style.display = 'none';
+        if (folderYes) folderYes.style.display = '';
+    } else if (rootHandle && !folderAttached) {
+        // Stored handle exists but permission is only 'prompt'.
+        if (nameEl) nameEl.textContent = 'Folder: ' + rootName + ' (permission needed - click Reconnect)';
+        if (pickBtn) pickBtn.style.display = 'none';
+        if (changeBtn) changeBtn.style.display = '';
+        if (reconnectBtn) reconnectBtn.style.display = '';
+        if (folderNo) folderNo.style.display = 'none';
+        if (folderYes) folderYes.style.display = '';
+    } else {
+        if (nameEl) nameEl.textContent = 'No folder picked yet.';
+        if (pickBtn) pickBtn.style.display = '';
+        if (changeBtn) changeBtn.style.display = 'none';
+        if (reconnectBtn) reconnectBtn.style.display = 'none';
+        if (folderNo) folderNo.style.display = '';
+        if (folderYes) folderYes.style.display = 'none';
+    }
+}
+
+function attachFolder(handle, name) {
+    rootHandle = handle;
+    rootName = name || handle.name || '';
+    resolver = new ResolveLib.FileResolver(handle);
+    folderAttached = true;
+    updateFolderUI();
+}
+
+async function restoreFolder() {
+    updateFolderUI();
+    if (!folderSupported()) {
+        setFolderStatus('Folder picking needs Chrome (File System Access API).');
+        return false;
+    }
+    let stored = null;
+    try { stored = await DB.getHandle(); } catch (e) { stored = null; }
+    if (!stored || !stored.handle) {
+        setFolderStatus('Pick your karaoke folder to begin. It will be remembered.');
+        return false;
+    }
+    rootHandle = stored.handle;
+    rootName = stored.name || stored.handle.name || '';
+    let perm = 'prompt';
+    try {
+        perm = await rootHandle.queryPermission({ mode: 'read' });
+    } catch (e) { perm = 'prompt'; }
+    if (perm === 'granted') {
+        attachFolder(rootHandle, rootName);
+        setFolderStatus('Folder re-attached: ' + rootName + '. No picker needed.');
+        return true;
+    }
+    if (perm === 'denied') {
+        rootHandle = null;
+        rootName = '';
+        try { await DB.clearHandle(); } catch (e) {}
+        updateFolderUI();
+        setFolderStatus('Folder permission was revoked. Pick the folder again.');
+        return false;
+    }
+    // 'prompt': show the one-click reconnect button.
+    folderAttached = false;
+    updateFolderUI();
+    setFolderStatus('Folder found (' + rootName + '). Click Reconnect to allow access.');
+    return false;
+}
+
+async function reconnectFolder() {
+    if (!rootHandle) return false;
+    let perm = 'denied';
+    try { perm = await rootHandle.requestPermission({ mode: 'read' }); } catch (e) { perm = 'denied'; }
+    if (perm === 'granted') {
+        attachFolder(rootHandle, rootName);
+        setFolderStatus('Folder re-attached: ' + rootName + '.');
+        return true;
+    }
+    setFolderStatus('Permission was not granted. Pick the folder again, or click Reconnect to try again.');
+    return false;
+}
+
+async function pickFolder() {
+    if (!folderSupported()) {
+        setFolderStatus('This browser cannot pick a folder. Use Chrome.');
+        return false;
+    }
+    let handle;
+    try {
+        handle = await window.showDirectoryPicker({ mode: 'read' });
+    } catch (e) {
+        if (e && e.name === 'AbortError') return false;
+        setFolderStatus('Could not pick a folder: ' + (e && e.message ? e.message : e));
+        return false;
+    }
+    try { await DB.saveHandle(handle, handle.name); } catch (e) {
+        setFolderStatus('Picked ' + handle.name + ', but the handle could not be saved (retention needs IndexedDB).');
+    }
+    attachFolder(handle, handle.name);
+    setFolderStatus('Folder picked: ' + handle.name + '. Now import the LYRX database.');
+    return true;
+}
+
+async function forgetFolder() {
+    rootHandle = null;
+    rootName = '';
+    resolver = null;
+    folderAttached = false;
+    try { await DB.clearHandle(); } catch (e) {}
+    updateFolderUI();
+    setFolderStatus('Folder forgotten. Pick a folder to begin again.');
+}
+
+// --- library: XML import + IndexedDB ----------------------------------------
+// The library comes from the LYRX database.xml in (or picked next
+// to) the karaoke folder. The file is streamed, never loaded whole:
+// TextDecoder feeds the line parser chunk by chunk. XML metadata
+// is authoritative and never re-derived from filenames. Files the
+// XML lists that are not on disk are kept and marked missing.
+// After the fast-path resolution, a background basename-index walk
+// revives tracks whose files moved (the same fallback the Node
+// player uses), updating the stored records.
+let importRunning = false;
+
+function trackRecordFromXml(attrs) {
+    const fnam = String(attrs.fnam || '').trim();
+    const id = 'lyrx:' + String(attrs.id || fnam);
+    const mediatype = String(attrs.mediatype || '');
+    return {
+        id: id,
+        lyrxId: String(attrs.id || ''),
+        artist: String(attrs.arti || ''),
+        title: String(attrs.titl || ''),
+        genre: String(attrs.genr || ''),
+        notes: '',
+        kind: Files.kindFor(fnam, mediatype, false),
+        origin: 'lyrx',
+        lyrxAlbum: String(attrs.albm || ''),
+        lyrxTrack: String(attrs.trck || ''),
+        lyrxPath: fnam,
+        lyrxPitchKey: String(attrs.pitch_key || ''),
+        explicit: attrs.explicit === 'true',
+        ostatus: String(attrs.ostatus || ''),
+        mediatype: mediatype,
+        dir: '',
+        path: '',
+        missing: false,
+        pathResolved: '',
+        source: 'file',
+        audioEntry: '',
+        graphicsEntry: '',
+        audioPath: '',
+        graphicsPath: '',
+        key: null,
+        edited: false,
+        _rel: null
+    };
+}
+
+function indexLibrary() {
+    state.libraryById = new Map();
+    for (const t of state.library) {
+        t._hay = window.KaraokeSearch.haystack(t);
+        state.libraryById.set(t.id, t);
+    }
+}
+
+async function loadLibraryFromDb() {
+    let tracks = [];
+    try { tracks = await DB.getAllTracks(); } catch (e) { tracks = []; }
+    tracks.sort(function (a, b) {
+        const ka = (a.artist || '') + ' ' + (a.title || '');
+        const kb = (b.artist || '') + ' ' + (b.title || '');
+        return ka.localeCompare(kb);
+    });
+    state.library = tracks;
+    indexLibrary();
+    return tracks.length;
+}
+
+async function findXmlFileHandle() {
+    if (!resolver) return null;
+    if (xmlFileHandle) return xmlFileHandle;
+    // database.xml at the root of the picked folder is the usual
+    // spot; otherwise the user picks the file directly.
+    try {
+        const hit = await resolver.resolveSegments(['database.xml']);
+        if (hit) {
+            xmlFileHandle = hit.handle;
+            return xmlFileHandle;
+        }
+    } catch (e) {}
+    return null;
+}
+
+async function pickXmlFile() {
+    if (typeof window.showOpenFilePicker !== 'function') {
+        setStatus('This browser cannot pick a file. Use Chrome.');
+        return null;
+    }
+    try {
+        const handles = await window.showOpenFilePicker({
+            types: [{ description: 'LYRX database', accept: { 'text/xml': ['.xml'] } }],
+            multiple: false
+        });
+        if (handles && handles.length) {
+            xmlFileHandle = handles[0];
+            try { await DB.setMeta('lyrxXmlName', xmlFileHandle.name); } catch (e) {}
+            return xmlFileHandle;
+        }
+    } catch (e) {
+        if (e && e.name !== 'AbortError') setStatus('Could not pick the XML file: ' + e.message);
+    }
+    return null;
+}
+
+async function restoreXmlHandle() {
+    // If the XML was picked separately last time, its handle was
+    // stored under 'lyrxXmlFile'; re-attach it the same way as the
+    // folder. Only used when database.xml is not at the folder root.
+    try {
+        const row = await DB.getMeta('lyrxXmlHandle');
+        if (row && row.handle) {
+            const perm = await row.handle.queryPermission({ mode: 'read' });
+            if (perm === 'granted') { xmlFileHandle = row.handle; return true; }
+        }
+    } catch (e) {}
+    return false;
+}
+
+function setImportStatus(text) {
+    const el = $('importStatus');
+    if (el) el.textContent = text;
+}
+
+async function importXml() {
+    if (importRunning) return;
+    if (!folderAttached || !resolver) {
+        setStatus('Pick your karaoke folder first.');
+        return;
+    }
+    importRunning = true;
+    setImportStatus('Looking for database.xml...');
+    let handle = await findXmlFileHandle();
+    if (!handle) {
+        setImportStatus('database.xml is not at the folder root. Pick the LYRX database file.');
+        handle = await pickXmlFile();
+        if (handle) {
+            try { await DB.setMeta('lyrxXmlHandle', { handle: handle, name: handle.name }); } catch (e) {}
+        }
+    }
+    if (!handle) {
+        importRunning = false;
+        setImportStatus('No database.xml selected. Import cancelled.');
+        return;
+    }
+    let file;
+    try {
+        file = await handle.getFile();
+    } catch (e) {
+        importRunning = false;
+        setImportStatus('Could not read database.xml: ' + e.message);
+        return;
+    }
+    setImportStatus('Reading database.xml (' + (file.size / 1048576).toFixed(1) + ' MB)...');
+    const parser = LyrixXml.createParser();
+    const reader = file.stream().getReader();
+    const decoder = new TextDecoder();
+    let bytesRead = 0;
+    let chunks = 0;
+    try {
+        for (;;) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            bytesRead += value.byteLength;
+            parser.write(decoder.decode(value, { stream: true }));
+            chunks++;
+            if (chunks % 25 === 0) {
+                setImportStatus('Parsing XML... ' + Math.round(bytesRead / file.size * 100) +
+                    '% (' + parser.entryCount + ' tracks so far)');
+                await new Promise(r => setTimeout(r, 0));
+            }
+        }
+        parser.write(decoder.decode());
+    } catch (e) {
+        importRunning = false;
+        setImportStatus('Could not read database.xml: ' + e.message);
+        return;
+    }
+    const result = parser.finish();
+    if (!result.sawTrack) {
+        importRunning = false;
+        setImportStatus('That file does not look like a LYRX database (no <track> elements found).');
+        return;
+    }
+    setImportStatus('Parsed ' + result.entries.length + ' tracks (' + result.skipped +
+        ' skipped). Resolving files...');
+    // Build track records, then resolve files in chunks so the UI
+    // stays live. Hand-edited tracks keep their edits: an edit
+    // wins over the XML on re-import.
+    const edited = new Map();
+    for (const t of state.library) {
+        if (t.edited) edited.set(t.id, t);
+    }
+    const tracks = [];
+    for (const attrs of result.entries) {
+        const rec = trackRecordFromXml(attrs);
+        const prev = edited.get(rec.id);
+        if (prev) {
+            rec.artist = prev.artist;
+            rec.title = prev.title;
+            rec.genre = prev.genre;
+            rec.notes = prev.notes;
+            rec.edited = true;
+        }
+        if (rec.ostatus === '1') {
+            // KCP streaming track: no local file by definition.
+            rec.missing = true;
+            rec.pathResolved = 'streaming';
+        }
+        tracks.push(rec);
+    }
+    let resolved = 0, missing = 0, streaming = 0;
+    const CHUNK = 250;
+    for (let i = 0; i < tracks.length; i += CHUNK) {
+        const chunk = tracks.slice(i, i + CHUNK);
+        for (const rec of chunk) {
+            if (rec.ostatus === '1') { streaming++; continue; }
+            try {
+                await resolver.resolveTrackFiles(rec);
+            } catch (e) {
+                rec.missing = true;
+                rec.pathResolved = 'missing';
+            }
+            if (rec.missing) missing++; else resolved++;
+        }
+        setImportStatus('Resolving files... ' + Math.min(i + CHUNK, tracks.length) +
+            ' / ' + tracks.length + ' (' + resolved + ' found, ' + missing + ' missing)');
+        await new Promise(r => setTimeout(r, 0));
+    }
+    setImportStatus('Saving ' + tracks.length + ' tracks to the library...');
+    try {
+        await DB.clearTracks();
+        await DB.putTracks(tracks, function (p) {
+            setImportStatus('Saving... ' + p.done + ' / ' + p.total);
+        });
+    } catch (e) {
+        importRunning = false;
+        setImportStatus('Could not save the library: ' + e.message);
+        return;
+    }
+    state.library = tracks;
+    indexLibrary();
+    try {
+        await DB.setMeta('import', {
+            at: new Date().toISOString(),
+            total: tracks.length,
+            resolved: resolved,
+            missing: missing,
+            streaming: streaming,
+            skipped: result.skipped,
+            xmlName: file.name
+        });
+    } catch (e) {}
+    setImportStatus('Imported ' + tracks.length + ' tracks: ' + resolved +
+        ' found, ' + missing + ' missing, ' + streaming + ' streaming.' +
+        (missing ? ' Missing tracks stay in the library and can be revived by a re-import.' : ''));
+    setStatus(tracks.length + ' tracks in the library (' + missing + ' missing).');
+    // The library changed: the singer catalog and the server
+    // backup are due for a push.
+    bumpCatalogVersion();
+    state.backupDirty = true;
+    await searchLibrary('');
+    // Background fallback pass: walk the whole folder once and
+    // revive tracks whose files moved (basename match). Runs after
+    // the import so the show is usable immediately.
+    reviveViaBasenameIndex(tracks.filter(t => t.missing && t.ostatus !== '1'));
+    importRunning = false;
+}
+
+async function reviveViaBasenameIndex(missingTracks) {
+    if (!missingTracks.length || !resolver) return;
+    // Keep the import summary: the background pass reports
+    // progress while it runs, then restores the summary (with
+    // any revival noted) instead of overwriting it.
+    const summary = $('importStatus').textContent;
+    setImportStatus('Background pass: checking ' + missingTracks.length +
+        ' missing tracks against the whole folder (files that moved)...');
+    try {
+        await resolver.buildBasenameIndex(function (p) {
+            if (!p.done) {
+                setImportStatus('Background pass: scanned ' + p.files + ' files in ' +
+                    p.dirs + ' folders...');
+            }
+        });
+    } catch (e) {
+        setImportStatus(summary + ' Background pass could not finish: ' + e.message);
+        return;
+    }
+    let revived = 0;
+    for (const rec of missingTracks) {
+        const base = (rec.lyrxPath || '').split('/').filter(Boolean).pop() || '';
+        if (!base) continue;
+        const hit = await resolver.resolveViaBasename(base);
+        if (!hit) continue;
+        // Re-run the full file resolution now that the file is found.
+        try {
+            await resolver.resolveTrackFiles(rec);
+            if (!rec.missing) {
+                revived++;
+                try { await DB.putTrack(sanitiseTrack(rec)); } catch (e) {}
+            }
+        } catch (e) {}
+    }
+    indexLibrary();
+    if (revived) {
+        setImportStatus(summary + ' Background pass revived ' + revived + ' moved file' +
+            (revived === 1 ? '' : 's') + '.');
+        setStatus(state.library.length + ' tracks in the library (' +
+            state.library.filter(t => t.missing).length + ' missing).');
+        await searchLibrary($('librarySearch').value.trim());
+    } else {
+        setImportStatus(summary);
+    }
+}
+
+// Strip in-memory-only fields before IndexedDB writes.
+function sanitiseTrack(rec) {
+    const out = Object.assign({}, rec);
+    delete out._hay;
+    return out;
+}
+
+// --- playback ---------------------------------------------------------------
+// Tracks load from File handles, never from a server. CDG zips are
+// unzipped in the browser (JSZip); loose mp3+g pairs resolve the
+// sibling .cdg from the same folder; video plays from a blob URL.
+// Blob URLs are shared with the singer window (same origin), so
+// the second window shows the same graphics/video.
+function revokeBlobUrls() {
+    for (const url of state.blobUrls) {
+        try { URL.revokeObjectURL(url); } catch (e) {}
+    }
+    state.blobUrls = [];
+}
+
+function trackBlobUrl(blob) {
+    const url = URL.createObjectURL(blob);
+    state.blobUrls.push(url);
+    return url;
+}
+
+async function fileForTrack(track) {
+    if (!resolver || !track._rel) return null;
+    const hit = await resolver.resolveSegments(track._rel);
+    if (!hit) return null;
+    return hit.handle.getFile();
+}
+
+async function siblingFile(track, fileName) {
+    if (!resolver || !track._rel) return null;
+    const parent = await resolver.listDir(track._rel.slice(0, -1));
+    if (!parent) return null;
+    const entry = parent.get(String(fileName).toLowerCase());
+    if (!entry || entry.kind !== 'file') return null;
+    return entry.handle.getFile();
+}
+
+function stopNode() {
+    if (webNode) {
+        try { webNode.disconnect(); } catch (e) {}
+        webNode = null;
+    }
+    filter = null;
+    soundTouch = null;
+}
+
+function startAt(offset) {
+    ensureAudio();
+    const c = state.current;
+    if (!c || !c.audioBuffer) return;
+    stopNode();
+    soundTouch = new SoundTouch();
+    soundTouch.pitchSemitones = state.pitch;
+    const source = new WebAudioBufferSource(c.audioBuffer);
+    filter = new SimpleFilter(source, soundTouch);
+    filter.sourcePosition = Math.floor(offset * c.audioBuffer.sampleRate);
+    webNode = getWebAudioNode(audioCtx, filter);
+    webNode.connect(gainNode);
+    state.position = offset;
+    state.playing = true;
+    if (c.kind === 'video') {
+        if (videoEl.readyState >= 1) videoEl.currentTime = offset;
+        videoEl.play().catch(() => {});
+    }
+    updatePlayButton();
+    broadcastState();
+}
+
+function pausePlayback() {
+    if (!state.playing) return;
+    state.position = currentPosition();
+    stopNode();
+    state.playing = false;
+    videoEl.pause();
+    updatePlayButton();
+    broadcastState();
+}
+
+function seekTo(t) {
+    const c = state.current;
+    if (!c) return;
+    t = Math.max(0, Math.min(state.duration || 0, t));
+    state.position = t;
+    decoder.reset();
+    lastCdgPacket = 0;
+    if (c.kind === 'cdg' && c.cdgData) {
+        const target = Math.floor(t * decoder.packetsPerSecond);
+        decoder.processRange(c.cdgData, 0, target);
+        lastCdgPacket = target;
+        decoder.render(cdgCtx);
+    }
+    if (state.playing) {
+        startAt(t);
+    } else if (c.kind === 'video') {
+        videoEl.currentTime = t;
+    }
+    updateProgress();
+    updateLyricsDisplay();
+    broadcastState();
+}
+
+function stopPlayback() {
+    pausePlayback();
+    state.position = 0;
+    decoder.reset();
+    lastCdgPacket = 0;
+    decoder.render(cdgCtx);
+    if (state.current && state.current.kind === 'video') videoEl.currentTime = 0;
+    updateProgress();
+    updateLyricsDisplay();
+    broadcastState();
+}
+
+async function loadTrack(item, autoplay) {
+    state.loadingQueueId = item.queueId;
+    const track = state.libraryById.get(item.trackId);
+    if (!track || track.missing) {
+        state.loadingQueueId = null;
+        setStatus(track ? 'That file is missing from the drive. Re-import the folder or pick another song.'
+            : 'Track not found in the library.');
+        return false;
+    }
+    const current = {
+        item, kind: track.kind, trackId: track.id,
+        artist: track.artist, title: track.title,
+        singer: item.singer || '',
+        audioBuffer: null, cdgData: null,
+        videoUrl: null, audioUrl: null, cdgUrl: null,
+        useVideoAudio: true, lyrics: null, lyricsText: null
+    };
+    try {
+        if (track.kind === 'cdg') {
+            let audioBuf, cdgBuf;
+            if (track.source === 'zip') {
+                const file = await fileForTrack(track);
+                if (!file) throw new Error('File is no longer on the drive.');
+                const zip = await JSZip.loadAsync(file);
+                const audioEntry = zip.file(track.audioEntry);
+                const cdgEntry = zip.file(track.graphicsEntry);
+                if (!audioEntry || !cdgEntry) throw new Error('Zip is missing its mp3 or cdg.');
+                current.audioUrl = trackBlobUrl(await audioEntry.async('blob'));
+                current.cdgUrl = trackBlobUrl(await cdgEntry.async('blob'));
+                audioBuf = await audioEntry.async('arraybuffer');
+                cdgBuf = await cdgEntry.async('arraybuffer');
+            } else {
+                const file = await fileForTrack(track);
+                if (!file) throw new Error('File is no longer on the drive.');
+                const cdgFile = await siblingFile(track, track.graphicsPath);
+                if (!cdgFile) throw new Error('The .cdg file next to the mp3 is missing.');
+                current.audioUrl = trackBlobUrl(file);
+                current.cdgUrl = trackBlobUrl(cdgFile);
+                audioBuf = await file.arrayBuffer();
+                cdgBuf = await cdgFile.arrayBuffer();
+            }
+            ensureAudio();
+            current.audioBuffer = await audioCtx.decodeAudioData(audioBuf);
+            current.cdgData = new Uint8Array(cdgBuf);
+        } else if (track.kind === 'audio') {
+            const file = await fileForTrack(track);
+            if (!file) throw new Error('File is no longer on the drive.');
+            current.audioUrl = trackBlobUrl(file);
+            const audioBuf = await file.arrayBuffer();
+            ensureAudio();
+            current.audioBuffer = await audioCtx.decodeAudioData(audioBuf);
+            // Synced lyrics: a sidecar .lrc with the same name.
+            try {
+                const lrcName = track.path.replace(/\.[^.]+$/, '.lrc');
+                const lrcFile = await siblingFile(track, lrcName);
+                if (lrcFile) {
+                    current.lyricsText = await lrcFile.text();
+                    current.lyrics = window.Lrc.parseLrc(current.lyricsText);
+                }
+            } catch (e) {}
+        } else {
+            // Video: blob URL for the element. Try to decode the
+            // audio too, so pitch still works; when the audio
+            // cannot be decoded, the video plays on its own.
+            const file = await fileForTrack(track);
+            if (!file) throw new Error('File is no longer on the drive.');
+            current.videoUrl = trackBlobUrl(file);
+            videoEl.src = current.videoUrl;
+            const videoBuf = await file.arrayBuffer();
+            ensureAudio();
+            try {
+                current.audioBuffer = await audioCtx.decodeAudioData(videoBuf);
+            } catch (e) {
+                current.audioBuffer = null;
+                current.useVideoAudio = false;
+            }
+        }
+    } catch (e) {
+        state.loadingQueueId = null;
+        setStatus('Could not load track: ' + e.message);
+        return false;
+    }
+    // A singer request can carry its own pitch: apply it for this
+    // song. A song without one keeps the current global pitch.
+    if (typeof item.pitch === 'number') applyPitch(item.pitch);
+    return finishLoad(current, autoplay);
+}
+
+// Load loose files dropped or picked directly (no library entry).
+async function loadManualFiles(fileList) {
+    const files = Array.from(fileList || []);
+    if (!files.length) return false;
+    const byLower = new Map(files.map(f => [f.name.toLowerCase(), f]));
+    const findByExt = ext => files.find(f => f.name.toLowerCase().endsWith(ext));
+    let local = null;
+    const zip = findByExt('.zip');
+    const mp3 = findByExt('.mp3');
+    const video = files.find(f => Files.isVideoExt(Files.extOf(f.name)));
+    const audio = files.find(f => Files.isAudioExt(Files.extOf(f.name)));
+    const lrc = findByExt('.lrc');
+    if (zip) {
+        const z = await JSZip.loadAsync(zip);
+        const names = Object.keys(z.files);
+        const lower = names.map(n => n.toLowerCase());
+        for (let i = 0; i < names.length; i++) {
+            if (!lower[i].endsWith('.mp3')) continue;
+            const stem = names[i].replace(/\.mp3$/i, '');
+            const cdgIdx = lower.indexOf(stem.toLowerCase() + '.cdg');
+            if (cdgIdx < 0) continue;
+            local = {
+                kind: 'cdg', artist: '', title: zip.name.replace(/\.zip$/i, ''),
+                singer: $('singerInput').value.trim(),
+                audioUrl: null, cdgUrl: null, videoUrl: null, lyricsText: null,
+                _zip: z, _audioEntry: names[i], _graphicsEntry: names[cdgIdx]
+            };
+            break;
+        }
+        if (!local) { setStatus('That zip has no mp3+cdg pair inside.'); return false; }
+    } else if (mp3) {
+        const stem = mp3.name.replace(/\.mp3$/i, '').toLowerCase() + '.cdg';
+        const cdg = byLower.get(stem);
+        if (!cdg) { setStatus('That mp3 has no matching .cdg file. Pick both together.'); return false; }
+        local = {
+            kind: 'cdg', artist: '', title: mp3.name.replace(/\.mp3$/i, ''),
+            singer: $('singerInput').value.trim(),
+            audioUrl: trackBlobUrl(mp3), cdgUrl: trackBlobUrl(cdg), videoUrl: null, lyricsText: null,
+            _audioFile: mp3, _cdgFile: cdg
+        };
+    } else if (video) {
+        local = {
+            kind: 'video', artist: '', title: video.name,
+            singer: $('singerInput').value.trim(),
+            audioUrl: null, cdgUrl: null, videoUrl: trackBlobUrl(video), lyricsText: null,
+            _videoFile: video
+        };
+    } else if (audio) {
+        local = {
+            kind: 'audio', artist: '', title: audio.name,
+            singer: $('singerInput').value.trim(),
+            audioUrl: trackBlobUrl(audio), cdgUrl: null, videoUrl: null, lyricsText: null,
+            _audioFile: audio
+        };
+    } else {
+        setStatus('Pick an mp3 plus its cdg, a zip with both, a video file, or a plain audio file.');
+        return false;
+    }
+    if (lrc) {
+        try { local.lyricsText = await lrc.text(); } catch (e) {}
+    }
+    const current = {
+        item: null, kind: local.kind, trackId: null,
+        artist: local.artist, title: local.title,
+        singer: local.singer || '',
+        audioBuffer: null, cdgData: null,
+        videoUrl: local.videoUrl || null,
+        audioUrl: local.audioUrl || null,
+        cdgUrl: local.cdgUrl || null,
+        useVideoAudio: true, lyrics: null, lyricsText: local.lyricsText || null
+    };
+    try {
+        if (local.kind === 'cdg') {
+            let audioBuf, cdgBuf;
+            if (local._zip) {
+                audioBuf = await local._zip.file(local._audioEntry).async('arraybuffer');
+                cdgBuf = await local._zip.file(local._graphicsEntry).async('arraybuffer');
+                current.audioUrl = trackBlobUrl(await local._zip.file(local._audioEntry).async('blob'));
+                current.cdgUrl = trackBlobUrl(await local._zip.file(local._graphicsEntry).async('blob'));
+            } else {
+                audioBuf = await local._audioFile.arrayBuffer();
+                cdgBuf = await local._cdgFile.arrayBuffer();
+            }
+            ensureAudio();
+            current.audioBuffer = await audioCtx.decodeAudioData(audioBuf);
+            current.cdgData = new Uint8Array(cdgBuf);
+        } else if (local.kind === 'audio') {
+            const audioBuf = await local._audioFile.arrayBuffer();
+            ensureAudio();
+            current.audioBuffer = await audioCtx.decodeAudioData(audioBuf);
+            if (local.lyricsText) current.lyrics = window.Lrc.parseLrc(local.lyricsText);
+        } else {
+            videoEl.src = local.videoUrl;
+            const videoBuf = await local._videoFile.arrayBuffer();
+            ensureAudio();
+            try {
+                current.audioBuffer = await audioCtx.decodeAudioData(videoBuf);
+            } catch (e) {
+                current.audioBuffer = null;
+                current.useVideoAudio = false;
+            }
+        }
+    } catch (e) {
+        setStatus('Could not load file: ' + e.message);
+        return false;
+    }
+    return finishLoad(current, true);
+}
+
+function finishLoad(current, autoplay) {
+    state.loadingQueueId = null;
+    stopNode();
+    videoEl.pause();
+    revokeBlobUrlsKeepCurrent(current);
+    if (current.kind !== 'video') {
+        videoEl.removeAttribute('src');
+        videoEl.load();
+    }
+    state.current = current;
+    state.position = 0;
+    state.playing = false;
+    state.duration = current.audioBuffer
+        ? current.audioBuffer.duration
+        : (current.kind === 'video' ? (videoEl.duration || 0) : 0);
+    decoder.reset();
+    lastCdgPacket = 0;
+    decoder.render(cdgCtx);
+    if (current.kind === 'video') {
+        cdgCanvas.style.display = 'none';
+        videoEl.style.display = 'block';
+        $('lyricsBox').style.display = 'none';
+        videoEl.muted = !!current.audioBuffer;
+    } else if (current.kind === 'audio') {
+        videoEl.style.display = 'none';
+        cdgCanvas.style.display = 'none';
+        updateLyricsDisplay();
+    } else {
+        videoEl.style.display = 'none';
+        cdgCanvas.style.display = 'block';
+        $('lyricsBox').style.display = 'none';
+    }
+    $('nowLine').innerHTML = '';
+    const singerSpan = document.createElement('span');
+    singerSpan.className = 'singer';
+    singerSpan.textContent = current.singer ? current.singer + ' - ' : '';
+    $('nowLine').appendChild(singerSpan);
+    $('nowLine').appendChild(document.createTextNode(
+        (current.artist ? current.artist + ' - ' : '') + current.title));
+    $('nextLine').textContent = nextSingerName() ? 'Next up: ' + nextSingerName() : '';
+    $('nextSingersLine').textContent = nextSingers(3).map(q =>
+        (q.singer || 'Next singer') + ' - ' + (q.artist ? q.artist + ' - ' : '') + q.title
+    ).join('  |  ');
+    $('progress').max = state.duration || 0;
+    $('progress').value = 0;
+    updateProgress();
+    updateLyricsDisplay();
+    updatePlayButton();
+    broadcastSong();
+    broadcastState();
+    broadcastQueue();
+    if (autoplay) {
+        if (current.audioBuffer) {
+            startAt(0);
+        } else if (current.kind === 'video') {
+            videoEl.muted = false;
+            videoEl.currentTime = 0;
+            videoEl.play().catch(() => {});
+            state.playing = true;
+            state.duration = videoEl.duration || 0;
+            updatePlayButton();
+        }
+    }
+    return true;
+}
+
+// Revoke every blob URL except the ones the new current track
+// uses (they are still needed by the singer window).
+function revokeBlobUrlsKeepCurrent(current) {
+    const keep = new Set([current.audioUrl, current.cdgUrl, current.videoUrl].filter(Boolean));
+    for (const url of state.blobUrls) {
+        if (!keep.has(url)) {
+            try { URL.revokeObjectURL(url); } catch (e) {}
+        }
+    }
+    state.blobUrls = Array.from(keep);
+}
+
+function updateLyricsDisplay() {
+    const box = $('lyricsBox');
+    const c = state.current;
+    if (!c || c.kind !== 'audio' || !c.lyrics || !c.lyrics.length) {
+        box.style.display = 'none';
+        return;
+    }
+    box.style.display = 'block';
+    const at = window.Lrc.lineAt(c.lyrics, currentPosition());
+    box.innerHTML = '';
+    const mk = (text, cls) => {
+        const div = document.createElement('div');
+        div.className = cls;
+        div.textContent = text;
+        return div;
+    };
+    if (at.index > 0) box.appendChild(mk(c.lyrics[at.index - 1].text, 'lrc-prev'));
+    if (at.line) box.appendChild(mk(at.line.text, 'lrc-now'));
+    else box.appendChild(mk('...', 'lrc-now'));
+    if (at.next) box.appendChild(mk(at.next.text, 'lrc-next'));
+}
+
+function tick() {
+    const c = state.current;
+    if (c) {
+        const pos = currentPosition();
+        if (state.playing) {
+            if (c.kind === 'cdg' && c.cdgData) {
+                const target = Math.floor(pos * decoder.packetsPerSecond);
+                if (target > lastCdgPacket) {
+                    decoder.processRange(c.cdgData, lastCdgPacket, target);
+                    lastCdgPacket = target;
+                    decoder.render(cdgCtx);
+                }
+            }
+            if (c.kind === 'video' && c.audioBuffer) {
+                if (videoEl.paused) videoEl.play().catch(() => {});
+                if (Math.abs(videoEl.currentTime - pos) > 0.3) videoEl.currentTime = pos;
+            }
+            if (c.kind === 'audio' && c.lyrics) updateLyricsDisplay();
+            if (c.audioBuffer && pos >= c.audioBuffer.duration - 0.15) {
+                onTrackEnded();
+            } else if (!c.audioBuffer && c.kind === 'video' && videoEl.duration && videoEl.currentTime >= videoEl.duration - 0.15) {
+                onTrackEnded();
+            }
+        }
+        if (!state.seeking) {
+            $('progress').value = pos;
+            $('timeLabel').textContent = fmtTime(pos) + ' / ' + fmtTime(state.duration);
+        }
+    }
+    requestAnimationFrame(tick);
+}
+
+async function onTrackEnded() {
+    if (!state.current) return;
+    const finished = state.current;
+    stopPlayback();
+    // A filler track ended: it was never in the queue, so it must
+    // not reach markSung. If a singer is waiting, they go next;
+    // filler music only resumes when the queue is empty.
+    if (finished.item && String(finished.item.queueId || '').indexOf('filler-') === 0) {
+        state.current = null;
+        $('nowLine').textContent = 'Nothing playing';
+        $('nextLine').textContent = '';
+        $('nextSingersLine').textContent = '';
+        $('lyricsBox').style.display = 'none';
+        broadcastQueue();
+        const waiting = state.queue.state.queue.some(x => !x.paused);
+        if (waiting) {
+            await loadNowPlaying(true);
+            return;
+        }
+        if (state.filler) await startFillerTrack();
+        return;
+    }
+    if (finished.item && finished.item.queueId) {
+        const res = state.queue.markSung(finished.item.queueId);
+        saveQueueSession();
+        refreshQueue();
+        if (res && res.nowPlaying) {
+            const next = state.queue.state.queue.find(q => q.queueId === res.nowPlaying);
+            if (next) {
+                await loadTrack(next, true);
+                return;
+            }
+        }
+        state.current = null;
+        $('nowLine').textContent = 'Nothing playing';
+        $('nextLine').textContent = '';
+        $('nextSingersLine').textContent = '';
+        $('lyricsBox').style.display = 'none';
+        broadcastState();
+        broadcastQueue();
+        // Nothing left to sing: resume filler music if it is on.
+        if (state.filler) await startFillerTrack();
+    } else {
+        state.current = null;
+        $('nowLine').textContent = 'Nothing playing';
+        $('nextLine').textContent = '';
+        $('nextSingersLine').textContent = '';
+        $('lyricsBox').style.display = 'none';
+        broadcastQueue();
+    }
+}
+
+// --- queue UI ---------------------------------------------------------------
+function saveQueueSession() {
+    try {
+        sessionStorage.setItem(SESSION_QUEUE_KEY, JSON.stringify(state.queue.serialize()));
+    } catch (e) {}
+}
+
+function restoreQueueSession() {
+    try {
+        const raw = sessionStorage.getItem(SESSION_QUEUE_KEY);
+        if (!raw) return false;
+        return state.queue.restore(JSON.parse(raw));
+    } catch (e) {
+        return false;
+    }
+}
+
+function refreshQueue() {
+    renderQueue();
+    broadcastQueue();
+}
+
+function renderQueue() {
+    const list = $('queueList');
+    const q = state.queue.state;
+    list.innerHTML = '';
+    let lastRotation = null;
+    q.queue.forEach((item, idx) => {
+        const rot = item.rotation || 1;
+        if (rot !== lastRotation) {
+            const div = document.createElement('li');
+            div.className = 'divider';
+            if (rot === q.currentRotation) div.textContent = 'Rotation ' + rot + ' (current)';
+            else if (rot === q.currentRotation + 1) div.textContent = 'Next Rotation';
+            else div.textContent = 'Rotation ' + rot;
+            list.appendChild(div);
+            lastRotation = rot;
+        }
+        const li = document.createElement('li');
+        if (item.queueId === q.nowPlaying) li.className = 'playing';
+        if (item.paused) li.className += ' paused';
+        const num = document.createElement('span');
+        num.textContent = (idx + 1) + '.';
+        const singer = document.createElement('span');
+        singer.className = 'singer';
+        singer.textContent = item.singer ? item.singer : '';
+        const title = document.createElement('span');
+        title.className = 'title';
+        title.textContent = (item.artist ? item.artist + ' - ' : '') + item.title;
+        const badge = document.createElement('span');
+        badge.className = 'badge' + (item.kind === 'video' ? ' video' : (item.kind === 'audio' ? ' audio' : ''));
+        badge.textContent = item.kind === 'video' ? 'VIDEO' : (item.kind === 'audio' ? 'AUDIO' : 'CDG');
+        li.appendChild(num);
+        if (item.singer) li.appendChild(singer);
+        li.appendChild(title);
+        li.appendChild(badge);
+        const mkBtn = (label, fn) => {
+            const b = document.createElement('button');
+            b.type = 'button';
+            b.textContent = label;
+            b.addEventListener('click', fn);
+            return b;
+        };
+        li.appendChild(mkBtn('Play', async () => {
+            state.queue.play(item.queueId);
+            saveQueueSession();
+            refreshQueue();
+            await loadTrack(item, true);
+        }));
+        li.appendChild(mkBtn(item.paused ? 'Resume' : 'Pause', () => {
+            state.queue.setPaused(item.queueId);
+            saveQueueSession();
+            refreshQueue();
+        }));
+        li.appendChild(mkBtn('Up', () => {
+            state.queue.move(item.queueId, 'up');
+            saveQueueSession();
+            refreshQueue();
+        }));
+        li.appendChild(mkBtn('Down', () => {
+            state.queue.move(item.queueId, 'down');
+            saveQueueSession();
+            refreshQueue();
+        }));
+        li.appendChild(mkBtn('Remove', () => {
+            const wasPlaying = state.queue.state.nowPlaying === item.queueId;
+            state.queue.remove(item.queueId);
+            saveQueueSession();
+            refreshQueue();
+            if (wasPlaying) {
+                stopPlayback();
+                state.current = null;
+                $('nowLine').textContent = 'Nothing playing';
+            }
+        }));
+        list.appendChild(li);
+    });
+    if (!q.queue.length) {
+        const li = document.createElement('li');
+        li.textContent = 'Queue is empty. Add songs from the library.';
+        list.appendChild(li);
+    }
+    const hasNext = q.queue.some(item => (item.rotation || 1) > q.currentRotation);
+    const inCurrent = q.queue.filter(item => (item.rotation || 1) === q.currentRotation).length;
+    $('startNextBtn').style.display = q.queue.length ? '' : 'none';
+    $('addRotationBtn').style.display = (!hasNext && inCurrent >= 2) ? '' : 'none';
+}
+
+// --- library UI ---------------------------------------------------------------
+let searchTimer = null;
+async function searchLibrary(q) {
+    const query = (q === undefined) ? $('librarySearch').value.trim() : q;
+    const results = Search.searchTracks(state.library, query, 100);
+    const total = Search.searchTracks(state.library, query, Infinity).length;
+    const list = $('libraryList');
+    list.innerHTML = '';
+    for (const track of results) {
+        const li = document.createElement('li');
+        if (track.missing) li.className = 'missing';
+        const title = document.createElement('span');
+        title.className = 'title';
+        title.textContent = (track.artist ? track.artist + ' - ' : '') + track.title +
+            (track.missing ? ' (missing from disk)' : '');
+        const badge = document.createElement('span');
+        badge.className = 'badge' + (track.kind === 'video' ? ' video' : (track.kind === 'audio' ? ' audio' : ''));
+        badge.textContent = track.kind === 'video' ? 'VIDEO' : (track.kind === 'audio' ? 'AUDIO' : 'CDG');
+        const edit = document.createElement('button');
+        edit.type = 'button';
+        edit.textContent = 'Edit';
+        edit.addEventListener('click', () => openEdit(track));
+        const add = document.createElement('button');
+        add.type = 'button';
+        add.textContent = 'Add';
+        add.disabled = !!track.missing;
+        add.addEventListener('click', () => {
+            state.queue.add(track, $('singerInput').value.trim());
+            saveQueueSession();
+            refreshQueue();
+        });
+        li.appendChild(title);
+        li.appendChild(badge);
+        li.appendChild(edit);
+        li.appendChild(add);
+        list.appendChild(li);
+    }
+    $('libraryCount').textContent = total + ' tracks match' +
+        (total > 100 ? ' (showing first 100)' : '');
+}
+
+function openEdit(track) {
+    editingTrackId = track.id;
+    $('editArtist').value = track.artist || '';
+    $('editTitle').value = track.title || '';
+    $('editGenre').value = track.genre || '';
+    $('editNotes').value = track.notes || '';
+    $('editPanel').style.display = 'block';
+    $('editPanel').scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+}
+
+async function saveEdit() {
+    if (!editingTrackId) return;
+    const track = state.libraryById.get(editingTrackId);
+    if (!track) return;
+    track.artist = $('editArtist').value;
+    track.title = $('editTitle').value;
+    track.genre = $('editGenre').value;
+    track.notes = $('editNotes').value;
+    track.edited = true;
+    track._hay = Search.haystack(track);
+    try { await DB.putTrack(sanitiseTrack(track)); } catch (e) {
+        setStatus('Could not save the edit.');
+        return;
+    }
+    setStatus('Saved. Edits survive re-imports; use "Sync changes to LYRX XML" below to write them back to the database.');
+    $('editPanel').style.display = 'none';
+    editingTrackId = null;
+    await searchLibrary($('librarySearch').value.trim());
+    // The edit changes the catalog singers see, so it is pushed
+    // to the server on the next sync round, and the library backup
+    // is marked dirty.
+    bumpCatalogVersion();
+    state.backupDirty = true;
+}
+
+// --- show link (v3.9): the request server ---------------------------------
+// The player talks to the request server with the host's admin
+// token, so singer requests reach this tab and the dashboard can
+// drive it. The token comes from the admin dashboard when the
+// player is opened from there (BroadcastChannel handoff), or
+// from the login form below when it is opened on its own. The
+// first sync for a venue turns the browser player on for it.
+
+function setLinkStatus(text) {
+    const el = $('linkStatus');
+    if (el) el.textContent = text || '';
+}
+
+function showServerLogin(show) {
+    const panel = $('serverLogin');
+    if (panel) panel.style.display = show ? '' : 'none';
+    const btn = $('serverLoginBtn');
+    if (btn) btn.style.display = show ? '' : 'none';
+}
+
+function bumpCatalogVersion() {
+    state.catalogVersion += 1;
+    state.catalogCache = null;
+    DB.setMeta('catalogVersion', state.catalogVersion).catch(() => {});
+}
+
+function syncBody() {
+    const q = state.queue.state;
+    return {
+        queue: q.queue.map(item => ({
+            queueId: item.queueId, trackId: item.trackId, artist: item.artist,
+            title: item.title, singer: item.singer, kind: item.kind,
+            rotation: item.rotation, paused: !!item.paused
+        })),
+        nowPlaying: q.nowPlaying,
+        pitch: state.pitch,
+        currentRotation: q.currentRotation,
+        sung: q.sung.slice(0, 100),
+        fillerOn: state.filler
+    };
+}
+
+// The catalog singers search is the library minus the tracks
+// that cannot play (missing from disk, KCP streaming). Built
+// once per catalog version and cached.
+let catalogCache = null;
+let catalogCacheVersion = -1;
+let lastCatalogAttemptAt = 0;
+function catalogForPush() {
+    if (state.catalogVersion <= state.catalogSyncedVersion) return null;
+    if (Date.now() - lastCatalogAttemptAt < 60000) return null;
+    if (!catalogCache || catalogCacheVersion !== state.catalogVersion) {
+        catalogCache = state.library
+            .filter(t => !t.missing && t.ostatus !== '1')
+            .map(t => ({ trackId: t.id, artist: t.artist, title: t.title, key: t.lyrxPitchKey || '', genre: t.genre || '' }));
+        catalogCacheVersion = state.catalogVersion;
+    }
+    lastCatalogAttemptAt = Date.now();
+    return { catalog: catalogCache, version: state.catalogVersion };
+}
+
+// The library backup is the full library (metadata only, no
+// files). Built once per backup version and cached; pushed at
+// most once a minute, or immediately from the "Back up now"
+// button.
+let backupCache = null;
+let backupCacheVersion = -1;
+let backupForce = false;
+function backupForPush() {
+    if (!state.backupDirty) return null;
+    if (!backupForce && Date.now() - state.lastBackupPushAt < 60000) return null;
+    backupForce = false;
+    if (!backupCache || backupCacheVersion !== state.backupVersion) {
+        backupCache = state.library.map(t => {
+            const rec = Object.assign({}, t);
+            delete rec._hay;
+            return rec;
+        });
+        backupCacheVersion = state.backupVersion;
+    }
+    state.lastBackupPushAt = Date.now();
+    return { library: backupCache, version: state.backupVersion };
+}
+
+async function backupNow() {
+    if (!state.link) { setStatus('Link the player to the show first.'); return; }
+    backupForce = true;
+    state.backupDirty = true;
+    setBackupStatus('Backing up the library to the server...');
+    const res = await state.link.pushBackupNow();
+    if (res.ok && !res.skipped) setBackupStatus('Library backup saved to the server.');
+    else if (!res.ok) setBackupStatus('Backup failed: ' + (res.error || 'server error'));
+}
+
+function setBackupStatus(text) {
+    const el = $('backupStatus');
+    if (el) el.textContent = text || '';
+}
+
+// Apply one host command from the server queue. Every command id
+// is acked, even when applying it was a no-op, so commands never
+// pile up in the pending list.
+async function applyServerCommand(cmd) {
+    try {
+        if (cmd.type === 'next') {
+            state.queue.next();
+            saveQueueSession();
+            refreshQueue();
+            const item = state.queue.state.queue.find(q => q.queueId === state.queue.state.nowPlaying);
+            if (item) await loadTrack(item, true);
+        } else if (cmd.type === 'pause') {
+            pausePlayback();
+        } else if (cmd.type === 'resume') {
+            await resumePlayback();
+        } else if (cmd.type === 'set-pitch') {
+            setPitch(cmd.semitones || 0);
+        } else if (cmd.type === 'queue-add') {
+            const track = state.libraryById.get(cmd.trackId);
+            if (!track) setStatus('Dashboard add: track not in this library.');
+            else if (track.missing) setStatus('Dashboard add: that file is missing from the drive.');
+            else {
+                state.queue.add(track, cmd.singer || '');
+                saveQueueSession();
+                refreshQueue();
+            }
+        } else if (cmd.type === 'rotation-next') {
+            state.queue.rotationNext();
+            saveQueueSession();
+            refreshQueue();
+        } else if (cmd.type === 'rotation-add') {
+            state.queue.rotationAdd();
+            saveQueueSession();
+            refreshQueue();
+        } else if (cmd.type === 'pause-singer') {
+            state.queue.setPaused(cmd.queueId, !!cmd.paused);
+            saveQueueSession();
+            refreshQueue();
+        } else if (cmd.type === 'ticker') {
+            if (cmd.enabled !== undefined) await saveSetting('tickerEnabled', !!cmd.enabled);
+            if (cmd.text !== undefined) await saveSetting('tickerText', cmd.text);
+            if (cmd.includeNext !== undefined) await saveSetting('tickerIncludeNext', !!cmd.includeNext);
+            if (cmd.count !== undefined) await saveSetting('tickerCount', cmd.count);
+            if (cmd.format !== undefined) await saveSetting('tickerFormat', cmd.format);
+            applySettingsToUI();
+        } else if (cmd.type === 'filler') {
+            setFiller(!!cmd.on);
+        }
+    } catch (e) {
+        setStatus('Could not apply a dashboard command: ' + (e && e.message ? e.message : e));
+    }
+}
+
+async function applyServerCommands(commands) {
+    const acked = [];
+    for (const cmd of commands || []) {
+        await applyServerCommand(cmd);
+        if (cmd.id) acked.push(String(cmd.id));
+    }
+    return acked;
+}
+
+// Apply pending singer requests: add them to the queue the same
+// way a tap in the library does (placement + rotation rules, the
+// singer's own pitch for the song). Only successfully added
+// requests are acked; one that cannot be added (track not in
+// this library, file missing, singer already at the 5-song cap
+// or already singing that song) stays pending so the host sees
+// it in the dashboard and can dismiss it there.
+async function applyServerRequests(requests) {
+    const acked = [];
+    const seen = new Set();
+    for (const r of requests || []) {
+        const id = String(r.id || '');
+        if (!id || seen.has(id)) continue;
+        seen.add(id);
+        let track = null;
+        if (r.trackId) track = state.libraryById.get(String(r.trackId)) || null;
+        if (!track) {
+            const hits = Search.searchTracks(state.library, (r.artist || '') + ' ' + (r.title || ''), 5);
+            track = hits.find(t => (t.artist || '').toLowerCase() === String(r.artist || '').toLowerCase() &&
+                (t.title || '').toLowerCase() === String(r.title || '').toLowerCase()) || null;
+        }
+        if (!track) { setStatus('Request from ' + (r.name || 'a singer') + ' is not in this library: ' + (r.title || '') + '.'); continue; }
+        if (track.missing) { setStatus('Request from ' + (r.name || 'a singer') + ' is missing from the drive: ' + (r.title || '') + '.'); continue; }
+        const nameLower = String(r.name || '').trim().toLowerCase();
+        const mine = state.queue.state.queue.filter(q => String(q.singer || '').trim().toLowerCase() === nameLower);
+        if (mine.length >= 5) { setStatus((r.name || 'A singer') + ' already has 5 songs in the queue.'); continue; }
+        if (mine.some(q => (q.artist || '').toLowerCase() === String(r.artist || '').toLowerCase() &&
+            (q.title || '').toLowerCase() === String(r.title || '').toLowerCase())) {
+            setStatus((r.name || 'A singer') + ' already has ' + (r.title || '') + ' in the queue.');
+            continue;
+        }
+        const item = state.queue.add(track, r.name || '');
+        const pitch = parseInt(r.pitch, 10);
+        if (!isNaN(pitch)) item.pitch = Math.max(-5, Math.min(5, pitch));
+        saveQueueSession();
+        refreshQueue();
+        acked.push(id);
+    }
+    return acked;
+}
+
+// Filler music: when filler mode is on and no singer is singing,
+// play random plain-audio tracks from the library. A filler
+// track is a pseudo queue item (queueId 'filler-...'); it is
+// never in the queue and never marked sung.
+function isFillerCurrent() {
+    return !!(state.current && state.current.item &&
+        String(state.current.item.queueId || '').indexOf('filler-') === 0);
+}
+
+async function startFillerTrack() {
+    if (!state.filler || state.current) return false;
+    const candidates = state.library.filter(t => t.kind === 'audio' && !t.missing);
+    if (!candidates.length) return false;
+    const track = candidates[Math.floor(Math.random() * candidates.length)];
+    const item = {
+        queueId: 'filler-' + Date.now().toString(36),
+        trackId: track.id, artist: track.artist, title: track.title,
+        singer: '', kind: 'audio', rotation: 0, paused: false
+    };
+    return loadTrack(item, true);
+}
+
+function setFiller(on) {
+    state.filler = !!on;
+    if (state.filler) {
+        // Filler is dead-air music: it only starts when no singer
+        // is waiting. If the queue has singers, they take the stage.
+        const waiting = state.queue.state.queue.some(x => !x.paused);
+        if (!state.current && !waiting) startFillerTrack();
+    } else if (isFillerCurrent()) {
+        stopPlayback();
+        state.current = null;
+        $('nowLine').textContent = 'Nothing playing';
+        $('lyricsBox').style.display = 'none';
+        broadcastQueue();
+    }
+}
+
+// Resume the current track (the Play button and the dashboard's
+// resume command share this). A filler track playing means "no
+// singer is singing": stop it and start the next singer instead.
+async function resumePlayback() {
+    if (isFillerCurrent()) {
+        stopPlayback();
+        state.current = null;
+        $('nowLine').textContent = 'Nothing playing';
+        await loadNowPlaying(true);
+        return;
+    }
+    if (!state.current) {
+        await loadNowPlaying(true);
+        return;
+    }
+    if (state.playing) return;
+    if (state.current.audioBuffer) {
+        startAt(state.position);
+    } else if (state.current.kind === 'video') {
+        videoEl.play().catch(() => {});
+        state.playing = true;
+        updatePlayButton();
+        broadcastState();
+    }
+}
+
+// Write library edits (and any new tracks) back into the local
+// database.xml. See lib/xmlwrite.js for the safety flow: a
+// timestamped backup first, a verified new copy, then the
+// replace.
+async function writeBackXml() {
+    if (!folderAttached || !rootHandle) { setStatus('Pick your karaoke folder first.'); return; }
+    const xmlHandle = await findXmlFileHandle();
+    if (!xmlHandle) { setStatus('No database.xml found. Import the LYRX database first.'); return; }
+    const edited = state.library.filter(t => t.edited);
+    const added = state.library.filter(t => !t.lyrxId);
+    if (!edited.length && !added.length) { setStatus('No changes to write back to the XML.'); return; }
+    setStatus('Writing ' + edited.length + ' edited and ' + added.length + ' new tracks back to database.xml...');
+    try {
+        const res = await XmlWrite.writeBack({
+            xmlHandle: xmlHandle,
+            rootHandle: rootHandle,
+            isXmlInFolder: async () => {
+                try {
+                    const hit = await resolver.resolveSegments(['database.xml']);
+                    return !!hit && hit.handle && typeof xmlHandle.isSameEntry === 'function'
+                        ? await xmlHandle.isSameEntry(hit.handle) : false;
+                } catch (e) { return false; }
+            },
+            editedTracks: edited,
+            newTracks: added,
+            onProgress: (t) => setStatus(t)
+        });
+        const updatedIds = new Set((res.updatedIds || []).map(id => 'lyrx:' + id));
+        for (const t of state.library) {
+            if (updatedIds.has(t.id) && t.edited) {
+                t.edited = false;
+                await DB.putTrack(sanitiseTrack(t));
+            }
+        }
+        bumpCatalogVersion();
+        state.backupDirty = true;
+        setStatus('Wrote ' + res.updated + ' edits and ' + res.added + ' new tracks to database.xml (backup: ' + res.backupName + ').' +
+            (res.missing.length ? ' ' + res.missing.length + ' edited track(s) were not found in the XML.' : '') +
+            (res.added ? ' Re-import to pick up the new track ids.' : ''));
+    } catch (e) {
+        setStatus('XML write-back failed: ' + (e && e.message ? e.message : e));
+    }
+}
+
+// Replace the local library with the server backup (the recovery
+// path when this browser's IndexedDB library is lost).
+async function restoreBackup() {
+    if (!state.link) { setStatus('Link the player to the show first.'); return; }
+    if (!confirm('Replace the local library with the server backup? The library in this browser will be replaced.')) return;
+    setStatus('Fetching the server backup...');
+    let backup = null;
+    try { backup = await state.link.fetchBackup(); } catch (e) {}
+    if (!backup || !Array.isArray(backup.library) || !backup.library.length) {
+        setStatus('No library backup on the server yet.');
+        return;
+    }
+    const tracks = backup.library.map(t => Object.assign({}, t));
+    try {
+        await DB.clearTracks();
+        await DB.putTracks(tracks);
+    } catch (e) {
+        setStatus('Could not restore the backup: ' + e.message);
+        return;
+    }
+    state.library = tracks;
+    indexLibrary();
+    bumpCatalogVersion();
+    state.backupDirty = false;
+    await searchLibrary('');
+    setStatus('Restored ' + tracks.length + ' tracks from the server backup. Re-import to re-check the files against the folder.');
+}
+
+// Start the show link: figure out the venue, get an admin token
+// (dashboard handoff first, login form second), then start the
+// 5-second sync/inbox loop.
+async function initServerLink() {
+    if (!ServerLink) { setLinkStatus('Show link unavailable (server link module missing).'); return; }
+    const params = new URLSearchParams(location.search);
+    const urlVenue = params.get('venue');
+    if (urlVenue) {
+        state.venueId = String(urlVenue);
+        try { sessionStorage.setItem('playerVenueId', state.venueId); } catch (e) {}
+    } else {
+        try { state.venueId = sessionStorage.getItem('playerVenueId') || null; } catch (e) {}
+    }
+    if (!state.venueId) {
+        setLinkStatus('No venue selected. Open the player from the admin dashboard Player panel.');
+        showServerLogin(false);
+        return;
+    }
+    const venueEl = $('serverVenueLine');
+    if (venueEl) venueEl.textContent = 'Venue: ' + state.venueId;
+    const link = ServerLink.create({
+        venueId: state.venueId,
+        getToken: () => { try { return sessionStorage.getItem('adminToken'); } catch (e) { return null; } },
+        setToken: (t) => { try { sessionStorage.setItem('adminToken', t); } catch (e) {} },
+        onStatus: (text) => setLinkStatus(text),
+        onUnauthorized: () => {
+            state.linkAuthed = false;
+            if (state.link) state.link.stop();
+            showServerLogin(true);
+            setLinkStatus('Logged out. Log in to link this player to the show.');
+        },
+        getSyncBody: syncBody,
+        onInbox: async (inbox) => {
+            const commandIds = await applyServerCommands(inbox.commands || []);
+            const requestIds = await applyServerRequests(inbox.requests || []);
+            return { requestIds: requestIds, commandIds: commandIds };
+        },
+        getCatalog: catalogForPush,
+        onCatalogPushed: (version) => { state.catalogSyncedVersion = version; DB.setMeta('catalogSyncedVersion', version).catch(() => {}); },
+        getBackup: backupForPush,
+        onBackupPushed: (version) => {
+            state.backupDirty = false;
+            state.backupVersion = version;
+            DB.setMeta('backupPushedAt', new Date().toISOString()).catch(() => {});
+            setBackupStatus('Library backup saved to the server.');
+        }
+    });
+    state.link = link;
+    let token = null;
+    try { token = sessionStorage.getItem('adminToken'); } catch (e) {}
+    if (!token) {
+        setLinkStatus('Waiting for the admin dashboard to hand over the login...');
+        try { token = await link.requestTokenHandoff(3000); } catch (e) { token = null; }
+        if (token) {
+            try { sessionStorage.setItem('adminToken', token); } catch (e) {}
+        }
+    }
+    if (token) {
+        state.linkAuthed = true;
+        showServerLogin(false);
+        setLinkStatus('Linked to the show. Syncing...');
+        link.start();
+    } else {
+        showServerLogin(true);
+        setLinkStatus('Log in to link this player to the show.');
+    }
+}
+
+// --- transport + pitch ---------------------------------------------------------
+function updatePlayButton() {
+    $('playBtn').innerHTML = state.playing ? '&#10074;&#10074; Pause' : '&#9654; Play';
+}
+
+function updateProgress() {
+    const pos = currentPosition();
+    if (!state.seeking) $('progress').value = pos;
+    $('timeLabel').textContent = fmtTime(pos) + ' / ' + fmtTime(state.duration);
+}
+
+async function loadNowPlaying(autoplay) {
+    const q = state.queue.state;
+    const item = q.queue.find(x => x.queueId === q.nowPlaying && !x.paused)
+        || q.queue.find(x => !x.paused);
+    if (!item) { setStatus('Queue is empty.'); return false; }
+    if (q.nowPlaying !== item.queueId) {
+        state.queue.play(item.queueId);
+        saveQueueSession();
+    }
+    return loadTrack(item, autoplay);
+}
+
+function setPitchDisplay(n) {
+    state.pitch = n;
+    $('pitchValue').textContent = (n > 0 ? '+' : '') + n + ' semitone' + (Math.abs(n) === 1 ? '' : 's');
+}
+
+function applyPitch(n) {
+    n = Math.max(-5, Math.min(5, Math.round(n)));
+    setPitchDisplay(n);
+    if (soundTouch) soundTouch.pitchSemitones = n;
+}
+
+function setPitch(n) {
+    applyPitch(n);
+    broadcastState();
+}
+
+videoEl.addEventListener('loadedmetadata', () => {
+    if (state.current && state.current.kind === 'video' && !state.current.audioBuffer) {
+        state.duration = videoEl.duration || 0;
+        $('progress').max = state.duration;
+        updateProgress();
+    }
+});
+
+// --- UI wiring ------------------------------------------------------------------
+function bindSetting(id, key, parse) {
+    const el = $(id);
+    if (!el) return;
+    el.addEventListener('change', () => {
+        saveSetting(key, parse ? parse(el) : el.value);
+    });
+}
+
+function wireUI() {
+    $('pickFolderBtn').addEventListener('click', async () => {
+        if (await pickFolder()) {
+            await restoreXmlHandle();
+            setStatus('Folder ready. Click "Import LYRX database" to build the library.');
+        }
+    });
+    $('changeFolderBtn').addEventListener('click', async () => {
+        if (await pickFolder()) {
+            xmlFileHandle = null;
+            setStatus('Folder changed. Re-import the LYRX database for the new folder.');
+        }
+    });
+    $('reconnectFolderBtn').addEventListener('click', async () => {
+        if (await reconnectFolder()) {
+            await restoreXmlHandle();
+            setStatus('Folder re-attached.');
+        }
+    });
+    $('forgetFolderBtn').addEventListener('click', forgetFolder);
+    $('importXmlBtn').addEventListener('click', importXml);
+    $('pickXmlBtn').addEventListener('click', async () => {
+        if (!folderAttached) { setStatus('Pick your karaoke folder first.'); return; }
+        const h = await pickXmlFile();
+        if (h) {
+            try { await DB.setMeta('lyrxXmlHandle', { handle: h, name: h.name }); } catch (e) {}
+            setImportStatus('LYRX database file picked: ' + h.name + '. Click "Import LYRX database".');
+        }
+    });
+    $('librarySearch').addEventListener('input', () => {
+        clearTimeout(searchTimer);
+        searchTimer = setTimeout(() => searchLibrary($('librarySearch').value.trim()), 200);
+    });
+    $('singerBtn').addEventListener('click', () => {
+        singerWindow = window.open('singer.html', 'karaoke-singer', 'width=1280,height=720');
+    });
+    $('editSaveBtn').addEventListener('click', saveEdit);
+    $('editCancelBtn').addEventListener('click', () => {
+        $('editPanel').style.display = 'none';
+        editingTrackId = null;
+    });
+    $('clearQueueBtn').addEventListener('click', () => {
+        if (!confirm('Clear the whole queue?')) return;
+        state.queue.clear();
+        saveQueueSession();
+        refreshQueue();
+    });
+    $('startNextBtn').addEventListener('click', () => {
+        const rot = state.queue.rotationNext();
+        saveQueueSession();
+        refreshQueue();
+        setStatus('Now on rotation ' + rot + '. Leftovers moved with it.');
+    });
+    $('addRotationBtn').addEventListener('click', () => {
+        const res = state.queue.rotationAdd();
+        saveQueueSession();
+        refreshQueue();
+        setStatus(res.ok ? 'Last singer moved to the next rotation.' : res.error);
+    });
+    $('playBtn').addEventListener('click', async () => {
+        if (!state.current) {
+            await loadNowPlaying(true);
+            return;
+        }
+        if (state.playing) {
+            pausePlayback();
+        } else {
+            await resumePlayback();
+        }
+    });
+    $('stopBtn').addEventListener('click', stopPlayback);
+    $('prevBtn').addEventListener('click', async () => {
+        state.queue.prev();
+        saveQueueSession();
+        refreshQueue();
+        const item = state.queue.state.queue.find(q => q.queueId === state.queue.state.nowPlaying);
+        if (item) await loadTrack(item, true);
+    });
+    $('nextBtn').addEventListener('click', async () => {
+        state.queue.next();
+        saveQueueSession();
+        refreshQueue();
+        const item = state.queue.state.queue.find(q => q.queueId === state.queue.state.nowPlaying);
+        if (item) await loadTrack(item, true);
+    });
+    $('progress').addEventListener('pointerdown', () => { state.seeking = true; });
+    $('progress').addEventListener('input', () => {
+        $('timeLabel').textContent = fmtTime(Number($('progress').value)) + ' / ' + fmtTime(state.duration);
+    });
+    $('progress').addEventListener('change', () => {
+        state.seeking = false;
+        seekTo(Number($('progress').value));
+    });
+    $('volumeSlider').addEventListener('input', () => {
+        state.volume = Number($('volumeSlider').value) / 100;
+        if (gainNode) gainNode.gain.value = state.volume;
+    });
+    $('pitchDownBtn').addEventListener('click', () => setPitch(state.pitch - 1));
+    $('pitchUpBtn').addEventListener('click', () => setPitch(state.pitch + 1));
+    $('pitchResetBtn').addEventListener('click', () => setPitch(0));
+    $('fileInput').addEventListener('change', async ev => {
+        await loadManualFiles(ev.target.files);
+        ev.target.value = '';
+    });
+    const dropZone = $('dropZone');
+    dropZone.addEventListener('dragover', ev => { ev.preventDefault(); dropZone.classList.add('over'); });
+    dropZone.addEventListener('dragleave', () => dropZone.classList.remove('over'));
+    dropZone.addEventListener('drop', async ev => {
+        ev.preventDefault();
+        dropZone.classList.remove('over');
+        await loadManualFiles(ev.dataTransfer.files);
+    });
+    bindSetting('placementSel', 'placement');
+    bindSetting('showNameInput', 'showName');
+    bindSetting('announcementInput', 'announcement');
+    bindSetting('tickerEnabledChk', 'tickerEnabled', el => el.checked);
+    bindSetting('tickerTextInput', 'tickerText');
+    bindSetting('tickerIncludeNextChk', 'tickerIncludeNext', el => el.checked);
+    bindSetting('tickerCountInput', 'tickerCount', el => Number(el.value));
+    bindSetting('tickerFormatSel', 'tickerFormat');
+    // --- show link (v3.9) -------------------------------------------------
+    const loginForm = $('serverLogin');
+    if (loginForm) loginForm.addEventListener('submit', async (ev) => {
+        ev.preventDefault();
+        const errEl = $('serverLoginError');
+        if (errEl) errEl.style.display = 'none';
+        if (!state.link) return;
+        try {
+            await state.link.login($('serverLoginUser').value.trim(), $('serverLoginPass').value);
+            state.linkAuthed = true;
+            showServerLogin(false);
+            setLinkStatus('Linked to the show. Syncing...');
+            state.link.start();
+        } catch (e) {
+            if (errEl) {
+                errEl.textContent = e && e.message ? e.message : 'Login failed.';
+                errEl.style.display = '';
+            }
+        }
+    });
+    const backupBtn = $('backupNowBtn');
+    if (backupBtn) backupBtn.addEventListener('click', backupNow);
+    const restoreBtn = $('restoreBackupBtn');
+    if (restoreBtn) restoreBtn.addEventListener('click', restoreBackup);
+    const xmlBtn = $('writeBackBtn');
+    if (xmlBtn) xmlBtn.addEventListener('click', writeBackXml);
+}
+
+// --- init ------------------------------------------------------------------------
+async function init() {
+    state.queue = QueueLib.createQueue({ placement: 'bottom' });
+    wireUI();
+    await loadSettings();
+    state.queue.state.placement = state.settings.placement || 'bottom';
+    // Keep the placement rule in the queue in sync with settings.
+    const placementSel = $('placementSel');
+    if (placementSel) {
+        placementSel.addEventListener('change', () => {
+            state.queue.state.placement = placementSel.value;
+        });
+    }
+    restoreQueueSession();
+    const count = await loadLibraryFromDb();
+    // Catalog/backup versions: a library imported before v3.9 has
+    // no stored version, so it pushes its catalog once (version 1)
+    // and marks a backup due.
+    try {
+        const storedCat = await DB.getMeta('catalogVersion');
+        const storedSynced = await DB.getMeta('catalogSyncedVersion');
+        state.catalogVersion = (storedCat === null || storedCat === undefined) ? (count ? 1 : 0) : storedCat;
+        state.catalogSyncedVersion = (storedSynced === null || storedSynced === undefined) ? 0 : storedSynced;
+        if (storedCat === null || storedCat === undefined) await DB.setMeta('catalogVersion', state.catalogVersion);
+        const backedUp = await DB.getMeta('backupPushedAt');
+        if (count && !backedUp) { state.backupDirty = true; state.backupVersion = 1; }
+    } catch (e) {}
+    const attached = await restoreFolder();
+    if (attached) await restoreXmlHandle();
+    if (count) {
+        setStatus(count + ' tracks in the library' +
+            (attached ? ' - folder ' + rootName + ' attached.' : ' - pick the karaoke folder to play them.'));
+    } else if (attached) {
+        setStatus('Library is empty. Click "Import LYRX database" to build it from the folder.');
+    } else {
+        setStatus('Pick your karaoke folder to begin.');
+    }
+    await searchLibrary('');
+    refreshQueue();
+    updatePlayButton();
+    decoder.render(cdgCtx);
+    requestAnimationFrame(tick);
+    // The show link starts in the background (it waits up to 3 s
+    // for the dashboard handoff); the player is usable meanwhile.
+    initServerLink().catch(() => {});
+    // Expose a small test hook (used by the automated tests only):
+    // window.__engine lets a test inject a mock folder handle and
+    // drive the import without a real picker gesture.
+    window.__engine = {
+        state,
+        pickFolder, restoreFolder, importXml,
+        setRootHandleForTest: function (handle, name) {
+            attachFolder(handle, name || handle.name || 'test');
+            return true;
+        },
+        setXmlHandleForTest: function (handle) {
+            xmlFileHandle = handle;
+            return true;
+        },
+        loadLibraryFromDb, searchLibrary, loadTrack,
+        resolver: function () { return resolver; },
+        initServerLink, applyServerCommands, applyServerRequests,
+        syncBody, catalogForPush, backupForPush,
+        setFiller, startFillerTrack, writeBackXml, restoreBackup,
+        backupNow, resumePlayback, bumpCatalogVersion
+    };
+}
+
+init().catch(e => {
+    setStatus('Player failed to start: ' + (e && e.message ? e.message : e));
+});

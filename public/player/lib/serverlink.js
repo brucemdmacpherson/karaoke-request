@@ -1,0 +1,264 @@
+// Server link for the browser player. Talks to the request
+// server with the host's own admin token (the same token the
+// dashboard uses), so there is no separate player token. Polls
+// every 5 seconds: pushes the queue/now-playing/pitch state,
+// picks up pending singer requests + host commands, and acks
+// what the player applied. The mirrored catalog and the library
+// backup are too big for one JSON body (the server caps bodies
+// at 2 MB), so they upload in 5000-record chunks.
+// Pure JS + fetch; UMD like the other libs so the Node harness
+// can load it (fetch/BroadcastChannel are only touched at run
+// time, behind typeof guards).
+(function (root, factory) {
+    if (typeof module !== 'undefined' && module.exports) module.exports = factory();
+    else root.KaraokeServerLink = factory();
+})(typeof self !== 'undefined' ? self : this, function () {
+    'use strict';
+
+    var POLL_MS = 5000;
+    var CHUNK_RECORDS = 5000;
+    var LINK_CHANNEL = 'karaoke-player-link';
+
+    // Split an array into chunks of at most CHUNK_RECORDS.
+    // Exported for the tests (and so the player can show progress).
+    function splitIntoChunks(items, size) {
+        var out = [];
+        var n = size || CHUNK_RECORDS;
+        for (var i = 0; i < items.length; i += n) out.push(items.slice(i, i + n));
+        if (!out.length) out.push([]);
+        return out;
+    }
+
+    function createLink(opts) {
+        opts = opts || {};
+        var venueId = String(opts.venueId || '');
+        var getToken = opts.getToken || function () { return null; };
+        var setToken = opts.setToken || function () {};
+        var onStatus = opts.onStatus || function () {};
+        var onUnauthorized = opts.onUnauthorized || function () {};
+        var getSyncBody = opts.getSyncBody || function () { return null; };
+        var onInbox = opts.onInbox || function () { return Promise.resolve({ requestIds: [], commandIds: [] }); };
+        var getCatalog = opts.getCatalog || function () { return null; };
+        var onCatalogPushed = opts.onCatalogPushed || function () {};
+        var getBackup = opts.getBackup || function () { return null; };
+        var onBackupPushed = opts.onBackupPushed || function () {};
+
+        var timer = null;
+        var running = false;
+        var polling = false;
+        var stopped = false;
+
+        function venuePath(suffix) {
+            return '/api/admin/venues/' + encodeURIComponent(venueId) + suffix;
+        }
+
+        // Admin fetch with the stored token. A 401 means the token
+        // is gone (server restarted or logged out elsewhere): tell
+        // the player to show its login form.
+        async function adminFetch(path, init) {
+            var token = getToken();
+            var headers = { 'Content-Type': 'application/json' };
+            if (token) headers['Authorization'] = 'Bearer ' + token;
+            var res;
+            try {
+                res = await fetch(path, Object.assign({}, init || {}, { headers: headers }));
+            } catch (e) {
+                return { status: 0, data: null, error: e && e.message ? e.message : String(e) };
+            }
+            var data = null;
+            try { data = await res.json(); } catch (e) { /* non-JSON body */ }
+            if (res.status === 401) onUnauthorized();
+            return { status: res.status, data: data };
+        }
+
+        // Log in as a host/owner (same endpoint as the dashboard
+        // login). Returns the token, or throws with the server's
+        // error message.
+        async function login(username, password) {
+            var res;
+            try {
+                res = await fetch('/api/auth', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ username: username, password: password })
+                });
+            } catch (e) {
+                throw new Error('Could not reach the server.');
+            }
+            var data = null;
+            try { data = await res.json(); } catch (e) {}
+            if (!res.ok || !data || !data.token) {
+                throw new Error((data && data.error) || 'Login failed.');
+            }
+            setToken(data.token);
+            return data.token;
+        }
+
+        // Ask the admin dashboard (if it is open in another tab of
+        // this browser) for its admin token, over a BroadcastChannel.
+        // The dashboard answers only for the venue it has open.
+        // Resolves with the token, or null when nobody answers
+        // within the timeout. No token is ever put in a URL or in
+        // persistent storage by this handoff.
+        function requestTokenHandoff(timeoutMs) {
+            return new Promise(function (resolve) {
+                if (typeof BroadcastChannel === 'undefined') { resolve(null); return; }
+                var ch;
+                try { ch = new BroadcastChannel(LINK_CHANNEL); } catch (e) { resolve(null); return; }
+                var done = false;
+                var timerId = setTimeout(function () {
+                    if (done) return;
+                    done = true;
+                    try { ch.close(); } catch (e) {}
+                    resolve(null);
+                }, timeoutMs || 3000);
+                ch.onmessage = function (ev) {
+                    var msg = ev.data || {};
+                    if (msg.type === 'player-token' && String(msg.venueId) === venueId && msg.token) {
+                        if (done) return;
+                        done = true;
+                        clearTimeout(timerId);
+                        try { ch.close(); } catch (e) {}
+                        resolve(String(msg.token));
+                    }
+                };
+                try { ch.postMessage({ type: 'player-hello', venueId: venueId }); } catch (e) {}
+            });
+        }
+
+        // One chunked upload. kind is 'catalog' or 'backup';
+        // items is the full array, version distinguishes one
+        // upload from the next. Returns {ok, count} or {ok:false,
+        // error}. A failed chunk aborts the upload; the next
+        // attempt re-sends every chunk from 0, which the server
+        // accepts (chunk files are overwritten).
+        async function pushChunked(kind, items, version) {
+            var chunks = splitIntoChunks(items, CHUNK_RECORDS);
+            var endpoint = venuePath(kind === 'catalog' ? '/player-catalog' : '/player-backup');
+            var field = kind === 'catalog' ? 'catalog' : 'library';
+            var versionField = kind === 'catalog' ? 'catalogVersion' : 'libraryVersion';
+            for (var i = 0; i < chunks.length; i++) {
+                var body = { chunk: i, totalChunks: chunks.length };
+                body[field] = chunks[i];
+                body[versionField] = version;
+                var res = await adminFetch(endpoint, { method: 'POST', body: JSON.stringify(body) });
+                if (res.status === 401) return { ok: false, error: 'unauthorized' };
+                if (res.status !== 200) {
+                    return { ok: false, error: (res.data && res.data.error) || ('Chunk ' + (i + 1) + ' of ' + chunks.length + ' failed.') };
+                }
+            }
+            return { ok: true, count: items.length };
+        }
+
+        async function pushCatalog() {
+            var c = getCatalog();
+            if (!c) return { ok: true, skipped: true };
+            var res = await pushChunked('catalog', c.catalog || [], c.version || 0);
+            if (res.ok) onCatalogPushed(c.version || 0);
+            return res;
+        }
+
+        async function pushBackup() {
+            var b = getBackup();
+            if (!b) return { ok: true, skipped: true };
+            var res = await pushChunked('backup', b.library || [], b.version || 0);
+            if (res.ok) onBackupPushed(b.version || 0);
+            return res;
+        }
+
+        async function fetchBackup() {
+            var res = await adminFetch(venuePath('/player-backup'), { method: 'GET' });
+            if (res.status !== 200) return null;
+            return res.data || null;
+        }
+
+        // One poll round: sync state, pick up inbox, ack what the
+        // player applied, then push a due catalog/backup. A failed
+        // round is transient (the next poll retries); only a 401
+        // stops the loop, via onUnauthorized. The status line is
+        // cleared only when the whole round succeeded, so a
+        // catalog/backup failure stays visible instead of being
+        // wiped by a good sync.
+        async function poll() {
+            if (stopped || polling) return;
+            polling = true;
+            var failed = false;
+            try {
+                var body = getSyncBody();
+                if (body) {
+                    var sync = await adminFetch(venuePath('/player-sync'), { method: 'POST', body: JSON.stringify(body) });
+                    if (sync.status === 401) return;
+                    if (sync.status !== 200) {
+                        failed = true;
+                        onStatus('Show link: sync failed (' + (sync.data && sync.data.error ? sync.data.error : 'server error') + '). Retrying.');
+                    }
+                }
+                var inbox = await adminFetch(venuePath('/player-inbox'), { method: 'GET' });
+                if (inbox.status === 401) return;
+                if (inbox.status === 200 && inbox.data) {
+                    var acked = await onInbox(inbox.data);
+                    var reqIds = (acked && acked.requestIds) || [];
+                    var cmdIds = (acked && acked.commandIds) || [];
+                    if (reqIds.length || cmdIds.length) {
+                        await adminFetch(venuePath('/player-ack'), {
+                            method: 'POST',
+                            body: JSON.stringify({ requestIds: reqIds, commandIds: cmdIds })
+                        });
+                    }
+                } else if (inbox.status !== 200) {
+                    failed = true;
+                }
+                var cat = await pushCatalog();
+                if (!cat.ok && cat.error && cat.error !== 'unauthorized') {
+                    failed = true;
+                    onStatus('Show link: catalog upload failed (' + cat.error + '). Retrying.');
+                }
+                var bak = await pushBackup();
+                if (!bak.ok && bak.error && bak.error !== 'unauthorized') {
+                    failed = true;
+                    onStatus('Show link: library backup failed (' + bak.error + '). Retrying.');
+                }
+                if (!failed) onStatus('');
+            } catch (e) {
+                onStatus('Show link: ' + (e && e.message ? e.message : 'error') + '. Retrying.');
+            } finally {
+                polling = false;
+                if (running && !stopped) timer = setTimeout(poll, POLL_MS);
+            }
+        }
+
+        function start() {
+            if (running) return;
+            running = true;
+            stopped = false;
+            poll();
+        }
+
+        function stop() {
+            running = false;
+            stopped = true;
+            if (timer) { clearTimeout(timer); timer = null; }
+        }
+
+        return {
+            venueId: venueId,
+            start: start,
+            stop: stop,
+            isRunning: function () { return running && !stopped; },
+            login: login,
+            requestTokenHandoff: requestTokenHandoff,
+            pushCatalogNow: pushCatalog,
+            pushBackupNow: pushBackup,
+            fetchBackup: fetchBackup,
+            adminFetch: adminFetch
+        };
+    }
+
+    return {
+        create: createLink,
+        splitIntoChunks: splitIntoChunks,
+        POLL_MS: POLL_MS,
+        CHUNK_RECORDS: CHUNK_RECORDS,
+        LINK_CHANNEL: LINK_CHANNEL
+    };
+});

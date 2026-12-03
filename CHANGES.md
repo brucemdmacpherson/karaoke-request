@@ -1,3 +1,21 @@
+# Karaoke Request System v3.9 - Changes (2026-12-03)
+
+## NEW in v3.9: the browser-only karaoke player
+
+- **The player is now a Chrome tab served by this server (`/player/`), not a separate app.** It reads the karaoke folder and the LYRX `database.xml` straight from the Mac's drive (File System Access API), plays CDG/video/audio in the tab, and drives the singer display in a second window. Nothing is installed on the Mac and there is no player folder any more. Chrome only: Safari and Firefox cannot read a drive folder. The picked folder is retained in the browser (IndexedDB), so it re-attaches night to night without a new picker.
+- **The dashboard is the whole show.** The Player panel opens the player tab (`/player/?venue=<id>`) and the singer display (`/player/singer.html`). Playback, pitch, add songs, rotation, filler, ticker, and the queue all live in the dashboard as before and drive the player through the server command queue. The library, LYRX import, metadata editing, XML write-back, and backup live in the player tab.
+- **The Node player and its link token are gone.** The v3.7 player-link token (`POST /api/player/link`, the `/api/player/:venueCode/*` sync routes, the Generate link token UI) was removed. The browser player talks to the server with the host's own admin token (handed over from the dashboard tab when it opens, or entered in the player's own login form). The first sync for a venue turns the browser player on for it; the venue form has a "Turn off browser player" switch to revert to the local inbox.
+- **Library backup on the server.** The player pushes its library (metadata only, never the song files) to the server as a backup, automatically when the library changes and on demand from the player tab. The dashboard Player panel shows the last backup time and track count. The player can restore the library from that backup. The catalog singers search (the mirrored player catalog) and the backup upload in 5000-record chunks, because the server caps JSON bodies at 2 MB and the real library is 373k tracks.
+- **XML write-back.** Edits made in the player tab can be written back into the local `database.xml` ("Sync changes to LYRX XML"). The flow keeps a timestamped backup (`database.xml.bak-<timestamp>`) and writes a verified new copy first, then replaces the original (atomic rename when the XML lives in the picked folder). New tracks are appended with fresh ids.
+- **Filler music in the browser player.** The dashboard's filler start/stop now plays random plain-audio tracks from the local library whenever no singer is singing. Filler yields to singers: it does not start while singers are waiting, and a singer request arriving during filler starts at the next track boundary instead of the filler looping. (Spotify filler and stems/key detection from the old Node player are not in this release.)
+- **Singer requests and the 5-song cap work the same way**, now routed to the player's pending list when the browser player is on for the venue. The singer website itself is unchanged.
+
+## REMOVED in v3.9
+
+- The Node karaoke player repo is superseded (it stays untouched on GitHub for now). The server no longer accepts player-token auth, and `playerBaseUrl` is gone from the player state: the player is served by this server, so the dashboard knows its URL.
+
+---
+
 # Karaoke Request System v3.8 - Changes (2026-12-03)
 
 ## FIXED in v3.8: the five mediums (M1-M5) from the pre-deploy review

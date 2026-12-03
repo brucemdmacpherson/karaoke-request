@@ -1,0 +1,156 @@
+// IndexedDB storage for the browser player. Plain browser script
+// (window.KaraokeDB); not usable from Node (no IndexedDB there).
+// Stores:
+//   handles  - the retained karaoke folder handle, key 'karaokeRoot'.
+//              FileSystemDirectoryHandle objects are structured
+//              cloneable, so Chrome can store one and hand it back
+//              on a later visit -- that is how the folder is
+//              retained night to night without a new picker.
+//   tracks   - the song library, keyed by track id
+//              ('lyrx:<xml id>'). Keying on the XML id is what a
+//              later XML write-back phase will match tracks on.
+//              Records hold only serializable data: no live file
+//              handles (see lib/resolve.js, track._rel).
+//   settings - small key/value settings (placement, ticker, show
+//              name, ...), keyed by setting name.
+//   meta     - import stats and bookkeeping, keyed by name.
+// The library lives in IndexedDB: that is the retention. The
+// player itself is just the page; closing the tab ends the
+// session, and nothing runs in the background.
+(function (root) {
+    'use strict';
+
+    var DB_NAME = 'karaoke-browser-player';
+    var DB_VERSION = 1;
+    var dbPromise = null;
+
+    function open() {
+        if (dbPromise) return dbPromise;
+        dbPromise = new Promise(function (resolve, reject) {
+            var req = indexedDB.open(DB_NAME, DB_VERSION);
+            req.onupgradeneeded = function () {
+                var db = req.result;
+                if (!db.objectStoreNames.contains('handles')) {
+                    db.createObjectStore('handles', { keyPath: 'key' });
+                }
+                if (!db.objectStoreNames.contains('tracks')) {
+                    var tracks = db.createObjectStore('tracks', { keyPath: 'id' });
+                    tracks.createIndex('lyrxId', 'lyrxId', { unique: false });
+                    tracks.createIndex('missing', 'missing', { unique: false });
+                }
+                if (!db.objectStoreNames.contains('settings')) {
+                    db.createObjectStore('settings', { keyPath: 'key' });
+                }
+                if (!db.objectStoreNames.contains('meta')) {
+                    db.createObjectStore('meta', { keyPath: 'key' });
+                }
+            };
+            req.onsuccess = function () { resolve(req.result); };
+            req.onerror = function () { reject(req.error); };
+        });
+        return dbPromise;
+    }
+
+    function tx(storeNames, mode) {
+        return open().then(function (db) {
+            return db.transaction(storeNames, mode);
+        });
+    }
+
+    function request(req) {
+        return new Promise(function (resolve, reject) {
+            req.onsuccess = function () { resolve(req.result); };
+            req.onerror = function () { reject(req.error); };
+        });
+    }
+
+    function put(store, value) {
+        return tx(store, 'readwrite').then(function (t) {
+            return request(t.objectStore(store).put(value));
+        });
+    }
+
+    function get(store, key) {
+        return tx(store, 'readonly').then(function (t) {
+            return request(t.objectStore(store).get(key));
+        });
+    }
+
+    function getAll(store) {
+        return tx(store, 'readonly').then(function (t) {
+            return request(t.objectStore(store).getAll());
+        });
+    }
+
+    function del(store, key) {
+        return tx(store, 'readwrite').then(function (t) {
+            return request(t.objectStore(store).delete(key));
+        });
+    }
+
+    function clear(store) {
+        return tx(store, 'readwrite').then(function (t) {
+            return request(t.objectStore(store).clear());
+        });
+    }
+
+    // Put many tracks in one transaction, in chunks so a 373k-track
+    // import does not hold a single transaction open forever.
+    async function putTracks(tracks, onProgress) {
+        var CHUNK = 1000;
+        var done = 0;
+        var db = await open();
+        for (var i = 0; i < tracks.length; i += CHUNK) {
+            var chunk = tracks.slice(i, i + CHUNK);
+            await new Promise(function (resolve, reject) {
+                var t = db.transaction('tracks', 'readwrite');
+                var store = t.objectStore('tracks');
+                chunk.forEach(function (rec) { store.put(rec); });
+                t.oncomplete = resolve;
+                t.onerror = function () { reject(t.error); };
+            });
+            done += chunk.length;
+            if (onProgress) onProgress({ done: done, total: tracks.length });
+        }
+        return done;
+    }
+
+    root.KaraokeDB = {
+        open: open,
+        saveHandle: function (handle, name) {
+            return put('handles', {
+                key: 'karaokeRoot',
+                handle: handle,
+                name: name || handle.name || '',
+                savedAt: new Date().toISOString()
+            });
+        },
+        getHandle: function () {
+            return get('handles', 'karaokeRoot');
+        },
+        clearHandle: function () {
+            return del('handles', 'karaokeRoot');
+        },
+        putTrack: function (track) { return put('tracks', track); },
+        putTracks: putTracks,
+        getAllTracks: function () { return getAll('tracks'); },
+        deleteTrack: function (id) { return del('tracks', id); },
+        clearTracks: function () { return clear('tracks'); },
+        getSetting: function (key, fallback) {
+            return get('settings', key).then(function (row) {
+                return row ? row.value : fallback;
+            });
+        },
+        setSetting: function (key, value) {
+            return put('settings', { key: key, value: value });
+        },
+        getMeta: function (key) {
+            return get('meta', key).then(function (row) {
+                return row ? row.value : null;
+            });
+        },
+        setMeta: function (key, value) {
+            return put('meta', { key: key, value: value });
+        }
+    };
+})(typeof self !== 'undefined' ? self : this);

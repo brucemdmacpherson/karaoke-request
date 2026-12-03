@@ -1,0 +1,173 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" href="data:,">
+<title>Karaoke Browser Player</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header>
+    <h1>Karaoke Browser Player</h1>
+    <span class="status" id="statusLine">Loading...</span>
+    <span class="spacer"></span>
+    <button id="singerBtn" type="button">Singer display</button>
+</header>
+<main>
+    <section class="panel" style="grid-column: 1 / -1" id="folderSection">
+        <h2>Karaoke folder</h2>
+        <div id="folderNo">
+            <p class="hint">Pick the folder that holds your karaoke files and the LYRX database.xml. Chrome remembers it, so you only pick it once; next time you open this page it re-attaches with at most one click. Nothing is installed and nothing leaves this browser.</p>
+            <div class="row">
+                <button id="pickFolderBtn" type="button" class="primary">Pick karaoke folder</button>
+            </div>
+        </div>
+        <div id="folderYes" style="display:none">
+            <p>Folder: <strong id="folderName"></strong></p>
+            <p class="hint" id="folderLine"></p>
+            <div class="row">
+                <button id="reconnectFolderBtn" type="button" class="primary" style="display:none">Reconnect folder</button>
+                <button id="changeFolderBtn" type="button">Change folder</button>
+                <button id="forgetFolderBtn" type="button" class="danger">Forget folder</button>
+            </div>
+        </div>
+        <div class="row" style="margin-top:12px">
+            <button id="importXmlBtn" type="button" class="primary">Import LYRX database</button>
+            <button id="pickXmlBtn" type="button">Pick database.xml file...</button>
+        </div>
+        <p class="hint" id="importStatus">The library is built from the LYRX database.xml in your folder (artist, title, and genre come from the XML, never from filenames). Files the XML lists that are not on disk are marked missing, never dropped. If database.xml is not at the folder root, use "Pick database.xml file" instead.</p>
+    </section>
+    <section class="panel" style="grid-column: 1 / -1" id="serverSection">
+        <h2>Show link</h2>
+        <p class="hint" id="serverVenueLine">No venue selected. Open this player from the admin dashboard Player panel.</p>
+        <p class="hint" id="linkStatus">Not linked yet.</p>
+        <form id="serverLogin" style="display:none" class="row">
+            <input type="text" id="serverLoginUser" placeholder="Admin username" autocomplete="username">
+            <input type="password" id="serverLoginPass" placeholder="Password" autocomplete="current-password">
+            <button type="submit" id="serverLoginBtn" class="primary">Log in</button>
+            <span class="hint" id="serverLoginError" style="display:none; color:#f88"></span>
+        </form>
+        <div class="row" style="margin-top:12px">
+            <button id="backupNowBtn" type="button">Back up library now</button>
+            <button id="restoreBackupBtn" type="button">Restore library from server backup</button>
+            <button id="writeBackBtn" type="button" class="primary">Sync changes to LYRX XML</button>
+        </div>
+        <p class="hint" id="backupStatus">The library backs up to the server automatically when it changes (metadata only, never the song files). The backup is what restores the library if this browser's data is lost.</p>
+        <p class="hint">Sync changes to LYRX XML writes your edited tracks back into the local database.xml (a timestamped backup is kept first). The dashboard drives this player, and singer requests arrive here, once it is linked.</p>
+    </section>
+    <section class="panel">
+        <h2>Library</h2>
+        <input type="search" id="librarySearch" placeholder="Search artist, title, genre, or notes..." autocomplete="off">
+        <ul class="list" id="libraryList"></ul>
+        <p class="hint" id="libraryCount"></p>
+        <div id="editPanel" style="display:none; margin-top:12px; border-top:1px solid #333; padding-top:10px">
+            <h3>Edit track</h3>
+            <div class="field"><label>Artist <input type="text" id="editArtist"></label></div>
+            <div class="field"><label>Title <input type="text" id="editTitle"></label></div>
+            <div class="field"><label>Genre <input type="text" id="editGenre"></label></div>
+            <div class="field"><label>Notes / keywords <input type="text" id="editNotes"></label></div>
+            <div class="row">
+                <button id="editSaveBtn" type="button" class="primary">Save</button>
+                <button id="editCancelBtn" type="button">Cancel</button>
+                <span class="hint">Edits survive re-imports. Use "Sync changes to LYRX XML" in the Show link section to write them back to the database.</span>
+            </div>
+        </div>
+    </section>
+    <section class="panel">
+        <h2>Queue</h2>
+        <div class="row">
+            <input type="text" id="singerInput" placeholder="Singer name for next add" autocomplete="off">
+            <button id="clearQueueBtn" type="button" class="danger">Clear</button>
+        </div>
+        <ul class="list" id="queueList" style="margin-top:10px"></ul>
+        <div class="row" style="margin-top:10px">
+            <button id="startNextBtn" type="button" style="display:none">Start Next Rotation</button>
+            <button id="addRotationBtn" type="button" style="display:none">Add Rotation</button>
+        </div>
+        <p class="hint">Add songs from the library. The first song in the queue plays when you press Play. Paused singers stay in their rotation and never block the show. The queue lives in this tab only and is gone when the tab closes.</p>
+    </section>
+    <section class="stage">
+        <canvas id="cdgCanvas" width="300" height="216"></canvas>
+        <video id="videoEl" muted playsinline></video>
+        <div id="lyricsBox" style="display:none"></div>
+        <div id="nowLine">Nothing playing</div>
+        <div id="nextLine"></div>
+        <div id="nextSingersLine"></div>
+        <input type="range" id="progress" min="0" max="0" step="0.1" value="0">
+        <div id="timeLabel">0:00 / 0:00</div>
+        <div class="controls">
+            <button id="prevBtn" type="button" title="Previous song">&#9198; Prev</button>
+            <button id="playBtn" type="button" class="primary" title="Play or pause">&#9654; Play</button>
+            <button id="stopBtn" type="button" title="Stop and restart song">&#9632; Stop</button>
+            <button id="nextBtn" type="button" title="Next song">Next &#9197;</button>
+            <label>Volume <input type="range" id="volumeSlider" min="0" max="100" value="90"></label>
+        </div>
+        <div class="pitch">
+            <span>Pitch</span>
+            <button id="pitchDownBtn" type="button" title="Lower pitch one semitone">- 1</button>
+            <span class="value" id="pitchValue">0 semitones</span>
+            <button id="pitchUpBtn" type="button" title="Raise pitch one semitone">+ 1</button>
+            <button id="pitchResetBtn" type="button">Reset to 0</button>
+            <span class="hint">Range -5 to +5. Pitch changes the key, never the tempo.</span>
+        </div>
+    </section>
+    <section class="panel" style="grid-column: 1 / -1">
+        <h2>Load a track directly</h2>
+        <div class="row">
+            <input type="file" id="fileInput" multiple accept=".mp3,.cdg,.zip,.mp4,.mov,.webm,.m4a,.wav,.flac,.ogg,.lrc">
+            <span class="hint">Pick an mp3 plus its cdg, a zip with both, a video file, or a plain audio file. A .lrc file with the same name adds synced lyrics.</span>
+        </div>
+        <div id="dropZone">Or drag files here</div>
+    </section>
+    <section class="panel" style="grid-column: 1 / -1">
+        <h2>Settings</h2>
+        <div class="settings-grid">
+            <div>
+                <h3>Rotation</h3>
+                <div class="field"><label>New singer placement
+                    <select id="placementSel">
+                        <option value="bottom">Bottom of the rotation</option>
+                        <option value="after-current">After the current singer</option>
+                        <option value="after-full-round">After a full round (next rotation)</option>
+                        <option value="after-last-added">After the last added singer</option>
+                    </select></label></div>
+                <p class="hint">A singer who is already in the current rotation always goes to the next rotation, so nobody sings twice in one round.</p>
+            </div>
+            <div>
+                <h3>Singer display</h3>
+                <div class="field"><label>Show name <input type="text" id="showNameInput" placeholder="Village Idiot Karaoke"></label></div>
+                <div class="field"><label>Announcement <input type="text" id="announcementInput" placeholder="Sign up at the bar"></label></div>
+                <p class="hint">Shown in the message bar on the singer display.</p>
+            </div>
+            <div>
+                <h3>Ticker</h3>
+                <div class="field"><label><input type="checkbox" id="tickerEnabledChk"> Show ticker on the singer display</label></div>
+                <div class="field"><label>Ticker text <input type="text" id="tickerTextInput" placeholder="Welcome to karaoke night"></label></div>
+                <div class="field"><label><input type="checkbox" id="tickerIncludeNextChk"> Include the next singers</label></div>
+                <div class="field"><label>Next singers in the ticker <input type="number" id="tickerCountInput" min="1" max="10" value="3"></label></div>
+                <div class="field"><label>Next-singer entries
+                    <select id="tickerFormatSel">
+                        <option value="name-song">Name and song</option>
+                        <option value="name">Name only</option>
+                        <option value="song">Song only</option>
+                    </select></label></div>
+            </div>
+        </div>
+    </section>
+</main>
+<script src="vendor/jszip.min.js"></script>
+<script src="lib/cdg.js"></script>
+<script src="lib/lrc.js"></script>
+<script src="lib/ticker.js"></script>
+<script src="lib/xml.js"></script>
+<script src="lib/search.js"></script>
+<script src="lib/queue.js"></script>
+<script src="lib/files.js"></script>
+<script src="lib/resolve.js"></script>
+<script src="lib/db.js"></script>
+<script src="lib/serverlink.js"></script>
+<script src="lib/xmlwrite.js"></script>
+<script type="module" src="app.js"></script>
+</body>
+</html>

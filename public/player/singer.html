@@ -1,0 +1,52 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" href="data:,">
+<title>Singer Display - Karaoke Browser Player</title>
+<style>
+    * { box-sizing: border-box; }
+    body { margin: 0; background: #000; color: #fff; font-family: -apple-system, "Segoe UI", Helvetica, Arial, sans-serif; text-align: center; overflow: hidden; }
+    #content { position: relative; z-index: 1; height: calc(100vh - 48px); display: flex; flex-direction: column; }
+    #singerName { font-size: min(9vh, 72px); font-weight: bold; color: #ffd23f; padding: 2vh 10px 0; min-height: 11vh; }
+    #songTitle { font-size: min(4vh, 32px); color: #ccc; padding: 0 10px; }
+    #cdgCanvas { width: min(96vw, calc((100vh - 36vh) * 300 / 216)); aspect-ratio: 300 / 216; background: #000; image-rendering: pixelated; margin: 2vh auto 0; }
+    #videoEl { width: min(96vw, calc((100vh - 36vh) * 16 / 9)); max-height: 58vh; background: #000; margin: 2vh auto 0; display: none; }
+    #lyricsBox { margin: 3vh auto 0; width: min(90vw, 900px); display: none; }
+    #lyricsBox .lrc-prev, #lyricsBox .lrc-next { font-size: min(3.5vh, 28px); color: #888; }
+    #lyricsBox .lrc-now { font-size: min(6vh, 48px); font-weight: bold; color: #fff; margin: 1vh 0; }
+    #nextLine { font-size: min(3.5vh, 28px); color: #888; padding: 1vh 10px; }
+    #waiting { font-size: min(6vh, 48px); color: #666; padding-top: 12vh; }
+    #nextSingersList { list-style: none; margin: 2vh auto 0; padding: 0; width: min(80vw, 800px); text-align: left; }
+    #nextSingersList li { font-size: min(5vh, 40px); padding: 1vh 10px; border-bottom: 1px solid #333; }
+    #nextSingersList li .num { color: #ffd23f; font-weight: bold; margin-right: 12px; }
+    #nextSingersList li .song { color: #ccc; }
+    #messageBar { position: relative; z-index: 2; background: rgba(20,20,20,0.85); color: #ffd23f; font-size: min(3.2vh, 26px); padding: 1vh 10px; display: none; }
+    #tickerBar { position: fixed; left: 0; right: 0; bottom: 0; height: 48px; z-index: 3; background: #111; border-top: 2px solid #ffd23f; overflow: hidden; display: none; }
+    #tickerText { display: inline-block; white-space: nowrap; line-height: 48px; font-size: 24px; color: #fff; padding-left: 0; animation: ticker-scroll linear infinite; will-change: transform; }
+    @keyframes ticker-scroll { from { transform: translateX(0); } to { transform: translateX(-50%); } }
+</style>
+</head>
+<body>
+<div id="content">
+    <div id="singerName"></div>
+    <div id="songTitle"></div>
+    <div id="waiting">Waiting for the next song...</div>
+    <div id="nextSingersWrap" style="display:none">
+        <div style="font-size:min(4vh,32px); color:#ffd23f; margin-top:2vh">Coming up</div>
+        <ul id="nextSingersList"></ul>
+    </div>
+    <canvas id="cdgCanvas" width="300" height="216" style="display:none"></canvas>
+    <video id="videoEl" muted playsinline style="display:none"></video>
+    <div id="lyricsBox"></div>
+    <div id="nextLine"></div>
+</div>
+<div id="messageBar"></div>
+<div id="tickerBar"><span id="tickerText"></span></div>
+<script src="lib/cdg.js"></script>
+<script src="lib/lrc.js"></script>
+<script src="lib/ticker.js"></script>
+<script src="singer.js"></script>
+</body>
+</html>

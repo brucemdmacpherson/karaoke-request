@@ -34,7 +34,7 @@ const nodemailer = require('nodemailer');
 
 const app = express();
 const port = 12345;
-const VERSION = '3.8';
+const VERSION = '3.9';
 
 // === CONFIGURATION (.ENV LOADER) ===
 const envPath = path.join(__dirname, '.env');
@@ -677,9 +677,12 @@ function ownerAccount() { return accounts.find(a => a.role === 'owner') || accou
 function publicAccount(a) {
     return { id: a.id, username: a.username, role: a.role, displayName: a.displayName };
 }
-// v3.7: a venue record carries playerTokenHash (the SHA-256 of the
-// player link token). The hash must never reach a browser: strip
-// it from every venue object the server sends out.
+// v3.7 (legacy): venue records from the Node-player era may
+// still carry playerTokenHash (the SHA-256 of a player link
+// token). The token flow was removed in v3.9; the hash must never
+// reach a browser, so it is stripped from every venue object the
+// server sends out. The browser-player sync and the disable
+// endpoint delete it from the stored record when they run.
 function publicVenue(v) {
     if (!v || typeof v !== 'object') return v;
     const { playerTokenHash, ...rest } = v;
@@ -762,8 +765,10 @@ app.set('trust proxy', 'loopback');
 // <style> elements at runtime. The policy still blocks all external
 // loads (scripts, styles, images, fonts, connections), which is the
 // point: a compromised or unreachable CDN can no longer affect the
-// pages. Uploaded files get a stricter sandbox CSP of their own
-// (see the /uploads mount below).
+// pages. v3.9: media-src 'self' blob: added for the browser player
+// (public/player/), which plays CDG/video/audio from blob: URLs
+// created from files on the local drive. Uploaded files get a
+// stricter sandbox CSP of their own (see the /uploads mount below).
 app.use((req, res, next) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('X-Frame-Options', 'DENY');
@@ -773,6 +778,7 @@ app.use((req, res, next) => {
         "script-src 'self' 'unsafe-inline'; " +
         "style-src 'self' 'unsafe-inline'; " +
         "img-src 'self' data: blob:; " +
+        "media-src 'self' blob:; " +
         "connect-src 'self'; " +
         "font-src 'self'; " +
         "object-src 'none'; " +
@@ -814,7 +820,7 @@ app.use(express.json({ limit: '2mb' }));
 // --- FIRST-RUN SETUP: send browsers to the wizard until setup is done ---
 // Only HTML pages redirect; API calls never do. The wizard itself,
 // its status/owner endpoints, and the login endpoint are exempt.
-const SETUP_PAGES = new Set(['/', '/index.html', '/admin', '/admin.html', '/queue', '/queue.html']);
+const SETUP_PAGES = new Set(['/', '/index.html', '/admin', '/admin.html', '/queue', '/queue.html', '/player', '/player/', '/player/index.html', '/player/singer.html']);
 app.use((req, res, next) => {
     if (isSetupComplete()) return next();
     if (req.method === 'GET' && SETUP_PAGES.has(req.path)) {
@@ -1487,22 +1493,33 @@ app.post('/api/active-venue', requireAdmin, (req, res) => {
 });
 
 // ============================================================
-// ROUTES: PLAYER LINK (v3.7), karaoke player + request sync
+// ROUTES: BROWSER PLAYER (v3.9), karaoke player + request sync
 // ============================================================
-// The local karaoke player (built separately, same contract)
-// syncs its queue, now-playing state, and song catalog to the
-// server, and picks up singer requests + host commands in return.
-// The server NEVER holds song files: it only mirrors catalog
-// metadata (artist/title/key/genre/trackId), never audio, video,
-// or CDG. A venue without a linked player keeps working exactly
-// as before (local inbox + queue); the player paths only run
-// when the venue has a playerTokenHash set.
-// Auth: Authorization: Bearer <token>. Only the SHA-256 hash of
-// the token is stored on the venue record; the plaintext token
-// is shown once, when it is generated.
+// The browser player (public/player/, served by this server)
+// runs in a Chrome tab on the Mac and talks to the server with
+// the host's own admin token (the same token the dashboard uses),
+// so there is no separate player token any more. The old Node
+// player link/token sync (v3.7, POST /api/player/link and the
+// /api/player/:venueCode/* routes) was removed in v3.9: the
+// browser player is the only player, and the dashboard tab talks
+// to the server API directly.
+// The player syncs its queue, now-playing state, and song catalog
+// to the server, and picks up singer requests + host commands in
+// return. The server NEVER holds song files: it only mirrors
+// catalog metadata (artist/title/key/genre/trackId), never audio,
+// video, or CDG. A venue whose browser player has never synced
+// keeps working exactly as before (local inbox + queue); the
+// player paths only run once the player has synced for it, which
+// sets venue.browserPlayer.
+// The catalog and the library backup are too big for one JSON
+// body (the global cap is 2 MB; the real library is 373k tracks),
+// so they upload in chunks through player-catalog and
+// player-backup below; the small sync/inbox/ack calls stay
+// single-POST.
 const playersRoot = path.join(__dirname, 'players');
 function playerStateFile(venueId) { return path.join(playersRoot, String(venueId), 'player-state.json'); }
 function playerCatalogFile(venueId) { return path.join(playersRoot, String(venueId), 'player-catalog.json'); }
+function playerBackupFile(venueId) { return path.join(playersRoot, String(venueId), 'library-backup.json'); }
 function defaultPlayerState(venue) {
     return {
         venueId: venue.id,
@@ -1516,13 +1533,11 @@ function defaultPlayerState(venue) {
         sung: [],
         pendingRequests: [],
         pendingCommands: [],
-        // v3.7 dashboard hub: the player's own base URL (e.g.
-        // http://127.0.0.1:12346), sent by the player in its sync
-        // body so the dashboard can open the player's pages in a
-        // new window. Null until the player reports one. fillerOn
-        // mirrors the player's filler-music state back to the
-        // dashboard; the player reports it in its sync body.
-        playerBaseUrl: null,
+        // v3.7 dashboard hub: fillerOn mirrors the player's
+        // filler-music state back to the dashboard; the player
+        // reports it in its sync body. (The v3.7 playerBaseUrl
+        // field is gone in v3.9: the player is served by this
+        // server at /player/, so the dashboard knows its URL.)
         fillerOn: false
     };
 }
@@ -1555,28 +1570,53 @@ function savePlayerCatalog(venue, catalogVersion, catalog) {
         catalog
     });
 }
-// Timing-safe compare of a presented token against the stored
-// SHA-256 hash. Returns false (never throws) on a length mismatch,
-// exactly like verifyPassword's hash check.
-function playerTokenMatches(token, storedHash) {
-    if (!token || !storedHash || typeof token !== 'string' || typeof storedHash !== 'string') return false;
-    const hash = crypto.createHash('sha256').update(token).digest('hex');
-    try {
-        return crypto.timingSafeEqual(Buffer.from(hash, 'hex'), Buffer.from(storedHash, 'hex'));
-    } catch (e) { return false; }
+// Bound + clean what a library backup may store. Backup
+// records are library metadata only (no file contents, no live
+// handles); the _hay search text is derived on restore, so it
+// is dropped here. Same field caps as the catalog cleaner.
+function cleanLibraryBackup(list) {
+    if (!Array.isArray(list)) return [];
+    return list.slice(0, 200000).map(t => ({
+        id: String(t.id ?? '').slice(0, 100),
+        lyrxId: (t.lyrxId === undefined || t.lyrxId === null) ? '' : String(t.lyrxId).slice(0, 100),
+        artist: String(t.artist || '').slice(0, 200),
+        title: String(t.title || '').slice(0, 200),
+        genre: (t.genre === undefined || t.genre === null) ? '' : String(t.genre).slice(0, 100),
+        notes: (t.notes === undefined || t.notes === null) ? '' : String(t.notes).slice(0, 500),
+        kind: String(t.kind || '').slice(0, 40),
+        origin: String(t.origin || '').slice(0, 40),
+        lyrxAlbum: (t.lyrxAlbum === undefined || t.lyrxAlbum === null) ? '' : String(t.lyrxAlbum).slice(0, 200),
+        lyrxTrack: (t.lyrxTrack === undefined || t.lyrxTrack === null) ? '' : String(t.lyrxTrack).slice(0, 20),
+        lyrxPath: (t.lyrxPath === undefined || t.lyrxPath === null) ? '' : String(t.lyrxPath).slice(0, 500),
+        lyrxPitchKey: (t.lyrxPitchKey === undefined || t.lyrxPitchKey === null) ? '' : String(t.lyrxPitchKey).slice(0, 20),
+        explicit: !!t.explicit,
+        ostatus: (t.ostatus === undefined || t.ostatus === null) ? '' : String(t.ostatus).slice(0, 20),
+        mediatype: (t.mediatype === undefined || t.mediatype === null) ? '' : String(t.mediatype).slice(0, 20),
+        missing: !!t.missing,
+        pathResolved: (t.pathResolved === undefined || t.pathResolved === null) ? '' : String(t.pathResolved).slice(0, 40),
+        edited: !!t.edited,
+        _rel: Array.isArray(t._rel) ? t._rel.slice(0, 20).map(s => String(s).slice(0, 200)) : null
+    }));
 }
-// Player auth: venue code is case-insensitive (uppercased here);
-// unknown code -> 404, missing/wrong token -> 401.
-function requirePlayerToken(req, res, next) {
-    const found = findVenueByCode(req.params.venueCode);
-    if (!found) return res.status(404).json({ error: 'Venue not found' });
-    const header = req.headers['authorization'] || '';
-    const token = header.startsWith('Bearer ') ? header.slice(7) : '';
-    if (!playerTokenMatches(token, found.venue.playerTokenHash || '')) {
-        return res.status(401).json({ error: 'Invalid player token' });
-    }
-    req.playerVenue = found;
-    next();
+
+// Chunked upload for the big player payloads (mirrored catalog,
+// library backup). The global JSON body cap is 2 MB, so the
+// browser player sends at most 5000 records per chunk. Chunks
+// land as files under players/<venueId>/.upload-<kind>-<version>/
+// and are assembled in index order when the last chunk arrives;
+// a missing chunk at assembly is an error and the upload dir is
+// kept for a retry. A new version starts fresh (old dir deleted).
+// Chunk indexes are capped so a bad client cannot create an
+// unbounded number of chunk files.
+const UPLOAD_CHUNK_RECORDS = 5000;
+const UPLOAD_MAX_CHUNKS = 200;
+function uploadDir(venueId, kind, version) {
+    return path.join(playersRoot, String(venueId), `.upload-${kind}-${version}`);
+}
+function loadPlayerBackup(venue) {
+    const saved = loadJson(playerBackupFile(venue.id), null);
+    if (saved && typeof saved === 'object' && Array.isArray(saved.library)) return saved;
+    return null;
 }
 // Bound + clean what a player sync may store. Queue and catalog
 // entries are metadata only; anything else in the payload is
@@ -1622,10 +1662,18 @@ function cleanPlayerCatalog(list) {
     }));
 }
 
-// Player pushes its state. `catalog` is optional; when present it
-// REPLACES the venue's mirrored catalog.
-app.post('/api/player/:venueCode/sync', publicLimiter, requirePlayerToken, (req, res) => {
-    const { venue } = req.playerVenue;
+// The browser player pushes its state (admin token, own venue
+// only). The first sync for a venue turns the browser player on
+// for it (venue.browserPlayer = true): that is what routes singer
+// requests to the player's pending list and lets the dashboard
+// queue commands for it. A stale Node-player token hash, if the
+// venue still carries one, is deleted here: the token flow is
+// gone in v3.9. The catalog is NOT sent here any more (it is too
+// big for one body); it goes through player-catalog below.
+app.post('/api/admin/venues/:id/player-sync', requireAdmin, (req, res) => {
+    const found = ownPlayerVenue(req, res);
+    if (!found) return;
+    const { venue } = found;
     const body = req.body || {};
     const state = loadPlayerState(venue);
     const now = new Date().toISOString();
@@ -1637,43 +1685,36 @@ app.post('/api/player/:venueCode/sync', publicLimiter, requirePlayerToken, (req,
     const rot = parseInt(body.currentRotation);
     if (!isNaN(rot)) state.currentRotation = Math.max(1, rot);
     if (Array.isArray(body.sung)) state.sung = cleanPlayerSung(body.sung);
-    // v3.7 dashboard hub: optional additive fields. playerBaseUrl
-    // is only stored when present and a plausible http(s) URL
-    // (host, optional port, optional path); anything else is
-    // ignored so a bad value can never turn the dashboard's
-    // "Open player" button into a link somewhere else. fillerOn
-    // is only stored when a real boolean arrives. Neither field
-    // is cleared by a sync that omits it, so older players that
-    // do not send them keep working.
-    if (typeof body.playerBaseUrl === 'string' && body.playerBaseUrl.trim()) {
-        const candidate = body.playerBaseUrl.trim().slice(0, 200);
-        if (/^https?:\/\/[^\s/]+(:\d+)?(\/.*)?$/.test(candidate)) state.playerBaseUrl = candidate;
-    }
     if (typeof body.fillerOn === 'boolean') state.fillerOn = body.fillerOn;
     state.updatedAt = now;
     state.lastSeen = now;
-    if (Array.isArray(body.catalog)) {
-        savePlayerCatalog(venue, parseInt(body.catalogVersion) || 0, cleanPlayerCatalog(body.catalog));
-    }
     savePlayerState(state);
-    res.json({ success: true });
+    if (!venue.browserPlayer || venue.playerTokenHash) {
+        venue.browserPlayer = true;
+        delete venue.playerTokenHash;
+        saveHost(found.h.accountId);
+    }
+    res.json({ success: true, browserPlayer: true });
 });
 
-// Player picks up pending singer requests + host commands.
-app.get('/api/player/:venueCode/inbox', publicLimiter, requirePlayerToken, (req, res) => {
-    const { venue } = req.playerVenue;
-    const state = loadPlayerState(venue);
+// The browser player picks up pending singer requests + host
+// commands.
+app.get('/api/admin/venues/:id/player-inbox', requireAdmin, (req, res) => {
+    const found = ownPlayerVenue(req, res);
+    if (!found) return;
+    const state = loadPlayerState(found.venue);
     state.lastSeen = new Date().toISOString();
     savePlayerState(state);
     res.json({ requests: state.pendingRequests, commands: state.pendingCommands });
 });
 
-// Player confirms it received requests/commands; acked ids leave
-// the pending lists.
-app.post('/api/player/:venueCode/ack', publicLimiter, requirePlayerToken, (req, res) => {
-    const { venue } = req.playerVenue;
+// The browser player confirms it received requests/commands;
+// acked ids leave the pending lists.
+app.post('/api/admin/venues/:id/player-ack', requireAdmin, (req, res) => {
+    const found = ownPlayerVenue(req, res);
+    if (!found) return;
     const body = req.body || {};
-    const state = loadPlayerState(venue);
+    const state = loadPlayerState(found.venue);
     const reqIds = new Set((Array.isArray(body.requestIds) ? body.requestIds : []).map(String));
     const cmdIds = new Set((Array.isArray(body.commandIds) ? body.commandIds : []).map(String));
     state.pendingRequests = state.pendingRequests.filter(r => !reqIds.has(String(r.id)));
@@ -1681,6 +1722,110 @@ app.post('/api/player/:venueCode/ack', publicLimiter, requirePlayerToken, (req, 
     state.lastSeen = new Date().toISOString();
     savePlayerState(state);
     res.json({ success: true });
+});
+
+// Chunked catalog upload (see the chunked-upload note above).
+// Body: { chunk, totalChunks, catalog: [...], catalogVersion }.
+// The last chunk assembles, cleans, and replaces the mirrored
+// catalog; earlier chunks just store their file and reply.
+app.post('/api/admin/venues/:id/player-catalog', requireAdmin, (req, res) => {
+    const found = ownPlayerVenue(req, res);
+    if (!found) return;
+    const body = req.body || {};
+    const chunk = parseInt(body.chunk);
+    const totalChunks = parseInt(body.totalChunks);
+    const version = parseInt(body.catalogVersion) || 0;
+    if (isNaN(chunk) || chunk < 0 || chunk >= UPLOAD_MAX_CHUNKS ||
+        isNaN(totalChunks) || totalChunks < 1 || totalChunks > UPLOAD_MAX_CHUNKS ||
+        chunk >= totalChunks || !Array.isArray(body.catalog) || body.catalog.length > UPLOAD_CHUNK_RECORDS) {
+        return res.status(400).json({ error: 'Bad catalog chunk: chunk/totalChunks out of range or too many records.' });
+    }
+    const dir = uploadDir(found.venue.id, 'catalog', version);
+    try {
+        fs.mkdirSync(dir, { recursive: true });
+        fs.writeFileSync(path.join(dir, `chunk-${chunk}.json`), JSON.stringify(body.catalog));
+    } catch (e) {
+        return res.status(500).json({ error: 'Could not store the catalog chunk.' });
+    }
+    if (chunk !== totalChunks - 1) return res.json({ success: true, received: chunk + 1, totalChunks });
+    const all = [];
+    for (let i = 0; i < totalChunks; i++) {
+        const f = path.join(dir, `chunk-${i}.json`);
+        if (!fs.existsSync(f)) {
+            return res.status(400).json({ error: `Catalog chunk ${i} is missing. Re-send the upload.` });
+        }
+        try {
+            const part = JSON.parse(fs.readFileSync(f, 'utf8'));
+            if (!Array.isArray(part)) throw new Error('chunk is not an array');
+            all.push(...part);
+        } catch (e) {
+            return res.status(400).json({ error: `Catalog chunk ${i} is unreadable. Re-send the upload.` });
+        }
+    }
+    savePlayerCatalog(found.venue, version, cleanPlayerCatalog(all));
+    try { fs.rmSync(dir, { recursive: true, force: true }); } catch (e) {}
+    res.json({ success: true, count: all.length });
+});
+
+// Chunked library-backup upload, same pattern as the catalog.
+// The backup is the engine's full library (metadata only, no
+// files); restoring it is the recovery path when the browser's
+// IndexedDB library is lost. Body: { chunk, totalChunks,
+// library: [...], libraryVersion }.
+app.post('/api/admin/venues/:id/player-backup', requireAdmin, (req, res) => {
+    const found = ownPlayerVenue(req, res);
+    if (!found) return;
+    const body = req.body || {};
+    const chunk = parseInt(body.chunk);
+    const totalChunks = parseInt(body.totalChunks);
+    const version = parseInt(body.libraryVersion) || 0;
+    if (isNaN(chunk) || chunk < 0 || chunk >= UPLOAD_MAX_CHUNKS ||
+        isNaN(totalChunks) || totalChunks < 1 || totalChunks > UPLOAD_MAX_CHUNKS ||
+        chunk >= totalChunks || !Array.isArray(body.library) || body.library.length > UPLOAD_CHUNK_RECORDS) {
+        return res.status(400).json({ error: 'Bad backup chunk: chunk/totalChunks out of range or too many records.' });
+    }
+    const dir = uploadDir(found.venue.id, 'backup', version);
+    try {
+        fs.mkdirSync(dir, { recursive: true });
+        fs.writeFileSync(path.join(dir, `chunk-${chunk}.json`), JSON.stringify(body.library));
+    } catch (e) {
+        return res.status(500).json({ error: 'Could not store the backup chunk.' });
+    }
+    if (chunk !== totalChunks - 1) return res.json({ success: true, received: chunk + 1, totalChunks });
+    const all = [];
+    for (let i = 0; i < totalChunks; i++) {
+        const f = path.join(dir, `chunk-${i}.json`);
+        if (!fs.existsSync(f)) {
+            return res.status(400).json({ error: `Backup chunk ${i} is missing. Re-send the upload.` });
+        }
+        try {
+            const part = JSON.parse(fs.readFileSync(f, 'utf8'));
+            if (!Array.isArray(part)) throw new Error('chunk is not an array');
+            all.push(...part);
+        } catch (e) {
+            return res.status(400).json({ error: `Backup chunk ${i} is unreadable. Re-send the upload.` });
+        }
+    }
+    const cleaned = cleanLibraryBackup(all);
+    saveJson(playerBackupFile(found.venue.id), {
+        venueId: found.venue.id,
+        venueCode: found.venue.code || '',
+        updatedAt: new Date().toISOString(),
+        libraryVersion: version,
+        count: cleaned.length,
+        library: cleaned
+    });
+    try { fs.rmSync(dir, { recursive: true, force: true }); } catch (e) {}
+    res.json({ success: true, count: cleaned.length });
+});
+
+// Fetch the stored library backup (null when none exists yet).
+// The browser player restores from this when its local library
+// is lost.
+app.get('/api/admin/venues/:id/player-backup', requireAdmin, (req, res) => {
+    const found = ownPlayerVenue(req, res);
+    if (!found) return;
+    res.json(loadPlayerBackup(found.venue) || { library: null });
 });
 
 // --- ADMIN: player link management (the venue must belong to
@@ -1693,75 +1838,32 @@ function ownPlayerVenue(req, res) {
     return { h, venue };
 }
 
-// Generate a fresh link token. The plaintext token is returned
-// ONCE, here; only its SHA-256 hash is stored on the venue.
-app.post('/api/admin/venues/:id/player-token', requireAdmin, (req, res) => {
+// Turn the browser player off for a venue (v3.9). Singer
+// requests go back to the local inbox and the dashboard stops
+// queueing player commands for it. The mirrored catalog and the
+// player state files stay on disk (the singer search falls back
+// to the shared library while no catalog is mirrored); opening
+// the player again and syncing turns it back on.
+app.post('/api/admin/venues/:id/player-disable', requireAdmin, (req, res) => {
     const found = ownPlayerVenue(req, res);
     if (!found) return;
-    const token = crypto.randomBytes(32).toString('hex');
-    found.venue.playerTokenHash = crypto.createHash('sha256').update(token).digest('hex');
-    saveHost(found.h.accountId);
-    res.json({ success: true, token });
-});
-
-app.post('/api/admin/venues/:id/player-token/revoke', requireAdmin, (req, res) => {
-    const found = ownPlayerVenue(req, res);
-    if (!found) return;
+    found.venue.browserPlayer = false;
     delete found.venue.playerTokenHash;
     saveHost(found.h.accountId);
-    res.json({ success: true });
-});
-
-// Link a local player by owner login (v3.7, player v2.3.0 link
-// flow). The player posts the owner's username + password and
-// gets the owner's venue list; it posts again with a venueId to
-// be issued that venue's player token. Same login check as
-// /api/auth (scrypt via verifyPassword, DUMMY_HASH for unknown
-// users so the timing doesn't reveal whether the username
-// exists), owner-only, and rate-limited like the other public
-// endpoints plus the login limiter, since a password travels
-// here. The password is never logged or stored; only the
-// token's SHA-256 hash is stored, exactly like the admin token
-// endpoint above.
-app.post('/api/player/link', publicLimiter, authLimiter, (req, res) => {
-    const username = String((req.body || {}).username || '').trim().toLowerCase();
-    const password = String((req.body || {}).password || '');
-    const account = accounts.find(a => a.username === username);
-    const ok = account ? verifyPassword(password, account.passwordHash) : verifyPassword(password, DUMMY_HASH);
-    if (!account || !ok) {
-        return res.status(401).json({ error: 'Invalid username or password' });
-    }
-    if (account.role !== 'owner') {
-        return res.status(403).json({ error: 'Owner only' });
-    }
-    const host = loadHost(account.id);
-    const venues = host.state.venues.filter(v => !v.deleted);
-    const venueId = String((req.body || {}).venueId || '').trim();
-    if (!venueId) {
-        return res.json({
-            success: true,
-            account: publicAccount(account),
-            venues: venues.map(v => Object.assign(publicVenue(v), { linked: !!v.playerTokenHash }))
-        });
-    }
-    const venue = venues.find(v => String(v.id) === venueId);
-    if (!venue) {
-        return res.status(404).json({ error: 'Venue not found' });
-    }
-    const token = crypto.randomBytes(32).toString('hex');
-    venue.playerTokenHash = crypto.createHash('sha256').update(token).digest('hex');
-    saveHost(account.id);
-    res.json({ success: true, token, venue: publicVenue(venue) });
+    res.json({ success: true, browserPlayer: false });
 });
 
 // The synced player state for one venue (empty defaults when the
-// player has never synced). `linked` is whether a token exists.
+// player has never synced). `browserPlayer` is whether the browser
+// player is on for this venue; the player is "online" when it has
+// synced within the dashboard's offline window.
 app.get('/api/admin/venues/:id/player', requireAdmin, (req, res) => {
     const found = ownPlayerVenue(req, res);
     if (!found) return;
     const state = loadPlayerState(found.venue);
+    const backup = loadPlayerBackup(found.venue);
     res.json({
-        linked: !!found.venue.playerTokenHash,
+        browserPlayer: !!found.venue.browserPlayer,
         lastSeen: state.lastSeen,
         queue: state.queue,
         nowPlaying: state.nowPlaying,
@@ -1770,8 +1872,9 @@ app.get('/api/admin/venues/:id/player', requireAdmin, (req, res) => {
         sung: state.sung,
         pendingRequests: state.pendingRequests,
         pendingCommands: state.pendingCommands,
-        playerBaseUrl: state.playerBaseUrl || null,
-        fillerOn: !!state.fillerOn
+        fillerOn: !!state.fillerOn,
+        backupUpdatedAt: backup ? backup.updatedAt : null,
+        backupCount: backup ? backup.count : 0
     });
 });
 
@@ -1790,8 +1893,8 @@ const PLAYER_COMMAND_TYPES = ['next', 'pause', 'resume', 'set-pitch', 'queue-add
 app.post('/api/admin/venues/:id/player-command', requireAdmin, (req, res) => {
     const found = ownPlayerVenue(req, res);
     if (!found) return;
-    if (!found.venue.playerTokenHash) {
-        return res.status(400).json({ error: 'No player is linked to this venue yet. Generate a link token first.' });
+    if (!found.venue.browserPlayer) {
+        return res.status(400).json({ error: 'The browser player is not on for this venue yet. Open the player from the Player panel and let it sync first.' });
     }
     const body = req.body || {};
     const type = String(body.type || '');
@@ -2247,13 +2350,13 @@ app.post('/api/request', publicLimiter, (req, res) => {
     const cleanTrackId = (trackId === undefined || trackId === null || String(trackId) === '')
         ? null : String(trackId).slice(0, 100);
 
-    // v3.7: a venue with a linked player routes the request to the
-    // player's pending list instead of the local inbox. The 5-song
-    // cap and duplicate guard count the pending requests plus the
-    // player's last-synced queue (its entries carry a singer name,
-    // not initials, so they match on name only). No player linked:
-    // the local behavior below is unchanged.
-    if (venue && venue.playerTokenHash) {
+    // v3.9: a venue with the browser player on routes the request
+    // to the player's pending list instead of the local inbox. The
+    // 5-song cap and duplicate guard count the pending requests
+    // plus the player's last-synced queue (its entries carry a
+    // singer name, not initials, so they match on name only). No
+    // browser player: the local behavior below is unchanged.
+    if (venue && venue.browserPlayer) {
         const ps = loadPlayerState(venue);
         const mine = [
             ...ps.pendingRequests.map(r => ({ name: r.name, initials: r.initials, artist: r.artist, title: r.title, fromQueue: false })),
