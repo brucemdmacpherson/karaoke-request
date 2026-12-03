@@ -53,7 +53,8 @@ const state = {
     backupVersion: 0,       // bumped on each backup push
     backupDirty: false,     // library changed since the last backup push
     lastBackupPushAt: 0,
-    filler: false           // filler-music mode (random audio tracks when nothing is queued)
+    filler: false,          // filler-music mode (random audio tracks when nothing is queued)
+    overlays: []            // video overlays for the singer display (v3.9.5, LYRX-style)
 };
 
 let audioCtx = null, gainNode = null;
@@ -171,6 +172,11 @@ function broadcastSettings() {
     bc.postMessage({ type: 'settings', settings: state.settings });
 }
 
+function broadcastOverlays() {
+    if (!bc) return;
+    bc.postMessage({ type: 'overlays', overlays: state.overlays });
+}
+
 if (bc) {
     bc.onmessage = ev => {
         if (ev.data && ev.data.type === 'hello') {
@@ -178,6 +184,12 @@ if (bc) {
             broadcastState();
             broadcastQueue();
             broadcastSettings();
+            broadcastOverlays();
+        } else if (ev.data && ev.data.type === 'overlays') {
+            // The overlays editor changed the list: keep the
+            // operator's in-memory copy fresh so a singer window
+            // that asks later gets the current list.
+            state.overlays = window.KaraokeOverlays.normalizeList(ev.data.overlays || []);
         }
     };
 }
@@ -234,7 +246,6 @@ function applySettingsToUI() {
     const setName = (id, v) => { const el = $(id); if (el) el.textContent = v ? v : 'none'; };
     setName('bgImageName', s.backgroundImageName);
     setName('bgVideoName', s.backgroundVideoName);
-    setName('logoName', s.logoName);
 }
 
 // --- singer-display media (v3.9.3) ----------------------------------------
@@ -275,7 +286,49 @@ function updateMediaNameSpans() {
     const setName = (id, v) => { const el = $(id); if (el) el.textContent = v ? v : 'none'; };
     setName('bgImageName', s.backgroundImageName);
     setName('bgVideoName', s.backgroundVideoName);
-    setName('logoName', s.logoName);
+}
+
+// --- video overlays (v3.9.5, LYRX-style) -----------------------------------
+// The overlay list lives in IndexedDB ('settings:overlays') and the
+// image/video blobs in the 'media' store under each overlay's
+// mediaKey. The editor window (overlays.html) is the writer; the
+// operator only keeps its in-memory copy fresh (see the
+// BroadcastChannel handler above) and broadcasts it to a singer
+// window that asks.
+async function loadOverlays() {
+    try {
+        const list = await DB.getSetting('settings:overlays', undefined);
+        state.overlays = window.KaraokeOverlays.normalizeList(Array.isArray(list) ? list : []);
+    } catch (e) { state.overlays = []; }
+}
+
+async function saveOverlays(list) {
+    state.overlays = window.KaraokeOverlays.normalizeList(list || []);
+    try { await DB.setSetting('settings:overlays', state.overlays); } catch (e) {}
+    broadcastOverlays();
+}
+
+// One-time migration from the v3.9.3 single logo: if a logo blob is
+// set and the overlays list is empty, import it as one enabled
+// overlay named "Logo" positioned top-left, then clear the old logo
+// so it is never imported twice. The background image/video are
+// separate and are left exactly as they are.
+async function migrateLogoOverlay() {
+    try {
+        const existing = await DB.getSetting('settings:overlays', undefined);
+        if (existing && existing.length) return;
+        const logo = await DB.getMedia('logo');
+        if (!logo || !logo.blob) return;
+        const ov = window.KaraokeOverlays.defaultOverlay('Logo');
+        ov.type = 'image';
+        ov.position = 'top-left';
+        ov.mediaKey = 'overlay:' + ov.id;
+        ov.mediaName = logo.name || 'Logo';
+        await DB.setMedia(ov.mediaKey, { name: logo.name, type: logo.type, blob: logo.blob });
+        await DB.clearMedia('logo');
+        await saveOverlays([ov]);
+        await saveSetting('logoName', '');
+    } catch (e) {}
 }
 
 // --- folder pick + retention ----------------------------------------------
@@ -2033,7 +2086,6 @@ function wireUI() {
     };
     bindMediaInput('bgImageInput', 'backgroundImage');
     bindMediaInput('bgVideoInput', 'backgroundVideo');
-    bindMediaInput('logoInput', 'logo');
     const bindMediaClear = (id, kind) => {
         const el = $(id);
         if (!el) return;
@@ -2041,7 +2093,14 @@ function wireUI() {
     };
     bindMediaClear('bgImageClearBtn', 'backgroundImage');
     bindMediaClear('bgVideoClearBtn', 'backgroundVideo');
-    bindMediaClear('logoClearBtn', 'logo');
+    // Video overlays editor (v3.9.5, LYRX-style): a separate window,
+    // like the singer display, so the list stays editable while the
+    // show runs. The old single logo input is gone; a v3.9.3 logo
+    // migrates into the editor as a "Logo" overlay on load.
+    let overlaysWindow = null;
+    $('editOverlaysBtn').addEventListener('click', () => {
+        overlaysWindow = window.open('overlays.html', 'karaoke-overlays', 'width=1000,height=720');
+    });
     // --- show link (v3.9) -------------------------------------------------
     const loginForm = $('serverLogin');
     if (loginForm) loginForm.addEventListener('submit', async (ev) => {
@@ -2075,6 +2134,8 @@ async function init() {
     state.queue = QueueLib.createQueue({ placement: 'bottom' });
     wireUI();
     await loadSettings();
+    await loadOverlays();
+    await migrateLogoOverlay();
     state.queue.state.placement = state.settings.placement || 'bottom';
     // Keep the placement rule in the queue in sync with settings.
     const placementSel = $('placementSel');
@@ -2134,7 +2195,8 @@ async function init() {
         initServerLink, applyServerCommands, applyServerRequests,
         syncBody, catalogForPush, backupForPush,
         setFiller, startFillerTrack, writeBackXml, restoreBackup,
-        backupNow, resumePlayback, bumpCatalogVersion
+        backupNow, resumePlayback, bumpCatalogVersion,
+        loadOverlays, saveOverlays, migrateLogoOverlay, broadcastOverlays
     };
 }
 
