@@ -6,6 +6,8 @@
 //              cloneable, so Chrome can store one and hand it back
 //              on a later visit -- that is how the folder is
 //              retained night to night without a new picker.
+//              The filler music folder (v3.9.12) is stored the same
+//              way, key 'fillerFolder'.
 //   tracks   - the song library, keyed by track id
 //              ('lyrx:<xml id>'). Keying on the XML id is what a
 //              later XML write-back phase will match tracks on.
@@ -162,6 +164,26 @@
         },
         clearHandle: function () {
             return del('handles', 'karaokeRoot');
+        },
+        // Filler music folder (v3.9.12): a separate retained folder
+        // handle for background music, key 'fillerFolder'. Same
+        // retention as the karaoke folder handle above, so it
+        // re-attaches across reloads and only needs a one-click
+        // Reconnect when permission lapses. The folder is global
+        // (one Mac, one filler folder), not per venue.
+        saveFillerHandle: function (handle, name) {
+            return put('handles', {
+                key: 'fillerFolder',
+                handle: handle,
+                name: name || handle.name || '',
+                savedAt: new Date().toISOString()
+            });
+        },
+        getFillerHandle: function () {
+            return get('handles', 'fillerFolder');
+        },
+        clearFillerHandle: function () {
+            return del('handles', 'fillerFolder');
         },
         putTrack: function (track) { return put('tracks', track); },
         putTracks: putTracks,

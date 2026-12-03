@@ -231,10 +231,22 @@
                 <h3>Filler music</h3>
                 <div class="field"><label>Filler source
                     <select id="fillerSourceSel">
-                        <option value="local">Local folder (audio tracks from the library)</option>
+                        <option value="local">Local folder</option>
                         <option value="spotify">Spotify</option>
                     </select></label></div>
-                <p class="hint">Filler plays when no singer is singing and yields to a waiting singer at the next track boundary. The dashboard's Start filler button turns it on and off.</p>
+                <div class="field"><label><input type="checkbox" id="autoMusicChk"> Auto music</label></div>
+                <p class="hint">Auto music on: when a karaoke song ends, filler music starts and fills the gap until the host starts the next singer, even when singers are waiting. Off: filler only plays when started by hand with Start filler.</p>
+                <div class="field">
+                    <p class="hint" id="fillerFolderName">No filler folder picked. Pick one to use local filler music.</p>
+                    <div class="row">
+                        <button id="pickFillerFolderBtn" type="button" class="primary">Pick filler folder</button>
+                        <button id="changeFillerFolderBtn" type="button" style="display:none">Change folder</button>
+                        <button id="reconnectFillerFolderBtn" type="button" style="display:none">Reconnect folder</button>
+                        <button id="forgetFillerFolderBtn" type="button" style="display:none">Forget folder</button>
+                    </div>
+                </div>
+                <p class="hint" id="fillerStatusLine"></p>
+                <p class="hint">Filler plays in the gap after a song ends and fades out when the next singer starts. The dashboard's Start filler button turns it on and off, and its filler controls set the source and auto music too.</p>
                 <div class="field"><label>Spotify Client ID <input type="text" id="spotifyClientIdInput" placeholder="Your Spotify app client ID" autocomplete="off"></label></div>
                 <div class="row">
                     <button id="spotifyLinkBtn" type="button" class="primary">Link Spotify account</button>

@@ -54,6 +54,7 @@ const state = {
     backupDirty: false,     // library changed since the last backup push
     lastBackupPushAt: 0,
     filler: false,          // filler-music mode (random audio tracks when nothing is queued)
+    fillerStatus: '',       // what the filler is doing, or why it did not start; pushed to the dashboard
     overlays: [],            // video overlays for the singer display (v3.9.5, LYRX-style)
     // --- Spotify filler (v3.9.6, PKCE, no secret) ------------------
     spotifyTokens: null,     // {accessToken, refreshToken, expiresAt} from IndexedDB ('meta' store)
@@ -84,6 +85,16 @@ let resolver = null;        // FileResolver for the picked folder
 let xmlFileHandle = null;   // FileSystemFileHandle for database.xml (when picked separately)
 let folderAttached = false;
 
+// Filler music folder (v3.9.12): a separate retained folder of
+// background-music audio files, distinct from the karaoke folder.
+// Same retention as the karaoke folder (IndexedDB handle, one-click
+// Reconnect when permission lapses).
+let fillerHandle = null;    // FileSystemDirectoryHandle (retained)
+let fillerFolderName = '';
+let fillerFolderAttached = false;
+let fillerFiles = [];       // [{handle, name, path}] audio files found in the folder
+let lastFillerFileName = ''; // avoid playing the same filler file twice in a row
+
 const SESSION_QUEUE_KEY = 'karaoke-browser-player-queue-v1';
 
 function fmtTime(s) {
@@ -100,11 +111,69 @@ function ensureAudio() {
     if (!audioCtx) {
         audioCtx = new (window.AudioContext || window.webkitAudioContext)();
         gainNode = audioCtx.createGain();
-        gainNode.gain.value = state.volume;
+        gainNode.gain.value = state.volume * fadeLevel;
         gainNode.connect(audioCtx.destination);
     }
     if (audioCtx.state === 'suspended') audioCtx.resume();
     return audioCtx;
+}
+
+// --- fades (v3.9.12) ---------------------------------------------------------
+// Filler music fades in when it starts and fades out when it
+// stops, instead of cutting in and out abruptly. The fade is a
+// ~2 second ramp. Local audio ramps the Web Audio gain (the
+// player's volume slider is the full level; the fade is a
+// multiplier on it). Spotify ramps the Web Playback SDK volume
+// in small steps. One generation counter cancels a fade when a
+// newer one starts, so a quick Stop then Play never leaves the
+// volume stuck halfway.
+const FADE_MS = 2000;
+const FADE_STEP_MS = 50;
+let fadeLevel = 1;          // local gain multiplier, 0..1
+let spotifyFadeLevel = 1;   // Spotify volume multiplier, 0..1
+let fadeGen = 0;
+
+function applyGain() {
+    if (gainNode) gainNode.gain.value = state.volume * fadeLevel;
+}
+
+function applySpotifyVolume() {
+    if (state.spotifyPlayer) state.spotifyPlayer.setVolume(state.volume * spotifyFadeLevel).catch(() => {});
+}
+
+// Stop any fade in progress and restore full volume. Used when a
+// singer's song starts, so a stray fade can never duck it.
+function cancelFade() {
+    fadeGen++;
+    fadeLevel = 1;
+    spotifyFadeLevel = 1;
+    applyGain();
+    applySpotifyVolume();
+}
+
+// Ramp a level toward target over ms, in FADE_STEP_MS steps.
+// Resolves true when done, false when a newer fade superseded
+// this one (the generation counter moved on).
+async function rampTo(get, set, target, ms) {
+    const gen = ++fadeGen;
+    const from = get();
+    const steps = Math.max(1, Math.round(ms / FADE_STEP_MS));
+    for (let i = 1; i <= steps; i++) {
+        if (gen !== fadeGen) return false;
+        set(from + (target - from) * (i / steps));
+        await new Promise(r => setTimeout(r, FADE_STEP_MS));
+    }
+    if (gen !== fadeGen) return false;
+    set(target);
+    return true;
+}
+
+async function fadeLocalTo(target, ms) {
+    return rampTo(() => fadeLevel, v => { fadeLevel = v; applyGain(); }, target, ms);
+}
+
+async function fadeSpotifyTo(target, ms) {
+    return rampTo(() => spotifyFadeLevel, v => { spotifyFadeLevel = v; applySpotifyVolume(); }, target, ms);
 }
 
 function currentPosition() {
@@ -219,17 +288,31 @@ const DEFAULT_SETTINGS = {
     // Liked Songs.
     fillerSource: 'local',
     spotifyClientId: '',
-    spotifyPlaylistId: ''
+    spotifyPlaylistId: '',
+    // Auto music (v3.9.12): the master switch for automatic
+    // filler. When on, the filler starts on its own after a
+    // karaoke song ends, even when singers are waiting in the
+    // queue, and fills the gap until the host starts the next
+    // singer. When off, the filler only plays when the host
+    // starts it by hand.
+    autoMusic: true,
+    // Filler folder name (v3.9.12): the display name of the
+    // background-music folder picked in the filler settings.
+    // The folder handle itself lives in the 'handles' store
+    // (key 'fillerFolder'); only the name travels in settings.
+    fillerFolderName: ''
 };
 
 // Per-venue display settings (v3.9.8): the ticker, background
 // image/video, overlays, and logo follow the venue the player is
 // running for, so each venue keeps its own look. The keys are
-// namespaced by venueId (see lib/db.js for the scheme). One
-// setting stays global: the Spotify client ID, because the
+// namespaced by venueId (see lib/db.js for the scheme). Two
+// settings stay global: the Spotify client ID, because the
 // Spotify account (tokens in the 'meta' store) is shared across
-// venues, exactly like the library and the folder handle.
-const GLOBAL_SETTING_KEYS = { spotifyClientId: true };
+// venues, exactly like the library and the folder handle; and
+// the filler folder name, because the filler folder is one Mac
+// folder, not a per-venue choice.
+const GLOBAL_SETTING_KEYS = { spotifyClientId: true, fillerFolderName: true };
 
 function venueSettingKey(name) {
     if (GLOBAL_SETTING_KEYS[name]) return 'settings:' + name;
@@ -299,6 +382,8 @@ function applySettingsToUI() {
     set('fillerSourceSel', s.fillerSource);
     set('spotifyClientIdInput', s.spotifyClientId);
     set('spotifyPlaylistSel', s.spotifyPlaylistId);
+    setChecked('autoMusicChk', s.autoMusic);
+    updateFillerFolderUI();
 }
 
 // --- singer-display media (v3.9.3) ----------------------------------------
@@ -633,6 +718,223 @@ async function forgetFolder() {
     try { await DB.clearHandle(); } catch (e) {}
     updateFolderUI();
     setFolderStatus('Folder forgotten. Pick a folder to begin again.');
+}
+
+// --- filler music folder (v3.9.12) -------------------------------------------
+// A dedicated folder of background-music audio files. The local
+// filler plays from it first and falls back to audio tracks from
+// the karaoke library when no folder is picked (or the folder is
+// empty). Retention mirrors the karaoke folder: the handle lives
+// in IndexedDB ('handles' store, key 'fillerFolder'); on load it
+// is restored and queryPermission() decides whether it re-attaches
+// silently, needs a one-click Reconnect, or is gone.
+function updateFillerFolderUI() {
+    const nameEl = $('fillerFolderName');
+    const pickBtn = $('pickFillerFolderBtn');
+    const changeBtn = $('changeFillerFolderBtn');
+    const reconnectBtn = $('reconnectFillerFolderBtn');
+    const forgetBtn = $('forgetFillerFolderBtn');
+    if (!nameEl && !pickBtn) return;
+    if (!folderSupported()) {
+        if (nameEl) nameEl.textContent = 'Filler folder picking needs Chrome (File System Access API).';
+        if (pickBtn) pickBtn.disabled = true;
+        if (changeBtn) changeBtn.style.display = 'none';
+        if (reconnectBtn) reconnectBtn.style.display = 'none';
+        if (forgetBtn) forgetBtn.style.display = 'none';
+        return;
+    }
+    if (pickBtn) pickBtn.disabled = false;
+    if (fillerFolderAttached && fillerFolderName) {
+        if (nameEl) nameEl.textContent = 'Filler folder: ' + fillerFolderName + ' (' + fillerFiles.length + ' audio files)';
+        if (pickBtn) pickBtn.style.display = 'none';
+        if (changeBtn) changeBtn.style.display = '';
+        if (reconnectBtn) reconnectBtn.style.display = 'none';
+        if (forgetBtn) forgetBtn.style.display = '';
+    } else if (fillerHandle && !fillerFolderAttached) {
+        if (nameEl) nameEl.textContent = 'Filler folder: ' + fillerFolderName + ' (permission needed - click Reconnect)';
+        if (pickBtn) pickBtn.style.display = 'none';
+        if (changeBtn) changeBtn.style.display = '';
+        if (reconnectBtn) reconnectBtn.style.display = '';
+        if (forgetBtn) forgetBtn.style.display = '';
+    } else {
+        if (nameEl) nameEl.textContent = 'No filler folder picked. Pick one to use local filler music.';
+        if (pickBtn) pickBtn.style.display = '';
+        if (changeBtn) changeBtn.style.display = 'none';
+        if (reconnectBtn) reconnectBtn.style.display = 'none';
+        if (forgetBtn) forgetBtn.style.display = 'none';
+    }
+}
+
+function setFillerStatus(text) {
+    state.fillerStatus = text || '';
+    const el = $('fillerStatusLine');
+    if (el) el.textContent = state.fillerStatus;
+}
+
+// Walk a folder recursively and collect its audio files. The
+// FileSystemFileHandle is kept so the file can be read at play
+// time; the relative path is for display and for the no-repeat
+// check.
+async function enumerateFillerFiles(handle, prefix) {
+    const out = [];
+    try {
+        for await (const entry of handle.values()) {
+            if (entry.kind === 'file') {
+                if (Files.isAudioExt(Files.extOf(entry.name))) {
+                    out.push({ handle: entry, name: entry.name, path: prefix ? prefix + '/' + entry.name : entry.name });
+                }
+            } else if (entry.kind === 'directory') {
+                const sub = await enumerateFillerFiles(entry, prefix ? prefix + '/' + entry.name : entry.name);
+                out.push.apply(out, sub);
+            }
+        }
+    } catch (e) { /* an unreadable subfolder just contributes nothing */ }
+    return out;
+}
+
+function attachFillerFolder(handle, name) {
+    fillerHandle = handle;
+    fillerFolderName = name || handle.name || '';
+    fillerFolderAttached = true;
+    saveSetting('fillerFolderName', fillerFolderName);
+    enumerateFillerFiles(handle, '').then(files => {
+        fillerFiles = files;
+        updateFillerFolderUI();
+    });
+    updateFillerFolderUI();
+}
+
+async function restoreFillerFolder() {
+    updateFillerFolderUI();
+    if (!folderSupported()) return false;
+    let stored = null;
+    try { stored = await DB.getFillerHandle(); } catch (e) { stored = null; }
+    if (!stored || !stored.handle) return false;
+    fillerHandle = stored.handle;
+    fillerFolderName = stored.name || stored.handle.name || '';
+    let perm = 'prompt';
+    try { perm = await fillerHandle.queryPermission({ mode: 'read' }); } catch (e) { perm = 'prompt'; }
+    if (perm === 'granted') {
+        attachFillerFolder(fillerHandle, fillerFolderName);
+        return true;
+    }
+    if (perm === 'denied') {
+        fillerHandle = null;
+        fillerFolderName = '';
+        fillerFiles = [];
+        try { await DB.clearFillerHandle(); } catch (e) {}
+        await saveSetting('fillerFolderName', '');
+        updateFillerFolderUI();
+        return false;
+    }
+    fillerFolderAttached = false;
+    updateFillerFolderUI();
+    return false;
+}
+
+async function reconnectFillerFolder() {
+    if (!fillerHandle) return false;
+    let perm = 'denied';
+    try { perm = await fillerHandle.requestPermission({ mode: 'read' }); } catch (e) { perm = 'denied'; }
+    if (perm === 'granted') {
+        attachFillerFolder(fillerHandle, fillerFolderName);
+        return true;
+    }
+    return false;
+}
+
+async function pickFillerFolder() {
+    if (!folderSupported()) {
+        setFillerStatus('This browser cannot pick a folder. Use Chrome.');
+        return false;
+    }
+    let handle;
+    try {
+        handle = await window.showDirectoryPicker({ mode: 'read' });
+    } catch (e) {
+        if (e && e.name === 'AbortError') return false;
+        setFillerStatus('Could not pick a filler folder: ' + (e && e.message ? e.message : e));
+        return false;
+    }
+    try { await DB.saveFillerHandle(handle, handle.name); } catch (e) {
+        setFillerStatus('Picked ' + handle.name + ', but the handle could not be saved (retention needs IndexedDB).');
+    }
+    attachFillerFolder(handle, handle.name);
+    setFillerStatus('Filler folder picked: ' + handle.name + '.');
+    return true;
+}
+
+async function forgetFillerFolder() {
+    fillerHandle = null;
+    fillerFolderName = '';
+    fillerFolderAttached = false;
+    fillerFiles = [];
+    lastFillerFileName = '';
+    try { await DB.clearFillerHandle(); } catch (e) {}
+    await saveSetting('fillerFolderName', '');
+    updateFillerFolderUI();
+}
+
+// Pick one audio file from the filler folder at random, not the
+// same one twice in a row. Returns a File, or null when no folder
+// is attached or the folder holds no audio files. The file list
+// is enumerated lazily on first use, so a folder attached at
+// startup is ready even if the background enumeration has not
+// finished yet.
+async function pickFillerFolderFile() {
+    if (!fillerFolderAttached || !fillerHandle) return null;
+    if (!fillerFiles.length) {
+        fillerFiles = await enumerateFillerFiles(fillerHandle, '');
+        updateFillerFolderUI();
+    }
+    if (!fillerFiles.length) return null;
+    let pool = fillerFiles;
+    if (pool.length > 1 && lastFillerFileName) {
+        const rest = pool.filter(f => f.path !== lastFillerFileName);
+        if (rest.length) pool = rest;
+    }
+    const pick = pool[Math.floor(Math.random() * pool.length)];
+    try {
+        const file = await pick.handle.getFile();
+        lastFillerFileName = pick.path;
+        return file;
+    } catch (e) {
+        return null;
+    }
+}
+
+// Play one audio File from the filler folder through the same
+// pipeline as a library audio track (decode, then finishLoad),
+// fading in from silence. The track is a filler pseudo item, so
+// it is never in the queue and never marked sung.
+async function playFillerFile(file) {
+    let audioBuf;
+    try {
+        ensureAudio();
+        audioBuf = await audioCtx.decodeAudioData(await file.arrayBuffer());
+    } catch (e) {
+        setFillerStatus('Could not play filler file ' + file.name + ': ' + (e && e.message ? e.message : e));
+        return false;
+    }
+    const label = file.name.replace(/\.[^.]+$/, '');
+    const current = {
+        item: { queueId: 'filler-' + Date.now().toString(36), trackId: '', artist: '', title: label, singer: '', kind: 'audio', rotation: 0, paused: false },
+        kind: 'audio', trackId: '', artist: '', title: label, singer: '',
+        audioBuffer: audioBuf, cdgData: null,
+        videoUrl: null, audioUrl: trackBlobUrl(file), cdgUrl: null,
+        useVideoAudio: true, lyrics: null, lyricsText: null
+    };
+    fadeLevel = 0;
+    applyGain();
+    const ok = finishLoad(current, true);
+    if (ok) {
+        setFillerStatus('Playing filler: ' + label);
+        await fadeLocalTo(1, FADE_MS);
+    } else {
+        fadeLevel = 1;
+        applyGain();
+    }
+    return !!ok;
 }
 
 // --- library: XML import + IndexedDB ----------------------------------------
@@ -1099,9 +1401,16 @@ async function skipBadZipTrack(item, track, reason, depth) {
 }
 
 async function loadTrack(item, autoplay, depth) {
-    // A singer track always wins over Spotify filler (the local
-    // filler is a queue item and is handled by isFillerCurrent).
-    if (state.spotifyFillerPlaying) pauseSpotifyFiller();
+    // A singer track always wins over filler, but it fades the
+    // filler out instead of cutting it off (v3.9.12). A filler
+    // track itself never fades another filler out. After a fade
+    // the gain is back to full, so cancel any fade that is still
+    // running before the new track loads.
+    const isFillerItem = String(item.queueId || '').indexOf('filler-') === 0;
+    if (!isFillerItem && (state.spotifyFillerPlaying || isFillerCurrent())) {
+        await fadeOutFiller();
+    }
+    if (!isFillerItem) cancelFade();
     state.loadingQueueId = item.queueId;
     const track = state.libraryById.get(item.trackId);
     if (!track || track.missing) {
@@ -1469,8 +1778,7 @@ async function onTrackEnded() {
     const finished = state.current;
     stopPlayback();
     // A filler track ended: it was never in the queue, so it must
-    // not reach markSung. If a singer is waiting, they go next;
-    // filler music only resumes when the queue is empty.
+    // not reach markSung.
     if (finished.item && String(finished.item.queueId || '').indexOf('filler-') === 0) {
         state.current = null;
         $('nowLine').textContent = 'Nothing playing';
@@ -1478,18 +1786,42 @@ async function onTrackEnded() {
         $('nextSingersLine').textContent = '';
         $('lyricsBox').style.display = 'none';
         broadcastQueue();
+        // Auto music (v3.9.12): the filler keeps filling the gap
+        // until the host starts the next singer, even when singers
+        // are waiting. Without auto music, a waiting singer takes
+        // the stage when the filler track ends, as before; the
+        // filler does not start another track on its own.
+        if (state.filler && autoMusicOn()) {
+            await startFillerTrack();
+            return;
+        }
         const waiting = state.queue.state.queue.some(x => !x.paused);
         if (waiting) {
             await loadNowPlaying(true);
             return;
         }
-        if (state.filler) await startFillerTrack();
         return;
     }
     if (finished.item && finished.item.queueId) {
         const res = state.queue.markSung(finished.item.queueId);
         saveQueueSession();
         refreshQueue();
+        // Auto music (v3.9.12): when it is on and filler mode is
+        // on, the filler fills the gap after every song, even when
+        // singers are waiting. The next singer starts when the
+        // host starts it. When auto music is off, or filler mode
+        // is off, the next singer takes the stage at once, as
+        // before. If the filler cannot start (no folder picked,
+        // Spotify not linked), the next singer takes the stage
+        // instead of dead air.
+        if (state.filler && autoMusicOn()) {
+            state.current = null;
+            const started = await startFillerTrack();
+            if (started) {
+                broadcastQueue();
+                return;
+            }
+        }
         if (res && res.nowPlaying) {
             const next = state.queue.state.queue.find(q => q.queueId === res.nowPlaying);
             if (next) {
@@ -1508,8 +1840,8 @@ async function onTrackEnded() {
         $('lyricsBox').style.display = 'none';
         broadcastState();
         broadcastQueue();
-        // Nothing left to sing: resume filler music if it is on.
-        if (state.filler) await startFillerTrack();
+        // No automatic filler when auto music is off: the host
+        // starts it by hand.
     } else {
         state.current = null;
         $('nowLine').textContent = 'Nothing playing';
@@ -1639,8 +1971,14 @@ function renderQueue() {
 let searchTimer = null;
 async function searchLibrary(q) {
     const query = (q === undefined) ? $('librarySearch').value.trim() : q;
-    const results = Search.searchTracks(state.library, query, 100);
-    const total = Search.searchTracks(state.library, query, Infinity).length;
+    // v3.9.12: audio-only files are not karaoke tracks, so they
+    // never appear in the library browser or search. The filter
+    // is here (not at import), so it applies to the existing
+    // library at once with no re-import. Playback of an audio
+    // track that is already queued is unchanged.
+    const visible = state.library.filter(t => t.kind !== 'audio');
+    const results = Search.searchTracks(visible, query, 100);
+    const total = Search.searchTracks(visible, query, Infinity).length;
     const list = $('libraryList');
     list.innerHTML = '';
     for (const track of results) {
@@ -1755,7 +2093,18 @@ function syncBody() {
             const track = item.trackId ? state.libraryById.get(String(item.trackId)) : null;
             return Object.assign({}, item, { filePath: track ? (track.lyrxPath || '') : '' });
         }),
-        fillerOn: state.filler
+        fillerOn: state.filler,
+        // v3.9.12: the dashboard filler controls read these on
+        // every poll, so they always show the player's current
+        // filler state (source, auto toggle, status, folder,
+        // Spotify link and playlists).
+        fillerSource: (state.settings && state.settings.fillerSource) || 'local',
+        autoMusic: autoMusicOn(),
+        fillerStatus: state.fillerStatus || '',
+        fillerFolderName: (state.settings && state.settings.fillerFolderName) || '',
+        spotifyLinked: !!state.spotifyTokens,
+        spotifyPlaylistId: (state.settings && state.settings.spotifyPlaylistId) || '',
+        spotifyPlaylists: state.spotifyPlaylists || []
     };
 }
 
@@ -1769,8 +2118,14 @@ function catalogForPush() {
     if (state.catalogVersion <= state.catalogSyncedVersion) return null;
     if (Date.now() - lastCatalogAttemptAt < 60000) return null;
     if (!catalogCache || catalogCacheVersion !== state.catalogVersion) {
+        // v3.9.12: audio-only files are not karaoke tracks, so
+        // they are left out of the singer catalog/songbook and
+        // singers cannot request them. The filter is here, so it
+        // applies to the existing library at once (the catalog
+        // version is bumped once on upgrade, see init, so the
+        // filtered catalog is re-pushed with no re-import).
         catalogCache = state.library
-            .filter(t => !t.missing && t.ostatus !== '1')
+            .filter(t => !t.missing && t.ostatus !== '1' && t.kind !== 'audio')
             .map(t => ({ trackId: t.id, artist: t.artist, title: t.title, key: t.lyrxPitchKey || '', genre: t.genre || '' }));
         catalogCacheVersion = state.catalogVersion;
     }
@@ -1855,7 +2210,40 @@ async function applyServerCommand(cmd) {
             if (cmd.format !== undefined) await saveSetting('tickerFormat', cmd.format);
             applySettingsToUI();
         } else if (cmd.type === 'filler') {
-            setFiller(!!cmd.on);
+            await setFiller(!!cmd.on);
+        } else if (cmd.type === 'filler-source') {
+            // Dashboard filler source selector (v3.9.12). The
+            // value is validated server-side; if the filler is
+            // playing, it fades out and restarts on the new
+            // source. Otherwise the setting just takes effect
+            // the next time the filler starts.
+            if (cmd.source === 'local' || cmd.source === 'spotify') {
+                await saveSetting('fillerSource', cmd.source);
+                applySettingsToUI();
+                if (state.filler) {
+                    await fadeOutFiller();
+                    await startFillerTrack();
+                }
+            }
+        } else if (cmd.type === 'filler-auto') {
+            // Dashboard auto music toggle (v3.9.12). Turning it
+            // on while the filler is on and no singer is singing
+            // fills the gap at once.
+            await saveSetting('autoMusic', !!cmd.on);
+            applySettingsToUI();
+            if (cmd.on && state.filler && !state.current && !state.spotifyFillerPlaying) {
+                await startFillerTrack();
+            }
+        } else if (cmd.type === 'spotify-playlist') {
+            // Dashboard Spotify playlist picker (v3.9.12). If the
+            // filler is playing from Spotify, it fades out and
+            // restarts on the new playlist.
+            await saveSetting('spotifyPlaylistId', cmd.playlistId || '');
+            applySettingsToUI();
+            if (state.filler && state.settings && state.settings.fillerSource === 'spotify') {
+                await fadeOutFiller();
+                await startFillerTrack();
+            }
         }
     } catch (e) {
         setStatus('Could not apply a dashboard command: ' + (e && e.message ? e.message : e));
@@ -2117,47 +2505,105 @@ function closeVersionDialog() {
     if (dlg && dlg.open) dlg.close();
 }
 
-// Filler music: when filler mode is on and no singer is singing,
-// play random plain-audio tracks from the library. A filler
-// track is a pseudo queue item (queueId 'filler-...'); it is
-// never in the queue and never marked sung.
+// Filler music: when filler mode is on, play background music
+// in the gaps between songs. A filler track is a pseudo queue
+// item (queueId 'filler-...'); it is never in the queue and
+// never marked sung. Local filler plays audio files from the
+// filler folder (v3.9.12); it does NOT fall back to audio tracks
+// from the karaoke library, because audio-only files are not
+// karaoke tracks.
 function isFillerCurrent() {
     return !!(state.current && state.current.item &&
         String(state.current.item.queueId || '').indexOf('filler-') === 0);
 }
 
+// Auto music (v3.9.12): the master switch for automatic filler.
+// Defaults on; the setting is per venue, like the filler source.
+function autoMusicOn() {
+    return state.settings ? !!state.settings.autoMusic : true;
+}
+
+// Fade out whichever filler is playing (local track or Spotify)
+// and stop it. Returns true when something was playing and was
+// faded out. A newer fade supersedes this one: the fade returns
+// false and the caller must not stop anything, because the newer
+// action owns the state now. Concurrent callers share one
+// in-flight fade-out, so two of them never both stop the filler,
+// and so setFiller(true) can wait for a fade-out to finish
+// before starting again (otherwise the mode is on but nothing
+// plays when the host toggles off and straight back on).
+let fillerFadeOutPromise = null;
+async function fadeOutFiller() {
+    if (fillerFadeOutPromise) return fillerFadeOutPromise;
+    fillerFadeOutPromise = fadeOutFillerInner();
+    try {
+        return await fillerFadeOutPromise;
+    } finally {
+        fillerFadeOutPromise = null;
+    }
+}
+
+async function fadeOutFillerInner() {
+    if (state.spotifyFillerPlaying) {
+        const done = await fadeSpotifyTo(0, FADE_MS);
+        if (!done) return false;
+        pauseSpotifyFiller();
+        spotifyFadeLevel = 1;
+        applySpotifyVolume();
+        setFillerStatus('Filler music stopped.');
+        return true;
+    }
+    if (isFillerCurrent()) {
+        const done = await fadeLocalTo(0, FADE_MS);
+        if (!done) return false;
+        stopPlayback();
+        state.current = null;
+        $('nowLine').textContent = 'Nothing playing';
+        $('lyricsBox').style.display = 'none';
+        broadcastQueue();
+        fadeLevel = 1;
+        applyGain();
+        setFillerStatus('Filler music stopped.');
+        return true;
+    }
+    return false;
+}
+
 async function startFillerTrack() {
     if (!state.filler || state.current) return false;
+    if (state.spotifyFillerPlaying) return false;
     if ((state.settings && state.settings.fillerSource) === 'spotify') {
         return startSpotifyFiller();
     }
-    const candidates = state.library.filter(t => t.kind === 'audio' && !t.missing);
-    if (!candidates.length) return false;
-    const track = candidates[Math.floor(Math.random() * candidates.length)];
-    const item = {
-        queueId: 'filler-' + Date.now().toString(36),
-        trackId: track.id, artist: track.artist, title: track.title,
-        singer: '', kind: 'audio', rotation: 0, paused: false
-    };
-    return loadTrack(item, true);
+    // Local filler: the filler folder only. When no folder is
+    // picked (or it holds no audio files), say so instead of
+    // playing anything: audio tracks from the library are not
+    // filler music any more.
+    const file = await pickFillerFolderFile();
+    if (!file) {
+        setFillerStatus('Pick a filler folder in the player settings to use local filler music.');
+        return false;
+    }
+    return playFillerFile(file);
 }
 
-function setFiller(on) {
+// v3.9.12: setFiller is async now, because stopping fades out
+// (about 2 s) instead of cutting off. Starting is a manual host
+// action: it starts the filler even when singers are waiting,
+// filling the gap until the host starts the next singer.
+async function setFiller(on) {
     state.filler = !!on;
     if (state.filler) {
-        // Filler is dead-air music: it only starts when no singer
-        // is waiting. If the queue has singers, they take the stage.
-        const waiting = state.queue.state.queue.some(x => !x.paused);
-        if (!state.current && !waiting && !state.spotifyFillerPlaying) startFillerTrack();
-    } else {
-        if (isFillerCurrent()) {
-            stopPlayback();
-            state.current = null;
-            $('nowLine').textContent = 'Nothing playing';
-            $('lyricsBox').style.display = 'none';
-            broadcastQueue();
+        // If a filler track is fading out (a recent Stop), wait
+        // for it to finish, then start; otherwise the mode is on
+        // but nothing plays.
+        if (fillerFadeOutPromise) await fillerFadeOutPromise;
+        if (!state.current && !state.spotifyFillerPlaying) {
+            await startFillerTrack();
         }
-        if (state.spotifyFillerPlaying) pauseSpotifyFiller();
+    } else {
+        await fadeOutFiller();
+        setFillerStatus('Filler music is off.');
     }
 }
 
@@ -2386,20 +2832,30 @@ async function ensureSpotifyPlayer() {
     return deviceId;
 }
 
+// The Spotify status line in the player settings and the
+// filler status line show the same message, so a Spotify
+// filler failure is visible in the dashboard too (v3.9.12).
+function spotifyFillerStatus(text) {
+    spotifySetStatus(text);
+    setFillerStatus(text);
+}
+
 async function startSpotifyFiller() {
     if (!state.spotifyTokens) {
-        spotifySetStatus('Link your Spotify account to use Spotify filler.');
+        spotifyFillerStatus('Link your Spotify account to use Spotify filler.');
         return false;
     }
     if (!spotifyPremiumOk()) {
-        spotifySetStatus('Spotify playback needs a Premium account.');
+        spotifyFillerStatus('Spotify playback needs a Premium account.');
         return false;
     }
+    // A local filler track gives way to the Spotify filler.
+    if (isFillerCurrent()) await fadeOutFiller();
     const client = spotifyClient();
     try {
         const deviceId = await ensureSpotifyPlayer();
         if (!deviceId) {
-            spotifySetStatus('Spotify player is not ready yet.');
+            spotifyFillerStatus('Spotify player is not ready yet.');
             return false;
         }
         await client.transferPlayback(deviceId, false);
@@ -2407,13 +2863,18 @@ async function startSpotifyFiller() {
         await client.setRepeat(deviceId, 'context');
         const playlistId = state.settings.spotifyPlaylistId || '';
         let label;
+        // Fade in from silence once playback starts (v3.9.12).
+        spotifyFadeLevel = 0;
+        applySpotifyVolume();
         if (playlistId) {
             await client.playOn(deviceId, { context_uri: 'spotify:playlist:' + playlistId });
             label = spotifyPlaylistName(playlistId) || 'Spotify playlist';
         } else {
             const uris = await client.getLikedTrackUris(50);
             if (!uris.length) {
-                spotifySetStatus('No Liked Songs found on this Spotify account.');
+                spotifyFadeLevel = 1;
+                applySpotifyVolume();
+                spotifyFillerStatus('No Liked Songs found on this Spotify account.');
                 return false;
             }
             shuffleArray(uris);
@@ -2424,9 +2885,14 @@ async function startSpotifyFiller() {
         state.spotifyPauseIntentional = false;
         state.spotifyLastTrackUri = '';
         $('nowLine').textContent = 'Filler music (Spotify): ' + label;
+        setFillerStatus('Playing filler (Spotify): ' + label);
+        broadcastState();
+        await fadeSpotifyTo(1, FADE_MS);
         return true;
     } catch (e) {
-        spotifySetStatus('Spotify filler could not start: ' + (e && e.message ? e.message : e));
+        spotifyFadeLevel = 1;
+        applySpotifyVolume();
+        spotifyFillerStatus('Spotify filler could not start: ' + (e && e.message ? e.message : e));
         return false;
     }
 }
@@ -2454,22 +2920,32 @@ function onSpotifyPlayerState(s) {
     if (uri && state.spotifyLastTrackUri && uri !== state.spotifyLastTrackUri) {
         state.spotifyLastTrackUri = uri;
         if (track) $('nowLine').textContent = 'Filler music (Spotify): ' + spotifyTrackLabel(track);
-        const waiting = state.queue.state.queue.some(x => !x.paused);
-        if (waiting) {
-            pauseSpotifyFiller();
-            loadNowPlaying(true);
+        // Auto music (v3.9.12): a new filler track is just the
+        // next song in the gap; the waiting singer starts when
+        // the host starts it. Without auto music, a waiting
+        // singer takes the stage at the track boundary, and the
+        // filler fades out first instead of cutting off.
+        if (!autoMusicOn()) {
+            const waiting = state.queue.state.queue.some(x => !x.paused);
+            if (waiting) {
+                fadeOutFiller().then(() => loadNowPlaying(true));
+            }
         }
         return;
     }
     if (uri) state.spotifyLastTrackUri = uri;
     if (s.paused && !state.spotifyPauseIntentional) {
-        const waiting = state.queue.state.queue.some(x => !x.paused);
-        if (waiting) {
-            pauseSpotifyFiller();
-            loadNowPlaying(true);
-        } else if (state.spotifyPlayer) {
-            state.spotifyPlayer.resume().catch(() => {});
+        // Auto music on: an unexpected pause is just the filler
+        // stopping, so resume it and keep filling the gap. Auto
+        // music off: a waiting singer takes the stage instead.
+        if (!autoMusicOn()) {
+            const waiting = state.queue.state.queue.some(x => !x.paused);
+            if (waiting) {
+                fadeOutFiller().then(() => loadNowPlaying(true));
+                return;
+            }
         }
+        if (state.spotifyPlayer) state.spotifyPlayer.resume().catch(() => {});
     }
 }
 
@@ -2487,15 +2963,10 @@ async function initSpotify() {
 // resume command share this). A filler track playing means "no
 // singer is singing": stop it and start the next singer instead.
 async function resumePlayback() {
-    if (state.spotifyFillerPlaying) {
-        pauseSpotifyFiller();
-        await loadNowPlaying(true);
-        return;
-    }
-    if (isFillerCurrent()) {
-        stopPlayback();
-        state.current = null;
-        $('nowLine').textContent = 'Nothing playing';
+    // A singer takes the stage: fade the filler out first, then
+    // load the next singer (v3.9.12).
+    if (state.spotifyFillerPlaying || isFillerCurrent()) {
+        await fadeOutFiller();
         await loadNowPlaying(true);
         return;
     }
@@ -2805,8 +3276,11 @@ function wireUI() {
     });
     $('volumeSlider').addEventListener('input', () => {
         state.volume = Number($('volumeSlider').value) / 100;
-        if (gainNode) gainNode.gain.value = state.volume;
-        if (state.spotifyPlayer) state.spotifyPlayer.setVolume(state.volume).catch(() => {});
+        // applyGain / applySpotifyVolume multiply by the current
+        // fade level, so moving the slider mid-fade does not
+        // cancel the fade or jump the volume.
+        applyGain();
+        applySpotifyVolume();
     });
     $('pitchDownBtn').addEventListener('click', () => setPitch(state.pitch - 1));
     $('pitchUpBtn').addEventListener('click', () => setPitch(state.pitch + 1));
@@ -2832,24 +3306,29 @@ function wireUI() {
     bindSetting('tickerCountInput', 'tickerCount', el => Number(el.value));
     bindSetting('tickerFormatSel', 'tickerFormat');
     bindSetting('fillerSourceSel', 'fillerSource');
+    bindSetting('autoMusicChk', 'autoMusic', el => el.checked);
     bindSetting('spotifyClientIdInput', 'spotifyClientId');
     bindSetting('spotifyPlaylistSel', 'spotifyPlaylistId');
+    // Filler folder (v3.9.12): a separate folder for background
+    // music, picked on this Mac like the karaoke folder.
+    const pickFillerFolderBtn = $('pickFillerFolderBtn');
+    if (pickFillerFolderBtn) pickFillerFolderBtn.addEventListener('click', () => { pickFillerFolder(); });
+    const changeFillerFolderBtn = $('changeFillerFolderBtn');
+    if (changeFillerFolderBtn) changeFillerFolderBtn.addEventListener('click', () => { pickFillerFolder(); });
+    const reconnectFillerFolderBtn = $('reconnectFillerFolderBtn');
+    if (reconnectFillerFolderBtn) reconnectFillerFolderBtn.addEventListener('click', () => { reconnectFillerFolder(); });
+    const forgetFillerFolderBtn = $('forgetFillerFolderBtn');
+    if (forgetFillerFolderBtn) forgetFillerFolderBtn.addEventListener('click', forgetFillerFolder);
     $('spotifyLinkBtn').addEventListener('click', linkSpotify);
     $('spotifyUnlinkBtn').addEventListener('click', unlinkSpotify);
     $('spotifyRefreshPlaylistsBtn').addEventListener('click', refreshSpotifyPlaylists);
     // Switching the filler source while filler is on swaps the
-    // music over immediately; the dashboard on/off switch is
-    // unchanged.
+    // music over: the old filler fades out, then the new source
+    // starts (v3.9.12).
     const fillerSourceSel = $('fillerSourceSel');
     if (fillerSourceSel) fillerSourceSel.addEventListener('change', () => {
         if (state.filler) {
-            if (isFillerCurrent()) {
-                stopPlayback();
-                state.current = null;
-                $('nowLine').textContent = 'Nothing playing';
-            }
-            if (state.spotifyFillerPlaying) pauseSpotifyFiller();
-            startFillerTrack();
+            fadeOutFiller().then(() => startFillerTrack());
         }
     });
     // Singer-display media (v3.9.3): file inputs store the blob in
@@ -2956,10 +3435,25 @@ async function init() {
         state.catalogVersion = (storedCat === null || storedCat === undefined) ? (count ? 1 : 0) : storedCat;
         state.catalogSyncedVersion = (storedSynced === null || storedSynced === undefined) ? 0 : storedSynced;
         if (storedCat === null || storedCat === undefined) await DB.setMeta('catalogVersion', state.catalogVersion);
+        // v3.9.12: audio-only files left the catalog, so a library
+        // whose catalog was already synced must push it once more
+        // with the filter applied. One-time: the flag is set here,
+        // so later loads do not bump the version again. A fresh
+        // library (no stored version) pushes the filtered catalog
+        // anyway, so it needs no bump.
+        const audioFiltered = await DB.getMeta('catalogAudioFiltered');
+        if (count && storedCat !== null && storedCat !== undefined && !audioFiltered) {
+            state.catalogVersion += 1;
+            await DB.setMeta('catalogVersion', state.catalogVersion);
+            await DB.setMeta('catalogAudioFiltered', true);
+        }
         const backedUp = await DB.getMeta('backupPushedAt');
         if (count && !backedUp) { state.backupDirty = true; state.backupVersion = 1; }
     } catch (e) {}
     const attached = await restoreFolder();
+    // Filler folder (v3.9.12): re-attach it the same way, so the
+    // local filler is ready without re-picking after a reload.
+    await restoreFillerFolder();
     if (attached) await restoreXmlHandle();
     if (count) {
         setStatus(count + ' tracks in the library' +
@@ -3002,6 +3496,16 @@ async function init() {
         backupNow, resumePlayback, bumpCatalogVersion,
         loadOverlays, saveOverlays, migrateLogoOverlay, broadcastOverlays,
         resolveVenueId, migrateVenueSettings,
+        saveSetting, setFillerStatus, fadeOutFiller, autoMusicOn,
+        isFillerCurrent, onTrackEnded,
+        setFillerFolderHandleForTest: function (handle, name) {
+            attachFillerFolder(handle, name || handle.name || 'test');
+            return true;
+        },
+        getFillerFiles: () => fillerFiles,
+        pickFillerFolderFile,
+        getFadeLevel: () => fadeLevel,
+        getSpotifyFadeLevel: () => spotifyFadeLevel,
         spotify: {
             buildAuthUrl: (opts) => window.KaraokeSpotify.buildAuthUrl(opts),
             exchangeCode: (opts) => window.KaraokeSpotify.exchangeCode(opts),

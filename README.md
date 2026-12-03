@@ -1,4 +1,4 @@
-# Karaoke Request System v3.9.11
+# Karaoke Request System v3.9.12
 
 Multi-tenant karaoke song request system. One server, one owner account,
 plus host accounts the owner creates. Each host has their own venues,

@@ -34,7 +34,7 @@ const nodemailer = require('nodemailer');
 
 const app = express();
 const port = 12345;
-const VERSION = '3.9.11';
+const VERSION = '3.9.12';
 
 // === CONFIGURATION (.ENV LOADER) ===
 const envPath = path.join(__dirname, '.env');
@@ -1556,7 +1556,17 @@ function defaultPlayerState(venue) {
         // reports it in its sync body. (The v3.7 playerBaseUrl
         // field is gone in v3.9: the player is served by this
         // server at /player/, so the dashboard knows its URL.)
-        fillerOn: false
+        // v3.9.12: the rest of the filler state the dashboard
+        // filler controls show (source, auto toggle, status,
+        // folder, Spotify link and playlists).
+        fillerOn: false,
+        fillerSource: 'local',
+        autoMusic: true,
+        fillerStatus: '',
+        fillerFolderName: '',
+        spotifyLinked: false,
+        spotifyPlaylistId: '',
+        spotifyPlaylists: []
     };
 }
 function loadPlayerState(venue) {
@@ -1740,6 +1750,23 @@ app.post('/api/admin/venues/:id/player-sync', requireAdmin, (req, res) => {
         state.sung = cleanPlayerSung(body.sung);
     }
     if (typeof body.fillerOn === 'boolean') state.fillerOn = body.fillerOn;
+    // v3.9.12: the dashboard filler controls read these on every
+    // poll. Every field is validated and capped here, and an
+    // absent field leaves the stored value alone, so an older
+    // player build does not wipe them.
+    if (body.fillerSource === 'local' || body.fillerSource === 'spotify') state.fillerSource = body.fillerSource;
+    if (typeof body.autoMusic === 'boolean') state.autoMusic = body.autoMusic;
+    if (typeof body.fillerStatus === 'string') state.fillerStatus = body.fillerStatus.slice(0, 300);
+    if (typeof body.fillerFolderName === 'string') state.fillerFolderName = body.fillerFolderName.slice(0, 200);
+    if (typeof body.spotifyLinked === 'boolean') state.spotifyLinked = body.spotifyLinked;
+    if (typeof body.spotifyPlaylistId === 'string') state.spotifyPlaylistId = body.spotifyPlaylistId.slice(0, 100);
+    if (Array.isArray(body.spotifyPlaylists)) {
+        state.spotifyPlaylists = body.spotifyPlaylists
+            .filter(p => p && typeof p === 'object')
+            .slice(0, 100)
+            .map(p => ({ id: String(p.id || '').slice(0, 100), name: String(p.name || '').slice(0, 200) }))
+            .filter(p => p.id);
+    }
     state.updatedAt = now;
     state.lastSeen = now;
     savePlayerState(state);
@@ -1963,6 +1990,13 @@ app.get('/api/admin/venues/:id/player', requireAdmin, (req, res) => {
         pendingRequests: state.pendingRequests,
         pendingCommands: state.pendingCommands,
         fillerOn: !!state.fillerOn,
+        fillerSource: state.fillerSource || 'local',
+        autoMusic: state.autoMusic !== undefined ? !!state.autoMusic : true,
+        fillerStatus: state.fillerStatus || '',
+        fillerFolderName: state.fillerFolderName || '',
+        spotifyLinked: !!state.spotifyLinked,
+        spotifyPlaylistId: state.spotifyPlaylistId || '',
+        spotifyPlaylists: Array.isArray(state.spotifyPlaylists) ? state.spotifyPlaylists : [],
         backupUpdatedAt: backup ? backup.updatedAt : null,
         backupCount: backup ? backup.count : 0
     });
@@ -1975,6 +2009,8 @@ app.get('/api/admin/venues/:id/player', requireAdmin, (req, res) => {
 //   accept-request {requestId, name, initials, artist, title, pitch, singers, trackId?},
 //   rotation-next, rotation-add, pause-singer {queueId, paused},
 //   filler {on}.
+//   filler-source {source: 'local' | 'spotify'},
+//   filler-auto {on}, spotify-playlist {playlistId} (v3.9.12).
 // Extra, dashboard-only type (server-side only for now; the player
 // handler lands in integration, see README "Dashboard hub"):
 //   ticker {enabled?, text?, includeNext?, count?, format?}.
@@ -1982,7 +2018,7 @@ app.get('/api/admin/venues/:id/player', requireAdmin, (req, res) => {
 // removed; the host picks versions in the player instead).
 // Every payload field is validated and capped here; a bad payload
 // is a 400 and nothing is queued.
-const PLAYER_COMMAND_TYPES = ['next', 'pause', 'resume', 'set-pitch', 'accept-request', 'rotation-next', 'rotation-add', 'pause-singer', 'filler', 'ticker'];
+const PLAYER_COMMAND_TYPES = ['next', 'pause', 'resume', 'set-pitch', 'accept-request', 'rotation-next', 'rotation-add', 'pause-singer', 'filler', 'filler-source', 'filler-auto', 'spotify-playlist', 'ticker'];
 app.post('/api/admin/venues/:id/player-command', requireAdmin, (req, res) => {
     const found = ownPlayerVenue(req, res);
     if (!found) return;
@@ -1992,7 +2028,7 @@ app.post('/api/admin/venues/:id/player-command', requireAdmin, (req, res) => {
     const body = req.body || {};
     const type = String(body.type || '');
     if (!PLAYER_COMMAND_TYPES.includes(type)) {
-        return res.status(400).json({ error: 'Command type must be next, pause, resume, set-pitch, accept-request, rotation-next, rotation-add, pause-singer, filler, or ticker.' });
+        return res.status(400).json({ error: 'Command type must be next, pause, resume, set-pitch, accept-request, rotation-next, rotation-add, pause-singer, filler, filler-source, filler-auto, spotify-playlist, or ticker.' });
     }
     const command = { id: 'cmd-' + Date.now().toString(36) + crypto.randomBytes(4).toString('hex'), type };
     if (type === 'set-pitch') {
@@ -2034,6 +2070,24 @@ app.post('/api/admin/venues/:id/player-command', requireAdmin, (req, res) => {
             return res.status(400).json({ error: 'filler needs an on boolean.' });
         }
         command.on = body.on;
+    } else if (type === 'filler-source') {
+        // Dashboard filler source selector (v3.9.12).
+        const source = String(body.source || '').trim();
+        if (source !== 'local' && source !== 'spotify') {
+            return res.status(400).json({ error: 'filler-source needs a source of local or spotify.' });
+        }
+        command.source = source;
+    } else if (type === 'filler-auto') {
+        // Dashboard auto music toggle (v3.9.12).
+        if (typeof body.on !== 'boolean') {
+            return res.status(400).json({ error: 'filler-auto needs an on boolean.' });
+        }
+        command.on = body.on;
+    } else if (type === 'spotify-playlist') {
+        // Dashboard Spotify playlist picker (v3.9.12). An empty
+        // playlistId means Liked Songs.
+        const playlistId = String(body.playlistId || '').trim().slice(0, 100);
+        command.playlistId = playlistId;
     } else if (type === 'ticker') {
         // All fields optional, but at least one must be present;
         // each present field is type-checked and capped.
