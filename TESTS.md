@@ -510,3 +510,126 @@ touched by v3.8 were re-run).
   regression areas touched by v3.7 were re-run (wizard
   one-venue, local requests, rotation endpoints, H1). The
   earlier suites cover code v3.7 did not change.
+
+## O. v3.9: browser-only player integration (2026-12-03)
+
+Replaces the Node player (v2.3.0, superseded) with the
+browser-only engine served by the request system at `/player/`.
+Version 3.9.0. The dashboard Player panel is now the whole show:
+it opens the operator page (`/player/?venue=<id>`) and the singer
+display (`/player/singer.html`); the engine talks to the server
+with the host's admin token (dashboard handoff or its own login
+form). Singer requests route to the player's pending list when
+the browser player is on for the venue; the server mirrors the
+engine's catalog (singer search uses it) and stores the engine's
+library backup (metadata only, chunked, 5000 records/chunk);
+the engine writes library edits back into the local LYRX
+`database.xml` (timestamped `.bak`, verified `.new` first,
+atomic replace).
+
+Method: throwaway copy of the package in
+`~/workspace/v39test/app` (fresh install via the wizard, port
+12345, its own data directory; `node_modules` copied from the
+v38 test copy because the repo ships no `node_modules` and the
+v3.9 dependencies are unchanged from v3.8). Harnesses
+`~/workspace/v39test/test-v39.js` (**54 checks, 54 passed**)
+and `~/workspace/v39test/test-v39-browser.mjs` (**28 checks, 28
+passed**), both on a final clean run from a fresh data directory
+(exit 0, no failures). The harnesses live outside the package
+and are not shipped. Fixtures in `~/workspace/v39test/fixtures/`
+are the Phase 1 engine fixtures (synthetic `database.xml`, 8
+`<track>` elements of which 7 import; id 108 has no `fnam` and
+is skipped).
+
+**Phase 0 (regression):** the v3.8 harness
+(`test-v38.js`, copied into `v39test`) was re-run against the
+v3.9 code: the ONLY failure is A31 (`POST /api/player/link`
+now returns 404 instead of 401) — expected, the token route
+was removed. The QR harness (`test-qr.js`) passes 24/24 on
+the v3.9 code. The v3.9 harness also spot-checks M1 (corrupt
+`songs.json` refuses to start, restores cleanly) and M5
+(6-char owner password rejected).
+
+**Node harness (54 checks):** fresh wizard install; engine
+pages serve 200 with CSP `media-src 'self' blob:`; old routes
+gone (404 for `POST /api/player/link`,
+`GET /api/player/:code/inbox`, `POST player-token`,
+`POST /api/player/:code/sync`); player off = local inbox +
+command refused (400); simulated engine sync turns
+`browserPlayer` on and flips request routing to the pending
+list; inbox + ack round-trip; chunked catalog (2 chunks,
+bad index 400, missing chunk 400) and the mirrored catalog
+drives singer search (`source: 'player'`, no fallback to the
+shared library while a catalog exists); chunked backup (2
+chunks) round-trips; `player-disable` restores local behavior.
+
+**Browser harness (28 checks, headless Chromium):** engine
+loads from the server with no console/page errors; owner login
+form (no dashboard handoff) links the player; OPFS folder
+populated with the fixture media, handle saved, page reloaded,
+folder re-attaches with no picker and the link restarts
+(token in `sessionStorage`); XML import 7 tracks (5 found, 1
+missing, 1 streaming); catalog mirror + backup appear on the
+server; a singer request from `/api/request` lands in the
+engine queue and is acked; dashboard commands applied
+(set-pitch, queue-add, ticker); filler yields to singers
+(see below); synthetic CDG plays (now line, singer window
+receives state, canvas renders lit pixels) and the video track
+plays from a blob URL; backup push + clear + reload + restore
+round-trips 7 tracks with `lyrxId` intact; XML write-back
+updates the edited title in place in the OPFS `database.xml`,
+keeps a `.bak`, leaves no `.new`, and the file still parses
+with 8 `<track>` elements (id 108 untouched).
+
+**One real product bug found by the harness and fixed:**
+filler music looped forever once started — `onTrackEnded`'s
+filler branch started another filler track without checking
+the queue, so a singer request arriving during filler never
+played on its own. Fixed in `public/player/app.js`: when a
+filler track ends and singers are waiting, the next singer
+plays instead (`loadNowPlaying`); filler only resumes when
+the queue is empty. `setFiller(true)` likewise only starts a
+filler track when no singer is waiting. Verified by the new
+filler checks (filler on with singers waiting starts nothing;
+after the queue clears a filler starts; a request arriving
+during filler starts at the next track boundary).
+
+**Harness-expectation errors fixed along the way (not product
+bugs):** the link status line clears to empty after a
+successful poll round, so the reload check now proves the
+restart via the hidden login form + a fresh server
+`lastSeen` instead of the transient status text; ticker
+settings are flat on `state.settings`
+(`tickerEnabled`/`tickerText`), not nested; a filler track's
+id is `state.current.item.queueId`, not `state.current.id`;
+the fixture XML has 8 `<track>` elements, not 7; the
+synthetic video's `readyState` sits at 1 while playing, so
+the video check asserts blob src + advancing `currentTime`
+instead; the server learns filler state on the engine's next
+5 s sync round, so the check polls for `fillerOn`.
+
+## What was NOT tested in section O
+
+- **The real Chrome folder picker on the Mac.** The picker
+  dialog cannot be automated; the tests feed the engine a
+  real OPFS folder handle (the exact retention path the picker
+  feeds), so handle save / reload / re-attach is covered but
+  the dialog itself is not.
+- **The real 373k-track XML.** All XML work used the 8-track
+  synthetic fixture. Streaming write-back of a ~165 MB file,
+  import time, and IndexedDB size at full scale are
+  unverified.
+- **Real venue Wi-Fi / a live show.** No singers, no bar
+  network, no concurrent requests from many phones, no
+  second display, no real browser audio (headless Chromium
+  was muted; playback was verified by state, canvas pixels,
+  and advancing `currentTime`, not by hearing it).
+- **A real Ubuntu server / systemd install.** `install.sh`
+  was not run end to end here (no root, no systemd, no
+  nginx); only the version bump in it was checked.
+- **README.md was NOT updated for v3.9** (title line and the
+  "Dashboard hub" section still describe the v3.7
+  token-linked Node player). That update is outstanding and
+  needs the parent agent's confirmation before proceeding.
+  CHANGES.md, package.json, server.js VERSION, and
+  install.sh VERSION are all at 3.9.0.
