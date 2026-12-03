@@ -10,6 +10,7 @@ Technical review of the karaoke request system, December 2026. Start with the re
 | [cleanup-plan.md](cleanup-plan.md) | Decisions to make first, then the MoSCoW plan in phases, a working agreement, and the open questions. | Whoever sets the order of work. |
 | [v3.9-review.md](v3.9-review.md) | Follow-up review of v3.7 to v3.9.6 (the browser karaoke player): what is good, a confirmed `database.xml` write-back bug with the fix, the Spotify terms question, and which first-review items are still open. | Buddy, before using the browser player at a paying show. |
 | [docker.md](docker.md) | How the Docker setup is built, why each decision was made, what it means for data and security, and its known limits. | Anyone who wants to run the app without installing it on the host. |
+| [working-together.md](working-together.md) | How Buddy (Muse) and Ken (Claude Code) change the repo at the same time without conflicts: branches, merging `main` in, version numbers, keeping the tests. | Anyone, human or AI, before starting a change. |
 
 Related files outside this folder:
 
@@ -51,3 +52,4 @@ Several people and AI tools work on this project, and they do not share a memory
 | 2026-12-03 | Ken | Claude Code | Claude Sonnet 5.5 | Added docker.md describing the first Docker setup and its design decisions. |
 | 2026-12-03 | Ken | Claude Code | Claude Opus 5.5 | Phase 1 code fixes on branch `fixes-phase1` (approved by Buddy): 1.1 test suite, 1.2 lock file, 1.3 nodemailer 10, 1.4 venue routing (H1), 1.6 generic errors (M6), 3.1 session timeout (M3). Released as v3.9.8; see CHANGES.md, AUDIT.md and TESTS.md. Docs in this folder were not edited. |
 | 2026-12-03 | Ken | Claude Code | Claude Opus 5.5 | cleanup-plan.md: added Phase 1 status, follow-ups 1.8 (old `?venue=` links) and 1.9 (repeated query keys) ready to pick up, and a note that the branch's v3.9.8 clashes with Buddy's v3.9.8 on `main`. (Corrects the row above: this folder is now edited.) |
+| 2026-12-03 | Ken | Claude Code | Claude Opus 5.5 | Merged `main` (Buddy's PR #12, v3.9.8) into `fixes-phase1`. The phase 1 release is now **v3.9.9**, not v3.9.8 as the rows above say. Added [working-together.md](working-together.md): how Buddy/Muse and Ken/Claude Code share the repo without conflicts. |

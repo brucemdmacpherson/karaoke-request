@@ -12,10 +12,16 @@
 //              Records hold only serializable data: no live file
 //              handles (see lib/resolve.js, track._rel).
 //   settings - small key/value settings (placement, ticker, show
-//              name, ...), keyed by setting name.
+//              name, ...), keyed by setting name. Display settings
+//              are namespaced per venue (v3.9.8): the key is
+//              'settings:<venueId>:<name>' when a venue is known,
+//              'settings:<name>' for the old global keys and for an
+//              unlinked player. See venueSettingKey() below.
 //   media    - singer-display media blobs (background image,
 //              background video, logo), keyed by kind
 //              ('backgroundImage', 'backgroundVideo', 'logo').
+//              Per venue (v3.9.8) the key is '<kind>:<venueId>;
+//              overlay blobs are 'overlay:<venueId>:<id>'.
 //              Each row is { key, name, type, blob }. Blobs are
 //              structured-cloneable, so IndexedDB stores them as
 //              is; the singer window reads them back from the
@@ -127,6 +133,22 @@
 
     root.KaraokeDB = {
         open: open,
+        // Per-venue key scheme (v3.9.8). Display settings follow
+        // the venue; the library, the Spotify account, the folder
+        // handle, and the XML handle stay global. A falsy venueId
+        // returns the old global key, so an unlinked player (or a
+        // window opened without ?venue=) keeps working exactly as
+        // before. These are pure key builders: no IndexedDB here,
+        // so the Node harness can unit-test them.
+        venueSettingKey: function (venueId, name) {
+            return venueId ? 'settings:' + venueId + ':' + name : 'settings:' + name;
+        },
+        venueMediaKey: function (venueId, kind) {
+            return venueId ? kind + ':' + venueId : kind;
+        },
+        venueOverlayKey: function (venueId, id) {
+            return venueId ? 'overlay:' + venueId + ':' + id : 'overlay:' + id;
+        },
         saveHandle: function (handle, name) {
             return put('handles', {
                 key: 'karaokeRoot',
@@ -153,6 +175,9 @@
         },
         setSetting: function (key, value) {
             return put('settings', { key: key, value: value });
+        },
+        deleteSetting: function (key) {
+            return del('settings', key);
         },
         getMedia: function (key) {
             return get('media', key);

@@ -49,7 +49,7 @@ Small, high-value fixes. Each one should land as its own commit with a test (see
 
 ### Phase 1 status (2026-12-03)
 
-Done on branch `fixes-phase1` (approved by Buddy), not yet merged into `main`. Details are in CHANGES.md, AUDIT.md (v3.9.8 addendum) and TESTS.md.
+Done on branch `fixes-phase1` (approved by Buddy), not yet merged into `main`. Details are in CHANGES.md, AUDIT.md (v3.9.9 addendum) and TESTS.md.
 
 | # | Status | Notes |
 |---|---|---|
@@ -78,7 +78,7 @@ Decisions (2026-12-03, Ken):
 - **1.8: wanted.** Ken prefers the venue-code box for deleted venues. Ready to pick up.
 - **1.9: won't do for now.** Singers never type searches into the address bar; the pages always send one value. Only a hand-made request (a script or bot) can send a repeated key, and since 1.6 it gets a generic error and a log line, with nothing leaked. Revisit only if the log fills with these.
 
-Version note: this batch was numbered v3.9.8 on the branch, but Buddy's PR #12 (per-venue player settings) also shipped as v3.9.8 on `main` the same day. When the branch is merged, the phase 1 release should be renumbered (v3.9.9) and the `server.js`, `package.json`, `install.sh`, `CHANGES.md`, `AUDIT.md` and `README.md` version lines resolved.
+Version note: this batch was first numbered v3.9.8 on the branch, but Buddy's PR #12 (per-venue player settings) shipped as v3.9.8 on `main` the same day. When `main` was merged into the branch (2026-12-03), the phase 1 release was renumbered **v3.9.9**.
 
 ---
 
@@ -190,3 +190,4 @@ Optional. Not needed to fix the Must items. Suggested as a Phase 4 item, with th
 |---|---|---|---|---|
 | 2026-12-03 | Ken | Claude Code | Claude Opus 5.5 | Added Phase 1 status, follow-ups 1.8 and 1.9 with recommended fixes, and the version note about the v3.9.8 clash with Buddy's PR #12. Earlier rows of this plan were not changed. |
 | 2026-12-03 | Ken | Claude Code | Claude Opus 5.5 | Recorded Ken's decisions: 1.8 wanted (venue-code box), 1.9 won't do for now (not reachable from the singer pages). |
+| 2026-12-03 | Ken | Claude Code | Claude Opus 5.5 | Merged `main` (Buddy's PR #12, v3.9.8) into `fixes-phase1`; phase 1 release renumbered v3.9.9. |

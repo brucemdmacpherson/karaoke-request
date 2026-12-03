@@ -745,7 +745,7 @@ The player sync surface was reviewed with the same lens as the v3.1 audit. What 
 
 Full record in TESTS.md: 40+ checks covering the player link flow (token generate/sync/inbox/ack, 401/404, admin view, command, dismiss, catalog search, request routing to the player, H1 live checks, H2 checks) plus the v3.6 regression set for the touched areas (wizard one-venue, local requests for an unlinked venue, rotation endpoints).
 
-## v3.9.8 addendum (2026-12-03) - phase 1 fixes from the December review
+## v3.9.9 addendum (2026-12-03) - phase 1 fixes from the December review
 
 Change record: `2026-12-03 | Ken | Claude Code | Claude Opus 5.5 | Recorded the fixes for review findings H1, H2, M3 and M6 (cleanup plan 1.1 to 1.4, 1.6, 3.1).`
 

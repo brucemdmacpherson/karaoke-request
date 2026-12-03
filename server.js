@@ -37,7 +37,7 @@ const app = express();
 // throwaway server next to a live one. Normal installs leave it
 // unset and keep port 12345.
 const port = Number(process.env.KARAOKE_PORT) || 12345;
-const VERSION = '3.9.8';
+const VERSION = '3.9.9';
 
 // === CONFIGURATION (.ENV LOADER) ===
 const envPath = path.join(__dirname, '.env');
@@ -696,7 +696,7 @@ function publicVenue(v) {
 // Tokens map to accounts. A token is issued at login. Admin routes
 // resolve the caller's own host state from the token, so hosts can
 // never touch each other's data.
-// v3.9.8 (M3): a token expires after ADMIN_IDLE_TIMEOUT_MS without
+// v3.9.9 (M3): a token expires after ADMIN_IDLE_TIMEOUT_MS without
 // use. Every admin call refreshes it, so an open dashboard (polls
 // every 3 s) or a linked browser player (syncs every 5 s) keeps the
 // login alive for a whole show; only a session nobody has used for
@@ -761,7 +761,7 @@ function requireManager(req, res, next) {
 
 // Resolve the host + venue for a PUBLIC request, from a venueId
 // OR a venue code.
-// v3.9.8 (H1): an explicit venueId or code that does not match a
+// v3.9.9 (H1): an explicit venueId or code that does not match a
 // live venue (unknown, or deleted) returns null, and the route
 // answers 404. Before, it fell back to the owner's venue, so a
 // stale QR code or a mistyped link put a singer's request, comment
@@ -877,7 +877,7 @@ const publicLimiter = rateLimit({ windowMs: 60 * 1000, max: 60, message: 'Too ma
 // 2 MB body cap: the default 100 KB rejects a big import-confirm
 // payload (~10k decisions is ~800 KB), and 2 MB still bounds abuse.
 app.use(express.json({ limit: '2mb' }));
-// v3.9.8 (M6): guard req.body once, here. In Express 5 req.body is
+// v3.9.9 (M6): guard req.body once, here. In Express 5 req.body is
 // undefined when no JSON body was sent (no body, or another content
 // type), and routes that read req.body.x then threw a TypeError
 // whose text went back to the client. With this, every route sees
@@ -3555,7 +3555,7 @@ app.get('/admin', (req, res) => res.sendFile(path.join(__dirname, 'public', 'adm
 // "View Queue" button; this page polls /api/rotation every 15 seconds.
 app.get('/queue', (req, res) => res.sendFile(path.join(__dirname, 'public', 'queue.html')));
 
-// Global error handler. v3.9.8 (M6): the client gets a short,
+// Global error handler. v3.9.9 (M6): the client gets a short,
 // generic message; the real error is logged here on the server.
 // Only messages written for users (userError, multer's upload
 // limits) are passed through.
