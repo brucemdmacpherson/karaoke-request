@@ -36,6 +36,7 @@ How it works:
 | `tests/server-smoke.test.js` | Server starts; `/`, `/admin` and `/player/` serve HTML; `/api/config` answers; wrong password gets 401, right password gets a token; admin routes need a token; a request with missing or wrong-typed fields gets 400; a good request lands in the owner's inbox; malformed JSON gets 400. |
 | `tests/email.test.js` | nodemailer is 10.x or newer; through the real nodemailer transport and a local SMTP sink (`tests/helpers/smtp-sink.js`, no real mail server): the owner's Server Email test, a host's test-email button, the song-suggestion and comment notices (with SMTP login), and a clean 400 with the server still up when SMTP is unreachable. |
 | `tests/routing.test.js` | Public venue routing (H1): no venueId and no code falls back to the owner venue; a valid venueId or code reaches that venue's host; a bogus or deleted venueId or code (in body or query, and a bogus venueId even with a valid code) gets 404 and changes neither the owner's nor the host's inbox; suggestions and comments with a bad venue reach no inbox; every public read (`config`, `settings`, `polls`, `rotation`, `songs`, `my-history`, `polls/vote`) gets 404 for a bogus venueId. 8 of these tests fail on the code before the fix. |
+| `tests/errors.test.js` | Generic errors (M6): malformed JSON, a JSON string body and an unsupported charset get `400 Bad request.`; a body over 2 MB gets 413; POSTs with no body or a `text/plain` body reach the route's own checks instead of a TypeError; an unexpected error (repeated `?q=` on song search) gets a generic 500 and is logged on the server; the logo type and size messages still reach the user. 7 of these tests fail on the code before the fix. |
 
 Change log for this file:
 
@@ -44,6 +45,7 @@ Change log for this file:
 | 2026-12-03 | Ken | Claude Code | Claude Opus 5.5 | Added the automated test suite section (cleanup plan 1.1). Title made version-neutral; the v3.7 record below is unchanged. |
 | 2026-12-03 | Ken | Claude Code | Claude Opus 5.5 | Added `tests/email.test.js` and the SMTP sink (cleanup plan 1.3). Node minimum is now 20. |
 | 2026-12-03 | Ken | Claude Code | Claude Opus 5.5 | Added `tests/routing.test.js` (cleanup plan 1.4). |
+| 2026-12-03 | Ken | Claude Code | Claude Opus 5.5 | Added `tests/errors.test.js` (cleanup plan 1.6). |
 
 ---
 

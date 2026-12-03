@@ -844,6 +844,15 @@ const publicLimiter = rateLimit({ windowMs: 60 * 1000, max: 60, message: 'Too ma
 // 2 MB body cap: the default 100 KB rejects a big import-confirm
 // payload (~10k decisions is ~800 KB), and 2 MB still bounds abuse.
 app.use(express.json({ limit: '2mb' }));
+// v3.9.8 (M6): guard req.body once, here. In Express 5 req.body is
+// undefined when no JSON body was sent (no body, or another content
+// type), and routes that read req.body.x then threw a TypeError
+// whose text went back to the client. With this, every route sees
+// an object. Multipart routes still get multer's own req.body.
+app.use((req, res, next) => {
+    if (req.body === undefined || req.body === null) req.body = {};
+    next();
+});
 
 // --- FIRST-RUN SETUP: send browsers to the wizard until setup is done ---
 // Only HTML pages redirect; API calls never do. The wizard itself,
@@ -1039,6 +1048,14 @@ function searchLibrary(rawQuery) {
     return { terms, matches };
 }
 
+// An error whose message is safe to show the user (the global error
+// handler shows only these; everything else gets a generic message).
+function userError(message) {
+    const err = new Error(message);
+    err.userMessage = message;
+    return err;
+}
+
 // --- UPLOAD CONFIGURATIONS ---
 const uploadCSV = multer({
     storage: multer.memoryStorage(),
@@ -1088,7 +1105,7 @@ const uploadLogo = multer({
     fileFilter: (req, file, cb) => {
         const ext = path.extname(file.originalname).toLowerCase();
         const ok = LOGO_EXTS.has(ext) && /image\/(png|jpeg|gif|webp)/.test(file.mimetype);
-        cb(ok ? null : new Error('Logo must be a PNG, JPG, GIF, or WebP image'), ok);
+        cb(ok ? null : userError('Logo must be a PNG, JPG, GIF, or WebP image'), ok);
     }
 });
 const validColor = (c) => /^#[0-9a-fA-F]{6}$/.test(c || '') ? c : '#4f46e5';
@@ -3513,10 +3530,34 @@ app.get('/admin', (req, res) => res.sendFile(path.join(__dirname, 'public', 'adm
 // "View Queue" button; this page polls /api/rotation every 15 seconds.
 app.get('/queue', (req, res) => res.sendFile(path.join(__dirname, 'public', 'queue.html')));
 
-// Upload errors (file too big, wrong type) land here as clean JSON.
+// Global error handler. v3.9.8 (M6): the client gets a short,
+// generic message; the real error is logged here on the server.
+// Only messages written for users (userError, multer's upload
+// limits) are passed through.
+const UPLOAD_LIMIT_MESSAGES = {
+    LIMIT_FILE_SIZE: 'The file is too large.',
+    LIMIT_FILE_COUNT: 'Too many files.',
+    LIMIT_UNEXPECTED_FILE: 'Unexpected file field.'
+};
 app.use((err, req, res, next) => {
-    if (err) return res.status(400).json({ error: err.message || 'Upload failed' });
-    next();
+    if (!err) return next();
+    if (res.headersSent) return next(err);
+    if (err.userMessage) return res.status(400).json({ error: err.userMessage });
+    if (err instanceof multer.MulterError) {
+        return res.status(400).json({ error: UPLOAD_LIMIT_MESSAGES[err.code] || 'Upload failed.' });
+    }
+    // Body parser errors (bad JSON, unsupported charset, too large)
+    // are the client's fault: 4xx, but still no parser text.
+    if (err.type === 'entity.too.large') {
+        return res.status(413).json({ error: 'The request is too large.' });
+    }
+    const status = err.status || err.statusCode;
+    if (status >= 400 && status < 500) {
+        console.warn(`Bad request ${req.method} ${req.path}: ${err.message}`);
+        return res.status(400).json({ error: 'Bad request.' });
+    }
+    console.error(`Error on ${req.method} ${req.path}:`, err);
+    res.status(500).json({ error: 'Something went wrong on the server. Please try again.' });
 });
 
 // BIND_HOST: 127.0.0.1 = localhost only (default since v3.7, so a
