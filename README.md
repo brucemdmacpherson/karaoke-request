@@ -1,4 +1,4 @@
-# Karaoke Request System v3.8
+# Karaoke Request System v3.9
 
 Multi-tenant karaoke song request system. One server, one owner account,
 plus host accounts the owner creates. Each host has their own venues,
@@ -211,66 +211,76 @@ in the search results adds it to the rotation and closes the
 dialog right away. Fill in the singer's name and initials first;
 if they're missing, tapping a song says so instead of adding it.
 
-## Dashboard hub: the linked karaoke player (v3.7)
+## Dashboard hub: the browser-only karaoke player (v3.9)
 
-The admin dashboard is the hub for the whole show. The karaoke
-player runs on Bruce's Mac as the audio engine and file source;
-the dashboard drives it from anywhere, and the player windows
-are Mac-local.
+The admin dashboard is the hub for the whole show, and the
+player runs entirely in a Chrome tab on the Mac. There is no
+separate player app, no local server, and nothing to install
+on the Mac. The server serves the player pages at `/player/`
+(operator page) and `/player/singer.html` (singer display).
 
-**How it links.** In the dashboard, Venue > Modify Current
-Venue > Player link generates a 64-hex link token (only its
-SHA-256 hash is stored). The player links itself with the
-owner's login (`POST /api/player/link`) or by pasting the token
-into its config. The player then pushes its state (queue, now
-playing, pitch, rotation, catalog) to the server every second
-when anything changes, and polls the server inbox for singer
-requests and host commands. The server never holds song files:
-it only mirrors catalog metadata (artist/title/key/genre/
-trackId) for the singer songbook.
+**Chrome only.** The player reads the karaoke drive straight
+from the browser with the File System Access API, which
+Safari and Firefox do not support. On show night, open the
+dashboard in Chrome on the Mac and pick the karaoke drive
+folder once. The folder is retained: Chrome stores the folder
+handle, so it re-attaches night to night without picking it
+again (at most a one-click permission prompt).
+
+**How it works.** The player reads the LYRX `database.xml`
+from the picked folder and plays the song files straight from
+the drive in the tab: CDG (mp3+g zips and loose pairs) and
+video, pitch -5 to +5. The library lives in the browser
+(IndexedDB) while the tab is open; closing the tab ends the
+session. The server never holds song files: it only mirrors
+catalog metadata (artist/title/key/genre/trackId) for the
+singer songbook.
+
+**Library backup.** The player pushes its library (metadata
+only, never files) to the server automatically when it
+changes and on demand ("Back up library now"), stored under
+`players/<venueId>/`. The Player panel shows the last backup
+time and track count, and "Restore library from server backup"
+replaces the browser's library (confirmed dialog).
+
+**XML write-back.** "Sync changes to LYRX XML" writes edited
+and newly added tracks back into the local `database.xml`
+through the retained folder handle: edits replace the artist,
+title, and genre in place (other attributes byte-identical),
+new tracks append before `</tracks>` with fresh ids. A
+timestamped `database.xml.bak-<ts>` is kept, and the write is
+verified before the original is replaced.
 
 **What lives in the dashboard (Player panel).** Play, Pause,
-Next, pitch (-5 to +5, current value shown), add songs from the
-mirrored player catalog (search + singer name, only songs the
-Mac player can actually play), rotation controls (Start Next
-Rotation, Add Rotation, pause/resume per singer in the queue),
-filler music start/stop, the singer-display ticker (text,
-on/off, next singers, count, format), and the queue grouped by
-rotation with now playing highlighted. The panel polls the
-synced player state every 10 seconds and mirrors it back. Play
-sends the `resume` command; there is no separate `play` type.
+Next, pitch (-5 to +5, current value shown), add songs from
+the mirrored player catalog (search + singer name, only songs
+the Mac player can actually play), rotation controls (Start
+Next Rotation, Add Rotation, pause/resume per singer in the
+queue), filler music start/stop, the singer-display ticker
+(text, on/off, next singers, count, format), and the queue
+grouped by rotation with now playing highlighted. The panel
+polls the player state every 10 seconds and mirrors it back.
+Play sends the `resume` command; there is no separate `play`
+type.
 
-**What opens the player's own page in a new window.** Library
-work (LYRX XML import, library search, metadata editing),
-player settings (karaoke folder, LYRX path, filler source and
-Spotify, new-singer placement, singer-display background and
-branding), and per-track key detection, stems, and lyrics all
-need the Mac's local files, so they open from the dashboard's
-"Open player" button (`<player address>/`) instead of living in
-the dashboard. The singer display opens the same way
-(`<player address>/singer.html`). The split rule is simple:
-anything that can work remotely through the sync command
-channel lives directly in the dashboard; anything that needs
-local file access opens the player's page in a new window, so
-it is still one click from the dashboard.
+**Singer requests.** When the browser player is on for a
+venue, singer requests go to the player's pending list (the
+5-song cap and duplicate guard are unchanged) and the engine
+adds them to its queue. When it is off, requests go to the
+local dashboard inbox as before. The singer website is
+unchanged.
 
 **Mac constraint.** Sound still comes from the Mac: the player
-operator page must stay open in a background tab on the Mac
-for sound, and the player windows above open on the Mac, so
-the dashboard must be open in the Mac's browser on show night
-for those buttons to work. Queue and request management in the
-dashboard works from anywhere; the player windows are
-Mac-local. The panel says the same thing in a hint above the
-controls.
+operator page must stay open in a tab on the Mac for sound,
+and the singer display opens as a second window from the
+dashboard. Queue and request management in the dashboard
+works from anywhere; playback is Mac-local. The panel says
+the same thing in a hint above the controls.
 
-**Unlinked or offline.** When no player is linked to the venue,
-the panel says so and the venue works as before (local inbox
-and rotation). When a linked player has not synced in the last
-~60 seconds, the panel says it is offline, shows a hint to
-open the player on the Mac, and the controls are disabled, not
-dead. The "Open player" and "Open singer display" buttons are
-also disabled until the player reports its own address
-(`playerBaseUrl`) in a sync.
+**Not linked or offline.** When the browser player is off for
+a venue, the panel says so and the venue works as before
+(local inbox and rotation). The "Open player" and "Open singer
+display" buttons open the player pages served by this server.
 
 **Commands the dashboard can send** (`POST
 /api/admin/venues/:id/player-command`, admin only, queued for
@@ -279,12 +289,13 @@ the player to pick up on its next inbox poll): `next`, `pause`,
 `queue-add` (trackId, singer), `rotation-next`,
 `rotation-add`, `pause-singer` (queueId, paused boolean),
 `filler` (on boolean), and `ticker` (enabled, text,
-includeNext, count 1-10, format name/song/name-song). The
-`ticker` type is server-side only for now: the dashboard sends
-it, and the player-side handler for it lands in integration.
-All payload fields are validated and capped on the server; a
-bad payload is a 400 and nothing is queued.
+includeNext, count 1-10, format name/song/name-song).
 
+**Superseded.** The v3.7 Node player (the separate
+`karaoke-player` repo, linked with a 64-hex token) is
+superseded by this browser player. The token link endpoints
+(`POST /api/player/link`, `/api/player/:venueCode/sync|inbox|
+ack`) are removed.
 ## Updating
 
 ```bash
