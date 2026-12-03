@@ -184,6 +184,15 @@
         </div>
     </section>
     <section class="panel">
+        <h2>Singer songbook</h2>
+        <p class="hint">The songs singers can search and request. Upload your curated songbook CSV (Artist,Title) and singers see only those songs; the player matches each request to a track in the full library. With no songbook, singers search the full library instead.</p>
+        <p class="hint" id="songbookStatus">No songbook uploaded. Singers search the full library.</p>
+        <div class="row">
+            <button id="uploadSongbookBtn" type="button" class="primary">Upload songbook CSV</button>
+            <button id="clearSongbookBtn" type="button" style="display:none">Clear songbook</button>
+        </div>
+    </section>
+    <section class="panel">
         <h2>Queue</h2>
         <div class="row">
             <input type="text" id="singerInput" placeholder="Singer name for next add" autocomplete="off">
@@ -418,6 +427,7 @@
 <script src="lib/files.js"></script>
 <script src="lib/resolve.js"></script>
 <script src="lib/db.js"></script>
+<script src="lib/songbook.js"></script>
 <script src="lib/overlays.js"></script>
 <script src="lib/spotify.js"></script>
 <script src="lib/serverlink.js"></script>

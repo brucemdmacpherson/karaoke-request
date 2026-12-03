@@ -50,6 +50,8 @@ const state = {
     linkAuthed: false,      // an admin token is available
     catalogVersion: 0,      // bumped on import/edit; pushed when ahead of catalogSyncedVersion
     catalogSyncedVersion: 0,
+    songbook: [],           // singer songbook rows (v3.9.15): { id, artist, title } from the curated CSV
+    songbookMeta: null,     // { count, fileName, uploadedAt, skipped } or null when no songbook is set
     backupVersion: 0,       // bumped on each backup push
     backupDirty: false,     // library changed since the last backup push
     lastBackupPushAt: 0,
@@ -2134,6 +2136,120 @@ function bumpCatalogVersion() {
     DB.setMeta('catalogVersion', state.catalogVersion).catch(() => {});
 }
 
+// --- Singer songbook (v3.9.15) ---------------------------------------------
+// Bruce's curated songbook CSV is what singers search, instead of
+// the full library. The songbook lives in IndexedDB ('songbook'
+// store, lib/db.js) and is global like the library, not per venue.
+// Uploading or clearing it bumps the catalog version, so the next
+// poll pushes the songbook (or the library-derived catalog again)
+// to the server as this venue's catalog. The songbook is never a
+// backup: it is Bruce's file, re-uploaded when it changes.
+function updateSongbookStatus() {
+    const el = $('songbookStatus');
+    const clearBtn = $('clearSongbookBtn');
+    if (!el) return;
+    if (state.songbook && state.songbook.length) {
+        const meta = state.songbookMeta || {};
+        const when = meta.uploadedAt ? new Date(meta.uploadedAt).toLocaleString() : '';
+        el.textContent = 'Singers search the songbook: ' + state.songbook.length.toLocaleString() + ' songs' +
+            (meta.fileName ? ' from ' + meta.fileName : '') + (when ? ' (uploaded ' + when + ')' : '') + '.';
+        if (clearBtn) clearBtn.style.display = '';
+    } else {
+        el.textContent = 'No songbook uploaded. Singers search the full library.';
+        if (clearBtn) clearBtn.style.display = 'none';
+    }
+}
+function setSongbookStatus(text) {
+    const el = $('songbookStatus');
+    if (el) el.textContent = text;
+}
+async function loadSongbookFromDb() {
+    try {
+        const rows = await DB.getAllSongbook();
+        state.songbook = Array.isArray(rows) ? rows : [];
+        state.songbookMeta = await DB.getMeta('songbookMeta');
+    } catch (e) {
+        state.songbook = [];
+        state.songbookMeta = null;
+    }
+    updateSongbookStatus();
+}
+async function pickSongbookFile() {
+    if (typeof window.showOpenFilePicker !== 'function') {
+        setSongbookStatus('This browser cannot pick a file. Use Chrome.');
+        return null;
+    }
+    try {
+        const handles = await window.showOpenFilePicker({
+            types: [{ description: 'Songbook CSV', accept: { 'text/csv': ['.csv'] } }],
+            multiple: false
+        });
+        if (handles && handles.length) return await handles[0].getFile();
+    } catch (e) {
+        if (e && e.name !== 'AbortError') setSongbookStatus('Could not pick the songbook file: ' + e.message);
+    }
+    return null;
+}
+async function uploadSongbookFile(file) {
+    if (!file) return false;
+    setSongbookStatus('Reading ' + (file.name || 'songbook.csv') + '...');
+    let text;
+    try {
+        text = await file.text();
+    } catch (e) {
+        setSongbookStatus('Could not read ' + (file.name || 'the songbook file') + '.');
+        return false;
+    }
+    setSongbookStatus('Parsing the songbook...');
+    let parsed;
+    try {
+        parsed = await KaraokeSongbook.parseSongbookCsv(text, (p) => {
+            setSongbookStatus('Parsing the songbook... ' + p.songs.toLocaleString() + ' songs so far.');
+        });
+    } catch (e) {
+        setSongbookStatus('Could not parse the songbook: ' + (e && e.message ? e.message : String(e)));
+        return false;
+    }
+    if (!parsed.songs.length) {
+        setSongbookStatus('No songs found in ' + (file.name || 'the file') + '. It should be a CSV with an Artist,Title header.');
+        return false;
+    }
+    setSongbookStatus('Saving ' + parsed.songs.length.toLocaleString() + ' songs...');
+    try {
+        await DB.clearSongbook();
+        await DB.putSongbook(parsed.songs, (p) => {
+            setSongbookStatus('Saving the songbook... ' + p.done.toLocaleString() + ' of ' + p.total.toLocaleString() + '.');
+        });
+        const meta = { count: parsed.songs.length, fileName: file.name || '', uploadedAt: new Date().toISOString(), skipped: parsed.skipped || 0 };
+        await DB.setMeta('songbookMeta', meta);
+        state.songbook = parsed.songs;
+        state.songbookMeta = meta;
+        bumpCatalogVersion();
+        catalogForcePush = true;
+        updateSongbookStatus();
+        setStatus('Singer songbook ready: ' + parsed.songs.length.toLocaleString() + ' songs. Singers search the songbook now.');
+        return true;
+    } catch (e) {
+        setSongbookStatus('Could not save the songbook: ' + (e && e.message ? e.message : String(e)));
+        return false;
+    }
+}
+async function clearSongbook() {
+    if (!state.songbook.length && !state.songbookMeta) return false;
+    if (!confirm('Clear the singer songbook? Singers will search the full library again.')) return false;
+    try {
+        await DB.clearSongbook();
+        await DB.setMeta('songbookMeta', null);
+    } catch (e) {}
+    state.songbook = [];
+    state.songbookMeta = null;
+    bumpCatalogVersion();
+    catalogForcePush = true;
+    updateSongbookStatus();
+    setStatus('Singer songbook cleared. Singers search the full library again.');
+    return true;
+}
+
 function syncBody() {
     const q = state.queue.state;
     return {
@@ -2173,19 +2289,30 @@ function syncBody() {
 let catalogCache = null;
 let catalogCacheVersion = -1;
 let lastCatalogAttemptAt = 0;
+let catalogForcePush = false; // a songbook upload/clear pushes at once, not after the 60 s throttle
 function catalogForPush() {
     if (state.catalogVersion <= state.catalogSyncedVersion) return null;
-    if (Date.now() - lastCatalogAttemptAt < 60000) return null;
+    if (!catalogForcePush && Date.now() - lastCatalogAttemptAt < 60000) return null;
+    catalogForcePush = false;
     if (!catalogCache || catalogCacheVersion !== state.catalogVersion) {
-        // v3.9.12: audio-only files are not karaoke tracks, so
-        // they are left out of the singer catalog/songbook and
-        // singers cannot request them. The filter is here, so it
-        // applies to the existing library at once (the catalog
-        // version is bumped once on upgrade, see init, so the
-        // filtered catalog is re-pushed with no re-import).
-        catalogCache = state.library
-            .filter(t => !t.missing && t.ostatus !== '1' && t.kind !== 'audio')
-            .map(t => ({ trackId: t.id, artist: t.artist, title: t.title, key: t.lyrxPitchKey || '', genre: t.genre || '' }));
+        // v3.9.15: a songbook is set, so singers search the curated
+        // songbook, not the full library. Songbook entries carry no
+        // library trackId and no genre/key; their synthetic 'sb:'
+        // id rides along so the request can be matched back here by
+        // artist+title (see findVersions).
+        if (state.songbook && state.songbook.length) {
+            catalogCache = state.songbook.map(s => ({ trackId: s.id, artist: s.artist, title: s.title, key: '', genre: '' }));
+        } else {
+            // v3.9.12: audio-only files are not karaoke tracks, so
+            // they are left out of the singer catalog/songbook and
+            // singers cannot request them. The filter is here, so it
+            // applies to the existing library at once (the catalog
+            // version is bumped once on upgrade, see init, so the
+            // filtered catalog is re-pushed with no re-import).
+            catalogCache = state.library
+                .filter(t => !t.missing && t.ostatus !== '1' && t.kind !== 'audio')
+                .map(t => ({ trackId: t.id, artist: t.artist, title: t.title, key: t.lyrxPitchKey || '', genre: t.genre || '' }));
+        }
         catalogCacheVersion = state.catalogVersion;
     }
     lastCatalogAttemptAt = Date.now();
@@ -2442,7 +2569,7 @@ async function handleAcceptRequest(cmd) {
 }
 
 // Every playable version of a song in this library: the same
-// artist (case-insensitive) and the same title, or the same title
+// artist (accent-insensitive) and the same title, or the same title
 // with a parenthetical version tag ("Title (Remix)"). The version
 // tag is part of the title in LYRX, so the base title and its
 // tagged variants are different rows for the same song; the
@@ -2452,16 +2579,27 @@ async function handleAcceptRequest(cmd) {
 // playable and are left out. The request's own trackId (the
 // version the singer tapped) sorts first when it is in the list.
 function findVersions(artist, title, preferredTrackId) {
-    const a = String(artist || '').trim().toLowerCase();
-    const t = String(title || '').trim().toLowerCase();
+    // v3.9.15: accent-insensitive. The singer songbook is ASCII
+    // (accents stripped when Bruce cleaned it) while library
+    // tracks may carry them, so the artist and title are folded
+    // before comparing (the same fold as the manual search). The
+    // parenthetical version tag is still matched on the raw title,
+    // so "Dancing Queen Bee" is not a version of "Dancing Queen".
+    const a = foldPlayerText(artist);
+    const t = foldPlayerText(title);
     if (!a || !t) return [];
-    const base = t.replace(/\s*\([^)]*\)$/, '');
-    const roots = base === t ? [t] : [t, base];
+    const rawT = String(title || '').trim().toLowerCase();
+    const base = rawT.replace(/\s*\([^)]*\)$/, '');
+    const roots = base === rawT ? [rawT] : [rawT, base];
+    const baseFold = foldPlayerText(base);
+    const foldRoots = baseFold === t ? [t] : [t, baseFold];
     const out = [];
     for (const track of state.library) {
-        if ((track.artist || '').trim().toLowerCase() !== a) continue;
+        if (foldPlayerText(track.artist) !== a) continue;
         const tt = (track.title || '').trim().toLowerCase();
-        const hit = roots.some(r => tt === r || (tt.startsWith(r + ' (') && tt.endsWith(')')));
+        const tf = foldPlayerText(track.title);
+        const hit = foldRoots.some(r => tf === r) ||
+            roots.some(r => tt === r || (tt.startsWith(r + ' (') && tt.endsWith(')')));
         if (!hit) continue;
         if (track.missing || track.ostatus === '1') continue;
         out.push(track);
@@ -3349,6 +3487,14 @@ function wireUI() {
             setImportStatus('LYRX database file picked: ' + h.name + '. Click "Import LYRX database".');
         }
     });
+    // Singer songbook (v3.9.15): the curated CSV singers search.
+    $('uploadSongbookBtn').addEventListener('click', async () => {
+        const f = await pickSongbookFile();
+        if (f) await uploadSongbookFile(f);
+    });
+    $('clearSongbookBtn').addEventListener('click', async () => {
+        await clearSongbook();
+    });
     $('librarySearch').addEventListener('input', () => {
         clearTimeout(searchTimer);
         searchTimer = setTimeout(() => searchLibrary($('librarySearch').value.trim()), 200);
@@ -3580,6 +3726,10 @@ async function init() {
     }
     restoreQueueSession();
     const count = await loadLibraryFromDb();
+    // Singer songbook (v3.9.15): load it before the first poll,
+    // so the catalog pushed to the server is the songbook when
+    // one is set, not the library-derived catalog.
+    await loadSongbookFromDb();
     // Catalog/backup versions: a library imported before v3.9 has
     // no stored version, so it pushes its catalog once (version 1)
     // and marks a backup due.
@@ -3647,6 +3797,7 @@ async function init() {
         setPendingReason, searchVersions, foldPlayerText, updateVersionListFromSearch,
         singerCapError,
         syncBody, catalogForPush, backupForPush,
+        loadSongbookFromDb, uploadSongbookFile, clearSongbook, updateSongbookStatus,
         setFiller, startFillerTrack, writeBackXml, restoreBackup,
         backupNow, resumePlayback, bumpCatalogVersion,
         loadOverlays, saveOverlays, migrateLogoOverlay, broadcastOverlays,

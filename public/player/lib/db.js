@@ -29,6 +29,10 @@
 //              is; the singer window reads them back from the
 //              same database. Media never leaves this browser.
 //   meta     - import stats and bookkeeping, keyed by name.
+//   songbook - the singer songbook (v3.9.15): Bruce's curated
+//              CSV, keyed by its synthetic id ('sb:<hash>'). One
+//              songbook, global like the library, not per venue.
+//              Records are { id, artist, title } only.
 // The library lives in IndexedDB: that is the retention. The
 // player itself is just the page; closing the tab ends the
 // session, and nothing runs in the background.
@@ -36,7 +40,7 @@
     'use strict';
 
     var DB_NAME = 'karaoke-browser-player';
-    var DB_VERSION = 2;
+    var DB_VERSION = 3;
     var dbPromise = null;
 
     function open() {
@@ -61,6 +65,9 @@
                 }
                 if (!db.objectStoreNames.contains('meta')) {
                     db.createObjectStore('meta', { keyPath: 'key' });
+                }
+                if (!db.objectStoreNames.contains('songbook')) {
+                    db.createObjectStore('songbook', { keyPath: 'id' });
                 }
             };
             req.onsuccess = function () { resolve(req.result); };
@@ -190,6 +197,32 @@
         getAllTracks: function () { return getAll('tracks'); },
         deleteTrack: function (id) { return del('tracks', id); },
         clearTracks: function () { return clear('tracks'); },
+        // Singer songbook (v3.9.15): the curated CSV, stored as
+        // { id, artist, title } rows. Written in chunks like the
+        // library, so a 96k-row songbook does not hold one
+        // transaction open forever.
+        putSongbook: function (songs, onProgress) {
+            return (async function () {
+                var CHUNK = 1000;
+                var done = 0;
+                var db = await open();
+                for (var i = 0; i < songs.length; i += CHUNK) {
+                    var chunk = songs.slice(i, i + CHUNK);
+                    await new Promise(function (resolve, reject) {
+                        var t = db.transaction('songbook', 'readwrite');
+                        var store = t.objectStore('songbook');
+                        chunk.forEach(function (rec) { store.put(rec); });
+                        t.oncomplete = resolve;
+                        t.onerror = function () { reject(t.error); };
+                    });
+                    done += chunk.length;
+                    if (onProgress) onProgress({ done: done, total: songs.length });
+                }
+                return done;
+            })();
+        },
+        getAllSongbook: function () { return getAll('songbook'); },
+        clearSongbook: function () { return clear('songbook'); },
         getSetting: function (key, fallback) {
             return get('settings', key).then(function (row) {
                 return row ? row.value : fallback;

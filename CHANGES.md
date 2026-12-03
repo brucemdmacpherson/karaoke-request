@@ -1,3 +1,16 @@
+# Karaoke Request System v3.9.15 - Changes (2026-12-03)
+
+Change record: `2026-12-03 | Buddy | Muse | Muse Spark | Singer catalog is the curated songbook, not the full library (songbook CSV upload in the player, songbook pushed as the catalog, accent-insensitive version matching).`
+
+## NEW in v3.9.15: singers search your curated songbook, not all 373k tracks
+
+- **Singer songbook upload in the player.** A "Singer songbook" section (next to the Library) takes your curated songbook CSV (Artist,Title header, the cleaned v6 file). It parses in chunks so a 96k-row file does not freeze the tab, stores the songs in IndexedDB (a dedicated store, separate from the library), and shows how many songs it holds, which file it came from, and when it was uploaded. Uploading replaces the songbook; Clear removes it.
+- **The songbook is the catalog singers search.** When a songbook is set, the player pushes the songbook as the venue's catalog (same chunked player-catalog endpoint) instead of the library-derived catalog, and stops pushing the library-derived catalog. With no songbook, the player pushes the library-derived catalog as before (the v3.9.12 audio-only filter stays as the fallback). The songbook is global, like the library, not per venue.
+- **Songbook songs match library tracks by artist+title.** A songbook entry carries a stable synthetic id (`sb:` plus a hash of the folded artist+title), which rides along with the singer's request. The player matches it to a playable track in the full library, opening the version dialog when there are several versions, and the remembered-version one-click add still works. A songbook song with no library match goes to Needs Attention with the reason, as in v3.9.13.
+- **Version matching is now accent-insensitive.** The songbook is ASCII (accents stripped when Bruce cleaned it) while library tracks may carry them, so `findVersions` now folds artist and title before comparing. The parenthetical version-tag rule is unchanged, so "Dancing Queen Bee" is still not a version of "Dancing Queen".
+
+---
+
 # Karaoke Request System v3.9.14 - Changes (2026-12-03)
 
 Change record: `2026-12-03 | Buddy | Muse | Muse Spark | CDG video fix (track-matched zip pairs, empty-CDG status) + singer display (preview mirrors the singer display, lyrics full-screen, background and song text hidden while playing).`

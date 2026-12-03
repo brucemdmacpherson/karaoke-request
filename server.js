@@ -34,7 +34,7 @@ const nodemailer = require('nodemailer');
 
 const app = express();
 const port = 12345;
-const VERSION = '3.9.14';
+const VERSION = '3.9.15';
 
 // === CONFIGURATION (.ENV LOADER) ===
 const envPath = path.join(__dirname, '.env');
