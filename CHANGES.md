@@ -1,3 +1,15 @@
+# Karaoke Request System v3.9.6 - Changes (2026-12-03)
+
+## NEW in v3.9.6: Spotify filler music
+
+- **Filler music can now come from Spotify instead of the local folder.** Settings has a Filler music section with a source selector (Local folder, the default, or Spotify), a Spotify Client ID field, a Link Spotify account button, the linked account, and a playlist picker (your playlists, or Liked Songs). The dashboard's Start filler button still turns filler on and off; the source decides what plays. Spotify filler yields to a waiting singer at the next track boundary, exactly like the local filler does, and the volume slider drives the Spotify volume.
+- **Spotify login uses PKCE (client ID only, no secret).** Clicking Link Spotify account opens Spotify's authorize page; Spotify redirects back to the player page, which exchanges the code for tokens and stores them in this browser only (IndexedDB). The access token refreshes itself before it expires. Unlink clears the tokens.
+- **Spotify playback needs a Premium account.** The Web Playback SDK cannot play on a free account; if the linked account is not Premium, the player says so in the Filler music section instead of failing silently.
+- **Register this redirect URI in your Spotify developer app** (Dashboard, your app, Edit Settings, Redirect URIs), exactly: `https://karaokesinger.bmacpherson.ddns.net/player/` — the player page itself handles the login return. The SDK loader is vendored (public/player/vendor/spotify-player.js), so the player still loads nothing from a CDN at show time except Spotify's own SDK iframe; if Spotify ever changes the loader, the CDN URL is https://sdk.scdn.co/spotify-player.js. The server CSP now allows api.spotify.com and accounts.spotify.com (connect) and sdk.scdn.co (frame) for /player/ only; every other page keeps the strict policy.
+- **Local-folder filler is unchanged** and stays the default.
+
+---
+
 # Karaoke Request System v3.9.5 - Changes (2026-12-03)
 
 ## NEW in v3.9.5: LYRX-style Edit Video Overlays editor
