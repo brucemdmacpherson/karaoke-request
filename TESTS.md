@@ -210,13 +210,193 @@ modal JS was not changed, only the server matching); a 96k-song
 library for timing (the shared helper is the same O(n) scan the
 songbook already did).
 
+## K. Player link by owner login (Dec 3, 2026; player v2.3.0 link flow)
+
+Endpoint: `POST /api/player/link`, server.js. Same login check as
+`/api/auth` (scrypt via `verifyPassword`, `DUMMY_HASH` for unknown
+users), owner-only, rate-limited with `publicLimiter` plus
+`authLimiter` (a password travels here). No `venueId` in the body
+returns the owner's venue list (`publicVenue` + `linked` flag);
+with `venueId` it issues a 64-hex token and stores only its
+SHA-256 hash, exactly like the admin token endpoint. The password
+is never logged or stored.
+
+Throwaway instance (fresh data dir, port 12345, owner created via
+`OWNER_USERNAME`/`OWNER_PASSWORD` env): harness in
+`/tmp/link-test/` (copy of the repo + `npm install`).
+- Correct login, no venueId: 200, venue list with the Default
+  Venue (code RZG5, `linked: false`), no `playerTokenHash` in the
+  response.
+- Wrong password: 401. Unknown username: 401.
+- With venueId: 200, token 64 hex chars; `POST
+  /api/player/RZG5/sync` with that token: 200; with a bad token:
+  401.
+
+Not tested here: the player-side link UI (separate build), a
+second venue token, revoke stopping sync (revoke endpoint
+unchanged; covered by the player's end-to-end test), and a
+non-owner account hitting the endpoint (no host accounts exist in
+the throwaway setup).
+
+## L. Dashboard hub: admin Player panel as the show control surface (Dec 3, 2026)
+
+The Player panel in `public/admin.html` is now the full operator
+control surface for the show, and `server.js` grew the command
+set and the `playerBaseUrl` / `fillerOn` sync fields to support
+it. **Singer-facing behavior is unchanged**: no singer page,
+`GET /api/songs`, or `POST /api/request` was modified. The only
+singer-visible difference remains the v3.7.0 one: a linked
+venue's songbook serves the player's mirrored catalog. The
+dashboard's add-song search is a new *consumer* of the existing
+`GET /api/songs` (same call the singer page already makes).
+
+Split (see also README "Dashboard hub"): dashboard-native
+through the sync command channel are playback (Play = resume),
+pause, next, pitch, add songs from the mirrored catalog,
+rotation (Start Next Rotation, Add Rotation, pause/resume per
+singer), filler start/stop, and the singer-display ticker
+(text, on/off, next singers, count, format). Player-window
+(one click from the dashboard, "Open player" /
+"Open singer display") are everything needing the Mac's local
+files: LYRX XML import, library search and metadata editing,
+player settings (karaoke folder, LYRX path, filler source and
+Spotify, placement, display background/branding), and per-track
+key detection, stems, and lyrics.
+
+Method: throwaway copy of the package in
+`/tmp/karaoke-hub-test` (fresh data dir, owner created via
+`OWNER_USERNAME`/`OWNER_PASSWORD` env). The copy's port was
+patched to **12355** (throwaway copy only, not the repo: the
+parallel player agent's throwaway request server holds 12345,
+and the first harness run died mid-way at L39 with ECONNRESET
+when that server took the port; the same run on 12355 passed
+in full). The player was simulated with `fetch` calls; the
+harness is `/tmp/karaoke-hub-test/test-hub.js` (not shipped).
+**61 checks, 61 passed** on the clean run. No errors in the
+server log.
+
+- L0/L1: owner login returns a token; setup completes.
+- L2-L4: venue list, second (unlinked) venue, host account.
+- L5: unlinked player view returns `linked: false`,
+  `playerBaseUrl: null`, `fillerOn: false`.
+- L6: a command to an unlinked venue is 400.
+- L7/L8: a host who does not own the venue gets 404 on
+  player-command and on the player view.
+- L9: `POST /api/player/link` issues a 64-hex token.
+- L10: fake player sync with `playerBaseUrl`
+  (`http://127.0.0.1:12346`), `fillerOn: true`, a 3-row queue,
+  nowPlaying, pitch 2, and a 3-song catalog returns 200.
+- L11: sync with a wrong token is 401.
+- L12: the admin player view mirrors the sync (linked, base
+  URL, filler on, 3 queue rows, nowPlaying, pitch, rotation).
+- L13: the admin view carries no token or hash field.
+- L14: a sync omitting `playerBaseUrl`/`fillerOn` keeps the
+  stored values (additive fields; older players that do not
+  send them keep working).
+- L15: a sync with a `javascript:` base URL is ignored (the
+  previous value is kept); only http(s) URLs are stored.
+- L16: an over-long base URL is stored capped at 200 chars.
+- L17/L18: the add-song catalog search finds Bohemian Rhapsody
+  with `trackId`, source `player`, for the linked venue, and
+  falls back to source `library` for the unlinked venue
+  (regression of section G).
+- L19-L23: Play sends `resume`; pause and next queue; set-pitch
+  99 clamps to +5, -99 to -5.
+- L24-L27: queue-add queues with trackId + singer; missing
+  singer or trackId is 400; a 61-char singer is capped to 60.
+- L28/L29: rotation-next and rotation-add queue with no payload.
+- L30-L33: pause-singer queues with queueId + paused true, and
+  paused false (resume singer); missing paused or paused as a
+  string is 400.
+- L34/L35: filler off queues with `on: false`; filler without
+  an `on` boolean is 400.
+- L36-L40: `ticker` queues with all fields; no fields is 400;
+  a bad format is 400; count 99 clamps to 10; a non-numeric
+  count is 400.
+- L41/L42: an unknown command type and a missing type are 400.
+- L43-L45: the stub player inbox holds all 14 queued commands
+  in order, with the queue-add carrying trackId + singer and
+  the ticker carrying text + format + count.
+- L46: acking the command ids empties the inbox.
+- L47: after a new simulated push, the admin view shows
+  nowPlaying q2, pitch -1, filler off, 2 queue rows (state
+  mirrors back).
+- L48: `players/<venueId>/player-state.json` on disk has
+  `playerBaseUrl` + `fillerOn`.
+- L49-L58: static checks on the served admin.html: panel
+  status + offline hint elements; Play/Pause/Next + pitch +
+  rotation + filler controls; "Open player" / "Open singer
+  display" buttons; add-song search + singer field + results;
+  ticker controls; panel JS (`openPlayerWindow`,
+  `playerToggleFiller`, `playerPauseSinger`,
+  `playerSaveTicker`, `playerAddSong`, `PLAYER_OFFLINE_MS`);
+  the Mac constraint hint ("Sound still comes from the Mac",
+  background tab, dashboard must be open in the Mac's
+  browser); per-row Pause/Resume singer + NOW PLAYING
+  highlight; the LYRX/library pointer to the player window;
+  the 10-second poll interval.
+- L59: admin.html still has exactly 3 em dashes, all
+  pre-existing; none added.
+- L60: revoke returns 200, the admin view reports
+  `linked: false`, and the old token gets 401 on sync.
+- L61 (offline data check, after the harness): the
+  player-state file's `lastSeen` was rewound 120 seconds and
+  the admin endpoint still served it, so the panel's staleness
+  input is a real timestamp 125s old, over the 60s threshold
+  (the panel then shows the offline status and disables the
+  controls).
+
+Not tested: a real browser session clicking the panel controls
+(the disable-on-offline path is verified by the static checks
+plus L61's served stale timestamp, not by a DOM run); the real
+player handling the new command types (queue-add,
+rotation-next, rotation-add, pause-singer, filler, and the
+extra `ticker` type: server-side only, the player handler
+lands in integration); the real Mac player reporting its
+`playerBaseUrl` (simulated here); real venue Wi-Fi / a live
+show; the v3.1-v3.5 suites in full (only the regression areas
+touched here were re-run: player sync/auth, link, revoke,
+catalog search, local unlinked fallback).
+
+## M. Integration: real player v2.3.0 + real server (Dec 3, 2026; 34/34)
+
+Harness `/tmp/integration/test-integration.js` (kept in /tmp, not
+shipped). Throwaway request server on 12345 (fresh data dir, env
+owner) + throwaway player v2.3.0 on 12420 (4 ffmpeg-tone mp3s,
+`SYNC_POLL_INTERVAL_MS=1000`). No stubs: link via the player's
+`/api/link/connect` + `/api/link/venue` + `POST /api/config`
+save, sync connected, mirrored catalog (all 4 tracks). Every
+dashboard command queued through
+`POST /api/admin/venues/:id/player-command` and verified to take
+effect in the player: queue-add x2, set-pitch +2, pause, resume,
+pause-singer, rotation-add, rotation-next, filler on/off, ticker
+(this run added the missing `ticker` handler to the player's
+`sync.js`; the server side already accepted it), next. Bad
+payloads 400. Dashboard player view mirrored queue, pitch, and
+`playerBaseUrl`. Singer request accepted (`via: 'player'`) and
+landed in the player queue; songbook search works; singer
+request flow and public singer pages untouched (no diff to
+`public/index.html`, `public/queue.html`, or `public/setup.html`
+since the v3.7.0 combine; the only `/api/songs` change since then
+is the section-J shared-search refactor). Revoke: dashboard
+unlinked, commands 400, player reports 401. Shutdown 200.
+
+First run was 30/34: the 4 singer-section failures were
+`publicLimiter` (60/min per IP) tripped by the player's 1s test
+poll interval; production poll is 5s (~12/min), and the harness
+waits out the 60s window before the singer section on re-run
+(34/34). Do not set a 1s poll interval on a live show.
+
 ## What was NOT tested here
 
 - **The real player.** All player behavior above is a
   simulation. The real player (separate build, same contract)
   has not been connected yet: real sync cadence, real catalog
   size, and the player's own handling of pending requests and
-  commands still need an end-to-end run.
+  commands still need an end-to-end run. **Update Dec 3:** the
+  real player v2.3.0 has now been connected end to end; see
+  section M above (34/34). What remains untested is a real
+  venue network, a real show, and a real browser session.
 - **Real venue Wi-Fi / a live show.** No singers, no bar
   network, no concurrent requests from many phones.
 - **A real Ubuntu server / systemd install.** `install.sh`
