@@ -1,3 +1,20 @@
+# Karaoke Request System v3.9.13 - Changes (2026-12-03)
+
+Change record: `2026-12-03 | Buddy | Muse | Muse Spark | Request intake goes back to New Requests; Needs Attention holds only songs with issues; version dialog gains a manual search.`
+
+## NEW in v3.9.13: new requests land in New Requests again
+
+- **Requests land in the top New Requests section, whether the browser player is on or off.** `/api/request` no longer routes a request to the player's pending list when the browser player is on; it always goes to the local inbox. The 5-song cap and duplicate guard now count the inbox, the rotation, the player's synced queue, and the requests waiting in Needs Attention together, so a singer cannot dodge the cap by having songs in two places.
+- **Accept in New Requests sends the request to the player.** The dashboard Accept calls a new venue endpoint (`POST /api/admin/venues/:id/inbox/:requestId/accept`). When the browser player is on, the request moves to the venue's pending list and an accept-request command is queued, so the player opens the version dialog for it (or adds the remembered pick with one click). Picking a version auto-adds it to the player queue and acks it out of the pending list. When the browser player is off, Accept joins the local rotation exactly as it always did.
+- **Needs Attention is only the exception queue now.** It holds only songs the player could not add: no matching version in the library, a missing file, the singer at the 5-song cap, or a duplicate. Each item shows the issue/reason the player reported (a new `player-request-reason` endpoint), with Dismiss and Accept to retry the version pick. Its empty state no longer says new requests show up there.
+
+## The version dialog gains a manual search
+
+- **A search field, pre-filled with the requested title and artist.** The host can edit it, and the dialog re-searches the karaoke database and lists matching tracks to pick from, so a typo, alternate title, or different artist spelling in the request can still be found. The search is accent-insensitive (the same fold as the server's catalog search), so "Beyonce" finds "Beyoncé". Missing files, KCP streaming tracks, and audio-only files are left out; results are capped at 50.
+- **The list on open is still the exact versions.** The search only takes over once the host edits it; clearing the search goes back to the exact versions. Picking a track from the search results adds it the same way, with the cap/duplicate guard enforced at pick time. The search works in change-file mode too, pre-filled with the queued song.
+
+---
+
 # Karaoke Request System v3.9.12 - Changes (2026-12-03)
 
 Change record: `2026-12-03 | Buddy | Muse | Muse Spark | Filler controls and smooth transitions; auto music toggle; dashboard filler controls; filler folder picker; header venue name links to the singer website; audio-only files hidden from the library and the singer catalog.`

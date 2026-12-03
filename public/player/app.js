@@ -2324,6 +2324,18 @@ async function dismissPendingRequest(requestId) {
     } catch (e) { return false; }
 }
 
+// Tell the server why an accepted request could not be added
+// (v3.9.13): no version in the library, the singer hit the cap,
+// a duplicate, a missing file. The reason shows on that request
+// in Needs Attention, so the host knows what is wrong with it.
+// Fire-and-forget: a failed report must never block the dialog.
+function setPendingReason(requestId, reason) {
+    if (!state.link || !state.venueId || !requestId) return;
+    state.link.adminFetch('/api/admin/venues/' + encodeURIComponent(state.venueId) + '/player-request-reason', {
+        method: 'POST', body: JSON.stringify({ requestId: String(requestId), reason: String(reason || '') })
+    }).catch(() => {});
+}
+
 async function handleAcceptRequest(cmd) {
     const req = {
         requestId: String(cmd.requestId || ''),
@@ -2358,6 +2370,8 @@ async function handleAcceptRequest(cmd) {
             }
             // The singer hit the cap or already has the song: the
             // request stays pending for the host to dismiss.
+            // Report the reason so it shows in Needs Attention.
+            setPendingReason(req.requestId, blocked);
             setStatus(blocked);
             return;
         }
@@ -2407,6 +2421,38 @@ function findVersions(artist, title, preferredTrackId) {
     return out;
 }
 
+// Accent-insensitive fold, the same rule as the server's
+// foldText (NFD, strip combining diacritics, lowercase, strip
+// punctuation). The singer catalog search on the server folds
+// this way, so a request spelled without accents still matches
+// a library track spelled with them.
+function foldPlayerText(t) {
+    return String(t || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase()
+        .replace(/[.,/#!$%^&*;:{}=\-_`~()'"\\]/g, '').trim();
+}
+
+// Manual search for the version dialog (v3.9.13). The host edits
+// the pre-filled title/artist to find a track the exact match
+// missed (a typo, an alternate title, a different artist
+// spelling). Every folded term must appear in the folded
+// artist + title, in any order. Missing files, KCP streaming
+// tracks, and audio-only files are not playable and are left
+// out. Capped at 50 rows, in library order.
+function searchVersions(query) {
+    const terms = foldPlayerText(query).split(/\s+/).filter(Boolean);
+    if (!terms.length) return [];
+    const out = [];
+    for (const track of state.library) {
+        if (track.missing || track.ostatus === '1' || track.kind === 'audio') continue;
+        const hay = foldPlayerText((track.artist || '') + ' ' + (track.title || ''));
+        if (terms.every(term => hay.indexOf(term) !== -1)) {
+            out.push(track);
+            if (out.length >= 50) break;
+        }
+    }
+    return out;
+}
+
 // The version dialog: one dialog for both jobs. In 'request' mode
 // the host picks the file for a pending singer request; in
 // 'change-file' mode the host swaps the file of a queue item that
@@ -2414,6 +2460,26 @@ function findVersions(artist, title, preferredTrackId) {
 // confirm. Dismiss (request mode only) drops the pending request
 // on the server; Close / Not now leaves it pending.
 let versionDialogCtx = null;
+// v3.9.13: the manual search. The field is pre-filled with the
+// requested title and artist; the host edits it to find a track
+// the exact match missed. Editing the search re-searches the
+// library and lists the matches; clearing it goes back to the
+// exact versions. The search box is a tool, not the filter: the
+// list on open is always the exact versions.
+let versionSearchTimer = null;
+function updateVersionListFromSearch() {
+    const ctx = versionDialogCtx;
+    if (!ctx) return;
+    const q = ($('versionSearch').value || '').trim();
+    if (!q) {
+        const isRequest = ctx.mode === 'request';
+        const artist = isRequest ? ctx.request.artist : ctx.artist;
+        const title = isRequest ? ctx.request.title : ctx.title;
+        renderVersionList(findVersions(artist, title, isRequest ? ctx.request.trackId : ctx.currentTrackId));
+        return;
+    }
+    renderVersionList(searchVersions(q), 'No tracks match that search. Try different words, or dismiss the request.');
+}
 function openVersionDialog(ctx) {
     versionDialogCtx = ctx;
     const isRequest = ctx.mode === 'request';
@@ -2424,19 +2490,36 @@ function openVersionDialog(ctx) {
     $('versionDialogSub').textContent = (artist ? artist + ' - ' : '') + title +
         (isRequest ? '  ·  Pitch ' + (ctx.request.pitch || '0') + '  ·  ' + (ctx.request.singers || 1) + ' singer' + ((ctx.request.singers || 1) > 1 ? 's' : '') : '');
     const versions = findVersions(artist, title, isRequest ? ctx.request.trackId : ctx.currentTrackId);
+    // v3.9.13: pre-fill the manual search with the requested
+    // title and artist. The list on open is the exact versions;
+    // the search only takes over once the host edits it.
+    $('versionSearch').value = ((artist ? artist + ' ' : '') + title).trim();
     renderVersionList(versions);
+    if (!versions.length) {
+        // No exact version: run the pre-filled search at once,
+        // so the host sees close matches (a typo, an accent, a
+        // different spelling) without having to type first. If
+        // the search finds nothing either, the empty state stays.
+        updateVersionListFromSearch();
+    }
+    if (isRequest && !versions.length) {
+        // No version in this library: report it so the request
+        // shows the reason in Needs Attention. The host can
+        // still find one with the manual search below.
+        setPendingReason(ctx.request.requestId, 'No version in the library');
+    }
     $('dismissVersionBtn').style.display = isRequest ? '' : 'none';
     $('versionDialogStatus').textContent = '';
     const dlg = $('versionDialog');
     if (dlg && !dlg.open) dlg.showModal();
 }
-function renderVersionList(versions) {
+function renderVersionList(versions, emptyText) {
     const list = $('versionList');
     list.innerHTML = '';
     if (!versions.length) {
         const li = document.createElement('li');
         li.className = 'empty';
-        li.textContent = 'No version of this song is in this library, or every copy is missing from the drive. Dismiss the request, or close this and add the file first.';
+        li.textContent = emptyText || 'No version of this song is in this library, or every copy is missing from the drive. Dismiss the request, or close this and add the file first.';
         list.appendChild(li);
         return;
     }
@@ -2460,6 +2543,8 @@ async function pickVersion(track) {
         const req = ctx.request;
         const blocked = singerCapError(req.name, track.artist, track.title);
         if (blocked) {
+            // Report the reason so it shows in Needs Attention.
+            setPendingReason(req.requestId, blocked);
             $('versionDialogStatus').textContent = blocked + ' The request stays pending.';
             return;
         }
@@ -3365,6 +3450,15 @@ function wireUI() {
     $('closeVersionBtn').addEventListener('click', closeVersionDialog);
     $('notNowVersionBtn').addEventListener('click', closeVersionDialog);
     $('dismissVersionBtn').addEventListener('click', dismissVersionRequest);
+    // v3.9.13: the manual search in the version dialog. The host
+    // edits the pre-filled title/artist; the list re-searches
+    // the library as they type (debounced, like the library
+    // search). Clearing the search goes back to the exact
+    // versions.
+    $('versionSearch').addEventListener('input', () => {
+        if (versionSearchTimer) clearTimeout(versionSearchTimer);
+        versionSearchTimer = setTimeout(updateVersionListFromSearch, 200);
+    });
     // --- show link (v3.9) -------------------------------------------------
     const loginForm = $('serverLogin');
     if (loginForm) loginForm.addEventListener('submit', async (ev) => {
@@ -3490,6 +3584,7 @@ async function init() {
         initServerLink, applyServerCommands, applyServerRequests,
         handleAcceptRequest, findVersions, openVersionDialog, closeVersionDialog,
         pickVersion, lookupRememberedPick, ackPendingRequest, dismissPendingRequest,
+        setPendingReason, searchVersions, foldPlayerText, updateVersionListFromSearch,
         singerCapError,
         syncBody, catalogForPush, backupForPush,
         setFiller, startFillerTrack, writeBackXml, restoreBackup,

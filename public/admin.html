@@ -2745,20 +2745,22 @@
             // panel (the queue lives in the player tab). The Now
             // playing line above stays.
             const pending = data.pendingRequests || [];
-            // v3.9.11: the host Accepts a request here; the version
-            // dialog opens in the player tab (or the remembered
-            // pick is added with one click). Keep the list so
-            // Accept can send the whole request to the player.
+            // v3.9.13: Needs Attention holds ONLY songs the player
+            // could not add. Each one shows the issue/reason the
+            // player reported, so the host knows what is wrong
+            // with it. New requests land in New Requests above,
+            // not here.
             playerPendingRequests = pending;
             document.getElementById('playerPendingCount').innerText = pending.length ? '(' + pending.length + ' waiting)' : '';
             document.getElementById('playerPendingList').innerHTML = pending.length === 0
-                ? '<div class="text-sm text-gray-400">No requests need attention. New singer requests for this venue show up here for the host to accept.</div>'
+                ? '<div class="text-sm text-gray-400">No requests need attention. Only songs the player could not add show up here.</div>'
                 : pending.map(r => `
                     <div class="p-3 bg-amber-50 rounded-lg border-l-4 border-amber-400 flex justify-between items-center">
                         <div>
                             <span class="font-bold text-gray-800">${escapeHTML(r.name)}</span> <span class="text-gray-400 text-sm">(${escapeHTML(r.initials)})</span>
                             <div class="text-sm text-gray-700">${escapeHTML(r.title)} - ${escapeHTML(r.artist)}</div>
                             <div class="text-xs text-gray-500">Singers: ${escapeHTML(String(r.singers))} - Pitch: ${escapeHTML(String(r.pitch))}</div>
+                            ${r.reason ? `<div class="text-xs text-red-600 font-semibold mt-1">Issue: ${escapeHTML(r.reason)}</div>` : ''}
                         </div>
                         <span class="flex gap-2 shrink-0">
                         <button data-reqid="${escapeHTML(String(r.id))}" onclick="acceptPlayerRequest(this.dataset.reqid)" class="px-3 py-1.5 bg-indigo-600 hover:bg-indigo-500 text-white rounded text-sm font-bold">Accept</button>
@@ -2860,7 +2862,20 @@
                 `).join('');
         }
 
-        async function acceptReq(id) { await adminFetch(`/api/inbox/${id}/accept`, { method: 'POST' }); refreshDashboard(); }
+        // v3.9.13: Accept goes through the venue endpoint, so
+        // the server can route it to the browser player when it
+        // is on (the request moves to Needs Attention and an
+        // accept-request command opens the version dialog in the
+        // player tab) or to the local rotation when it is off.
+        // No active venue: fall back to the local inbox Accept.
+        async function acceptReq(id) {
+            if (currentActiveVenueData) {
+                await adminFetch(`/api/admin/venues/${encodeURIComponent(currentActiveVenueData.id)}/inbox/${encodeURIComponent(id)}/accept`, { method: 'POST' });
+            } else {
+                await adminFetch(`/api/inbox/${id}/accept`, { method: 'POST' });
+            }
+            refreshDashboard();
+        }
         async function dismissReq(id) { await adminFetch(`/api/inbox/${id}/dismiss`, { method: 'POST' }); refreshDashboard(); }
 
         async function fetchSung() {
