@@ -109,10 +109,10 @@
                 <div class="field"><label>Background video <input type="file" id="bgVideoInput" accept="video/*"></label>
                     <span class="hint" id="bgVideoName">none</span>
                     <button id="bgVideoClearBtn" type="button">Clear</button></div>
-                <div class="field"><label>Logo / overlay image <input type="file" id="logoInput" accept="image/*"></label>
-                    <span class="hint" id="logoName">none</span>
-                    <button id="logoClearBtn" type="button">Clear</button></div>
-                <p class="hint">Background video wins over the background image. The logo sits in the top-left corner of the singer display. Files are stored in this browser only and are never uploaded to the server.</p>
+                <div class="field">
+                    <button id="editOverlaysBtn" type="button" class="primary">Edit Overlays</button>
+                    <span class="hint">Video overlays on the singer display, like LYRX: images, videos, and text you can place, scale, rotate, and turn on or off. The old single logo is now one overlay in that editor.</span></div>
+                <p class="hint">Background video wins over the background image. Files are stored in this browser only and are never uploaded to the server.</p>
             </div>
             <div>
                 <h3>Ticker</h3>
@@ -182,6 +182,7 @@
 <script src="lib/files.js"></script>
 <script src="lib/resolve.js"></script>
 <script src="lib/db.js"></script>
+<script src="lib/overlays.js"></script>
 <script src="lib/serverlink.js"></script>
 <script src="lib/xmlwrite.js"></script>
 <script type="module" src="app.js"></script>

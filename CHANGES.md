@@ -1,3 +1,14 @@
+# Karaoke Request System v3.9.5 - Changes (2026-12-03)
+
+## NEW in v3.9.5: LYRX-style Edit Video Overlays editor
+
+- **One "Edit Overlays" button in the operator Settings opens a separate editor window**, mirroring LYRX's Edit Video Overlays dialog. The list shows every overlay with an enable checkbox and its name; Add (+), Remove (-), Up, Down reorder the list, Clear removes all of them (confirmed), and Load / Save as store and restore named presets in this browser.
+- **Each overlay is a Text, an Image, or a Video.** Text overlays have a font family/size picker and a text color picker (the name is the text shown). Image/Video overlays have a file chooser; videos play muted on a loop on the singer display. Every overlay has a 3x3 position grid (top/middle/bottom, left/center/right), a Size slider (width as a percentage of the singer window for images/videos, font size for text), a Rotation slider in degrees, and an Opacity slider.
+- **Changes apply live.** The editor saves to the player's IndexedDB and broadcasts on every change, so the singer display updates as you drag a slider. Overlays sit above the background and below the message bar, ticker, and full screen button; disabled overlays are not rendered. A fresh singer window shows the stored overlays even with no operator tab open. Nothing is uploaded to the server.
+- **The old single logo is now one overlay.** On first load after the upgrade, if a v3.9.3 logo is set and the overlays list is empty, it is imported as one enabled overlay named "Logo" positioned top-left, and the old logo setting is cleared so it is never duplicated. The background image/video settings are unchanged and separate from overlays.
+
+---
+
 # Karaoke Request System v3.9.4 - Changes (2026-12-03)
 
 ## FIXED in v3.9.4: the singer-display ticker now scrolls

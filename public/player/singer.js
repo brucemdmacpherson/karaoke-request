@@ -192,6 +192,113 @@
         }
     }
 
+    // --- video overlays (v3.9.5, LYRX-style) ---------------------------
+    // The overlay list lives in IndexedDB ('settings:overlays');
+    // image/video blobs live in the 'media' store under each
+    // overlay's mediaKey. Enabled overlays render as absolutely
+    // positioned elements in #overlayLayer, in list order (later
+    // overlays paint above earlier ones). Object URLs are cached
+    // per overlay and revoked when the blob changes or the overlay
+    // goes away. The editor broadcasts an 'overlays' message on
+    // every change; this window re-reads from IndexedDB so it
+    // always shows what is stored, even with no operator tab open.
+    var overlayEls = {}; // id -> { el, mediaKey, url }
+    var overlaySeq = 0;
+    function applyOverlayStyle(el, ov) {
+        var styles = window.KaraokeOverlays.styleFor(ov);
+        Object.keys(styles).forEach(function (k) { el.style[k] = styles[k]; });
+    }
+    async function applyOverlays(list) {
+        var DB = window.KaraokeDB;
+        var Over = window.KaraokeOverlays;
+        if (!DB || !Over) return;
+        var seq = ++overlaySeq;
+        list = Over.normalizeList(list || []);
+        var layer = $('overlayLayer');
+        // Resolve every overlay blob first, then touch the DOM once.
+        var rows = {};
+        try {
+            var keys = [];
+            list.forEach(function (ov) {
+                if (ov.enabled && ov.mediaKey && (ov.type === 'image' || ov.type === 'video')) {
+                    keys.push(ov.mediaKey);
+                }
+            });
+            var got = await Promise.all(keys.map(function (k) { return DB.getMedia(k); }));
+            keys.forEach(function (k, i) { rows[k] = got[i] || null; });
+        } catch (e) { return; }
+        if (seq !== overlaySeq) return; // a newer apply started; let it win
+        var seen = {};
+        list.forEach(function (ov) {
+            if (!ov.enabled) return;
+            seen[ov.id] = true;
+            var entry = overlayEls[ov.id];
+            var wantTag = ov.type === 'video' ? 'VIDEO' : (ov.type === 'text' ? 'DIV' : 'IMG');
+            if (entry && entry.el.tagName !== wantTag) {
+                if (entry.url) URL.revokeObjectURL(entry.url);
+                layer.removeChild(entry.el);
+                entry = null;
+            }
+            if (!entry) {
+                var el;
+                if (wantTag === 'VIDEO') {
+                    el = document.createElement('video');
+                    el.muted = true;
+                    el.loop = true;
+                    el.playsInline = true;
+                    el.autoplay = true;
+                } else if (wantTag === 'DIV') {
+                    el = document.createElement('div');
+                } else {
+                    el = document.createElement('img');
+                    el.draggable = false;
+                    el.alt = '';
+                }
+                el.className = 'overlay-el';
+                el.dataset.overlayId = ov.id;
+                entry = { el: el, mediaKey: '', url: null };
+                overlayEls[ov.id] = entry;
+            }
+            // Media: (re)create the object URL only when the blob changed.
+            if (ov.type === 'text') {
+                if (entry.url) { URL.revokeObjectURL(entry.url); entry.url = null; }
+                entry.mediaKey = '';
+                entry.el.textContent = ov.text || ov.name;
+            } else {
+                var row = ov.mediaKey ? rows[ov.mediaKey] : null;
+                if (!row || !row.blob) {
+                    if (entry.url) { URL.revokeObjectURL(entry.url); entry.url = null; }
+                    entry.mediaKey = ov.mediaKey || '';
+                    entry.el.removeAttribute('src');
+                    if (entry.el.tagName === 'VIDEO') entry.el.load();
+                } else if (entry.mediaKey !== ov.mediaKey || !entry.url) {
+                    if (entry.url) URL.revokeObjectURL(entry.url);
+                    entry.url = URL.createObjectURL(row.blob);
+                    entry.mediaKey = ov.mediaKey;
+                    entry.el.src = entry.url;
+                    if (entry.el.tagName === 'VIDEO') entry.el.play().catch(function () {});
+                }
+            }
+            applyOverlayStyle(entry.el, ov);
+            layer.appendChild(entry.el); // appends in list order
+        });
+        Object.keys(overlayEls).forEach(function (id) {
+            if (!seen[id]) {
+                var gone = overlayEls[id];
+                if (gone.url) URL.revokeObjectURL(gone.url);
+                if (gone.el.parentNode) gone.el.parentNode.removeChild(gone.el);
+                delete overlayEls[id];
+            }
+        });
+    }
+    async function applyOverlaysFromDb() {
+        var DB = window.KaraokeDB;
+        if (!DB) return;
+        var list = [];
+        try { list = await DB.getSetting('settings:overlays', []); } catch (e) { return; }
+        applyOverlays(list);
+    }
+
     // --- next singers + ticker --------------------------------------------
     function showIdle() {
         kind = null;
@@ -404,6 +511,7 @@
             else if (msg.type === 'state') applyState(msg);
             else if (msg.type === 'queue') applyQueue(msg);
             else if (msg.type === 'settings') applySettings(msg.settings);
+            else if (msg.type === 'overlays') applyOverlaysFromDb();
         };
         // Ask the operator window for the current song and state.
         bc.postMessage({ type: 'hello' });
@@ -412,9 +520,10 @@
         setTimeout(function () { bc.postMessage({ type: 'hello' }); }, 1000);
     }
 
-    // Load the stored background/logo on start, so a fresh singer
-    // window shows them even with no operator tab open.
+    // Load the stored background/logo and overlays on start, so a
+    // fresh singer window shows them even with no operator tab open.
     applyMedia();
+    applyOverlaysFromDb();
 
     requestAnimationFrame(tick);
 })();
