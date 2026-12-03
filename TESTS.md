@@ -1,4 +1,49 @@
-# Tests - Karaoke Request System v3.7 (2026-12-01)
+# Tests - Karaoke Request System
+
+## Automated test suite (`npm test`)
+
+Added 2026-12-03 (cleanup plan item 1.1). The older sections below
+record one-off manual and harness runs for v3.7 to v3.9. Their
+harness scripts were never committed, so they cannot be re-run.
+The suite in `tests/` replaces them going forward.
+
+How to run, from a clean checkout:
+
+```
+npm ci        # or npm install
+npm test
+```
+
+Needs Node 18 or newer (developed on Node 24). No network, no SMTP
+server and no real data are needed.
+
+How it works:
+
+- `tests/helpers/server.js` copies `server.js`, `package.json` and
+  `public/` into a new temp folder, links `node_modules`, and starts
+  that copy on a free port. The port comes from the `KARAOKE_PORT`
+  environment variable, which the server reads only for this
+  purpose (normal installs keep 12345). The owner account comes
+  from `OWNER_USERNAME` / `OWNER_PASSWORD`, and the helper finishes
+  the setup wizard through the API. The temp folder is deleted when
+  the test ends. Real data files are never touched, and a live
+  server on port 12345 can keep running.
+- Each test file starts its own server, so files do not share state.
+
+| File | What it checks |
+|---|---|
+| `tests/xmlwrite.test.js` | LYRX `database.xml` write-back (v3.9.7 fix). |
+| `tests/server-smoke.test.js` | Server starts; `/`, `/admin` and `/player/` serve HTML; `/api/config` answers; wrong password gets 401, right password gets a token; admin routes need a token; a request with missing or wrong-typed fields gets 400; a good request lands in the owner's inbox; malformed JSON gets 400. |
+
+Change log for this file:
+
+| Date | Person | Harness | Model | Change |
+|---|---|---|---|---|
+| 2026-12-03 | Ken | Claude Code | Claude Opus 5.5 | Added the automated test suite section (cleanup plan 1.1). Title made version-neutral; the v3.7 record below is unchanged. |
+
+---
+
+# Test record - Karaoke Request System v3.7 (2026-12-01)
 
 How the v3.7 release was tested, and what was NOT tested here.
 
