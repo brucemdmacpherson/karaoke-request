@@ -159,6 +159,57 @@ the server log during either run.
 - The inline `<script>` blocks of admin.html and index.html
   were extracted and pass `node --check`.
 
+## J. Songs modal search fix (2026-12-02)
+
+Bug Bruce hit using the system at karaoke Dec 1: the admin Songs
+modal search missed songs the singers' songbook found. Same
+database (songs.json), different matching: the modal matched the
+whole query as one phrase, the songbook splits it into terms.
+Fixed by extracting one shared `searchLibrary(query)` helper used
+by both `GET /api/songs` (library branch) and
+`GET /api/songs/manage`; the modal keeps its pagination and
+owner-only auth, only the matching changed.
+
+Method: throwaway copy of the package in `/tmp/karaoke-modal-test`
+(fresh install via the wizard, port 12345, its own data directory),
+synthetic 262-song library (12 named songs incl. Queen / Bohemian
+Rhapsody, Elton John / Tiny Dancer, Céline Dion / My Heart Will
+Go On, plus 250 filler songs). Harness
+`/tmp/karaoke-modal-test/test-modal.js` (not shipped).
+**44 checks, 44 passed** on the final clean run. One harness-only
+expectation error on the first run (a 6-term query's expected set;
+the endpoints agreed, my hand-written expectation was wrong);
+fixed and re-ran from a clean data directory.
+
+- J1: single-word "queen" finds all 4 Queen/Dancing Queen songs
+  in both endpoints.
+- J2/J3: "bohemian rhapsody" and reversed "rhapsody bohemian"
+  find Queen / Bohemian Rhapsody in both.
+- J4/J5: artist+title words "queen bohemian" and 4-term
+  "elton john tiny dancer" (and reversed) find their songs in
+  both. The old phrase logic returned 0 matches for these four
+  queries (verified by reimplementing the old match in the
+  harness against the same library).
+- J6: "celine" finds nothing in either endpoint
+  (accent-sensitive, unchanged); "céline" finds Céline Dion
+  in both.
+- J7: no-match, empty, and punctuation-only queries agree;
+  empty query returns total 262 with no items from `/api/songs`
+  and the full list from `/api/songs/manage`.
+- J8: "filler" (250 matches): `/api/songs` caps at 100 items;
+  `/api/songs/manage` pages 100+100+50 with a 250-song union
+  and total 250; "queen" pages 2+2 with a 4-song union.
+- J9: edit index 3 (Jolene to Jolene (Remastered)) found by both
+  endpoints with index 3; delete index 10 (Piano Man) gone from
+  both, total drops to 261, and Filler Song 250 shifts to
+  index 260.
+- J10: `/api/songs/manage` without a token still returns 401.
+
+Not tested: a real browser session using the Songs modal UI (the
+modal JS was not changed, only the server matching); a 96k-song
+library for timing (the shared helper is the same O(n) scan the
+songbook already did).
+
 ## What was NOT tested here
 
 - **The real player.** All player behavior above is a
