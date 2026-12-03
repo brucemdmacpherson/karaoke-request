@@ -1,0 +1,22 @@
+# Run the karaoke server in Docker (nothing installed on the host
+# except Docker). Start with ./start-docker.sh, or:
+#   docker compose up -d --build
+services:
+  karaoke:
+    build: .
+    image: karaoke-request:local
+    container_name: karaoke-request
+    restart: unless-stopped
+    # Same uid as host user (start-docker.sh sets HOST_UID/HOST_GID) so ./data stays editable/backup-able.
+    user: "${HOST_UID:-1000}:${HOST_GID:-1000}"
+    env_file: .env          # owner login, SMTP, SITE_URL (see .env.example)
+    environment:
+      # Inside the container the app must listen on all interfaces;
+      # exposure to the outside is controlled by the port mapping below.
+      BIND_HOST: 0.0.0.0
+    ports:
+      # Localhost only by default. Use "12345:12345" to expose on the LAN.
+      - "${HOST_BIND:-127.0.0.1}:${HOST_PORT:-12345}:12345"
+    volumes:
+      # All app data (accounts, hosts, uploads, backups) lives here.
+      - ./data:/app

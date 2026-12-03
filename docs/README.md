@@ -9,6 +9,7 @@ Technical review of the karaoke request system, December 2026. Start with the re
 | [search-improvements.md](search-improvements.md) | Song search: what to improve without an LLM, the LLM evaluation, and an implementation plan. The prototype is [search-prototype.js](search-prototype.js). | Anyone deciding on search or the LLM idea. |
 | [cleanup-plan.md](cleanup-plan.md) | Decisions to make first, then the MoSCoW plan in phases, a working agreement, and the open questions. | Whoever sets the order of work. |
 | [v3.9-review.md](v3.9-review.md) | Follow-up review of v3.7 to v3.9.6 (the browser karaoke player): what is good, a confirmed `database.xml` write-back bug with the fix, the Spotify terms question, and which first-review items are still open. | Buddy, before using the browser player at a paying show. |
+| [docker.md](docker.md) | How the Docker setup is built, why each decision was made, what it means for data and security, and its known limits. | Anyone who wants to run the app without installing it on the host. |
 
 Related files outside this folder:
 
@@ -47,3 +48,4 @@ Several people and AI tools work on this project, and they do not share a memory
 | 2026-12-01 | Ken | Claude Code | Claude (model not recorded) | Added the technical review, audit review, search improvements, and cleanup plan. |
 | 2026-12-03 | Ken | Claude Code | Claude (model not recorded) | Added the v3.9 follow-up review. Marked resale-only findings as roadmap (personal use for now). |
 | 2026-12-03 | Ken | Claude Code | Claude Sonnet 5.5 | Added this section on who edits these files and how to record changes. |
+| 2026-12-03 | Ken | Claude Code | Claude Sonnet 5.5 | Added docker.md describing the first Docker setup and its design decisions. |

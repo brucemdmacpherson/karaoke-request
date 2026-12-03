@@ -1,0 +1,17 @@
+.git
+.env
+.env.*
+node_modules
+data
+backups
+hosts
+uploads
+accounts.json
+songs.json
+setup.json
+*.md
+docs
+tests
+install.sh
+karaoke.nginx
+karaoke.service

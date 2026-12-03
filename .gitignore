@@ -33,3 +33,6 @@ build/
 # OS/editor
 .DS_Store
 Thumbs.db
+
+# Docker runtime data (bind-mounted to /app in the container)
+data/
