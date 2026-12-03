@@ -24,7 +24,7 @@
     #nextSingersList li .song { color: #ccc; }
     #messageBar { position: relative; z-index: 2; background: rgba(20,20,20,0.85); color: #ffd23f; font-size: min(3.2vh, 26px); padding: 1vh 10px; display: none; }
     #tickerBar { position: fixed; left: 0; right: 0; bottom: 0; height: 48px; z-index: 3; background: #111; border-top: 2px solid #ffd23f; overflow: hidden; display: none; }
-    #tickerText { display: inline-block; white-space: nowrap; line-height: 48px; font-size: 24px; color: #fff; padding-left: 0; animation: ticker-scroll linear infinite; will-change: transform; }
+    #tickerText { display: inline-block; white-space: nowrap; line-height: 48px; font-size: 24px; color: #fff; padding-left: 0; animation: ticker-scroll 30s linear infinite; will-change: transform; }
     @keyframes ticker-scroll { from { transform: translateX(0); } to { transform: translateX(-50%); } }
     /* Singer-display background + logo (v3.9.3): the background sits
        behind the stage (the CDG canvas and video keep their own
@@ -33,13 +33,13 @@
     #bgVideo, #bgImage { position: fixed; inset: 0; width: 100%; height: 100%; z-index: 0; display: none; object-fit: cover; }
     #bgImage { background-size: cover; background-position: center; background-repeat: no-repeat; }
     #logoImg { position: fixed; top: 12px; left: 12px; z-index: 2; max-height: 20vh; max-width: 30vw; display: none; }
-    /* Full screen button (v3.9.3): the Fullscreen API is what hides
-       the browser chrome; window.open cannot. The button fades out
-       a few seconds after the last mouse move while fullscreen and
-       comes back on mouse move, so the singer sees only the show. */
-    #fsBtn { position: fixed; top: 12px; right: 12px; z-index: 4; background: rgba(20,20,20,0.85); color: #fff; border: 1px solid #666; border-radius: 6px; padding: 8px 14px; font-size: 15px; cursor: pointer; opacity: 1; transition: opacity 0.6s; }
+    /* Full screen button (v3.9.3, hidden in fullscreen since
+       v3.9.4): the Fullscreen API is what hides the browser
+       chrome; window.open cannot. While fullscreen the button is
+       display:none (exit with Escape or close the window); out of
+       fullscreen it reads "Full screen", and F toggles too. */
+    #fsBtn { position: fixed; top: 12px; right: 12px; z-index: 4; background: rgba(20,20,20,0.85); color: #fff; border: 1px solid #666; border-radius: 6px; padding: 8px 14px; font-size: 15px; cursor: pointer; }
     #fsBtn:hover { border-color: #ffd23f; }
-    #fsBtn.fs-hidden { opacity: 0; pointer-events: none; }
     #fsStatus { position: fixed; left: 50%; bottom: 64px; transform: translateX(-50%); z-index: 4; background: rgba(20,20,20,0.9); color: #ffd23f; border: 1px solid #666; border-radius: 6px; padding: 8px 16px; font-size: 16px; display: none; }
 </style>
 </head>
