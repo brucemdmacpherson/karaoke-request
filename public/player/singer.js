@@ -71,9 +71,12 @@
     // The Fullscreen API is the only way to hide the browser chrome
     // (address bar included); a maximised window still shows it.
     // The click (or the F key) is the user gesture the API needs.
+    // While fullscreen the button is fully hidden (display none):
+    // Bruce exits with Escape or by closing the window, so there
+    // is no need for an exit button on screen, and mouse movement
+    // must not bring it back.
     var fsBtn = $('fsBtn');
     var fsStatusEl = $('fsStatus');
-    var fsHideTimer = null;
     var fsStatusTimer = null;
     function showFsStatus(text) {
         if (!fsStatusEl) return;
@@ -84,19 +87,12 @@
     }
     function updateFsButton() {
         if (!fsBtn) return;
-        fsBtn.textContent = document.fullscreenElement ? 'Exit full screen' : 'Full screen';
-    }
-    function scheduleFsHide() {
-        clearTimeout(fsHideTimer);
-        if (!document.fullscreenElement) return;
-        fsHideTimer = setTimeout(function () {
-            if (fsBtn) fsBtn.classList.add('fs-hidden');
-        }, 3000);
-    }
-    function fsShowButton() {
-        if (!fsBtn) return;
-        fsBtn.classList.remove('fs-hidden');
-        scheduleFsHide();
+        if (document.fullscreenElement) {
+            fsBtn.style.display = 'none';
+        } else {
+            fsBtn.style.display = '';
+            fsBtn.textContent = 'Full screen';
+        }
     }
     async function toggleFullscreen() {
         try {
@@ -112,18 +108,7 @@
         }
     }
     if (fsBtn) fsBtn.addEventListener('click', toggleFullscreen);
-    document.addEventListener('fullscreenchange', function () {
-        updateFsButton();
-        if (document.fullscreenElement) {
-            scheduleFsHide();
-        } else {
-            clearTimeout(fsHideTimer);
-            if (fsBtn) fsBtn.classList.remove('fs-hidden');
-        }
-    });
-    document.addEventListener('mousemove', function () {
-        if (document.fullscreenElement) fsShowButton();
-    });
+    document.addEventListener('fullscreenchange', updateFsButton);
     document.addEventListener('keydown', function (ev) {
         if ((ev.key === 'f' || ev.key === 'F') && !ev.ctrlKey && !ev.metaKey && !ev.altKey) {
             toggleFullscreen();
@@ -262,11 +247,15 @@
         span.textContent = text + '   \u2022   ' + text + '   \u2022   ';
         // Speed scales with length: about 40 characters per second.
         var seconds = Math.max(15, Math.round(span.textContent.length / 40));
-        span.style.animationDuration = seconds + 's';
         // Restart the animation so a content change takes effect.
+        // The shorthand reset wipes every animation longhand,
+        // including the duration, so set the duration AFTER the
+        // reset: doing it before leaves the animation at 0s and
+        // the ticker never moves.
         span.style.animation = 'none';
         void span.offsetWidth;
         span.style.animation = '';
+        span.style.animationDuration = seconds + 's';
     }
 
     function applyQueue(msg) {

@@ -299,7 +299,21 @@ function updateFolderUI() {
     const folderNo = $('folderNo');
     const folderYes = $('folderYes');
     if (!folderSupported()) {
-        if (nameEl) nameEl.textContent = 'This browser cannot pick a folder. Use Chrome.';
+        // Show the reason where it can be seen: #folderNo stays
+        // visible, while #folderName lives in the hidden #folderYes.
+        // The picker is missing either because this is not Chrome
+        // or because the page is not on a secure connection: the
+        // File System Access API needs HTTPS, so a plain http or
+        // LAN-IP address will not work even in Chrome.
+        const reasonEl = $('folderReason');
+        if (reasonEl) {
+            if (!window.isSecureContext) {
+                reasonEl.textContent = 'This page is not on a secure connection (HTTPS), and the folder picker needs HTTPS. Open the player at https://karaokesinger.bmacpherson.ddns.net/player/ instead of a plain http or LAN-IP address.';
+            } else {
+                reasonEl.textContent = 'This browser cannot pick a folder. Use Chrome.';
+            }
+            reasonEl.style.display = 'block';
+        }
         if (pickBtn) pickBtn.disabled = true;
         if (changeBtn) changeBtn.disabled = true;
         if (reconnectBtn) reconnectBtn.style.display = 'none';
@@ -311,6 +325,8 @@ function updateFolderUI() {
         if (folderYes) folderYes.style.display = 'none';
         return;
     }
+    const reasonEl = $('folderReason');
+    if (reasonEl) reasonEl.style.display = 'none';
     if (folderAttached && rootName) {
         if (nameEl) nameEl.textContent = 'Folder: ' + rootName + ' (retained)';
         if (pickBtn) pickBtn.style.display = 'none';

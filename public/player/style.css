@@ -45,6 +45,16 @@ main {
     gap: 12px;
     padding: 12px;
 }
+/* Top row (v3.9.4): the song preview takes the left quadrant and
+   the player controls sit in the right quadrant next to it. */
+.top-row {
+    grid-column: 1 / -1;
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 12px;
+    align-items: start;
+}
+.top-row .stage { grid-column: auto; }
 .panel {
     background: #1a1a1a;
     border: 1px solid #333;
@@ -131,7 +141,10 @@ main {
     text-align: center;
 }
 #cdgCanvas {
-    width: min(900px, 100%);
+    /* Quadrant-sized preview (v3.9.4): the canvas height is capped
+       at about a third of the viewport so the whole stage fits in
+       the top-left quadrant instead of dominating the page. */
+    width: min(100%, calc(34vh * 300 / 216));
     aspect-ratio: 300 / 216;
     background: #000;
     image-rendering: pixelated;
@@ -139,7 +152,7 @@ main {
 }
 #videoEl {
     width: min(900px, 100%);
-    max-height: 60vh;
+    max-height: 34vh;
     background: #000;
     border-radius: 6px;
     display: none;

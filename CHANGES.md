@@ -1,3 +1,18 @@
+# Karaoke Request System v3.9.4 - Changes (2026-12-03)
+
+## FIXED in v3.9.4: the singer-display ticker now scrolls
+
+- **Ticker restart was wiping its own duration.** `updateTicker()` set the animation duration, then reset the animation with the `animation` shorthand, which resets every animation longhand including the duration back to 0s, so the ticker never moved. The duration is now set after the shorthand reset, and the stylesheet rule carries a real default duration (30s) so the ticker scrolls even before JavaScript sets one.
+
+## CHANGED in v3.9.4: operator page layout
+
+- **The song preview is one quadrant now.** The preview (CDG canvas, video, lyrics, now/next lines) sits in the top-left quadrant of the page and the player controls (progress slider, time, transport buttons, volume, pitch) sit in the right quadrant next to it, instead of the stage taking the full width. No controls moved functionally; every ID and all event wiring are unchanged.
+- **The karaoke folder and show link sections moved to the bottom of the page**, after Settings. Library, Queue, Load a track directly, and Settings keep their relative order below the top row.
+- **When the folder picker is unavailable, the page now says why.** Pick karaoke folder, Import LYRX database, and Pick database.xml file are greyed out when the browser cannot pick a folder, and the folder section now shows the reason where it can be seen: if the page is not on a secure connection (HTTPS), it says the picker needs HTTPS and to open the player at https://karaokesinger.bmacpherson.ddns.net/player/ instead of a plain http or LAN-IP address; otherwise it says to use Chrome.
+- **The singer display's Full screen button hides completely while fullscreen.** It no longer fades out and back on mouse movement; it is display:none while fullscreen is active (exit with Escape or by closing the window) and returns as "Full screen" when fullscreen ends. The F key still toggles.
+
+---
+
 # Karaoke Request System v3.9.3 - Changes (2026-12-03)
 
 ## NEW in v3.9.3: singer display full screen and background/logo
