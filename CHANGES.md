@@ -1,3 +1,25 @@
+# Karaoke Request System v3.9.11 - Changes (2026-12-03)
+
+Change record: `2026-12-03 | Buddy | Muse | Muse Spark | Host-picked song versions; requests wait for Accept; remembered file picks; dashboard Player section loses Add a song and the queue display.`
+
+## NEW in v3.9.11: the host picks which version of a song plays
+
+- **Singer requests no longer auto-add.** A request from the website waits in the venue's pending list until the host Accepts or Dismisses it. The player used to add it on the next poll with the first exact artist+title match and no version choice.
+- **Accept opens a version dialog in the player.** The dashboard's pending list has an Accept button per request. Accept sends the request to the player, which lists every version of that song in its library: same artist, same title or the title with a version tag ("Title (Remix)"), each row showing the title, the kind (CDG/AUDIO/VIDEO), and the file name so versions can be told apart. Missing files and KCP streaming tracks are left out. The host taps one version; it is added to the queue with the singer's pitch and the same placement and rotation rules as before, and the request leaves the pending list. The request's own track (the version the singer tapped) sorts first.
+- **Remembered versions: one click, no dialog.** When a song is sung in the player, the singer's history entry now stores the karaoke file it was sung from (trackId and file path). When the same singer requests the same song again, the player looks that pick up and adds the same file with one click and no dialog. If the remembered file is gone or unplayable, the dialog opens so the host can pick another version. The 5-song cap and duplicate guard are checked at pick time in both paths; a blocked pick stays pending so the host can dismiss it.
+- **Change the file of a queued song.** Player queue items have a "Change file" button. It opens the same version dialog for that song; picking a version swaps the queue item's file, keeping the singer, pitch, rotation, and position. If that song is the one playing, it restarts from the new file.
+- **The dialog has a Dismiss path.** When no version of the song is in the library, the dialog says so and offers Dismiss, which drops the pending request on the server. Close / Not now leaves the request pending.
+- **Dashboard Player section cleanup.** "Add a song" (the catalog search and its queue-add command) and the player queue display are gone from the Player panel; the queue lives in the player tab now. The remote transport controls stay (Play/Pause/Next, Start Next Rotation, Add Rotation, filler toggle, pitch), and so does the Now playing line. The pending list stays but is renamed "Needs Attention - Pending" (it was "Pending requests", which sounded the same as the "New Requests" inbox). The venue website banner field and the server 'ticker' command are unchanged. The song-library "Add Song to Database" modal is a different feature and is unchanged.
+
+## Library backup no longer fails with a 413 (request entity too large)
+
+Change record: `2026-12-03 | Buddy | Muse | Muse Spark | Library backup chunking is byte-aware so a chunk never exceeds the 2 MB body limit; server chunk cap raised to 1000.`
+
+- **Chunking is byte-aware now.** The player uploads the library backup (and the mirrored catalog) in chunks of at most 5,000 records, but real library rows are bigger than the design assumed (long file paths and titles), so a full 5,000-record chunk's JSON could exceed the server's 2 MB body limit and Express rejected it with a 413 before the route handler ever ran. A failed chunk aborted the whole upload, so the backup never completed. A chunk is now cut when the next record would push its JSON past ~1.5 MB (measured as UTF-8, the way the server counts it), well under the limit even with the request envelope around it. The 5,000-record ceiling stays as a secondary cap. This applies to both the backup and the catalog upload, which share the same chunking.
+- **The server accepts more chunks.** Smaller chunks mean more of them: a full 373k-track library can need several hundred. The server's chunk cap (UPLOAD_MAX_CHUNKS) is raised from 200 to 1000. The 2 MB JSON body limit and the 5,000-record per-chunk ceiling are unchanged.
+
+---
+
 # Karaoke Request System v3.9.10 - Changes (2026-12-03)
 
 Change record: `2026-12-03 | Buddy | Muse | Muse Spark | Lazy zip check at playback; renumbered from v3.9.9 because Ken's fixes-phase1 branch took that number.`

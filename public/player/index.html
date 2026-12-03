@@ -70,6 +70,41 @@
         flex: 1; background: #111; color: #eee; border: 1px solid #555;
         border-radius: 6px; padding: 8px 10px; font-size: 15px;
     }
+    /* Pick-a-version dialog (v3.9.11): the host picks the karaoke
+       file for a pending request, or swaps the file of a queued
+       song. Same dark dialog as the overlays editor. */
+    #versionDialog {
+        background: #1a1a1a; color: #eee; border: 1px solid #555;
+        border-radius: 10px; padding: 0; width: min(680px, 96vw);
+        max-height: 92vh;
+    }
+    #versionDialog::backdrop { background: rgba(0, 0, 0, 0.6); }
+    #versionDialog header {
+        display: flex; align-items: center; gap: 12px;
+        padding: 12px 16px; background: #222; border-bottom: 1px solid #444;
+    }
+    #versionDialog header h1 { font-size: 18px; margin: 0; color: #ffd23f; flex: 1; }
+    #versionDialog main { padding: 14px 16px; }
+    #versionDialog button {
+        background: #2a2a2a; color: #eee; border: 1px solid #555; border-radius: 6px;
+        padding: 8px 14px; font-size: 15px; cursor: pointer;
+    }
+    #versionDialog button:hover { background: #3a3a3a; }
+    #versionDialog button.danger { background: #7a1f1f; border-color: #a03030; }
+    #versionDialog .hint { color: #888; font-size: 13px; margin: 0 0 10px; }
+    #versionDialog #versionList {
+        list-style: none; margin: 0 0 10px; padding: 0; min-height: 60px; max-height: 46vh;
+        overflow-y: auto; background: #111; border: 2px solid #4a90d9; border-radius: 6px;
+    }
+    #versionDialog #versionList li { border-bottom: 1px solid #2a2a2a; }
+    #versionDialog #versionList li.empty { color: #777; padding: 14px; text-align: center; }
+    #versionDialog button.version-pick {
+        display: block; width: 100%; text-align: left; border: none; border-radius: 0;
+        background: transparent; padding: 12px 14px; font-size: 15px;
+    }
+    #versionDialog button.version-pick:hover { background: #2456a6; }
+    #versionDialog #versionDialogStatus { color: #ffd23f; font-size: 14px; min-height: 20px; margin: 6px 0; }
+    #versionDialog .btn-row { display: flex; gap: 8px; flex-wrap: wrap; }
 </style>
 </head>
 <body>
@@ -325,6 +360,19 @@
                 <input type="range" id="opacityRange" min="0" max="100" step="1" value="100">
             </div>
         </section>
+    </main>
+</dialog>
+<dialog id="versionDialog">
+    <header><h1 id="versionDialogTitle">Pick a version</h1><button id="closeVersionBtn" type="button">Close</button></header>
+    <main>
+        <p class="hint" id="versionDialogSub"></p>
+        <ul id="versionList"></ul>
+        <div id="versionDialogStatus"></div>
+        <div class="btn-row">
+            <button id="dismissVersionBtn" type="button" class="danger">Dismiss request</button>
+            <button id="notNowVersionBtn" type="button">Not now</button>
+        </div>
+        <p class="hint" style="margin-top:10px">Tap a version to add it. Dismiss drops the request; Not now leaves it waiting for later.</p>
     </main>
 </dialog>
 <script src="vendor/jszip.min.js"></script>

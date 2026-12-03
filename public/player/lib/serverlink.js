@@ -5,7 +5,14 @@
 // picks up pending singer requests + host commands, and acks
 // what the player applied. The mirrored catalog and the library
 // backup are too big for one JSON body (the server caps bodies
-// at 2 MB), so they upload in 5000-record chunks.
+// at 2 MB), so they upload in chunks. Real library rows are
+// bigger than the design assumed (long file paths and titles),
+// so a 5000-record chunk can exceed 2 MB and the server rejects
+// it with a 413 before the route handler runs. Chunking is
+// therefore byte-aware: a chunk is cut when the next record
+// would push its JSON past ~1.5 MB, well under the limit even
+// with the request envelope around it. The record count stays
+// as a secondary ceiling.
 // Pure JS + fetch; UMD like the other libs so the Node harness
 // can load it (fetch/BroadcastChannel are only touched at run
 // time, behind typeof guards).
@@ -17,15 +24,47 @@
 
     var POLL_MS = 5000;
     var CHUNK_RECORDS = 5000;
+    var CHUNK_BYTES = 1500000;
     var LINK_CHANNEL = 'karaoke-player-link';
 
-    // Split an array into chunks of at most CHUNK_RECORDS.
-    // Exported for the tests (and so the player can show progress).
+    // Byte length of a string as UTF-8 (what the server counts
+    // against its 2 MB body limit), without TextEncoder so this
+    // stays plain JS in the browser and in Node.
+    function utf8Length(s) {
+        var n = 0;
+        for (var i = 0; i < s.length; i++) {
+            var c = s.charCodeAt(i);
+            if (c < 0x80) n += 1;
+            else if (c < 0x800) n += 2;
+            else if (c >= 0xD800 && c <= 0xDBFF) { n += 4; i++; }
+            else n += 3;
+        }
+        return n;
+    }
+
+    // Split an array into chunks of at most CHUNK_RECORDS records
+    // and at most CHUNK_BYTES of JSON. A single record bigger than
+    // the byte budget still goes in a chunk of its own (a record
+    // cannot be split). Exported for the tests (and so the player
+    // can show progress).
     function splitIntoChunks(items, size) {
         var out = [];
-        var n = size || CHUNK_RECORDS;
-        for (var i = 0; i < items.length; i += n) out.push(items.slice(i, i + n));
-        if (!out.length) out.push([]);
+        var maxRecords = size || CHUNK_RECORDS;
+        var chunk = [];
+        var bytes = 0;
+        for (var i = 0; i < items.length; i++) {
+            var rec = items[i];
+            var recBytes = 0;
+            try { recBytes = utf8Length(JSON.stringify(rec)) + 1; } catch (e) { recBytes = 0; }
+            if (chunk.length && (chunk.length >= maxRecords || bytes + recBytes > CHUNK_BYTES)) {
+                out.push(chunk);
+                chunk = [];
+                bytes = 0;
+            }
+            chunk.push(rec);
+            bytes += recBytes;
+        }
+        if (chunk.length || !out.length) out.push(chunk);
         return out;
     }
 
@@ -257,8 +296,10 @@
     return {
         create: createLink,
         splitIntoChunks: splitIntoChunks,
+        utf8Length: utf8Length,
         POLL_MS: POLL_MS,
         CHUNK_RECORDS: CHUNK_RECORDS,
+        CHUNK_BYTES: CHUNK_BYTES,
         LINK_CHANNEL: LINK_CHANNEL
     };
 });

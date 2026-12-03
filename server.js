@@ -34,7 +34,7 @@ const nodemailer = require('nodemailer');
 
 const app = express();
 const port = 12345;
-const VERSION = '3.9.10';
+const VERSION = '3.9.11';
 
 // === CONFIGURATION (.ENV LOADER) ===
 const envPath = path.join(__dirname, '.env');
@@ -901,7 +901,12 @@ function maybeAdvanceRotation(h) {
     return false;
 }
 function recordSungHistory(h, item, venue) {
-    h.history.push({
+    // v3.9.11: the picked karaoke file travels with the history
+    // entry (trackId + file path), so when the same singer
+    // requests the same song again the player can re-add that
+    // exact version with one click and no version dialog. Both
+    // fields are optional: the local queue path has no file.
+    const entry = {
         name: item.name,
         initials: item.initials,
         artist: item.artist,
@@ -911,7 +916,10 @@ function recordSungHistory(h, item, venue) {
         venueId: venue.id,
         venueName: venue.name,
         sungAt: new Date().toISOString()
-    });
+    };
+    if (item.trackId) entry.trackId = String(item.trackId).slice(0, 100);
+    if (item.filePath) entry.filePath = String(item.filePath).slice(0, 500);
+    h.history.push(entry);
     saveHost(h.accountId);
 }
 function activeVenueOf(h) {
@@ -1611,15 +1619,16 @@ function cleanLibraryBackup(list) {
 
 // Chunked upload for the big player payloads (mirrored catalog,
 // library backup). The global JSON body cap is 2 MB, so the
-// browser player sends at most 5000 records per chunk. Chunks
-// land as files under players/<venueId>/.upload-<kind>-<version>/
-// and are assembled in index order when the last chunk arrives;
-// a missing chunk at assembly is an error and the upload dir is
-// kept for a retry. A new version starts fresh (old dir deleted).
+// browser player sends at most 5000 records per chunk, and cuts
+// a chunk early when its JSON approaches ~1.5 MB (v3.9.11: real
+// library rows are bigger than the design assumed, so a full
+// 5000-record chunk can exceed 2 MB and the server rejects it
+// with a 413). Smaller chunks mean more of them: a full 373k
+// library can need several hundred, so the chunk cap is 1000.
 // Chunk indexes are capped so a bad client cannot create an
 // unbounded number of chunk files.
 const UPLOAD_CHUNK_RECORDS = 5000;
-const UPLOAD_MAX_CHUNKS = 200;
+const UPLOAD_MAX_CHUNKS = 1000;
 function uploadDir(venueId, kind, version) {
     return path.join(playersRoot, String(venueId), `.upload-${kind}-${version}`);
 }
@@ -1650,12 +1659,18 @@ function cleanPlayerSung(list) {
     return list.slice(0, 500).map(x => {
         if (typeof x === 'string' || typeof x === 'number') return String(x).slice(0, 100);
         if (x && typeof x === 'object') {
+            // v3.9.11: the file the song was sung from (filePath)
+            // and the singer's pitch travel with the sung entry,
+            // so the sync can record them into singer history.
+            const pitchNum = (typeof x.pitch === 'number' && !isNaN(x.pitch)) ? x.pitch : parseInt(x.pitch, 10);
             return {
                 queueId: String(x.queueId ?? '').slice(0, 100),
                 trackId: (x.trackId === undefined || x.trackId === null) ? null : String(x.trackId).slice(0, 100),
                 artist: String(x.artist || '').slice(0, 200),
                 title: String(x.title || '').slice(0, 200),
-                singer: String(x.singer || '').slice(0, 60)
+                singer: String(x.singer || '').slice(0, 60),
+                filePath: (x.filePath === undefined || x.filePath === null) ? '' : String(x.filePath).slice(0, 500),
+                pitch: !isNaN(pitchNum) ? Math.max(-5, Math.min(5, pitchNum)) : null
             };
         }
         return null;
@@ -1694,7 +1709,36 @@ app.post('/api/admin/venues/:id/player-sync', requireAdmin, (req, res) => {
     if (!isNaN(pitch)) state.pitch = Math.max(-5, Math.min(5, pitch));
     const rot = parseInt(body.currentRotation);
     if (!isNaN(rot)) state.currentRotation = Math.max(1, rot);
-    if (Array.isArray(body.sung)) state.sung = cleanPlayerSung(body.sung);
+    // v3.9.11: a song the player marks sung lands in the venue
+    // owner's singer history, with the karaoke file it was sung
+    // from, so a repeat request for the same song can reuse that
+    // exact version. The player sends its whole sung list every
+    // poll, so the diff is by queueId: each entry is recorded
+    // exactly once. The player has no initials, so they are
+    // derived from the singer name the same way a web request
+    // does; the pitch is the per-song pitch the queue item
+    // carried, in the same "+2"/"0" form as the local queue.
+    if (Array.isArray(body.sung)) {
+        const seenSung = new Set(state.sung.map(x => (x && typeof x === 'object') ? String(x.queueId || '') : ''));
+        for (const s of body.sung) {
+            if (!s || typeof s !== 'object') continue;
+            const qid = String(s.queueId || '');
+            if (!qid || seenSung.has(qid)) continue;
+            const pitchNum = (typeof s.pitch === 'number' && !isNaN(s.pitch)) ? s.pitch : parseInt(s.pitch, 10);
+            const clamped = !isNaN(pitchNum) ? Math.max(-5, Math.min(5, pitchNum)) : 0;
+            recordSungHistory(found.h, {
+                name: String(s.singer || ''),
+                initials: deriveInitials(String(s.singer || '')),
+                artist: String(s.artist || ''),
+                title: String(s.title || ''),
+                pitch: clamped > 0 ? '+' + clamped : String(clamped),
+                singers: 1,
+                trackId: s.trackId || null,
+                filePath: s.filePath || null
+            }, venue);
+        }
+        state.sung = cleanPlayerSung(body.sung);
+    }
     if (typeof body.fillerOn === 'boolean') state.fillerOn = body.fillerOn;
     state.updatedAt = now;
     state.lastSeen = now;
@@ -1716,6 +1760,42 @@ app.get('/api/admin/venues/:id/player-inbox', requireAdmin, (req, res) => {
     state.lastSeen = new Date().toISOString();
     savePlayerState(state);
     res.json({ requests: state.pendingRequests, commands: state.pendingCommands });
+});
+
+// v3.9.11: remembered pick. When the host Accepts a pending
+// request, the player asks whether this singer sang this song
+// before and, if so, which exact karaoke file the host picked
+// for them. The most recent history entry with a trackId wins;
+// the player then adds that track with one click and no version
+// dialog. An entry without a trackId (sung before the file was
+// recorded, or from the local queue) is skipped, and a singer
+// with no matching entry gets { found: false }.
+app.get('/api/admin/venues/:id/remembered-pick', requireAdmin, (req, res) => {
+    const found = ownPlayerVenue(req, res);
+    if (!found) return;
+    const name = String(req.query.name || '').trim().toLowerCase();
+    const initials = String(req.query.initials || '').trim().toUpperCase();
+    const artist = String(req.query.artist || '').trim();
+    const title = String(req.query.title || '').trim();
+    if (!name || !artist || !title) return res.json({ found: false });
+    const hist = found.h.history || [];
+    for (let i = hist.length - 1; i >= 0; i--) {
+        const x = hist[i];
+        if (!x || !x.trackId) continue;
+        if (String(x.name || '').trim().toLowerCase() !== name) continue;
+        if (initials && x.initials && String(x.initials).toUpperCase() !== initials) continue;
+        if (foldText(x.artist) !== foldText(artist)) continue;
+        if (!sameSongTitle(x.title, title)) continue;
+        return res.json({
+            found: true,
+            trackId: String(x.trackId),
+            filePath: x.filePath || '',
+            pitch: x.pitch || '0',
+            singers: x.singers || 1,
+            sungAt: x.sungAt || null
+        });
+    }
+    res.json({ found: false });
 });
 
 // The browser player confirms it received requests/commands;
@@ -1891,15 +1971,18 @@ app.get('/api/admin/venues/:id/player', requireAdmin, (req, res) => {
 // Queue a command for the player to pick up on its next inbox poll.
 // Contract types (the player implements handlers for each):
 //   next, pause, resume (Play = resume; there is no 'play' type),
-//   set-pitch {semitones}, queue-add {trackId, singer},
+//   set-pitch {semitones},
+//   accept-request {requestId, name, initials, artist, title, pitch, singers, trackId?},
 //   rotation-next, rotation-add, pause-singer {queueId, paused},
 //   filler {on}.
 // Extra, dashboard-only type (server-side only for now; the player
 // handler lands in integration, see README "Dashboard hub"):
 //   ticker {enabled?, text?, includeNext?, count?, format?}.
+// v3.9.11: 'queue-add' is gone (the dashboard's Add a song is
+// removed; the host picks versions in the player instead).
 // Every payload field is validated and capped here; a bad payload
 // is a 400 and nothing is queued.
-const PLAYER_COMMAND_TYPES = ['next', 'pause', 'resume', 'set-pitch', 'queue-add', 'rotation-next', 'rotation-add', 'pause-singer', 'filler', 'ticker'];
+const PLAYER_COMMAND_TYPES = ['next', 'pause', 'resume', 'set-pitch', 'accept-request', 'rotation-next', 'rotation-add', 'pause-singer', 'filler', 'ticker'];
 app.post('/api/admin/venues/:id/player-command', requireAdmin, (req, res) => {
     const found = ownPlayerVenue(req, res);
     if (!found) return;
@@ -1909,19 +1992,36 @@ app.post('/api/admin/venues/:id/player-command', requireAdmin, (req, res) => {
     const body = req.body || {};
     const type = String(body.type || '');
     if (!PLAYER_COMMAND_TYPES.includes(type)) {
-        return res.status(400).json({ error: 'Command type must be next, pause, resume, set-pitch, queue-add, rotation-next, rotation-add, pause-singer, filler, or ticker.' });
+        return res.status(400).json({ error: 'Command type must be next, pause, resume, set-pitch, accept-request, rotation-next, rotation-add, pause-singer, filler, or ticker.' });
     }
     const command = { id: 'cmd-' + Date.now().toString(36) + crypto.randomBytes(4).toString('hex'), type };
     if (type === 'set-pitch') {
         command.semitones = Math.max(-5, Math.min(5, parseInt(body.semitones) || 0));
-    } else if (type === 'queue-add') {
-        const trackId = String(body.trackId || '').trim().slice(0, 100);
-        const singer = String(body.singer || '').trim().slice(0, 60);
-        if (!trackId || !singer) {
-            return res.status(400).json({ error: 'queue-add needs a trackId and a singer name.' });
+    } else if (type === 'accept-request') {
+        // The host hit Accept on a pending request in the
+        // dashboard. The player opens the version dialog for it
+        // (or adds the remembered pick with one click). Every
+        // field the player needs travels in the command, so the
+        // player never has to keep the pending list itself.
+        const requestId = String(body.requestId || '').trim().slice(0, 100);
+        const name = String(body.name || '').trim().slice(0, 60);
+        const initials = String(body.initials || '').trim().slice(0, 3).toUpperCase();
+        const artist = String(body.artist || '').trim().slice(0, 120);
+        const title = String(body.title || '').trim().slice(0, 120);
+        if (!requestId || !name || !artist || !title) {
+            return res.status(400).json({ error: 'accept-request needs a requestId, a singer name, an artist, and a title.' });
         }
-        command.trackId = trackId;
-        command.singer = singer;
+        command.requestId = requestId;
+        command.name = name;
+        command.initials = initials;
+        command.artist = artist;
+        command.title = title;
+        const pitchNum = parseInt(body.pitch, 10);
+        const clamped = !isNaN(pitchNum) ? Math.max(-5, Math.min(5, pitchNum)) : 0;
+        command.pitch = clamped > 0 ? '+' + clamped : String(clamped);
+        command.singers = Math.max(1, Math.min(4, parseInt(body.singers) || 1));
+        const trackId = String(body.trackId || '').trim().slice(0, 100);
+        if (trackId) command.trackId = trackId;
     } else if (type === 'pause-singer') {
         const queueId = String(body.queueId || '').trim().slice(0, 100);
         if (!queueId || typeof body.paused !== 'boolean') {
@@ -3082,6 +3182,28 @@ app.post('/api/upload', requireAdmin, requireOwner, uploadCSV.single('file'), (r
 function foldText(t) {
     return (t || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase()
         .replace(/[.,/#!$%^&*;:{}=\-_`~()'"\\]/g, '').trim();
+}
+
+// Two titles are the same song when they match after folding,
+// ignoring trailing parenthetical version tags ("Title (Remix)"
+// is the same song as "Title"). The history entry for a sung song
+// carries the picked version's title, while a new request carries
+// the title the singer tapped, so the remembered-pick lookup
+// compares on this basis, not on exact titles. The tags are
+// stripped from the raw title first: foldText removes the
+// parentheses, so comparing folded text alone would also match
+// a different song whose title starts the same way ("Dancing
+// Queen Bee" is not "Dancing Queen").
+function sameSongTitle(a, b) {
+    const strip = t => {
+        let s = String(t || '').trim();
+        let prev;
+        do { prev = s; s = s.replace(/\s*\([^)]*\)$/, '').trim(); } while (s !== prev);
+        return s;
+    };
+    const fa = foldText(strip(a));
+    const fb = foldText(strip(b));
+    return fa !== '' && fa === fb;
 }
 function levenshtein(a, b, max) {
     if (Math.abs(a.length - b.length) > max) return max + 1;
