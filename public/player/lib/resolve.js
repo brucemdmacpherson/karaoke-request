@@ -200,6 +200,78 @@
         return null;
     }
 
+    // Fold a name for comparison: lowercase, accents stripped,
+    // punctuation collapsed to single spaces.
+    function foldName(s) {
+        return String(s || '').toLowerCase().normalize('NFD')
+            .replace(/[\u0300-\u036f]/g, '').replace(/[^a-z0-9]+/g, ' ').trim();
+    }
+
+    // Score how well a zip entry name belongs to a track: 3 when
+    // the mp3 stem matches the artist + title, 2 for the title
+    // alone, 1 for the zip's own file stem (which usually names the
+    // song), 0 for no match. Both the spaced and the spaceless
+    // forms are compared, because a file stem is often one word
+    // ("songB") where the title has a space ("Song B").
+    function scoreZipPair(audioEntryName, track) {
+        track = track || {};
+        var stem = foldName(String(audioEntryName || '').replace(/\.mp3$/i, '').split('/').pop());
+        if (!stem) return 0;
+        var want = foldName((track.artist ? track.artist + ' ' : '') + (track.title || ''));
+        var wantTitle = foldName(track.title || '');
+        var zipStem = foldName(String(track.lyrxPath || '').split('/').pop().replace(/\.zip$/i, ''));
+        // True when the two names are the same, or one contains the
+        // other (at least 4 characters, so a short stem like "song"
+        // does not match everything).
+        function matches(a, b) {
+            if (!a || !b) return false;
+            if (a === b) return true;
+            var flatA = a.replace(/ /g, ''), flatB = b.replace(/ /g, '');
+            if (flatA === flatB) return true;
+            var short = Math.min(a.length, b.length, flatA.length, flatB.length);
+            if (short < 4) return false;
+            return a.indexOf(b) >= 0 || b.indexOf(a) >= 0 || flatA.indexOf(flatB) >= 0 || flatB.indexOf(flatA) >= 0;
+        }
+        if (matches(stem, want)) return 3;
+        if (matches(stem, wantTitle)) return 2;
+        if (matches(stem, zipStem)) return 1;
+        return 0;
+    }
+
+    // Does this pair belong to this track (score above zero)?
+    function zipPairMatchesTrack(pair, track) {
+        if (!pair) return false;
+        return scoreZipPair(pair.audioEntry, track) > 0;
+    }
+
+    // Find the mp3+cdg pair in a zip that belongs to THIS track
+    // (v3.9.14). findZipPair takes the first pair in the zip, which
+    // is wrong when a zip holds several songs: the player would
+    // play the first song in the zip instead of the one the library
+    // entry refers to (right artist/title on screen, wrong music
+    // and wrong lyrics). With one pair it returns that pair. With
+    // several, it takes the best-scoring pair; with no match it
+    // falls back to the first pair, as before.
+    function findZipPairForTrack(names, track) {
+        var lower = (names || []).map(function (n) { return String(n).toLowerCase(); });
+        var pairs = [];
+        for (var i = 0; i < names.length; i++) {
+            if (!lower[i].endsWith('.mp3')) continue;
+            var stem = names[i].replace(/\.mp3$/i, '');
+            var cdgIdx = lower.indexOf(stem.toLowerCase() + '.cdg');
+            if (cdgIdx < 0) continue;
+            pairs.push({ audioEntry: names[i], graphicsEntry: names[cdgIdx] });
+        }
+        if (!pairs.length) return null;
+        if (pairs.length === 1) return pairs[0];
+        var best = null, bestScore = 0;
+        pairs.forEach(function (p) {
+            var score = scoreZipPair(p.audioEntry, track);
+            if (score > bestScore) { bestScore = score; best = p; }
+        });
+        return best || pairs[0];
+    }
+
     // Resolve one library track's file and fill in the source
     // fields, mirroring the Node player's buildLyrixTrack. The
     // track record is mutated and returned. Fields set: dir
@@ -274,5 +346,5 @@
         return track;
     };
 
-    return { FileResolver: FileResolver, findZipPair: findZipPair };
+    return { FileResolver: FileResolver, findZipPair: findZipPair, findZipPairForTrack: findZipPairForTrack, zipPairMatchesTrack: zipPairMatchesTrack };
 });

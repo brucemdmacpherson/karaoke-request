@@ -1,3 +1,22 @@
+# Karaoke Request System v3.9.14 - Changes (2026-12-03)
+
+Change record: `2026-12-03 | Buddy | Muse | Muse Spark | CDG video fix (track-matched zip pairs, empty-CDG status) + singer display (preview mirrors the singer display, lyrics full-screen, background and song text hidden while playing).`
+
+## NEW in v3.9.14: CDG video renders, and the singer display is lyrics-first
+
+- **CDG lyrics now reach the singer display.** The singer display fetches the .cdg from a blob URL the operator tab created, and the server's Content-Security-Policy (`connect-src`) did not allow `blob:`, so that fetch was blocked: the music played and the singer display stayed black, in production, for every CDG track. `connect-src` for /player/ now includes `blob:` (media-src already did). This was the actual cause of Bruce's report, found by running the browser suite against the real server (the earlier static-server repro had no CSP, so it did not show up there).
+- **CDG tracks now play the right song from a zip.** The old code took the first mp3+cdg pair in a zip, which plays the wrong song when a zip holds several (the screen shows the right title, the speakers and the lyrics are another song). The player now matches the pair to the track (mp3 stem against the artist + title, then the title alone, then the zip's own file stem) and persists the matched pair on the track, so a multi-song zip plays the song the library entry refers to. A zip with one pair behaves exactly as before.
+- **A .cdg file with no graphics is no longer a silent black screen.** When a CDG track loads and its .cdg file is empty or contains no graphics packets, the player says so in the status line ("No CDG graphics in ... The music plays without lyrics.") and the singer display shows the song title instead of a black canvas. The music still plays; the track is not marked missing.
+- **The operator preview is now a live mirror of the singer display.** The stage's preview is an embedded copy of singer.html, so the operator sees exactly what the singers see: the same background when idle, the same lyrics while a song plays, the same ticker and overlays, updating live. The operator's own CDG/video surfaces are kept offscreen (not display:none, so a video track whose audio could not be decoded still plays its audio) because the code still drives them. The mirror is same-origin, so the server's framing policy now allows it: /player/ pages may frame same-origin pages, and singer.html allows same-origin framing (X-Frame-Options: SAMEORIGIN, frame-ancestors 'self'). Every other page keeps DENY / 'none'.
+- **Lyrics fill the whole singer display, stretched to fill.** The CDG canvas and the video element are full-screen (width and height 100%, no letterboxing) while a song is playing.
+- **While a song is playing, the singer sees only lyrics, the ticker, and the overlays.** The background image/video and the info text (singer name, song title, next-up line) are hidden during playback. When idle, or when a CDG has no graphics to show, the background and info text show as before. The message bar (show name/announcement) stays visible.
+
+## Diagnosis note
+
+- The CDG decode/render path itself was verified end to end in the headless harness with a synthetic CDG and a real CDG file (zip and loose pairs): the decoder, the operator tick, and the singer window's BroadcastChannel fetch all paint lyrics correctly when the server does not block the fetch. The defects found were three: (1) the server's CSP blocked the singer display's `blob:` fetch of the .cdg, so the singer display could never show lyrics in production (the headline cause of Bruce's report); (2) the first-pair zip matching above; (3) the silent failure on a .cdg with no graphics packets. All three are fixed here. A track that ends now also leaves the singer display on its last lyrics frame while the operator preview (the mirror) matches it, instead of the two disagreeing.
+
+---
+
 # Karaoke Request System v3.9.13 - Changes (2026-12-03)
 
 Change record: `2026-12-03 | Buddy | Muse | Muse Spark | Request intake goes back to New Requests; Needs Attention holds only songs with issues; version dialog gains a manual search.`

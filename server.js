@@ -34,7 +34,7 @@ const nodemailer = require('nodemailer');
 
 const app = express();
 const port = 12345;
-const VERSION = '3.9.13';
+const VERSION = '3.9.14';
 
 // === CONFIGURATION (.ENV LOADER) ===
 const envPath = path.join(__dirname, '.env');
@@ -771,18 +771,34 @@ app.set('trust proxy', 'loopback');
 // stricter sandbox CSP of their own (see the /uploads mount below).
 app.use((req, res, next) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
-    res.setHeader('X-Frame-Options', 'DENY');
-    res.setHeader('Referrer-Policy', 'no-referrer');
     // v3.9.6: the browser player links Spotify (PKCE auth + Web API
     // + the Web Playback SDK, whose vendored loader builds an iframe
     // at https://sdk.scdn.co). Only /player/ gets those hosts; the
     // rest of the site keeps the strict policy.
+    // v3.9.14: the operator tab mirrors the singer display in an
+    // iframe (same origin). The singer page allows same-origin
+    // framing (SAMEORIGIN + frame-ancestors 'self') so the mirror
+    // works; every other page keeps DENY / 'none'.
+    let xfo = 'DENY';
+    let frameAncestors = "'none'";
     let connectSrc = "'self'";
     let frameSrc = '';
     if (req.path && req.path.indexOf('/player') === 0) {
-        connectSrc = "'self' https://api.spotify.com https://accounts.spotify.com";
-        frameSrc = " frame-src https://sdk.scdn.co;";
+        // v3.9.14: blob: is needed here because the singer display
+        // fetches the CDG from a blob URL the operator tab created
+        // (singer.js fetch(msg.cdgUrl)). The CSP was blocking that
+        // fetch, so the singer display could never show CDG lyrics
+        // in production: music played, the canvas stayed black.
+        // media-src already allowed blob:.
+        connectSrc = "'self' blob: https://api.spotify.com https://accounts.spotify.com";
+        frameSrc = " frame-src 'self' https://sdk.scdn.co;";
     }
+    if (req.path === '/player/singer.html') {
+        xfo = 'SAMEORIGIN';
+        frameAncestors = "'self'";
+    }
+    res.setHeader('X-Frame-Options', xfo);
+    res.setHeader('Referrer-Policy', 'no-referrer');
     res.setHeader('Content-Security-Policy',
         "default-src 'self'; " +
         "script-src 'self' 'unsafe-inline'; " +
@@ -793,7 +809,7 @@ app.use((req, res, next) => {
         "font-src 'self'; " +
         "object-src 'none'; " +
         "base-uri 'self'; " +
-        "frame-ancestors 'none';" + frameSrc);
+        "frame-ancestors " + frameAncestors + ";" + frameSrc);
     next();
 });
 // Small in-memory rate limiter (no new deps). Per IP, per window;
