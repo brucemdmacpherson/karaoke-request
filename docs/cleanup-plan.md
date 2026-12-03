@@ -73,7 +73,10 @@ Not tested: real SMTP delivery, a real `install.sh` or Docker install, a real 12
 | 1.8 | **Old `?venue=` links: show the venue-code box.** Since 1.4, a link or QR code for a deleted venue gets 404 from `/api/config` and `/api/songs`. `public/index.html` does not handle that: the song list stays on its loading state and the singer gets no message. Fix in the page only: when `/api/config` answers 404, open the existing join (venue code) box with a short message ("This venue link is out of date. Enter the code shown at the bar.") and stop loading. Make `fetchSongs` check `res.ok` and show "Couldn't load songs" instead of failing. Same pattern in `public/queue.html`. No server change. | 1.4 | S | Browser test: `/?venue=<deleted id>` shows the code box; entering a valid code loads that venue. Current links unchanged. |
 | 1.9 | **Repeated query keys crash some routes.** With the `simple` query parser, `?q=a&q=b` arrives as an array, and code that calls `.trim()` on it throws. Affected: `GET /api/songs` (`q`), `GET /api/my-history` (`name`, `initials`), and the owner's song list search (`q`). Since 1.6 this is a generic 500 that is logged, so nothing leaks, but anyone can fill the log. Fix: one small middleware in `server.js`, next to the `req.body` guard, that keeps the first value when a query key arrives as an array. That covers every route, including future ones. | 1.6 testing | S | Added to `tests/errors.test.js`: `?q=a&q=b` on `/api/songs` and a repeated `name` on `/api/my-history` return 200. Both fail on the current code. |
 
-Suggested order: 1.9 first (one middleware, very low risk), then 1.8 (small, but check it on a phone afterward).
+Decisions (2026-12-03, Ken):
+
+- **1.8: wanted.** Ken prefers the venue-code box for deleted venues. Ready to pick up.
+- **1.9: won't do for now.** Singers never type searches into the address bar; the pages always send one value. Only a hand-made request (a script or bot) can send a repeated key, and since 1.6 it gets a generic error and a log line, with nothing leaked. Revisit only if the log fills with these.
 
 Version note: this batch was numbered v3.9.8 on the branch, but Buddy's PR #12 (per-venue player settings) also shipped as v3.9.8 on `main` the same day. When the branch is merged, the phase 1 release should be renumbered (v3.9.9) and the `server.js`, `package.json`, `install.sh`, `CHANGES.md`, `AUDIT.md` and `README.md` version lines resolved.
 
@@ -186,3 +189,4 @@ Optional. Not needed to fix the Must items. Suggested as a Phase 4 item, with th
 | Date | Person | Harness | Model | Change |
 |---|---|---|---|---|
 | 2026-12-03 | Ken | Claude Code | Claude Opus 5.5 | Added Phase 1 status, follow-ups 1.8 and 1.9 with recommended fixes, and the version note about the v3.9.8 clash with Buddy's PR #12. Earlier rows of this plan were not changed. |
+| 2026-12-03 | Ken | Claude Code | Claude Opus 5.5 | Recorded Ken's decisions: 1.8 wanted (venue-code box), 1.9 won't do for now (not reachable from the singer pages). |
