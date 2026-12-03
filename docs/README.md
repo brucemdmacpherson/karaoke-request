@@ -19,3 +19,31 @@ Related files outside this folder:
 Finding IDs (H1, M3, L11 and so on) appear in the technical review and are reused in the plan and the audit review, so each item can be tracked across all three.
 
 No application code was changed in this review. The only changes are the files in this folder and a short section in the main README.
+
+## Who edits these files (read this before you change anything)
+
+Several people and AI tools work on this project, and they do not share a memory. Buddy makes the code changes and uses Muse. The reviewer uses Claude Code. Others may join later. Any of them, human or AI, may update the files here. So every change needs a record of who made it, when, and with what. This is for housekeeping and so the history stays understandable later.
+
+**Rules for anyone (person or AI agent) who changes a file in this repo:**
+
+1. **Date every change.** Use the full date, `YYYY-MM-DD`.
+2. **Say who or what made it.** Give three things: the person (or "unattended" if no one reviewed it), the agent harness (the tool, for example Claude Code or Muse), and the model (for example Claude Sonnet 5.5). Use "none" for the harness and model if a person typed it by hand.
+3. **Put the note in the file you changed.** For a review or plan document, add a line near the top or in a short "Change log" section at the bottom. For `CHANGES.md` and `AUDIT.md`, add it to the entry for that change. For code, put it in the commit message.
+4. **Use this format** so it is easy to scan:
+
+   `YYYY-MM-DD | person | harness | model | what changed and why`
+
+   Example: `2026-12-03 | Ken | Claude Code | Claude Sonnet 5.5 | Marked resale-only findings as roadmap.`
+
+5. **Read before you edit.** Another party may have changed the file since you last saw it. Check `git log` for the file first, and do not overwrite their notes.
+6. **Do not rewrite history.** Add a new dated line instead of editing an old one. If an earlier note was wrong, say so in a new note.
+7. **Code changes need Buddy's approval.** Documentation changes can go straight to `main`. Application code changes (`server.js`, `public/`, `install.sh`, and so on) should be agreed with Buddy first and made as small, separate commits, each with a test where possible (see the working agreement in [cleanup-plan.md](cleanup-plan.md)).
+8. **AI agents: read this section at the start of a session and follow it.** If your harness has its own notes file (for example a memory or rules file), point it here.
+
+### Change log for this folder
+
+| Date | Person | Harness | Model | Change |
+|---|---|---|---|---|
+| 2026-12-01 | Ken | Claude Code | Claude (model not recorded) | Added the technical review, audit review, search improvements, and cleanup plan. |
+| 2026-12-03 | Ken | Claude Code | Claude (model not recorded) | Added the v3.9 follow-up review. Marked resale-only findings as roadmap (personal use for now). |
+| 2026-12-03 | Ken | Claude Code | Claude Sonnet 5.5 | Added this section on who edits these files and how to record changes. |
