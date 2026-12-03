@@ -260,20 +260,6 @@
                     <div id="playerAddResults" class="space-y-1 mb-4"></div>
                     <h3 class="font-bold text-gray-700 mb-2">Player queue</h3>
                     <div id="playerQueueList" class="space-y-2 mb-4"></div>
-                    <h3 class="font-bold text-gray-700 mb-2">Singer display ticker</h3>
-                    <div class="flex flex-wrap gap-2 mb-2">
-                        <input data-pc id="playerTickerText" type="text" placeholder="Ticker text (blank keeps the current text)" maxlength="500" autocomplete="off" class="flex-1 min-w-[220px] px-3 py-2 border border-gray-300 rounded-lg text-sm disabled:opacity-40">
-                        <select data-pc id="playerTickerFormat" class="px-3 py-2 border border-gray-300 rounded-lg text-sm disabled:opacity-40">
-                            <option value="name-song">Name and song</option>
-                            <option value="name">Name only</option>
-                            <option value="song">Song only</option>
-                        </select>
-                        <input data-pc id="playerTickerCount" type="number" min="1" max="10" value="3" class="w-20 px-3 py-2 border border-gray-300 rounded-lg text-sm disabled:opacity-40" title="Next singers shown in the ticker">
-                        <label class="flex items-center gap-1 text-sm text-gray-700"><input data-pc id="playerTickerIncludeNext" type="checkbox" checked class="w-4 h-4"> Next singers</label>
-                        <label class="flex items-center gap-1 text-sm text-gray-700"><input data-pc id="playerTickerEnabled" type="checkbox" checked class="w-4 h-4"> Show ticker</label>
-                        <button data-pc onclick="playerSaveTicker()" class="px-3 py-2 bg-gray-800 hover:bg-gray-700 text-white rounded-lg font-bold text-sm disabled:opacity-40">Save ticker</button>
-                    </div>
-                    <p class="text-xs text-gray-400 mb-4">Sends the ticker text and options to the player; the singer display shows it. Ticker on/off, text, format, and count all go through one command.</p>
                     <h3 class="font-bold text-gray-700 mb-2">Player library and settings <span class="text-sm font-semibold text-gray-500">(in the player tab)</span></h3>
                     <p class="text-xs text-gray-500 mb-2">These need the Mac's local files, so they live in the player tab: LYRX XML import, library search and metadata editing, karaoke folder, writing edits back to the XML, and the library backup. Use "Open player" above.</p>
                     <h3 class="font-bold text-gray-700 mb-2">Pending requests <span id="playerPendingCount" class="text-sm font-semibold text-gray-500"></span></h3>
@@ -2797,21 +2783,6 @@
             await playerCommand('queue-add', undefined, { trackId, singer });
             document.getElementById('playerAddSearch').value = '';
             document.getElementById('playerAddResults').innerHTML = '';
-        }
-        // Ticker: one 'ticker' command carrying every field the
-        // player needs. A blank text field leaves the player's
-        // current ticker text alone (the server only sends text
-        // when one was typed).
-        function playerSaveTicker() {
-            const text = (document.getElementById('playerTickerText').value || '').trim();
-            const body = {
-                enabled: document.getElementById('playerTickerEnabled').checked,
-                includeNext: document.getElementById('playerTickerIncludeNext').checked,
-                count: parseInt(document.getElementById('playerTickerCount').value) || 3,
-                format: document.getElementById('playerTickerFormat').value
-            };
-            if (text) body.text = text;
-            playerCommand('ticker', undefined, body);
         }
         async function dismissPlayerRequest(requestId) {
             if (!currentActiveVenueData) return;

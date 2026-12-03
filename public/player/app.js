@@ -193,11 +193,6 @@ if (bc) {
             broadcastQueue();
             broadcastSettings();
             broadcastOverlays();
-        } else if (ev.data && ev.data.type === 'overlays') {
-            // The overlays editor changed the list: keep the
-            // operator's in-memory copy fresh so a singer window
-            // that asks later gets the current list.
-            state.overlays = window.KaraokeOverlays.normalizeList(ev.data.overlays || []);
         }
     };
 }
@@ -227,11 +222,51 @@ const DEFAULT_SETTINGS = {
     spotifyPlaylistId: ''
 };
 
+// Per-venue display settings (v3.9.8): the ticker, background
+// image/video, overlays, and logo follow the venue the player is
+// running for, so each venue keeps its own look. The keys are
+// namespaced by venueId (see lib/db.js for the scheme). One
+// setting stays global: the Spotify client ID, because the
+// Spotify account (tokens in the 'meta' store) is shared across
+// venues, exactly like the library and the folder handle.
+const GLOBAL_SETTING_KEYS = { spotifyClientId: true };
+
+function venueSettingKey(name) {
+    if (GLOBAL_SETTING_KEYS[name]) return 'settings:' + name;
+    return DB.venueSettingKey(state.venueId, name);
+}
+
+function venueMediaKey(kind) {
+    return DB.venueMediaKey(state.venueId, kind);
+}
+
+function venueOverlayKey(id) {
+    return DB.venueOverlayKey(state.venueId, id);
+}
+
+// The venue this tab runs the show for. Resolved once at startup,
+// BEFORE settings load: display settings are namespaced by venue,
+// so the venue must be known before loadSettings runs. URL
+// ?venue= wins; sessionStorage keeps it across reloads.
+function resolveVenueId() {
+    try {
+        const params = new URLSearchParams(location.search);
+        const urlVenue = params.get('venue');
+        if (urlVenue) {
+            state.venueId = String(urlVenue);
+            try { sessionStorage.setItem('playerVenueId', state.venueId); } catch (e) {}
+            return state.venueId;
+        }
+    } catch (e) {}
+    try { state.venueId = sessionStorage.getItem('playerVenueId') || null; } catch (e) { state.venueId = null; }
+    return state.venueId;
+}
+
 async function loadSettings() {
     state.settings = Object.assign({}, DEFAULT_SETTINGS);
     try {
         for (const key of Object.keys(DEFAULT_SETTINGS)) {
-            const v = await DB.getSetting('settings:' + key, undefined);
+            const v = await DB.getSetting(venueSettingKey(key), undefined);
             if (v !== undefined) state.settings[key] = v;
         }
     } catch (e) { /* settings stay default */ }
@@ -240,7 +275,7 @@ async function loadSettings() {
 
 async function saveSetting(key, value) {
     state.settings[key] = value;
-    try { await DB.setSetting('settings:' + key, value); } catch (e) {}
+    try { await DB.setSetting(venueSettingKey(key), value); } catch (e) {}
     broadcastSettings();
     broadcastQueue();
 }
@@ -280,7 +315,7 @@ const SINGER_MEDIA_KINDS = {
 
 async function setSingerMedia(kind, file) {
     try {
-        await DB.setMedia(kind, { name: file.name, type: file.type, blob: file });
+        await DB.setMedia(venueMediaKey(kind), { name: file.name, type: file.type, blob: file });
     } catch (e) {
         setStatus('Could not save ' + file.name + ': ' + (e && e.message ? e.message : e));
         return;
@@ -291,7 +326,7 @@ async function setSingerMedia(kind, file) {
 }
 
 async function clearSingerMedia(kind) {
-    try { await DB.clearMedia(kind); } catch (e) {}
+    try { await DB.clearMedia(venueMediaKey(kind)); } catch (e) {}
     await saveSetting(SINGER_MEDIA_KINDS[kind], '');
     updateMediaNameSpans();
     setStatus('Singer display media cleared.');
@@ -307,22 +342,22 @@ function updateMediaNameSpans() {
 }
 
 // --- video overlays (v3.9.5, LYRX-style) -----------------------------------
-// The overlay list lives in IndexedDB ('settings:overlays') and the
-// image/video blobs in the 'media' store under each overlay's
-// mediaKey. The editor window (overlays.html) is the writer; the
-// operator only keeps its in-memory copy fresh (see the
-// BroadcastChannel handler above) and broadcasts it to a singer
-// window that asks.
+// The overlay list lives in IndexedDB (venue-scoped setting, see
+// venueSettingKey) and the image/video blobs in the 'media' store
+// under each overlay's mediaKey. The editor is an in-page dialog
+// (overlays.js, v3.9.8); it writes the list and tells the operator
+// through the onChanged callback, and the operator broadcasts it
+// to a singer window that asks.
 async function loadOverlays() {
     try {
-        const list = await DB.getSetting('settings:overlays', undefined);
+        const list = await DB.getSetting(venueSettingKey('overlays'), undefined);
         state.overlays = window.KaraokeOverlays.normalizeList(Array.isArray(list) ? list : []);
     } catch (e) { state.overlays = []; }
 }
 
 async function saveOverlays(list) {
     state.overlays = window.KaraokeOverlays.normalizeList(list || []);
-    try { await DB.setSetting('settings:overlays', state.overlays); } catch (e) {}
+    try { await DB.setSetting(venueSettingKey('overlays'), state.overlays); } catch (e) {}
     broadcastOverlays();
 }
 
@@ -333,19 +368,106 @@ async function saveOverlays(list) {
 // separate and are left exactly as they are.
 async function migrateLogoOverlay() {
     try {
-        const existing = await DB.getSetting('settings:overlays', undefined);
+        const existing = await DB.getSetting(venueSettingKey('overlays'), undefined);
         if (existing && existing.length) return;
-        const logo = await DB.getMedia('logo');
+        const logo = await DB.getMedia(venueMediaKey('logo'));
         if (!logo || !logo.blob) return;
         const ov = window.KaraokeOverlays.defaultOverlay('Logo');
         ov.type = 'image';
         ov.position = 'top-left';
-        ov.mediaKey = 'overlay:' + ov.id;
+        ov.mediaKey = venueOverlayKey(ov.id);
         ov.mediaName = logo.name || 'Logo';
         await DB.setMedia(ov.mediaKey, { name: logo.name, type: logo.type, blob: logo.blob });
-        await DB.clearMedia('logo');
+        await DB.clearMedia(venueMediaKey('logo'));
         await saveOverlays([ov]);
         await saveSetting('logoName', '');
+    } catch (e) {}
+}
+
+// One-time migration to per-venue display settings (v3.9.8). If
+// this venue has no stored settings yet but the old GLOBAL keys
+// exist (a v3.9.7 or earlier player), copy the globals into this
+// venue's namespace once, so the current show keeps its ticker,
+// background, and overlays. Only then clear the old globals. The
+// copy is per-key and skips anything the venue already has, so a
+// half-finished run is safe to repeat; the 'venueSettingsMigrated'
+// meta flag stops it running again at all. Only display settings
+// move: the library, the Spotify account, the folder handle, and
+// the XML handle stay global and are never touched here.
+async function migrateVenueSettings() {
+    if (!state.venueId) return;
+    try {
+        if (await DB.getMeta('venueSettingsMigrated')) return;
+        // Settings rows (everything in DEFAULT_SETTINGS except the
+        // global Spotify client ID).
+        for (const key of Object.keys(DEFAULT_SETTINGS)) {
+            if (GLOBAL_SETTING_KEYS[key]) continue;
+            const vk = venueSettingKey(key);
+            if ((await DB.getSetting(vk, undefined)) !== undefined) continue;
+            const old = await DB.getSetting('settings:' + key, undefined);
+            if (old !== undefined) await DB.setSetting(vk, old);
+        }
+        // Background / logo media rows.
+        for (const kind of ['backgroundImage', 'backgroundVideo', 'logo']) {
+            const vk = venueMediaKey(kind);
+            if (await DB.getMedia(vk)) continue;
+            const old = await DB.getMedia(kind);
+            if (old && old.blob) await DB.setMedia(vk, old);
+        }
+        // Overlay lists and presets: copy the records, rewriting
+        // each mediaKey to the venue-scoped blob key, and copy the
+        // blobs they reference. A blob is copied once even when
+        // several presets reference it.
+        const oldBlobKeys = [];
+        async function migrateOverlayList(list) {
+            if (!Array.isArray(list)) return list;
+            const out = [];
+            for (const ov of list) {
+                const copy = JSON.parse(JSON.stringify(ov));
+                if (copy.mediaKey && copy.mediaKey.indexOf('overlay:') === 0) {
+                    const id = copy.mediaKey.slice('overlay:'.length);
+                    const vk = venueOverlayKey(id);
+                    if (oldBlobKeys.indexOf(copy.mediaKey) < 0) {
+                        oldBlobKeys.push(copy.mediaKey);
+                        const oldBlob = await DB.getMedia(copy.mediaKey);
+                        if (oldBlob && oldBlob.blob) await DB.setMedia(vk, oldBlob);
+                    }
+                    copy.mediaKey = vk;
+                }
+                out.push(copy);
+            }
+            return out;
+        }
+        if ((await DB.getSetting(venueSettingKey('overlays'), undefined)) === undefined) {
+            const oldList = await DB.getSetting('settings:overlays', undefined);
+            if (Array.isArray(oldList) && oldList.length) {
+                await DB.setSetting(venueSettingKey('overlays'), await migrateOverlayList(oldList));
+            }
+        }
+        if ((await DB.getSetting(venueSettingKey('overlayPresets'), undefined)) === undefined) {
+            const oldPresets = await DB.getSetting('settings:overlayPresets', undefined);
+            if (oldPresets && typeof oldPresets === 'object') {
+                const out = {};
+                for (const name of Object.keys(oldPresets)) {
+                    out[name] = await migrateOverlayList(oldPresets[name]);
+                }
+                await DB.setSetting(venueSettingKey('overlayPresets'), out);
+            }
+        }
+        // Clear the old globals now that the copy is done.
+        for (const key of Object.keys(DEFAULT_SETTINGS)) {
+            if (GLOBAL_SETTING_KEYS[key]) continue;
+            try { await DB.deleteSetting('settings:' + key); } catch (e) {}
+        }
+        try { await DB.deleteSetting('settings:overlays'); } catch (e) {}
+        try { await DB.deleteSetting('settings:overlayPresets'); } catch (e) {}
+        for (const kind of ['backgroundImage', 'backgroundVideo', 'logo']) {
+            try { await DB.clearMedia(kind); } catch (e) {}
+        }
+        for (const k of oldBlobKeys) {
+            try { await DB.clearMedia(k); } catch (e) {}
+        }
+        await DB.setMeta('venueSettingsMigrated', new Date().toISOString());
     } catch (e) {}
 }
 
@@ -2187,14 +2309,9 @@ async function restoreBackup() {
 // 5-second sync/inbox loop.
 async function initServerLink() {
     if (!ServerLink) { setLinkStatus('Show link unavailable (server link module missing).'); return; }
-    const params = new URLSearchParams(location.search);
-    const urlVenue = params.get('venue');
-    if (urlVenue) {
-        state.venueId = String(urlVenue);
-        try { sessionStorage.setItem('playerVenueId', state.venueId); } catch (e) {}
-    } else {
-        try { state.venueId = sessionStorage.getItem('playerVenueId') || null; } catch (e) {}
-    }
+    // The venue was already resolved at startup (resolveVenueId in
+    // init); resolve again here so a direct call still works.
+    if (!state.venueId) resolveVenueId();
     if (!state.venueId) {
         setLinkStatus('No venue selected. Open the player from the admin dashboard Player panel.');
         showServerLogin(false);
@@ -2340,7 +2457,12 @@ function wireUI() {
         searchTimer = setTimeout(() => searchLibrary($('librarySearch').value.trim()), 200);
     });
     $('singerBtn').addEventListener('click', () => {
-        singerWindow = window.open('singer.html', 'karaoke-singer', 'width=1280,height=720');
+        // The singer window reads the venue's background, logo, and
+        // overlays from IndexedDB itself (v3.9.8: venue-scoped keys),
+        // so it needs the venue in its URL; without one it falls
+        // back to the old global keys.
+        const url = state.venueId ? ('singer.html?venue=' + encodeURIComponent(state.venueId)) : 'singer.html';
+        singerWindow = window.open(url, 'karaoke-singer', 'width=1280,height=720');
     });
     $('editSaveBtn').addEventListener('click', saveEdit);
     $('editCancelBtn').addEventListener('click', () => {
@@ -2469,13 +2591,13 @@ function wireUI() {
     };
     bindMediaClear('bgImageClearBtn', 'backgroundImage');
     bindMediaClear('bgVideoClearBtn', 'backgroundVideo');
-    // Video overlays editor (v3.9.5, LYRX-style): a separate window,
-    // like the singer display, so the list stays editable while the
-    // show runs. The old single logo input is gone; a v3.9.3 logo
-    // migrates into the editor as a "Logo" overlay on load.
-    let overlaysWindow = null;
+    // Video overlays editor (v3.9.5, LYRX-style; v3.9.8 in-page
+    // dialog): the editor lives in this tab, so opening it just
+    // shows the dialog with this venue's overlays. The old single
+    // logo input is gone; a v3.9.3 logo migrates into the editor
+    // as a "Logo" overlay on load.
     $('editOverlaysBtn').addEventListener('click', () => {
-        overlaysWindow = window.open('overlays.html', 'karaoke-overlays', 'width=1000,height=720');
+        if (window.KaraokeOverlaysEditor) window.KaraokeOverlaysEditor.open(state.venueId);
     });
     // --- show link (v3.9) -------------------------------------------------
     const loginForm = $('serverLogin');
@@ -2509,6 +2631,21 @@ function wireUI() {
 async function init() {
     state.queue = QueueLib.createQueue({ placement: 'bottom' });
     wireUI();
+    // The venue must be known before settings load (v3.9.8):
+    // display settings are namespaced by venue, and the old
+    // globals migrate into this venue once, before anything reads
+    // them.
+    // The overlays dialog (same tab) tells the operator when the
+    // list changes: keep the in-memory copy fresh and broadcast
+    // to the singer display, which updates live.
+    if (window.KaraokeOverlaysEditor) {
+        window.KaraokeOverlaysEditor.onChanged = function (list) {
+            state.overlays = window.KaraokeOverlays.normalizeList(list || []);
+            broadcastOverlays();
+        };
+    }
+    resolveVenueId();
+    await migrateVenueSettings();
     await loadSettings();
     await loadOverlays();
     await migrateLogoOverlay();
@@ -2574,6 +2711,7 @@ async function init() {
         setFiller, startFillerTrack, writeBackXml, restoreBackup,
         backupNow, resumePlayback, bumpCatalogVersion,
         loadOverlays, saveOverlays, migrateLogoOverlay, broadcastOverlays,
+        resolveVenueId, migrateVenueSettings,
         spotify: {
             buildAuthUrl: (opts) => window.KaraokeSpotify.buildAuthUrl(opts),
             exchangeCode: (opts) => window.KaraokeSpotify.exchangeCode(opts),

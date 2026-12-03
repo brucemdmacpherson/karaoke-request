@@ -1,3 +1,14 @@
+# Karaoke Request System v3.9.8 - Changes (2026-12-03)
+
+## NEW in v3.9.8: the ticker and singer-display look follow the venue
+
+- **Player display settings are now per-venue.** The ticker (text, on/off, next singers, count, format), the background image and video, the overlays, and the logo are stored under the venue the player is running for, so each venue keeps its own look. Open the player for a different venue and that venue's settings show (defaults when it has never been set up); switch back and the first venue's settings are intact. The library, the Spotify account, the karaoke folder, and the LYRX XML handle stay shared across venues, as before.
+- **One-time migration.** On first load after the upgrade, the current global ticker, background, overlays, and logo are copied into the current venue once, then the old global keys are cleared. Nothing else moves.
+- **The overlays editor is now a dialog in the operator tab.** Edit Overlays opens a popup in the same tab instead of a separate window, with the same controls (list, Add/Remove/Up/Down, Clear, Load, Save as presets; text/image/video, font and color, file picker, 3x3 position grid, size/rotation/opacity). Edits still apply live to the singer display. `public/player/overlays.html` is gone.
+- **The dashboard's Singer display ticker section is gone.** The player is the venue-specific editor now, so the dashboard copy was redundant. The venue's own ticker text field (the banner on the singer website) is unchanged.
+
+---
+
 # Karaoke Request System v3.9.7 - Changes (2026-12-03)
 
 ## FIXED in v3.9.7: "Sync changes to LYRX XML" could corrupt database.xml
