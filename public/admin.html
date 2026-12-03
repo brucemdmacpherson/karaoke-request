@@ -251,18 +251,9 @@
                         <span id="playerFillerState" class="text-xs text-gray-500"></span>
                     </div>
                     <div id="playerNowPlaying" class="mb-4"></div>
-                    <h3 class="font-bold text-gray-700 mb-2">Add a song</h3>
-                    <div class="flex flex-wrap gap-2 mb-2">
-                        <input data-pc id="playerAddSearch" type="text" placeholder="Search the player catalog (artist or title)" autocomplete="off" class="flex-1 min-w-[220px] px-3 py-2 border border-gray-300 rounded-lg text-sm disabled:opacity-40" oninput="playerAddSearchChanged()">
-                        <input data-pc id="playerAddSinger" type="text" placeholder="Singer name" maxlength="60" autocomplete="off" class="w-44 px-3 py-2 border border-gray-300 rounded-lg text-sm disabled:opacity-40">
-                    </div>
-                    <p class="text-xs text-gray-400 mb-2">Searches the mirrored player catalog for this venue, so only songs the Mac player can actually play are listed. Pick a song, type the singer, tap Add.</p>
-                    <div id="playerAddResults" class="space-y-1 mb-4"></div>
-                    <h3 class="font-bold text-gray-700 mb-2">Player queue</h3>
-                    <div id="playerQueueList" class="space-y-2 mb-4"></div>
                     <h3 class="font-bold text-gray-700 mb-2">Player library and settings <span class="text-sm font-semibold text-gray-500">(in the player tab)</span></h3>
                     <p class="text-xs text-gray-500 mb-2">These need the Mac's local files, so they live in the player tab: LYRX XML import, library search and metadata editing, karaoke folder, writing edits back to the XML, and the library backup. Use "Open player" above.</p>
-                    <h3 class="font-bold text-gray-700 mb-2">Pending requests <span id="playerPendingCount" class="text-sm font-semibold text-gray-500"></span></h3>
+                    <h3 class="font-bold text-gray-700 mb-2">Needs Attention - Pending <span id="playerPendingCount" class="text-sm font-semibold text-gray-500"></span></h3>
                     <div id="playerPendingList" class="space-y-2"></div>
                 </div>
             </div>
@@ -2613,7 +2604,9 @@
         const PLAYER_OFFLINE_MS = 60000;
         let playerPanelInterval = null;
         let playerPanelState = null;
-        let playerAddSearchTimer = null;
+        // v3.9.11: the pending requests the panel last showed, so
+        // Accept can send the whole request to the player.
+        let playerPendingRequests = [];
         function scrollToPlayerPanel() { document.getElementById('playerPanel').scrollIntoView({ behavior: 'smooth', block: 'start' }); }
         function setPlayerControlsDisabled(disabled) {
             document.querySelectorAll('#playerPanelLinked [data-pc]').forEach(el => { el.disabled = disabled; });
@@ -2663,31 +2656,18 @@
             document.getElementById('playerNowPlaying').innerHTML = np
                 ? '<div class="p-3 bg-indigo-50 border border-indigo-200 rounded-lg text-sm"><span class="font-bold text-indigo-800">Now playing: </span>' + escapeHTML(np.title) + ' - ' + escapeHTML(np.artist) + ' <span class="text-gray-500">(' + escapeHTML(np.singer || '') + ')</span></div>'
                 : '<div class="text-sm text-gray-400">Nothing playing right now.</div>';
-            const queue = data.queue || [];
-            const current = data.currentRotation || 1;
-            if (!queue.length) {
-                document.getElementById('playerQueueList').innerHTML = '<div class="text-sm text-gray-400">The player queue is empty.</div>';
-            } else {
-                let html = '';
-                let dividerShown = false;
-                queue.forEach(q => {
-                    const rot = q.rotation || 1;
-                    if (rot > current && !dividerShown) {
-                        html += '<div class="py-1 px-3 bg-purple-100 border border-purple-300 rounded-lg text-xs font-bold text-purple-800 text-center">Next Rotation</div>';
-                        dividerShown = true;
-                    }
-                    const isNow = String(q.queueId) === String(data.nowPlaying);
-                    html += '<div class="px-4 py-2 rounded-lg border text-sm text-gray-600 flex justify-between items-center gap-2' + (isNow ? ' bg-indigo-50 border-indigo-300' : ' bg-white border-gray-200') + (q.paused ? ' opacity-50' : '') + '">' +
-                        '<span><b class="text-gray-800">' + escapeHTML(q.singer || '') + '</b> &nbsp;' + escapeHTML(q.title) + ' <span class="text-gray-400">- ' + escapeHTML(q.artist) + '</span>' + (isNow ? ' <span class="text-xs font-bold text-indigo-700 bg-indigo-100 px-2 py-0.5 rounded">NOW PLAYING</span>' : '') + '</span>' +
-                        '<span class="flex items-center gap-2 shrink-0"><span class="text-gray-400">Rot ' + rot + (q.paused ? ' - paused' : '') + '</span>' +
-                        '<button data-pc data-qid="' + escapeHTML(String(q.queueId)) + '" data-paused="' + (q.paused ? '1' : '0') + '" onclick="playerPauseSinger(this.dataset.qid, this.dataset.paused !== \'1\')" class="px-2 py-1 bg-gray-200 hover:bg-gray-300 text-gray-700 rounded text-xs font-bold disabled:opacity-40"' + ((!online) ? ' disabled' : '') + '>' + (q.paused ? 'Resume singer' : 'Pause singer') + '</button></span></div>';
-                });
-                document.getElementById('playerQueueList').innerHTML = html;
-            }
+            // v3.9.11: the player queue display is gone from this
+            // panel (the queue lives in the player tab). The Now
+            // playing line above stays.
             const pending = data.pendingRequests || [];
+            // v3.9.11: the host Accepts a request here; the version
+            // dialog opens in the player tab (or the remembered
+            // pick is added with one click). Keep the list so
+            // Accept can send the whole request to the player.
+            playerPendingRequests = pending;
             document.getElementById('playerPendingCount').innerText = pending.length ? '(' + pending.length + ' waiting)' : '';
             document.getElementById('playerPendingList').innerHTML = pending.length === 0
-                ? '<div class="text-sm text-gray-400">No pending requests. New singer requests for this venue show up here first.</div>'
+                ? '<div class="text-sm text-gray-400">No requests need attention. New singer requests for this venue show up here for the host to accept.</div>'
                 : pending.map(r => `
                     <div class="p-3 bg-amber-50 rounded-lg border-l-4 border-amber-400 flex justify-between items-center">
                         <div>
@@ -2695,13 +2675,16 @@
                             <div class="text-sm text-gray-700">${escapeHTML(r.title)} - ${escapeHTML(r.artist)}</div>
                             <div class="text-xs text-gray-500">Singers: ${escapeHTML(String(r.singers))} - Pitch: ${escapeHTML(String(r.pitch))}</div>
                         </div>
-                        <button data-reqid="${escapeHTML(String(r.id))}" onclick="dismissPlayerRequest(this.dataset.reqid)" class="px-3 py-1.5 bg-gray-200 hover:bg-gray-300 text-gray-700 rounded text-sm font-bold shrink-0">Dismiss</button>
+                        <span class="flex gap-2 shrink-0">
+                        <button data-reqid="${escapeHTML(String(r.id))}" onclick="acceptPlayerRequest(this.dataset.reqid)" class="px-3 py-1.5 bg-indigo-600 hover:bg-indigo-500 text-white rounded text-sm font-bold">Accept</button>
+                        <button data-reqid="${escapeHTML(String(r.id))}" onclick="dismissPlayerRequest(this.dataset.reqid)" class="px-3 py-1.5 bg-gray-200 hover:bg-gray-300 text-gray-700 rounded text-sm font-bold">Dismiss</button>
+                        </span>
                     </div>`).join('');
         }
         // Sends one command to the player via the server queue.
-        // `extra` carries the command payload (queue-add, filler,
-        // pause-singer, ticker, ...). Play is resume: there is no
-        // separate 'play' command type.
+        // `extra` carries the command payload (accept-request,
+        // filler, pause-singer, ticker, ...). Play is resume:
+        // there is no separate 'play' command type.
         async function playerCommand(type, semitones, extra) {
             if (!currentActiveVenueData) return;
             const body = Object.assign({ type }, extra || {});
@@ -2723,8 +2706,20 @@
             const on = !(playerPanelState && playerPanelState.fillerOn);
             playerCommand('filler', undefined, { on });
         }
-        function playerPauseSinger(queueId, paused) {
-            playerCommand('pause-singer', undefined, { queueId, paused });
+        // v3.9.11: Accept sends the whole pending request to the
+        // player as an accept-request command. The player opens
+        // the version dialog for it (or adds the remembered pick
+        // with one click). The request leaves the pending list
+        // when the player adds or dismisses it.
+        async function acceptPlayerRequest(requestId) {
+            if (!currentActiveVenueData) return;
+            const r = (playerPendingRequests || []).find(x => String(x.id) === String(requestId));
+            if (!r) return;
+            await playerCommand('accept-request', undefined, {
+                requestId: r.id, name: r.name, initials: r.initials,
+                artist: r.artist, title: r.title, pitch: r.pitch,
+                singers: r.singers, trackId: r.trackId || undefined
+            });
         }
         // The player is served by this server, so its address is
         // known: /player/ for the operator tab (with this venue),
@@ -2736,53 +2731,6 @@
                 ? '/player/singer.html'
                 : '/player/?venue=' + encodeURIComponent(currentActiveVenueData.id);
             window.open(url, '_blank');
-        }
-        // Add a song from the mirrored player catalog: search
-        // GET /api/songs for the active venue (source 'player'
-        // when linked), then queue-add the picked trackId with
-        // the singer name. The search box is debounced so a
-        // keystroke does not fire a request per character.
-        function playerAddSearchChanged() {
-            if (playerAddSearchTimer) clearTimeout(playerAddSearchTimer);
-            playerAddSearchTimer = setTimeout(playerAddSearch, 300);
-        }
-        async function playerAddSearch() {
-            const box = document.getElementById('playerAddResults');
-            const q = (document.getElementById('playerAddSearch').value || '').trim();
-            if (!currentActiveVenueData || q.length < 2) {
-                box.innerHTML = '';
-                return;
-            }
-            let res;
-            try {
-                res = await fetch(`/api/songs?q=${encodeURIComponent(q)}&venueId=${encodeURIComponent(currentActiveVenueData.id)}`);
-            } catch (e) { return; }
-            if (!res.ok) return;
-            const data = await res.json();
-            const items = (data.items || []).slice(0, 8);
-            const addDisabled = !playerPanelState || !playerPanelState.browserPlayer ||
-                !playerPanelState.lastSeen || (Date.now() - Date.parse(playerPanelState.lastSeen)) > PLAYER_OFFLINE_MS;
-            if (!items.length) {
-                box.innerHTML = '<div class="text-sm text-gray-400">No matches in the player catalog' + (data.source === 'player' ? '' : ' (showing the shared library; the player catalog has not synced yet)') + '.</div>';
-                return;
-            }
-            box.innerHTML = items.map(c => {
-                const trackId = c.trackId || '';
-                return '<div class="px-3 py-2 bg-white rounded-lg border border-gray-200 text-sm flex justify-between items-center gap-2">' +
-                    '<span><b class="text-gray-800">' + escapeHTML(c.title) + '</b> <span class="text-gray-400">- ' + escapeHTML(c.artist) + '</span>' + (c.key ? ' <span class="text-xs text-gray-400">(' + escapeHTML(c.key) + ')</span>' : '') + '</span>' +
-                    (trackId
-                        ? '<button data-pc data-trackid="' + escapeHTML(trackId) + '" onclick="playerAddSong(this.dataset.trackid)" class="px-3 py-1 bg-indigo-600 hover:bg-indigo-500 text-white rounded text-sm font-bold shrink-0 disabled:opacity-40"' + (addDisabled ? ' disabled' : '') + '>Add</button>'
-                        : '<span class="text-xs text-gray-400 shrink-0">Library song: ask the singer to request it instead</span>') +
-                    '</div>';
-            }).join('');
-        }
-        async function playerAddSong(trackId) {
-            const singer = (document.getElementById('playerAddSinger').value || '').trim();
-            if (!singer) { alert('Type the singer name first.'); document.getElementById('playerAddSinger').focus(); return; }
-            if (!trackId) return;
-            await playerCommand('queue-add', undefined, { trackId, singer });
-            document.getElementById('playerAddSearch').value = '';
-            document.getElementById('playerAddResults').innerHTML = '';
         }
         async function dismissPlayerRequest(requestId) {
             if (!currentActiveVenueData) return;

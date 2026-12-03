@@ -1594,6 +1594,13 @@ function renderQueue() {
             saveQueueSession();
             refreshQueue();
         }));
+        // v3.9.11: swap the karaoke file of a queued song (the
+        // wrong version was picked). The dialog lists the other
+        // versions of the same song; the singer, pitch, rotation
+        // and position are kept.
+        li.appendChild(mkBtn('Change file', () => {
+            openVersionDialog({ mode: 'change-file', queueId: item.queueId, singer: item.singer, artist: item.artist, title: item.title, currentTrackId: item.trackId });
+        }));
         li.appendChild(mkBtn('Up', () => {
             state.queue.move(item.queueId, 'up');
             saveQueueSession();
@@ -1741,7 +1748,13 @@ function syncBody() {
         nowPlaying: q.nowPlaying,
         pitch: state.pitch,
         currentRotation: q.currentRotation,
-        sung: q.sung.slice(0, 100),
+        // v3.9.11: the sung entries carry the file they were sung
+        // from (the library track's LYRX path), so the server can
+        // record it in singer history for the remembered pick.
+        sung: q.sung.slice(0, 100).map(item => {
+            const track = item.trackId ? state.libraryById.get(String(item.trackId)) : null;
+            return Object.assign({}, item, { filePath: track ? (track.lyrxPath || '') : '' });
+        }),
         fillerOn: state.filler
     };
 }
@@ -1820,15 +1833,8 @@ async function applyServerCommand(cmd) {
             await resumePlayback();
         } else if (cmd.type === 'set-pitch') {
             setPitch(cmd.semitones || 0);
-        } else if (cmd.type === 'queue-add') {
-            const track = state.libraryById.get(cmd.trackId);
-            if (!track) setStatus('Dashboard add: track not in this library.');
-            else if (track.missing) setStatus('Dashboard add: that file is missing from the drive.');
-            else {
-                state.queue.add(track, cmd.singer || '');
-                saveQueueSession();
-                refreshQueue();
-            }
+        } else if (cmd.type === 'accept-request') {
+            await handleAcceptRequest(cmd);
         } else if (cmd.type === 'rotation-next') {
             state.queue.rotationNext();
             saveQueueSession();
@@ -1865,45 +1871,250 @@ async function applyServerCommands(commands) {
     return acked;
 }
 
-// Apply pending singer requests: add them to the queue the same
-// way a tap in the library does (placement + rotation rules, the
-// singer's own pitch for the song). Only successfully added
-// requests are acked; one that cannot be added (track not in
-// this library, file missing, singer already at the 5-song cap
-// or already singing that song) stays pending so the host sees
-// it in the dashboard and can dismiss it there.
+// v3.9.11: pending singer requests are NO LONGER auto-added.
+// They wait in the server's pending list until the host Accepts
+// one (the accept-request command, which opens the version dialog
+// in this tab, or adds the remembered pick with one click) or
+// Dismisses it in the dashboard. This function stays so the poll
+// loop's shape and the test hook are unchanged; it acks nothing.
 async function applyServerRequests(requests) {
-    const acked = [];
-    const seen = new Set();
-    for (const r of requests || []) {
-        const id = String(r.id || '');
-        if (!id || seen.has(id)) continue;
-        seen.add(id);
-        let track = null;
-        if (r.trackId) track = state.libraryById.get(String(r.trackId)) || null;
-        if (!track) {
-            const hits = Search.searchTracks(state.library, (r.artist || '') + ' ' + (r.title || ''), 5);
-            track = hits.find(t => (t.artist || '').toLowerCase() === String(r.artist || '').toLowerCase() &&
-                (t.title || '').toLowerCase() === String(r.title || '').toLowerCase()) || null;
+    return [];
+}
+
+// --- Host-picked song versions (v3.9.11) -------------------------------------
+// The host Accepts a pending request in the dashboard; the
+// accept-request command carries the request here, and this tab
+// owns the version choice. First the remembered pick: if this
+// singer sang this song before, the server says which exact file
+// the host picked then, and it is added with one click and no
+// dialog. Otherwise the version dialog opens here and the host
+// picks the file. The 5-song cap and duplicate guard are enforced
+// at pick time (the queue may have changed since the request
+// arrived); a blocked pick stays pending so the host can dismiss
+// it in the dashboard.
+function singerCapError(name, artist, title) {
+    const nameLower = String(name || '').trim().toLowerCase();
+    const mine = state.queue.state.queue.filter(q => String(q.singer || '').trim().toLowerCase() === nameLower);
+    if (mine.length >= 5) return (name || 'A singer') + ' already has 5 songs in the queue.';
+    if (mine.some(q => (q.artist || '').toLowerCase() === String(artist || '').toLowerCase() &&
+        (q.title || '').toLowerCase() === String(title || '').toLowerCase())) {
+        return (name || 'A singer') + ' already has ' + (title || '') + ' in the queue.';
+    }
+    return null;
+}
+
+// Ask the server for the most recent file this singer sang this
+// song from. Returns the pick ({ trackId, filePath, ... }) or null.
+async function lookupRememberedPick(req) {
+    if (!state.link || !state.venueId) return null;
+    try {
+        const q = new URLSearchParams({ name: req.name || '', initials: req.initials || '', artist: req.artist || '', title: req.title || '' });
+        const res = await state.link.adminFetch('/api/admin/venues/' + encodeURIComponent(state.venueId) + '/remembered-pick?' + q.toString(), { method: 'GET' });
+        if (res.status !== 200 || !res.data || !res.data.found) return null;
+        return res.data;
+    } catch (e) { return null; }
+}
+
+// Tell the server a pending request was added (it leaves the
+// pending list) or dismissed (it never reaches the queue).
+async function ackPendingRequest(requestId) {
+    if (!state.link || !state.venueId || !requestId) return false;
+    try {
+        const res = await state.link.adminFetch('/api/admin/venues/' + encodeURIComponent(state.venueId) + '/player-ack', {
+            method: 'POST', body: JSON.stringify({ requestIds: [String(requestId)], commandIds: [] })
+        });
+        return res.status === 200;
+    } catch (e) { return false; }
+}
+async function dismissPendingRequest(requestId) {
+    if (!state.link || !state.venueId || !requestId) return false;
+    try {
+        const res = await state.link.adminFetch('/api/admin/venues/' + encodeURIComponent(state.venueId) + '/player-dismiss-request', {
+            method: 'POST', body: JSON.stringify({ requestId: String(requestId) })
+        });
+        return res.status === 200;
+    } catch (e) { return false; }
+}
+
+async function handleAcceptRequest(cmd) {
+    const req = {
+        requestId: String(cmd.requestId || ''),
+        name: String(cmd.name || ''),
+        initials: String(cmd.initials || ''),
+        artist: String(cmd.artist || ''),
+        title: String(cmd.title || ''),
+        pitch: cmd.pitch !== undefined ? cmd.pitch : '0',
+        singers: cmd.singers || 1,
+        trackId: cmd.trackId || null
+    };
+    if (!req.requestId || !req.name || !req.artist || !req.title) {
+        setStatus('Accept: the request was missing its singer or song.');
+        return;
+    }
+    // Remembered pick first: same singer, same song, same file as
+    // last time, with one click and no dialog.
+    const remembered = await lookupRememberedPick(req);
+    if (remembered && remembered.trackId) {
+        const track = state.libraryById.get(String(remembered.trackId));
+        if (track && !track.missing && track.ostatus !== '1') {
+            const blocked = singerCapError(req.name, track.artist, track.title);
+            if (!blocked) {
+                const item = state.queue.add(track, req.name);
+                const pitch = parseInt(req.pitch, 10);
+                if (!isNaN(pitch)) item.pitch = Math.max(-5, Math.min(5, pitch));
+                saveQueueSession();
+                refreshQueue();
+                await ackPendingRequest(req.requestId);
+                setStatus('Added ' + track.title + ' for ' + req.name + ' (same version as last time).');
+                return;
+            }
+            // The singer hit the cap or already has the song: the
+            // request stays pending for the host to dismiss.
+            setStatus(blocked);
+            return;
         }
-        if (!track) { setStatus('Request from ' + (r.name || 'a singer') + ' is not in this library: ' + (r.title || '') + '.'); continue; }
-        if (track.missing) { setStatus('Request from ' + (r.name || 'a singer') + ' is missing from the drive: ' + (r.title || '') + '.'); continue; }
-        const nameLower = String(r.name || '').trim().toLowerCase();
-        const mine = state.queue.state.queue.filter(q => String(q.singer || '').trim().toLowerCase() === nameLower);
-        if (mine.length >= 5) { setStatus((r.name || 'A singer') + ' already has 5 songs in the queue.'); continue; }
-        if (mine.some(q => (q.artist || '').toLowerCase() === String(r.artist || '').toLowerCase() &&
-            (q.title || '').toLowerCase() === String(r.title || '').toLowerCase())) {
-            setStatus((r.name || 'A singer') + ' already has ' + (r.title || '') + ' in the queue.');
-            continue;
+        // The remembered file is gone or unplayable now: fall
+        // through to the dialog so the host can pick another
+        // version instead.
+    }
+    openVersionDialog({ mode: 'request', request: req });
+}
+
+// Every playable version of a song in this library: the same
+// artist (case-insensitive) and the same title, or the same title
+// with a parenthetical version tag ("Title (Remix)"). The version
+// tag is part of the title in LYRX, so the base title and its
+// tagged variants are different rows for the same song; the
+// requested title may itself carry a tag, in which case the base
+// title is searched too, so the host can switch between them.
+// Missing files and KCP streaming tracks (ostatus "1") are not
+// playable and are left out. The request's own trackId (the
+// version the singer tapped) sorts first when it is in the list.
+function findVersions(artist, title, preferredTrackId) {
+    const a = String(artist || '').trim().toLowerCase();
+    const t = String(title || '').trim().toLowerCase();
+    if (!a || !t) return [];
+    const base = t.replace(/\s*\([^)]*\)$/, '');
+    const roots = base === t ? [t] : [t, base];
+    const out = [];
+    for (const track of state.library) {
+        if ((track.artist || '').trim().toLowerCase() !== a) continue;
+        const tt = (track.title || '').trim().toLowerCase();
+        const hit = roots.some(r => tt === r || (tt.startsWith(r + ' (') && tt.endsWith(')')));
+        if (!hit) continue;
+        if (track.missing || track.ostatus === '1') continue;
+        out.push(track);
+    }
+    out.sort((x, y) => {
+        if (preferredTrackId) {
+            const xp = String(x.id) === String(preferredTrackId);
+            const yp = String(y.id) === String(preferredTrackId);
+            if (xp && !yp) return -1;
+            if (yp && !xp) return 1;
         }
-        const item = state.queue.add(track, r.name || '');
-        const pitch = parseInt(r.pitch, 10);
+        const byTitle = String(x.title || '').localeCompare(String(y.title || ''));
+        if (byTitle) return byTitle;
+        return String(x.id || '').localeCompare(String(y.id || ''));
+    });
+    return out;
+}
+
+// The version dialog: one dialog for both jobs. In 'request' mode
+// the host picks the file for a pending singer request; in
+// 'change-file' mode the host swaps the file of a queue item that
+// is already queued. Each version row is one click: no separate
+// confirm. Dismiss (request mode only) drops the pending request
+// on the server; Close / Not now leaves it pending.
+let versionDialogCtx = null;
+function openVersionDialog(ctx) {
+    versionDialogCtx = ctx;
+    const isRequest = ctx.mode === 'request';
+    const artist = isRequest ? ctx.request.artist : ctx.artist;
+    const title = isRequest ? ctx.request.title : ctx.title;
+    const singer = isRequest ? ctx.request.name : ctx.singer;
+    $('versionDialogTitle').textContent = isRequest ? 'Pick a version for ' + singer : 'Change file for ' + singer;
+    $('versionDialogSub').textContent = (artist ? artist + ' - ' : '') + title +
+        (isRequest ? '  ·  Pitch ' + (ctx.request.pitch || '0') + '  ·  ' + (ctx.request.singers || 1) + ' singer' + ((ctx.request.singers || 1) > 1 ? 's' : '') : '');
+    const versions = findVersions(artist, title, isRequest ? ctx.request.trackId : ctx.currentTrackId);
+    renderVersionList(versions);
+    $('dismissVersionBtn').style.display = isRequest ? '' : 'none';
+    $('versionDialogStatus').textContent = '';
+    const dlg = $('versionDialog');
+    if (dlg && !dlg.open) dlg.showModal();
+}
+function renderVersionList(versions) {
+    const list = $('versionList');
+    list.innerHTML = '';
+    if (!versions.length) {
+        const li = document.createElement('li');
+        li.className = 'empty';
+        li.textContent = 'No version of this song is in this library, or every copy is missing from the drive. Dismiss the request, or close this and add the file first.';
+        list.appendChild(li);
+        return;
+    }
+    for (const track of versions) {
+        const li = document.createElement('li');
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.className = 'version-pick';
+        const fileName = (track.lyrxPath || '').split('/').filter(Boolean).pop() || String(track.id || '');
+        const kind = track.kind === 'video' ? 'VIDEO' : (track.kind === 'audio' ? 'AUDIO' : 'CDG');
+        b.textContent = (track.artist ? track.artist + ' - ' : '') + track.title + '  [' + kind + ']  ' + fileName;
+        b.addEventListener('click', () => pickVersion(track));
+        li.appendChild(b);
+        list.appendChild(li);
+    }
+}
+async function pickVersion(track) {
+    const ctx = versionDialogCtx;
+    if (!ctx || !track) return;
+    if (ctx.mode === 'request') {
+        const req = ctx.request;
+        const blocked = singerCapError(req.name, track.artist, track.title);
+        if (blocked) {
+            $('versionDialogStatus').textContent = blocked + ' The request stays pending.';
+            return;
+        }
+        const item = state.queue.add(track, req.name);
+        const pitch = parseInt(req.pitch, 10);
         if (!isNaN(pitch)) item.pitch = Math.max(-5, Math.min(5, pitch));
         saveQueueSession();
         refreshQueue();
-        acked.push(id);
+        await ackPendingRequest(req.requestId);
+        closeVersionDialog();
+        setStatus('Added ' + track.title + ' for ' + req.name + '.');
+    } else {
+        const item = state.queue.state.queue.find(q => q.queueId === ctx.queueId);
+        if (!item) { closeVersionDialog(); return; }
+        const wasPlaying = state.queue.state.nowPlaying === ctx.queueId;
+        item.trackId = track.id;
+        item.artist = track.artist;
+        item.title = track.title;
+        item.kind = track.kind;
+        saveQueueSession();
+        refreshQueue();
+        closeVersionDialog();
+        setStatus('Changed the file for ' + (item.singer || '') + ' to ' + track.title + '.');
+        if (wasPlaying) {
+            // The song on stage just changed file: restart it
+            // from the new file instead of finishing the old one.
+            stopPlayback();
+            state.current = null;
+            await loadTrack(item, true);
+        }
     }
-    return acked;
+}
+async function dismissVersionRequest() {
+    const ctx = versionDialogCtx;
+    if (!ctx || ctx.mode !== 'request') { closeVersionDialog(); return; }
+    await dismissPendingRequest(ctx.request.requestId);
+    closeVersionDialog();
+    setStatus('Request dismissed.');
+}
+function closeVersionDialog() {
+    versionDialogCtx = null;
+    const dlg = $('versionDialog');
+    if (dlg && dlg.open) dlg.close();
 }
 
 // Filler music: when filler mode is on and no singer is singing,
@@ -2670,6 +2881,11 @@ function wireUI() {
     $('editOverlaysBtn').addEventListener('click', () => {
         if (window.KaraokeOverlaysEditor) window.KaraokeOverlaysEditor.open(state.venueId);
     });
+    // Version dialog (v3.9.11): Close / Not now leave a pending
+    // request pending; Dismiss drops it on the server.
+    $('closeVersionBtn').addEventListener('click', closeVersionDialog);
+    $('notNowVersionBtn').addEventListener('click', closeVersionDialog);
+    $('dismissVersionBtn').addEventListener('click', dismissVersionRequest);
     // --- show link (v3.9) -------------------------------------------------
     const loginForm = $('serverLogin');
     if (loginForm) loginForm.addEventListener('submit', async (ev) => {
@@ -2778,6 +2994,9 @@ async function init() {
         loadLibraryFromDb, searchLibrary, loadTrack,
         resolver: function () { return resolver; },
         initServerLink, applyServerCommands, applyServerRequests,
+        handleAcceptRequest, findVersions, openVersionDialog, closeVersionDialog,
+        pickVersion, lookupRememberedPick, ackPendingRequest, dismissPendingRequest,
+        singerCapError,
         syncBody, catalogForPush, backupForPush,
         setFiller, startFillerTrack, writeBackXml, restoreBackup,
         backupNow, resumePlayback, bumpCatalogVersion,
