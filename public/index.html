@@ -202,7 +202,7 @@
             <p id="modalSongTitle" class="text-gray-600 text-base sm:text-lg mb-6 font-semibold"></p>
             
             <form id="requestForm" class="space-y-5">
-                <input type="hidden" id="reqArtist"><input type="hidden" id="reqTitle">
+                <input type="hidden" id="reqArtist"><input type="hidden" id="reqTitle"><input type="hidden" id="reqTrackId">
                 <div>
                     <label class="block text-sm sm:text-base font-semibold text-gray-700 mb-1.5">Your Name</label>
                     <input type="text" id="reqName" required class="w-full p-3.5 border border-gray-300 rounded-xl text-base sm:text-lg focus:ring-2 theme-ring outline-none">
@@ -489,7 +489,9 @@
                 return;
             }
 
-            const res = await fetch(`/api/songs?q=${encodeURIComponent(query)}`);
+            // v3.7: pass the venue so a linked player's catalog is
+            // searched instead of the shared library.
+            const res = await fetch(`/api/songs?q=${encodeURIComponent(query)}${venueParam ? '&venueId=' + encodeURIComponent(venueParam) : ''}`);
             const data = await res.json();
             const songs = data.items;
             const totalCount = data.total.toLocaleString();
@@ -507,7 +509,7 @@
             songList.innerHTML = songs.length === 0 
                 ? '<div class="p-6 text-center text-gray-500 text-base sm:text-lg">No songs found.</div>' 
                 : songs.map(song => `
-                    <div class="p-4 sm:p-5 hover:bg-gray-50 cursor-pointer flex justify-between items-center transition" data-artist="${escapeHTML(song.artist)}" data-title="${escapeHTML(song.title)}" onclick="openModal(this.dataset.artist, this.dataset.title)">
+                    <div class="p-4 sm:p-5 hover:bg-gray-50 cursor-pointer flex justify-between items-center transition" data-artist="${escapeHTML(song.artist)}" data-title="${escapeHTML(song.title)}" data-trackid="${escapeHTML(song.trackId || '')}" onclick="openModal(this.dataset.artist, this.dataset.title, this.dataset.trackid)">
                         <div>
                             <div class="font-bold text-gray-900 text-base sm:text-lg">${escapeHTML(song.title)}</div>
                             <div class="text-sm sm:text-base text-gray-500">${escapeHTML(song.artist)}</div>
@@ -578,7 +580,10 @@
             if (pitch) document.getElementById('reqPitch').value = pitch;
         }
 
-        function openModal(artist, title) {
+        // v3.7: trackId is set when the song came from a player
+        // catalog result; it rides along with the request so the
+        // player can match it to its track. Library songs have none.
+        function openModal(artist, title, trackId) {
             if (currentConfig && !currentConfig.requestsEnabled) {
                 showToast('Requests are currently paused by the host.', true);
                 return;
@@ -586,6 +591,7 @@
             document.getElementById('modalSongTitle').innerText = `${title} by ${artist}`;
             document.getElementById('reqArtist').value = artist;
             document.getElementById('reqTitle').value = title;
+            document.getElementById('reqTrackId').value = trackId || '';
             requestModal.classList.remove('hidden');
         }
 
@@ -604,6 +610,10 @@
                 artist: document.getElementById('reqArtist').value, title: document.getElementById('reqTitle').value,
                 venueId: venueParam || undefined,
             };
+            // v3.7: only send trackId when the song came from a
+            // player catalog result.
+            const trackId = document.getElementById('reqTrackId').value;
+            if (trackId) payload.trackId = trackId;
 
             localStorage.setItem('k_name', payload.name);
             localStorage.setItem('k_initials', payload.initials);

@@ -712,3 +712,35 @@ changed; this addendum only covers what v3.3 adds and fixes.
 - The v3.5 regression (35), Phase C (37), Phase D (35),
   Phase E (23, with the two-venue assumption corrected to one),
   and Phase F (25) suites were re-run against the v3.6 code.
+
+---
+
+## v3.7 addendum (2026-12-01) - player sync + H1/H2 fixes
+
+### 1. H1 fixed: `/api/setup/songs` was not owner-only and not setup-gated
+
+- **The hole:** the endpoint carried `requireAdmin` only. Any host account could add songs to the shared library at any time, including long after setup finished, bypassing the v3.2/v3.3 owner-only library rule. It also stored artist/title unbounded (the other song endpoints slice to 200 chars).
+- **The fix:** `requireOwner` after `requireAdmin`, a 400 when `isSetupComplete()` is already true ("Setup is already complete. Add songs from the dashboard (Songs menu) instead."), and artist/title sliced to 200 chars. Live-tested: host gets 403, owner after setup gets 400, owner during setup can still add (see TESTS.md).
+
+### 2. H2 fixed: default bind host + loud certbot failure
+
+- **The hole:** `server.js` defaulted `BIND_HOST` to `0.0.0.0`, so a bare install (no `setup-web` run yet) listened on the whole network on port 12345. And `setup-web` treated a certbot failure as a warning and carried on, so an operator could walk away believing HTTPS was live when it was not.
+- **The fix:** the server default is now `127.0.0.1`; `install.sh` pins `BIND_HOST=127.0.0.1` in `.env` on every install/update (the existing `setup-web` pin stays). A certbot failure now prints a prominent `CERTBOT FAILED - NO HTTPS CERTIFICATE` banner to stderr and `die`s, so `setup-web` exits non-zero. Verified by code-path inspection and `bash -n`; certbot was not run for real in this environment (see TESTS.md).
+
+### 3. Review note: the new player endpoints
+
+The player sync surface was reviewed with the same lens as the v3.1 audit. What was checked and what holds:
+
+- **Token storage:** the venue record stores only the SHA-256 hex of the link token (`playerTokenHash`). The plaintext token exists only in the one response that generates it. No endpoint returns the hash: `publicVenue()` strips it from every venue object the server sends (`/api/venues`, venue create/update/code, `/api/config`, wizard venue step). The token is 32 random bytes (64 hex chars).
+- **Token compare:** `playerTokenMatches()` hashes the presented token and compares with `crypto.timingSafeEqual` on equal-length buffers, returning false (never throwing) on a length mismatch, the same pattern as `verifyPassword`. A missing token, a missing stored hash, or a venue with no link at all all fail closed to 401.
+- **Auth scope:** the player routes resolve the venue by its public short code (case-insensitive, uppercased server-side). Unknown code is 404, and the 404 comes before any token check, so it leaks nothing about tokens. The player token grants exactly the three player endpoints for that one venue: sync, inbox, ack. It cannot read or touch any admin endpoint (those need an admin session token), and it cannot reach other venues.
+- **Rate limiting:** all three player endpoints sit behind the existing `publicLimiter` (60/min per IP), the same limiter as the public singer writes.
+- **No song files accepted:** the sync endpoint takes JSON only. Queue, sung, and catalog entries are rebuilt field-by-field by the `cleanPlayer*` helpers (string slices, ints clamped, unknown fields dropped), so a sync can never store a file, a path, or an unbounded string. Catalog entries are metadata only (trackId/artist/title/key/genre); the server has no upload path for audio, video, or CDG anywhere in the player flow.
+- **Bounds:** queue and sung lists are capped at 500 entries, catalog at 200,000 entries, pending requests at 500 (same safety valve as the local inbox), set-pitch semitones clamped to -5..+5, sync pitch clamped to -5..+5, rotations clamped to >= 1. The 2 MB JSON body cap still applies.
+- **Admin player endpoints:** all `requireAdmin` plus an own-venue check (`ownPlayerVenue` returns 404 for a foreign venue id, same as the other venue endpoints). `player-command` rejects an unknown type with 400 and refuses (400) when no player is linked. Command ids are server-generated (`cmd-` + timestamp + random). Revoking a token only deletes the hash; the player's synced state files stay on disk and are inert without a token.
+- **Unlinked venues unchanged:** the player branch in `POST /api/request` runs only when the resolved venue has `playerTokenHash` set. Otherwise the local inbox push runs byte-for-byte as before (same cap, same duplicate guard, same response shape). `/api/songs` falls back to the global library whenever the venue has no mirrored catalog or the catalog is empty.
+- **Residual risks (accepted):** player tokens never expire (same as admin session tokens, which also live until restart); a leaked token lets whoever holds it sync a fake player state for that one venue and drain its pending requests, until the host revokes it. There is no per-venue file locking beyond the existing atomic-write pattern (last write wins). The player state files under `players/` are not covered by `install.sh` backup/rollback, which backs up code only; they are runtime state like `hosts/`, and a reinstall keeps them in place because the installer never deletes the app directory.
+
+### Tests (v3.7)
+
+Full record in TESTS.md: 40+ checks covering the player link flow (token generate/sync/inbox/ack, 401/404, admin view, command, dismiss, catalog search, request routing to the player, H1 live checks, H2 checks) plus the v3.6 regression set for the touched areas (wizard one-venue, local requests for an unlinked venue, rotation endpoints).

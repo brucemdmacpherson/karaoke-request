@@ -1,3 +1,25 @@
+# Karaoke Request System v3.7 - Changes (2026-12-01)
+
+## NEW in v3.7: Karaoke player sync (server side)
+
+- **The karaoke player and the request system now talk to each other.** The player (a separate app, built in parallel) runs the show locally on the host's Mac and syncs with this server: it pushes its queue, now-playing song, pitch, rotation, and sung list, plus a mirror of its song catalog (artist/title/key/genre/trackId only, never song files). The server holds no audio, video, or CDG files, only that metadata.
+- **Link a venue to a player.** In the dashboard, Venue > Modify Current Venue has a Player link section: Generate link token shows a token once (with a Copy button and the exact config.json sync block to paste into the player), and Revoke link cuts it off. The token itself is never stored: only its SHA-256 hash lives on the venue record, and the hash is never sent to any browser.
+- **Singer requests go to the player when one is linked.** For a linked venue, a singer's request lands in the player's pending list (the player picks it up on its next poll) instead of the local inbox. The 5-song cap and duplicate guard count the pending requests plus the player's last-synced queue. A venue without a linked player works exactly as v3.6 did: local inbox, local rotation, nothing changes.
+- **Song search follows the player.** When the venue has a mirrored player catalog, the singer song book searches that catalog (same bounded-term, accent-insensitive rules) and returns the trackId with each result, so the request can be matched to the player's track. Unlinked venues search the shared library as before. The response now says which one answered (`source: 'player'` or `source: 'library'`).
+- **Player panel in the dashboard.** A Player button in the nav jumps to a new panel under the Sung Tonight list. For the active venue when linked, it shows the synced player state (now playing, queue grouped by rotation with the Next Rotation divider, pending requests) refreshed every 10 seconds, plus Next, Pause, Resume, pitch - / +, and a Dismiss button per pending request. When no player is linked, the panel says the venue works as before (local queue) and points at the Player link section.
+- **Player API (the contract the player implements):** `POST /api/player/:venueCode/sync` (queue, nowPlaying, pitch, currentRotation, sung, optional catalog + catalogVersion), `GET /api/player/:venueCode/inbox` (pending requests + commands), `POST /api/player/:venueCode/ack` (confirm receipt). Auth is `Authorization: Bearer <token>` against the venue's token hash, compared timing-safe; missing or wrong token is 401, unknown venue code is 404. Admin endpoints: generate/revoke token, view the synced player state, queue a command (`next`, `pause`, `resume`, `set-pitch` with semitones clamped to -5..+5), dismiss a pending request. All player endpoints are rate-limited with the public limiter.
+
+## FIXED in v3.7: H1 and H2 from the pre-deploy review
+
+- **H1: the setup wizard's song endpoint was owner-only in name only.** `POST /api/setup/songs` had `requireAdmin` but no `requireOwner` and no check that setup was still incomplete, so any host could add songs at any time after setup, bypassing the owner-only library rule. It now requires the owner, returns 400 once setup is complete ("Setup is already complete..."), and slices artist/title to 200 chars like the other song endpoints.
+- **H2: the server no longer listens on the network by default, and a failed certbot can no longer slip past.** The default `BIND_HOST` is now `127.0.0.1` (was `0.0.0.0`), and `install.sh` pins `BIND_HOST=127.0.0.1` in `.env` on every install/update, not just inside `setup-web`. A certbot failure in `setup-web` now prints a prominent failure banner and exits non-zero, so the operator cannot miss that HTTPS is not live.
+
+## v3.7 addendum (2026-12-01) - player sync review note
+
+See AUDIT.md for the review note on the new player endpoints (token hashing, timing-safe compare, rate limiting, no song files accepted) and the H1/H2 fixes. Test record in TESTS.md.
+
+---
+
 # Karaoke Request System v3.6 - Changes (2026-12-01)
 
 ## NEW in v3.6: Setup wizard renames the placeholder venue

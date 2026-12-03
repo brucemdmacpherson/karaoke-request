@@ -123,6 +123,11 @@
                         🎤 History
                     </button>
 
+                    <!-- PLAYER PANEL BUTTON (v3.7) - linked karaoke player state -->
+                    <button onclick="scrollToPlayerPanel()" class="bg-indigo-600 hover:bg-indigo-500 px-3 py-2 rounded font-semibold shadow-sm text-sm transition flex items-center gap-1">
+                        🎛️ Player
+                    </button>
+
                     <!-- SINGER MODE BUTTON (v2.4) - host adds singers for them -->
                     <button onclick="openSingerModeModal()" class="bg-green-600 hover:bg-green-500 px-3 py-2 rounded font-semibold shadow-sm text-sm transition flex items-center gap-1">
                         🎤 Singer Mode
@@ -190,6 +195,35 @@
             <h2 class="text-xl font-bold mt-10 mb-3 text-gray-800">✅ Sung Tonight <span id="sungCount" class="text-sm font-semibold text-gray-500"></span></h2>
             <div id="sungList" class="space-y-2 mb-3"></div>
             <button onclick="clearSung()" class="text-sm text-gray-500 hover:text-red-600 hover:underline font-medium">Clear sung list</button>
+
+            <!-- PLAYER PANEL (v3.7): the linked karaoke player's synced
+                 state for the active venue, refreshed every 10 seconds.
+                 When no player is linked, the venue works as before
+                 (local inbox + rotation) and this panel says so. -->
+            <h2 class="text-xl font-bold mt-10 mb-3 text-gray-800">🎛️ Player <span id="playerPanelVenue" class="text-sm font-semibold text-gray-500"></span></h2>
+            <div id="playerPanel" class="bg-white rounded-xl border border-gray-200 shadow-sm p-5">
+                <div id="playerPanelUnlinked">
+                    <p class="text-sm text-gray-600">No player is linked to this venue, so the venue works as before: requests land in the local inbox above and the host runs the rotation here.</p>
+                    <p class="text-sm text-gray-600 mt-2">To link the karaoke player, open Venue, Modify Current Venue, and use the Player link section to generate a token.</p>
+                </div>
+                <div id="playerPanelLinked" class="hidden">
+                    <div class="flex flex-wrap items-center gap-2 mb-4">
+                        <button onclick="playerCommand('next')" class="px-4 py-2 bg-indigo-600 hover:bg-indigo-500 text-white rounded-lg font-bold text-sm shadow-sm">⏭️ Next</button>
+                        <button onclick="playerCommand('pause')" class="px-4 py-2 bg-amber-500 hover:bg-amber-600 text-white rounded-lg font-bold text-sm shadow-sm">⏸️ Pause</button>
+                        <button onclick="playerCommand('resume')" class="px-4 py-2 bg-green-600 hover:bg-green-500 text-white rounded-lg font-bold text-sm shadow-sm">▶️ Resume</button>
+                        <span class="text-sm text-gray-500 ml-2">Pitch:</span>
+                        <button onclick="playerPitchStep(-1)" class="px-3 py-2 bg-gray-200 hover:bg-gray-300 text-gray-800 rounded-lg font-bold text-sm">-</button>
+                        <span id="playerPitchLabel" class="text-sm font-bold text-gray-800 w-8 text-center">0</span>
+                        <button onclick="playerPitchStep(1)" class="px-3 py-2 bg-gray-200 hover:bg-gray-300 text-gray-800 rounded-lg font-bold text-sm">+</button>
+                        <span id="playerLastSeen" class="text-xs text-gray-400 ml-auto"></span>
+                    </div>
+                    <div id="playerNowPlaying" class="mb-4"></div>
+                    <h3 class="font-bold text-gray-700 mb-2">Player queue</h3>
+                    <div id="playerQueueList" class="space-y-2 mb-4"></div>
+                    <h3 class="font-bold text-gray-700 mb-2">Pending requests <span id="playerPendingCount" class="text-sm font-semibold text-gray-500"></span></h3>
+                    <div id="playerPendingList" class="space-y-2"></div>
+                </div>
+            </div>
         </div>
     </div>
 
@@ -233,6 +267,28 @@
                     <div>
                         <label class="block text-sm font-semibold text-gray-600 mb-1">Button label</label>
                         <input id="vTipLabel" type="text" class="w-full px-3 py-2 border border-gray-300 rounded-lg" maxlength="60" placeholder="Tip the Host">
+                    </div>
+                </div>
+                <!-- PLAYER LINK (v3.7): link this venue to the karaoke
+                     player app. The token is shown once when generated;
+                     only its hash is stored on the server. -->
+                <div class="border-t border-gray-200 pt-4" id="playerLinkSection">
+                    <h3 class="font-bold text-gray-700 mb-2">🎛️ Player link (karaoke player sync)</h3>
+                    <p class="text-xs text-gray-400 mb-2">Link this venue to the karaoke player so the player runs the queue and singer requests go to it. The player needs the token below in its config.</p>
+                    <p id="playerLinkStatus" class="text-sm font-semibold text-gray-700 mb-1">No player linked yet.</p>
+                    <p id="playerLinkLastSeen" class="text-xs text-gray-500 mb-3"></p>
+                    <div id="playerTokenBox" class="hidden mb-3">
+                        <label class="block text-sm font-semibold text-gray-600 mb-1">Link token (shown once, copy it now)</label>
+                        <div class="flex gap-2">
+                            <input id="playerTokenField" type="text" readonly class="flex-1 px-3 py-2 border border-gray-300 rounded-lg text-xs font-mono bg-gray-50">
+                            <button type="button" onclick="copyPlayerToken()" class="px-3 py-2 bg-gray-200 text-gray-800 rounded-lg font-semibold text-sm">Copy</button>
+                        </div>
+                        <p class="text-xs text-gray-500 mt-2">Paste this into the player config.json sync block:</p>
+                        <pre id="playerTokenConfig" class="text-xs bg-gray-900 text-green-200 rounded-lg p-3 mt-1 overflow-x-auto whitespace-pre"></pre>
+                    </div>
+                    <div class="flex gap-2">
+                        <button type="button" onclick="generatePlayerToken()" class="px-3 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg font-semibold text-sm">Generate link token</button>
+                        <button type="button" id="revokePlayerTokenBtn" onclick="revokePlayerToken()" class="px-3 py-2 bg-red-100 hover:bg-red-200 text-red-700 rounded-lg font-semibold text-sm hidden">Revoke link</button>
                     </div>
                 </div>
                 <div class="flex space-x-2 pt-3 pb-4 -mx-6 px-6 border-t border-gray-200 rounded-b-xl z-10 sticky bottom-0 bg-white items-center">
@@ -844,6 +900,7 @@
                 document.getElementById('venueScreen').classList.add('hidden');
                 document.getElementById('loginScreen').classList.remove('hidden');
                 if (pollInterval) clearInterval(pollInterval);
+                if (playerPanelInterval) clearInterval(playerPanelInterval);
             }
             return res;
         }
@@ -883,6 +940,7 @@
             sessionStorage.removeItem('adminVenue');
             currentAccount = null;
             if (pollInterval) clearInterval(pollInterval);
+            if (playerPanelInterval) clearInterval(playerPanelInterval);
             document.getElementById('mainDashboard').classList.add('hidden');
             document.getElementById('venueScreen').classList.add('hidden');
             document.getElementById('loginScreen').classList.remove('hidden');
@@ -944,12 +1002,16 @@
             refreshDashboard();
             if (pollInterval) clearInterval(pollInterval);
             pollInterval = setInterval(refreshDashboard, 3000);
+            loadPlayerPanel();
+            if (playerPanelInterval) clearInterval(playerPanelInterval);
+            playerPanelInterval = setInterval(loadPlayerPanel, 10000);
         }
 
         function changeVenue() {
             document.getElementById('mainDashboard').classList.add('hidden');
             sessionStorage.removeItem('adminVenue');
             if (pollInterval) clearInterval(pollInterval);
+            if (playerPanelInterval) clearInterval(playerPanelInterval);
             loadVenues();
         }
 
@@ -2110,6 +2172,7 @@
             document.getElementById('vTipUrl').value = currentActiveVenueData.tipUrl || '';
             document.getElementById('vTipLabel').value = currentActiveVenueData.tipLabel || 'Tip the Host';
             loadVenueTipNote();
+            loadPlayerLink();
             document.getElementById('deleteVenueBtn').classList.remove('hidden');
             document.getElementById('settingsModal').classList.remove('hidden');
         }
@@ -2126,6 +2189,7 @@
             document.getElementById('vTipUrl').value = "";
             document.getElementById('vTipLabel').value = "Tip the Host";
             loadVenueTipNote();
+            loadPlayerLink();
             document.getElementById('deleteVenueBtn').classList.add('hidden');
             document.getElementById('settingsModal').classList.remove('hidden');
         }
@@ -2140,6 +2204,68 @@
                 const off = s.footer && s.footer.showTip === false;
                 document.getElementById('venueTipOwnerOffNote').classList.toggle('hidden', !off);
             } catch (e) { /* note is cosmetic; ignore failures */ }
+        }
+
+        // v3.7: Player link section in the venue form. The token is
+        // shown once when generated; the server stores only its hash.
+        async function loadPlayerLink() {
+            const section = document.getElementById('playerLinkSection');
+            const venueId = document.getElementById('vEditId').value;
+            if (!venueId) { section.classList.add('hidden'); return; }
+            section.classList.remove('hidden');
+            document.getElementById('playerTokenBox').classList.add('hidden');
+            try {
+                const res = await adminFetch(`/api/admin/venues/${encodeURIComponent(venueId)}/player`);
+                if (!res.ok) return;
+                const data = await res.json();
+                document.getElementById('playerLinkStatus').innerText = data.linked ? 'Player linked.' : 'No player linked yet.';
+                document.getElementById('playerLinkLastSeen').innerText = data.linked
+                    ? (data.lastSeen ? 'Last seen: ' + new Date(data.lastSeen).toLocaleString() : 'Linked, but the player has not synced yet.')
+                    : '';
+                document.getElementById('revokePlayerTokenBtn').classList.toggle('hidden', !data.linked);
+            } catch (e) { /* link status is cosmetic; ignore failures */ }
+        }
+        async function generatePlayerToken() {
+            const venueId = document.getElementById('vEditId').value;
+            if (!venueId) return;
+            if (!confirm("Generate a new link token? The old token stops working right away.")) return;
+            const res = await adminFetch(`/api/admin/venues/${encodeURIComponent(venueId)}/player-token`, { method: 'POST' });
+            if (!res.ok) { alert("Failed to generate a link token."); return; }
+            const data = await res.json();
+            const venue = currentActiveVenueData || {};
+            document.getElementById('playerTokenField').value = data.token;
+            document.getElementById('playerTokenConfig').textContent =
+                '"sync": {\n' +
+                '  "enabled": true,\n' +
+                '  "serverUrl": "' + location.origin + '",\n' +
+                '  "venueCode": "' + (venue.code || '') + '",\n' +
+                '  "token": "' + data.token + '"\n' +
+                '}';
+            document.getElementById('playerTokenBox').classList.remove('hidden');
+            document.getElementById('playerLinkStatus').innerText = 'Player linked.';
+            document.getElementById('playerLinkLastSeen').innerText = '';
+            document.getElementById('revokePlayerTokenBtn').classList.remove('hidden');
+        }
+        async function revokePlayerToken() {
+            const venueId = document.getElementById('vEditId').value;
+            if (!venueId) return;
+            if (!confirm("Revoke the player link? The player will stop syncing until you generate a new token.")) return;
+            const res = await adminFetch(`/api/admin/venues/${encodeURIComponent(venueId)}/player-token/revoke`, { method: 'POST' });
+            if (!res.ok) { alert("Failed to revoke the link."); return; }
+            document.getElementById('playerTokenBox').classList.add('hidden');
+            document.getElementById('playerLinkStatus').innerText = 'No player linked yet.';
+            document.getElementById('playerLinkLastSeen').innerText = '';
+            document.getElementById('revokePlayerTokenBtn').classList.add('hidden');
+            loadPlayerPanel();
+        }
+        function copyPlayerToken() {
+            const field = document.getElementById('playerTokenField');
+            field.select();
+            if (navigator.clipboard && navigator.clipboard.writeText) {
+                navigator.clipboard.writeText(field.value);
+            } else {
+                document.execCommand('copy');
+            }
         }
 
         function closeSettings() { document.getElementById('settingsModal').classList.add('hidden'); }
@@ -2407,6 +2533,93 @@
         // v2.1: dashboard refresh covers the request inbox, the rotation,
         // and the sung list together.
         function refreshDashboard() { fetchInbox(); fetchQueue(); fetchSung(); }
+
+        // v3.7: Player panel. Shows the linked player's synced state
+        // for the active venue (now playing, queue grouped by
+        // rotation, pending requests) and sends host commands to it.
+        // Refreshed every 10 seconds; unlinked venues show the
+        // local-queue note instead.
+        let playerPanelInterval = null;
+        let playerPanelState = null;
+        function scrollToPlayerPanel() { document.getElementById('playerPanel').scrollIntoView({ behavior: 'smooth', block: 'start' }); }
+        async function loadPlayerPanel() {
+            if (!currentActiveVenueData) return;
+            const venueId = currentActiveVenueData.id;
+            document.getElementById('playerPanelVenue').innerText = ' - ' + currentActiveVenueData.name;
+            let res;
+            try { res = await adminFetch(`/api/admin/venues/${encodeURIComponent(venueId)}/player`); } catch (e) { return; }
+            if (!res.ok) return;
+            const data = await res.json();
+            playerPanelState = data;
+            document.getElementById('playerPanelUnlinked').classList.toggle('hidden', data.linked);
+            document.getElementById('playerPanelLinked').classList.toggle('hidden', !data.linked);
+            if (!data.linked) return;
+            document.getElementById('playerLastSeen').innerText = data.lastSeen
+                ? 'Last seen ' + new Date(data.lastSeen).toLocaleTimeString()
+                : 'Player has not synced yet';
+            const pitch = data.pitch || 0;
+            document.getElementById('playerPitchLabel').innerText = pitch > 0 ? '+' + pitch : String(pitch);
+            const np = (data.queue || []).find(q => String(q.queueId) === String(data.nowPlaying));
+            document.getElementById('playerNowPlaying').innerHTML = np
+                ? '<div class="p-3 bg-indigo-50 border border-indigo-200 rounded-lg text-sm"><span class="font-bold text-indigo-800">Now playing: </span>' + escapeHTML(np.title) + ' - ' + escapeHTML(np.artist) + ' <span class="text-gray-500">(' + escapeHTML(np.singer || '') + ')</span></div>'
+                : '<div class="text-sm text-gray-400">Nothing playing right now.</div>';
+            const queue = data.queue || [];
+            const current = data.currentRotation || 1;
+            if (!queue.length) {
+                document.getElementById('playerQueueList').innerHTML = '<div class="text-sm text-gray-400">The player queue is empty.</div>';
+            } else {
+                let html = '';
+                let dividerShown = false;
+                queue.forEach(q => {
+                    const rot = q.rotation || 1;
+                    if (rot > current && !dividerShown) {
+                        html += '<div class="py-1 px-3 bg-purple-100 border border-purple-300 rounded-lg text-xs font-bold text-purple-800 text-center">Next Rotation</div>';
+                        dividerShown = true;
+                    }
+                    html += '<div class="px-4 py-2 bg-white rounded-lg border border-gray-200 text-sm text-gray-600 flex justify-between' + (q.paused ? ' opacity-50' : '') + '">' +
+                        '<span><b class="text-gray-800">' + escapeHTML(q.singer || '') + '</b> &nbsp;' + escapeHTML(q.title) + ' <span class="text-gray-400">- ' + escapeHTML(q.artist) + '</span></span>' +
+                        '<span class="text-gray-400">Rot ' + rot + (q.paused ? ' - paused' : '') + '</span></div>';
+                });
+                document.getElementById('playerQueueList').innerHTML = html;
+            }
+            const pending = data.pendingRequests || [];
+            document.getElementById('playerPendingCount').innerText = pending.length ? '(' + pending.length + ' waiting)' : '';
+            document.getElementById('playerPendingList').innerHTML = pending.length === 0
+                ? '<div class="text-sm text-gray-400">No pending requests. New singer requests for this venue show up here first.</div>'
+                : pending.map(r => `
+                    <div class="p-3 bg-amber-50 rounded-lg border-l-4 border-amber-400 flex justify-between items-center">
+                        <div>
+                            <span class="font-bold text-gray-800">${escapeHTML(r.name)}</span> <span class="text-gray-400 text-sm">(${escapeHTML(r.initials)})</span>
+                            <div class="text-sm text-gray-700">${escapeHTML(r.title)} - ${escapeHTML(r.artist)}</div>
+                            <div class="text-xs text-gray-500">Singers: ${escapeHTML(String(r.singers))} - Pitch: ${escapeHTML(String(r.pitch))}</div>
+                        </div>
+                        <button data-reqid="${escapeHTML(String(r.id))}" onclick="dismissPlayerRequest(this.dataset.reqid)" class="px-3 py-1.5 bg-gray-200 hover:bg-gray-300 text-gray-700 rounded text-sm font-bold shrink-0">Dismiss</button>
+                    </div>`).join('');
+        }
+        async function playerCommand(type, semitones) {
+            if (!currentActiveVenueData) return;
+            const body = { type };
+            if (semitones !== undefined) body.semitones = semitones;
+            const res = await adminFetch(`/api/admin/venues/${encodeURIComponent(currentActiveVenueData.id)}/player-command`, {
+                method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body)
+            });
+            if (res.ok) loadPlayerPanel();
+            else {
+                const d = await res.json().catch(() => ({}));
+                alert(d.error || 'Command failed.');
+            }
+        }
+        function playerPitchStep(delta) {
+            const current = playerPanelState ? (playerPanelState.pitch || 0) : 0;
+            playerCommand('set-pitch', Math.max(-5, Math.min(5, current + delta)));
+        }
+        async function dismissPlayerRequest(requestId) {
+            if (!currentActiveVenueData) return;
+            await adminFetch(`/api/admin/venues/${encodeURIComponent(currentActiveVenueData.id)}/player-dismiss-request`, {
+                method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ requestId })
+            });
+            loadPlayerPanel();
+        }
 
         async function fetchInbox() {
             const inbox = await (await adminFetch('/api/inbox')).json();
