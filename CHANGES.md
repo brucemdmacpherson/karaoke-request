@@ -1,3 +1,28 @@
+# Karaoke Request System v3.9.12 - Changes (2026-12-03)
+
+Change record: `2026-12-03 | Buddy | Muse | Muse Spark | Filler controls and smooth transitions; auto music toggle; dashboard filler controls; filler folder picker; header venue name links to the singer website; audio-only files hidden from the library and the singer catalog.`
+
+## NEW in v3.9.12: filler controls, auto music, and fades
+
+- **Filler folder picker.** The player's filler settings have a "Pick filler folder" button (File System Access API, Chrome-only like the karaoke folder picker). It stores a separate folder handle in IndexedDB, distinct from the karaoke folder handle, and shows the currently selected folder name. The local filler plays audio files from that folder, read recursively and picked at random, never the same track twice in a row. The handle re-attaches across player reloads the same way the karaoke folder handle does (one-click Reconnect if permission lapses).
+- **No library fallback any more.** If no filler folder is chosen, the local filler does NOT fall back to audio tracks from the library; it shows a status prompting the host to pick a filler folder. Audio-only files are not karaoke tracks (see below), so they are no longer treated as filler music either.
+- **Dashboard filler controls (left half of the Player section).** The Player panel is two columns now: the left half is filler controls (source selector Local / Spotify, the Spotify playlist picker when Spotify, or the selected filler folder name when Local, a Start/Stop filler button, the auto music toggle, and a filler status line), and the right half keeps the transport (Play/Pause/Next, pitch, last seen), the rotation buttons, and Now Playing. The controls send new command types to the player (filler-source, filler-auto, spotify-playlist, following the existing PLAYER_COMMAND_TYPES pattern) and reflect the player's current filler state on every poll: source, on/off, auto toggle, status, folder name, Spotify link state, and playlists. The playlist options rebuild only when the list changes.
+- **Auto music toggle (the master switch).** A persisted player setting, shown in the player's filler settings and in the dashboard's filler controls, default on. When it is ON and a karaoke song ends, the filler picks the next filler track and fades it in, EVEN IF singers are waiting in the queue; it fills the gap while the next singer gets ready, and the next singer's song starts when the host starts it (Play/Next), at which point the filler fades out. When it is OFF, there is no automatic filler; the filler only plays when manually started with Start filler. If the filler cannot start (no folder picked, Spotify not linked), the next singer takes the stage instead of dead air. The filler never starts while a singer is singing, only in the gap after a song ends.
+- **Fades, about 2 seconds, both sources.** Starting the filler fades it in; pressing Stop filler fades it out instead of cutting off; a singer taking the stage fades the filler out first. Local fades ramp the audio element volume (Web Audio gain); Spotify fades ramp the Web Playback SDK volume in small steps. A newer fade supersedes an older one, so a host action always wins over a fade already running.
+- **Spotify filler diagnosis.** The Spotify filler path was verified end-to-end in the headless harness with a linked account (stubbed SDK and API, as the v3.9.6 suite did): there is no code bug preventing it from starting. The only blocker is the account not being linked (the redirect_uri error Bruce hit was a Spotify app setting, not a code bug). The reason it did not start is now visible to the host in the dashboard's filler status line, not only in the player tab: a Spotify link error, a non-Premium account, a player not ready yet, and no Liked Songs are all surfaced there.
+
+## The venue name in the dashboard header links to the singer website
+
+- **The venue name itself is the link.** The header's venue label (e.g. "Village Idiot") is now a link to the venue's singer website, the same URL the QR code encodes (`<origin>/?code=<venue code>`), opening in a new tab. It keeps the gray badge with blue text, with a hover underline so it reads as clickable. The href is set wherever the label text is set, so it updates whenever the active venue changes. A venue with no code yet stays plain text with no href.
+
+## Audio-only files are hidden from the library and the singer catalog
+
+- **The library browser and search never list audio-only files.** Tracks with kind 'audio' are filtered where the library is displayed, so they do not appear in browse or search results. The filter is at display time, so it applies to the existing library immediately with no re-import.
+- **The singer catalog excludes them too.** Audio tracks are left out of the catalog the player pushes to the server, so singers cannot request them. A library whose catalog was already synced pushes the filtered catalog once on upgrade (a one-time version bump), so this takes effect with no re-import either.
+- **Playback is unchanged.** A track that is already queued still plays; this only changes what the library section and the catalog list.
+
+---
+
 # Karaoke Request System v3.9.11 - Changes (2026-12-03)
 
 Change record: `2026-12-03 | Buddy | Muse | Muse Spark | Host-picked song versions; requests wait for Accept; remembered file picks; dashboard Player section loses Add a song and the queue display.`

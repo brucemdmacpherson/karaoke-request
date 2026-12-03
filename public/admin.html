@@ -23,6 +23,9 @@
            row wraps to a second row as a whole instead. */
         #mainDashboard nav button { white-space: nowrap; flex-shrink: 0; }
         #activeVenueLabel { white-space: nowrap; }
+        /* v3.9.12: the venue name is a link to its singer website;
+           the underline only shows when it actually links. */
+        #activeVenueLabel[href]:hover { text-decoration: underline; }
     </style>
 </head>
 <body class="bg-gray-100 min-h-screen text-base">
@@ -57,7 +60,7 @@
             <div class="flex justify-between items-center gap-3 px-4 py-3">
                 <div class="flex items-center gap-3 shrink-0">
                     <h1 class="text-xl font-bold whitespace-nowrap">🛠️ Dashboard</h1>
-                    <span id="activeVenueLabel" class="text-xs bg-gray-700 px-2 py-1 rounded font-semibold text-blue-200"></span>
+                    <a id="activeVenueLabel" class="text-xs bg-gray-700 px-2 py-1 rounded font-semibold text-blue-200"></a>
                 </div>
 
                 <div class="flex flex-wrap justify-end gap-2 items-center relative">
@@ -234,23 +237,53 @@
                 </div>
                 <div id="playerPanelLinked" class="hidden">
                     <p id="playerPanelOfflineHint" class="text-sm text-amber-700 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2 mb-4 hidden">The player has not synced recently, so the controls below are disabled. Open the player on your Mac and check it is linked to this venue.</p>
-                    <div class="flex flex-wrap items-center gap-2 mb-3">
-                        <button data-pc onclick="playerCommand('resume')" class="px-4 py-2 bg-green-600 hover:bg-green-500 text-white rounded-lg font-bold text-sm shadow-sm disabled:opacity-40">▶️ Play</button>
-                        <button data-pc onclick="playerCommand('pause')" class="px-4 py-2 bg-amber-500 hover:bg-amber-600 text-white rounded-lg font-bold text-sm shadow-sm disabled:opacity-40">⏸️ Pause</button>
-                        <button data-pc onclick="playerCommand('next')" class="px-4 py-2 bg-indigo-600 hover:bg-indigo-500 text-white rounded-lg font-bold text-sm shadow-sm disabled:opacity-40">⏭️ Next</button>
-                        <span class="text-sm text-gray-500 ml-2">Pitch:</span>
-                        <button data-pc onclick="playerPitchStep(-1)" class="px-3 py-2 bg-gray-200 hover:bg-gray-300 text-gray-800 rounded-lg font-bold text-sm disabled:opacity-40">-</button>
-                        <span id="playerPitchLabel" class="text-sm font-bold text-gray-800 w-8 text-center">0</span>
-                        <button data-pc onclick="playerPitchStep(1)" class="px-3 py-2 bg-gray-200 hover:bg-gray-300 text-gray-800 rounded-lg font-bold text-sm disabled:opacity-40">+</button>
-                        <span id="playerLastSeen" class="text-xs text-gray-400 ml-auto"></span>
+                    <div class="grid grid-cols-1 md:grid-cols-2 gap-4 mb-4">
+                        <!-- FILLER CONTROLS (v3.9.12, left half): source,
+                             playlist or folder, start/stop, auto music,
+                             and what the filler is doing (or why it did
+                             not start, including a Spotify link error).
+                             The filler folder itself is picked in the
+                             player tab on the Mac, not here. -->
+                        <div id="playerFillerControls" class="bg-gray-50 border border-gray-200 rounded-lg p-3">
+                            <h3 class="font-bold text-gray-700 mb-2">🎵 Filler music</h3>
+                            <div class="flex flex-wrap items-center gap-2 mb-2">
+                                <label class="text-sm text-gray-600" for="playerFillerSourceSel">Source</label>
+                                <select id="playerFillerSourceSel" data-pc onchange="playerFillerSourceChange(this.value)" class="px-2 py-1 border border-gray-300 rounded-lg text-sm disabled:opacity-40">
+                                    <option value="local">Local folder</option>
+                                    <option value="spotify">Spotify</option>
+                                </select>
+                                <select id="playerFillerPlaylistSel" data-pc onchange="playerFillerPlaylistChange(this.value)" class="px-2 py-1 border border-gray-300 rounded-lg text-sm disabled:opacity-40" style="display:none">
+                                    <option value="">Liked Songs</option>
+                                </select>
+                                <span id="playerFillerFolderName" class="text-sm text-gray-600"></span>
+                            </div>
+                            <div class="flex flex-wrap items-center gap-2 mb-2">
+                                <button data-pc id="playerFillerBtn" onclick="playerToggleFiller()" class="px-3 py-2 bg-teal-600 hover:bg-teal-500 text-white rounded-lg font-bold text-sm shadow-sm disabled:opacity-40">🎵 Start filler</button>
+                                <label class="flex items-center gap-1 text-sm text-gray-700">
+                                    <input type="checkbox" id="playerAutoMusicChk" data-pc onchange="playerAutoMusicChange(this.checked)" class="w-4 h-4"> Auto music
+                                </label>
+                                <span id="playerFillerState" class="text-xs text-gray-500"></span>
+                            </div>
+                            <p id="playerFillerStatus" class="text-xs text-gray-500"></p>
+                        </div>
+                        <div>
+                            <div class="flex flex-wrap items-center gap-2 mb-3">
+                                <button data-pc onclick="playerCommand('resume')" class="px-4 py-2 bg-green-600 hover:bg-green-500 text-white rounded-lg font-bold text-sm shadow-sm disabled:opacity-40">▶️ Play</button>
+                                <button data-pc onclick="playerCommand('pause')" class="px-4 py-2 bg-amber-500 hover:bg-amber-600 text-white rounded-lg font-bold text-sm shadow-sm disabled:opacity-40">⏸️ Pause</button>
+                                <button data-pc onclick="playerCommand('next')" class="px-4 py-2 bg-indigo-600 hover:bg-indigo-500 text-white rounded-lg font-bold text-sm shadow-sm disabled:opacity-40">⏭️ Next</button>
+                                <span class="text-sm text-gray-500 ml-2">Pitch:</span>
+                                <button data-pc onclick="playerPitchStep(-1)" class="px-3 py-2 bg-gray-200 hover:bg-gray-300 text-gray-800 rounded-lg font-bold text-sm disabled:opacity-40">-</button>
+                                <span id="playerPitchLabel" class="text-sm font-bold text-gray-800 w-8 text-center">0</span>
+                                <button data-pc onclick="playerPitchStep(1)" class="px-3 py-2 bg-gray-200 hover:bg-gray-300 text-gray-800 rounded-lg font-bold text-sm disabled:opacity-40">+</button>
+                                <span id="playerLastSeen" class="text-xs text-gray-400 ml-auto"></span>
+                            </div>
+                            <div class="flex flex-wrap items-center gap-2 mb-4">
+                                <button data-pc onclick="playerCommand('rotation-next')" class="px-3 py-2 bg-purple-600 hover:bg-purple-500 text-white rounded-lg font-bold text-sm shadow-sm disabled:opacity-40">▶️ Start Next Rotation</button>
+                                <button data-pc onclick="playerCommand('rotation-add')" class="px-3 py-2 bg-purple-100 hover:bg-purple-200 text-purple-800 rounded-lg font-bold text-sm disabled:opacity-40">＋ Add Rotation</button>
+                            </div>
+                            <div id="playerNowPlaying" class="mb-4"></div>
+                        </div>
                     </div>
-                    <div class="flex flex-wrap items-center gap-2 mb-4">
-                        <button data-pc onclick="playerCommand('rotation-next')" class="px-3 py-2 bg-purple-600 hover:bg-purple-500 text-white rounded-lg font-bold text-sm shadow-sm disabled:opacity-40">▶️ Start Next Rotation</button>
-                        <button data-pc onclick="playerCommand('rotation-add')" class="px-3 py-2 bg-purple-100 hover:bg-purple-200 text-purple-800 rounded-lg font-bold text-sm disabled:opacity-40">＋ Add Rotation</button>
-                        <button data-pc id="playerFillerBtn" onclick="playerToggleFiller()" class="px-3 py-2 bg-teal-600 hover:bg-teal-500 text-white rounded-lg font-bold text-sm shadow-sm disabled:opacity-40">🎵 Start filler</button>
-                        <span id="playerFillerState" class="text-xs text-gray-500"></span>
-                    </div>
-                    <div id="playerNowPlaying" class="mb-4"></div>
                     <h3 class="font-bold text-gray-700 mb-2">Player library and settings <span class="text-sm font-semibold text-gray-500">(in the player tab)</span></h3>
                     <p class="text-xs text-gray-500 mb-2">These need the Mac's local files, so they live in the player tab: LYRX XML import, library search and metadata editing, karaoke folder, writing edits back to the XML, and the library backup. Use "Open player" above.</p>
                     <h3 class="font-bold text-gray-700 mb-2">Needs Attention - Pending <span id="playerPendingCount" class="text-sm font-semibold text-gray-500"></span></h3>
@@ -1022,7 +1055,7 @@
             sessionStorage.setItem('adminVenue', JSON.stringify({ id, name }));
             document.getElementById('venueScreen').classList.add('hidden');
             document.getElementById('mainDashboard').classList.remove('hidden');
-            document.getElementById('activeVenueLabel').innerText = name;
+            updateActiveVenueLabel(name, currentActiveVenueData && currentActiveVenueData.code);
             fetchSystemStatus();
             refreshMessagesBadge();
             refreshDashboard();
@@ -2136,6 +2169,24 @@
             return `${base}/?code=${encodeURIComponent(qrVenue.code)}`;
         }
 
+        // v3.9.12: the venue name in the header is a link to the
+        // venue's singer website (the same URL the QR code
+        // encodes). It updates wherever the label is set; a venue
+        // with no code yet stays plain text with no href.
+        function updateActiveVenueLabel(name, code) {
+            const el = document.getElementById('activeVenueLabel');
+            if (!el) return;
+            el.innerText = name;
+            const c = (code === undefined || code === null) ? '' : String(code).trim();
+            if (c) {
+                el.href = window.location.origin + '/?code=' + encodeURIComponent(c);
+                el.target = '_blank';
+            } else {
+                el.removeAttribute('href');
+                el.removeAttribute('target');
+            }
+        }
+
         function renderQr() {
             if (!qrVenue) return;
             const url = qrSingerUrl();
@@ -2372,7 +2423,7 @@
                 document.getElementById('venueForm').reset();
                 if (editId) {
                     currentActiveVenueData = data.venue;
-                    document.getElementById('activeVenueLabel').innerText = data.venue.name;
+                    updateActiveVenueLabel(data.venue.name, data.venue.code);
                     alert("✅ Venue updated successfully!");
                 } else {
                     if (!document.getElementById('venueScreen').classList.contains('hidden')) {
@@ -2652,6 +2703,40 @@
             const fillerOn = !!data.fillerOn;
             document.getElementById('playerFillerBtn').innerText = fillerOn ? '⏹️ Stop filler' : '🎵 Start filler';
             document.getElementById('playerFillerState').innerText = fillerOn ? 'Filler music is on.' : 'Filler music is off.';
+            // v3.9.12: filler controls (left half). The source
+            // selector, playlist picker, and auto toggle are only
+            // written when the host is not touching them, so a poll
+            // does not fight the host's click; the playlist options
+            // are rebuilt only when the list changes (its signature
+            // is the playlist ids joined). The status line shows
+            // what the filler is doing, or why it did not start.
+            const sourceSel = document.getElementById('playerFillerSourceSel');
+            const source = data.fillerSource === 'spotify' ? 'spotify' : 'local';
+            if (document.activeElement !== sourceSel) sourceSel.value = source;
+            const playlistSel = document.getElementById('playerFillerPlaylistSel');
+            const isSpotify = source === 'spotify';
+            playlistSel.style.display = isSpotify ? '' : 'none';
+            const folderNameEl = document.getElementById('playerFillerFolderName');
+            folderNameEl.style.display = isSpotify ? 'none' : '';
+            if (!isSpotify) {
+                folderNameEl.innerText = data.fillerFolderName
+                    ? 'Folder: ' + data.fillerFolderName
+                    : 'No filler folder picked (pick one in the player tab).';
+            }
+            if (isSpotify) {
+                const playlists = Array.isArray(data.spotifyPlaylists) ? data.spotifyPlaylists : [];
+                const sig = playlists.map(p => p.id).join(',');
+                if (playlistSel.dataset.sig !== sig) {
+                    playlistSel.dataset.sig = sig;
+                    playlistSel.innerHTML = '<option value="">Liked Songs</option>' +
+                        playlists.map(p => '<option value="' + escapeHTML(p.id) + '">' + escapeHTML(p.name || p.id) + '</option>').join('');
+                }
+                if (document.activeElement !== playlistSel) playlistSel.value = data.spotifyPlaylistId || '';
+            }
+            const autoChk = document.getElementById('playerAutoMusicChk');
+            if (document.activeElement !== autoChk) autoChk.checked = data.autoMusic !== undefined ? !!data.autoMusic : true;
+            document.getElementById('playerFillerStatus').innerText = data.fillerStatus ||
+                (fillerOn ? 'Filler music is on.' : 'Filler music is off.');
             const np = (data.queue || []).find(q => String(q.queueId) === String(data.nowPlaying));
             document.getElementById('playerNowPlaying').innerHTML = np
                 ? '<div class="p-3 bg-indigo-50 border border-indigo-200 rounded-lg text-sm"><span class="font-bold text-indigo-800">Now playing: </span>' + escapeHTML(np.title) + ' - ' + escapeHTML(np.artist) + ' <span class="text-gray-500">(' + escapeHTML(np.singer || '') + ')</span></div>'
@@ -2705,6 +2790,18 @@
         function playerToggleFiller() {
             const on = !(playerPanelState && playerPanelState.fillerOn);
             playerCommand('filler', undefined, { on });
+        }
+        // v3.9.12: dashboard filler controls. Each sends one
+        // command to the player; the player applies it and the
+        // next poll reflects it back here.
+        function playerFillerSourceChange(source) {
+            playerCommand('filler-source', undefined, { source });
+        }
+        function playerFillerPlaylistChange(playlistId) {
+            playerCommand('spotify-playlist', undefined, { playlistId });
+        }
+        function playerAutoMusicChange(on) {
+            playerCommand('filler-auto', undefined, { on });
         }
         // v3.9.11: Accept sends the whole pending request to the
         // player as an accept-request command. The player opens
