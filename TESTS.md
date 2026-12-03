@@ -358,13 +358,45 @@ show; the v3.1-v3.5 suites in full (only the regression areas
 touched here were re-run: player sync/auth, link, revoke,
 catalog search, local unlinked fallback).
 
+## M. Integration: real player v2.3.0 + real server (Dec 3, 2026; 34/34)
+
+Harness `/tmp/integration/test-integration.js` (kept in /tmp, not
+shipped). Throwaway request server on 12345 (fresh data dir, env
+owner) + throwaway player v2.3.0 on 12420 (4 ffmpeg-tone mp3s,
+`SYNC_POLL_INTERVAL_MS=1000`). No stubs: link via the player's
+`/api/link/connect` + `/api/link/venue` + `POST /api/config`
+save, sync connected, mirrored catalog (all 4 tracks). Every
+dashboard command queued through
+`POST /api/admin/venues/:id/player-command` and verified to take
+effect in the player: queue-add x2, set-pitch +2, pause, resume,
+pause-singer, rotation-add, rotation-next, filler on/off, ticker
+(this run added the missing `ticker` handler to the player's
+`sync.js`; the server side already accepted it), next. Bad
+payloads 400. Dashboard player view mirrored queue, pitch, and
+`playerBaseUrl`. Singer request accepted (`via: 'player'`) and
+landed in the player queue; songbook search works; singer
+request flow and public singer pages untouched (no diff to
+`public/index.html`, `public/queue.html`, or `public/setup.html`
+since the v3.7.0 combine; the only `/api/songs` change since then
+is the section-J shared-search refactor). Revoke: dashboard
+unlinked, commands 400, player reports 401. Shutdown 200.
+
+First run was 30/34: the 4 singer-section failures were
+`publicLimiter` (60/min per IP) tripped by the player's 1s test
+poll interval; production poll is 5s (~12/min), and the harness
+waits out the 60s window before the singer section on re-run
+(34/34). Do not set a 1s poll interval on a live show.
+
 ## What was NOT tested here
 
 - **The real player.** All player behavior above is a
   simulation. The real player (separate build, same contract)
   has not been connected yet: real sync cadence, real catalog
   size, and the player's own handling of pending requests and
-  commands still need an end-to-end run.
+  commands still need an end-to-end run. **Update Dec 3:** the
+  real player v2.3.0 has now been connected end to end; see
+  section M above (34/34). What remains untested is a real
+  venue network, a real show, and a real browser session.
 - **Real venue Wi-Fi / a live show.** No singers, no bar
   network, no concurrent requests from many phones.
 - **A real Ubuntu server / systemd install.** `install.sh`
