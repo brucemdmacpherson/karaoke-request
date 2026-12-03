@@ -1,3 +1,14 @@
+# Karaoke Request System v3.9.16 - Changes (2026-12-03)
+
+Change record: `2026-12-03 | Buddy | Muse | Muse Spark | Chunked backup/catalog pushes no longer race with themselves (per-kind in-flight guard); library backup shows a progress bar.`
+
+## NEW in v3.9.16: the backup can no longer fail with "Backup chunk 0 is missing", and it shows its progress
+
+- **Chunked pushes are serialized per kind.** The poll loop and the "Back up now" button both call the same push, and a slow push (the full 373k-record library is many ~1.5 MB chunks) used to be started twice: the first push to finish deleted the chunk dir, and the second one's finalize found chunk 0 missing and failed with 400. `pushCatalog` and `pushBackup` in `lib/serverlink.js` now refuse to start a second push of the same kind while one is in flight (the second call reports `skipped` + `inFlight`); the first push completes alone, and the dirty/version state is untouched, so the next poll retries whatever is still due. The 60 s throttle is unchanged; the guard is what stops the duplicate. "Back up now" clicked while a poll backup is running now says "A backup is already running." instead of starting a second push.
+- **The backup shows a progress bar.** `pushChunked` reports progress (chunk index out of total chunks) through a callback, and the backup status area shows a progress bar plus "Backing up... chunk X of Y" while the push runs, then "Library backup saved to the server." when it finishes. The catalog push reports the same way (it shares `pushChunked`); its progress shows in the Show link status line, since the catalog has no dedicated status element.
+
+---
+
 # Karaoke Request System v3.9.15 - Changes (2026-12-03)
 
 Change record: `2026-12-03 | Buddy | Muse | Muse Spark | Singer catalog is the curated songbook, not the full library (songbook CSV upload in the player, songbook pushed as the catalog, accent-insensitive version matching).`

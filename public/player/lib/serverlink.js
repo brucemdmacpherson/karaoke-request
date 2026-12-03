@@ -79,13 +79,27 @@
         var onInbox = opts.onInbox || function () { return Promise.resolve({ requestIds: [], commandIds: [] }); };
         var getCatalog = opts.getCatalog || function () { return null; };
         var onCatalogPushed = opts.onCatalogPushed || function () {};
+        var onCatalogProgress = opts.onCatalogProgress || function () {};
         var getBackup = opts.getBackup || function () { return null; };
         var onBackupPushed = opts.onBackupPushed || function () {};
+        var onBackupProgress = opts.onBackupProgress || function () {};
 
         var timer = null;
         var running = false;
         var polling = false;
         var stopped = false;
+        // v3.9.16: one chunked push of a kind at a time. The poll
+        // and the "Back up now" button both call pushCatalog /
+        // pushBackup, and a slow push (the full 373k-record library
+        // is many ~1.5 MB chunks) used to be started twice: the
+        // second push's finalize found the chunk dir already
+        // deleted by the first and failed with "Backup chunk 0 is
+        // missing". While a push of a kind is in flight, a second
+        // call of that kind is skipped (it reports inFlight) and
+        // the first push completes alone; the dirty/version state
+        // is untouched, so the next poll retries what is still due.
+        var catalogInFlight = false;
+        var backupInFlight = false;
 
         function venuePath(suffix) {
             return '/api/admin/venues/' + encodeURIComponent(venueId) + suffix;
@@ -170,12 +184,16 @@
         // upload from the next. Returns {ok, count} or {ok:false,
         // error}. A failed chunk aborts the upload; the next
         // attempt re-sends every chunk from 0, which the server
-        // accepts (chunk files are overwritten).
-        async function pushChunked(kind, items, version) {
+        // accepts (chunk files are overwritten). onProgress, when
+        // given, is called with (done, total) chunks: (0, total)
+        // at the start, then after each chunk that was accepted,
+        // so the player UI can show a progress bar.
+        async function pushChunked(kind, items, version, onProgress) {
             var chunks = splitIntoChunks(items, CHUNK_RECORDS);
             var endpoint = venuePath(kind === 'catalog' ? '/player-catalog' : '/player-backup');
             var field = kind === 'catalog' ? 'catalog' : 'library';
             var versionField = kind === 'catalog' ? 'catalogVersion' : 'libraryVersion';
+            if (typeof onProgress === 'function') { try { onProgress(0, chunks.length); } catch (e) {} }
             for (var i = 0; i < chunks.length; i++) {
                 var body = { chunk: i, totalChunks: chunks.length };
                 body[field] = chunks[i];
@@ -185,24 +203,37 @@
                 if (res.status !== 200) {
                     return { ok: false, error: (res.data && res.data.error) || ('Chunk ' + (i + 1) + ' of ' + chunks.length + ' failed.') };
                 }
+                if (typeof onProgress === 'function') { try { onProgress(i + 1, chunks.length); } catch (e) {} }
             }
             return { ok: true, count: items.length };
         }
 
         async function pushCatalog() {
+            if (catalogInFlight) return { ok: true, skipped: true, inFlight: true };
             var c = getCatalog();
             if (!c) return { ok: true, skipped: true };
-            var res = await pushChunked('catalog', c.catalog || [], c.version || 0);
-            if (res.ok) onCatalogPushed(c.version || 0);
-            return res;
+            catalogInFlight = true;
+            try {
+                var res = await pushChunked('catalog', c.catalog || [], c.version || 0, onCatalogProgress);
+                if (res.ok) onCatalogPushed(c.version || 0);
+                return res;
+            } finally {
+                catalogInFlight = false;
+            }
         }
 
         async function pushBackup() {
+            if (backupInFlight) return { ok: true, skipped: true, inFlight: true };
             var b = getBackup();
             if (!b) return { ok: true, skipped: true };
-            var res = await pushChunked('backup', b.library || [], b.version || 0);
-            if (res.ok) onBackupPushed(b.version || 0);
-            return res;
+            backupInFlight = true;
+            try {
+                var res = await pushChunked('backup', b.library || [], b.version || 0, onBackupProgress);
+                if (res.ok) onBackupPushed(b.version || 0);
+                return res;
+            } finally {
+                backupInFlight = false;
+            }
         }
 
         async function fetchBackup() {
