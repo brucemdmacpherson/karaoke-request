@@ -34,7 +34,7 @@ const nodemailer = require('nodemailer');
 
 const app = express();
 const port = 12345;
-const VERSION = '3.9.12';
+const VERSION = '3.9.13';
 
 // === CONFIGURATION (.ENV LOADER) ===
 const envPath = path.join(__dirname, '.env');
@@ -2002,6 +2002,30 @@ app.get('/api/admin/venues/:id/player', requireAdmin, (req, res) => {
     });
 });
 
+// Build the accept-request command for one inbox item (the
+// same shape the player-command route validates for a dashboard
+// Accept). The inbox fields were cleaned and bounded when the
+// request arrived, so this only re-clamps the pitch/singers.
+// Used by the venue inbox-accept endpoint (v3.9.13).
+function acceptRequestCommandFor(item, requestId) {
+    const pitchNum = parseInt(item.pitch, 10);
+    const clamped = !isNaN(pitchNum) ? Math.max(-5, Math.min(5, pitchNum)) : 0;
+    const command = {
+        id: 'cmd-' + Date.now().toString(36) + crypto.randomBytes(4).toString('hex'),
+        type: 'accept-request',
+        requestId: String(requestId),
+        name: String(item.name || '').trim().slice(0, 60),
+        initials: String(item.initials || '').trim().slice(0, 3).toUpperCase(),
+        artist: String(item.artist || '').trim().slice(0, 120),
+        title: String(item.title || '').trim().slice(0, 120),
+        pitch: clamped > 0 ? '+' + clamped : String(clamped),
+        singers: Math.max(1, Math.min(4, parseInt(item.singers) || 1))
+    };
+    const trackId = String(item.trackId || '').trim().slice(0, 100);
+    if (trackId) command.trackId = trackId;
+    return command;
+}
+
 // Queue a command for the player to pick up on its next inbox poll.
 // Contract types (the player implements handlers for each):
 //   next, pause, resume (Play = resume; there is no 'play' type),
@@ -2128,6 +2152,74 @@ app.post('/api/admin/venues/:id/player-command', requireAdmin, (req, res) => {
     state.updatedAt = new Date().toISOString();
     savePlayerState(state);
     res.json({ success: true, command });
+});
+
+// Accept one inbox request for a venue (v3.9.13). The host
+// Accepts in New Requests; when the browser player is on, the
+// request moves to the venue's pending list (Needs Attention)
+// and an accept-request command is queued, so the player opens
+// the version dialog for it (or adds the remembered pick with
+// one click). Picking a version acks it out of the pending
+// list; a request the player cannot add stays there with a
+// reason. When the player is off, the request joins the local
+// rotation exactly as the inbox Accept always did.
+app.post('/api/admin/venues/:id/inbox/:requestId/accept', requireAdmin, (req, res) => {
+    const found = ownPlayerVenue(req, res);
+    if (!found) return;
+    const h = found.h;
+    const st = h.state;
+    const id = parseInt(req.params.requestId);
+    const index = st.inbox.findIndex(q => q.id === id);
+    if (index === -1) return res.status(404).json({ error: 'Not found' });
+    const item = st.inbox[index];
+    if (found.venue.browserPlayer) {
+        const ps = loadPlayerState(found.venue);
+        if (ps.pendingCommands.length >= 500) {
+            return res.status(400).json({ error: 'Too many un-acked player commands are queued. Wait for the player to pick them up.' });
+        }
+        st.inbox.splice(index, 1);
+        const requestId = 'pr-' + Date.now().toString(36) + crypto.randomBytes(4).toString('hex');
+        ps.pendingRequests.push({
+            id: requestId,
+            name: item.name,
+            initials: item.initials,
+            singers: item.singers,
+            pitch: item.pitch,
+            artist: item.artist, title: item.title,
+            timestamp: new Date().toISOString(),
+            ...(item.trackId ? { trackId: item.trackId } : {})
+        });
+        ps.pendingCommands.push(acceptRequestCommandFor(item, requestId));
+        ps.updatedAt = new Date().toISOString();
+        savePlayerState(ps);
+        saveHost(h.accountId);
+        return res.json({ success: true, via: 'player', requestId });
+    }
+    st.inbox.splice(index, 1);
+    item.rotation = assignRotation(h, item.name, item.initials);
+    st.queue.push(item);
+    sortQueueByRotation(h);
+    saveHost(h.accountId);
+    res.json({ success: true, position: st.queue.length });
+});
+
+// The player reports why it could not add an accepted request
+// (v3.9.13): no version in the library, the singer hit the cap,
+// a duplicate, a missing file. The reason shows on that request
+// in Needs Attention, so the host knows what is wrong with it.
+// An empty reason clears it.
+app.post('/api/admin/venues/:id/player-request-reason', requireAdmin, (req, res) => {
+    const found = ownPlayerVenue(req, res);
+    if (!found) return;
+    const requestId = String((req.body || {}).requestId || '');
+    const reason = String((req.body || {}).reason || '').trim().slice(0, 200);
+    const state = loadPlayerState(found.venue);
+    const entry = state.pendingRequests.find(r => String(r.id) === requestId);
+    if (!entry) return res.status(404).json({ error: 'Not found' });
+    if (reason) entry.reason = reason;
+    else delete entry.reason;
+    savePlayerState(state);
+    res.json({ success: true });
 });
 
 // Drop one pending singer request (it never reaches the player).
@@ -2486,17 +2578,34 @@ app.post('/api/request', publicLimiter, (req, res) => {
     }
     initials = initials.trim().slice(0, 3).toUpperCase();
 
-    // The 5-song cap and the duplicate guard count BOTH the inbox
-    // (not yet accepted) and the rotation (already accepted).
+    // The 5-song cap and the duplicate guard count the inbox
+    // (not yet accepted), the rotation (already accepted), and,
+    // for a venue with the browser player on, the player's
+    // synced queue and the requests waiting in Needs Attention
+    // (the pending list). A request in any of those counts
+    // toward the singer's 5, so the counts are added together.
     const mine = [...st.inbox, ...st.queue].filter(q =>
         q.name.toLowerCase() === cleanName.toLowerCase() &&
         q.initials.toLowerCase() === initials.toLowerCase()
     );
+    // v3.9.13: the player's queue and pending list count too.
+    // The player queue carries a singer name, not initials, so
+    // it matches on name only; the pending list carries both.
+    let playerMine = [];
+    if (venue && venue.browserPlayer) {
+        const ps = loadPlayerState(venue);
+        playerMine = [
+            ...ps.pendingRequests.map(r => ({ name: r.name, initials: r.initials, artist: r.artist, title: r.title, fromQueue: false })),
+            ...ps.queue.map(q => ({ name: q.singer || '', initials: '', artist: q.artist, title: q.title, fromQueue: true }))
+        ].filter(q => q.name.toLowerCase() === cleanName.toLowerCase() &&
+            (q.fromQueue || q.initials.toLowerCase() === initials.toLowerCase()));
+    }
 
-    if (mine.length >= 5) {
+    if (mine.length + playerMine.length >= 5) {
         return res.status(400).json({ error: "Song cap reached! You can only have 5 songs in the queue at a time." });
     }
-    if (mine.some(q => foldText(q.artist) === foldText(cleanArtist) && foldText(q.title) === foldText(cleanTitle))) {
+    const isDup = q => foldText(q.artist) === foldText(cleanArtist) && foldText(q.title) === foldText(cleanTitle);
+    if (mine.some(isDup) || playerMine.some(isDup)) {
         return res.status(400).json({ error: "You already have that song in the queue." });
     }
     // Safety valve: an unmoderated inbox can't grow without bound
@@ -2514,41 +2623,10 @@ app.post('/api/request', publicLimiter, (req, res) => {
     const cleanTrackId = (trackId === undefined || trackId === null || String(trackId) === '')
         ? null : String(trackId).slice(0, 100);
 
-    // v3.9: a venue with the browser player on routes the request
-    // to the player's pending list instead of the local inbox. The
-    // 5-song cap and duplicate guard count the pending requests
-    // plus the player's last-synced queue (its entries carry a
-    // singer name, not initials, so they match on name only). No
-    // browser player: the local behavior below is unchanged.
-    if (venue && venue.browserPlayer) {
-        const ps = loadPlayerState(venue);
-        const mine = [
-            ...ps.pendingRequests.map(r => ({ name: r.name, initials: r.initials, artist: r.artist, title: r.title, fromQueue: false })),
-            ...ps.queue.map(q => ({ name: q.singer || '', initials: '', artist: q.artist, title: q.title, fromQueue: true }))
-        ].filter(q => q.name.toLowerCase() === cleanName.toLowerCase() &&
-            (q.fromQueue || q.initials.toLowerCase() === initials.toLowerCase()));
-        if (mine.length >= 5) {
-            return res.status(400).json({ error: "Song cap reached! You can only have 5 songs in the queue at a time." });
-        }
-        if (mine.some(q => foldText(q.artist) === foldText(cleanArtist) && foldText(q.title) === foldText(cleanTitle))) {
-            return res.status(400).json({ error: "You already have that song in the queue." });
-        }
-        if (ps.pendingRequests.length >= 500) {
-            return res.status(400).json({ error: "The request inbox is full right now. Please try again in a bit." });
-        }
-        ps.pendingRequests.push({
-            id: 'pr-' + Date.now().toString(36) + crypto.randomBytes(4).toString('hex'),
-            name: cleanName,
-            initials,
-            singers: singerCount,
-            pitch: pitchStr,
-            artist: cleanArtist, title: cleanTitle,
-            timestamp: new Date().toISOString(),
-            ...(cleanTrackId ? { trackId: cleanTrackId } : {})
-        });
-        savePlayerState(ps);
-        return res.json({ success: true, status: 'pending', via: 'player' });
-    }
+    // v3.9.13: requests always land in the local inbox (New
+    // Requests), whether the browser player is on or off. The
+    // host Accepts them there; only a request the player cannot
+    // add lands in the pending list (Needs Attention).
 
     st.inbox.push({
         id: st.queueIdCounter++,
