@@ -37,7 +37,7 @@ const app = express();
 // throwaway server next to a live one. Normal installs leave it
 // unset and keep port 12345.
 const port = Number(process.env.KARAOKE_PORT) || 12345;
-const VERSION = '3.9.7';
+const VERSION = '3.9.8';
 
 // === CONFIGURATION (.ENV LOADER) ===
 const envPath = path.join(__dirname, '.env');

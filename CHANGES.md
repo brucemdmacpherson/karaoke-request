@@ -1,3 +1,38 @@
+# Karaoke Request System v3.9.8 - Changes (2026-12-03)
+
+Change record: `2026-12-03 | Ken | Claude Code | Claude Opus 5.5 | Phase 1 fixes approved by Buddy: cleanup plan items 1.1, 1.2, 1.3, 1.4, 1.6 and 3.1.`
+
+## FIXED in v3.9.8: a wrong or old venue link no longer sends singers to the owner's venue
+
+- **Before:** if a singer used a link or QR code for a venue that was deleted, or a venue code with a typo, the server quietly used the owner's venue instead. Their song request, suggestion or comment landed in the owner's inbox, and nobody knew.
+- **Now:** a link that names a venue the server does not know gets an error: "This venue link is not valid any more. Ask the host for the venue code." Nothing is added to anyone's inbox.
+- **What to do:** if you deleted a venue, print new QR codes for the venue singers should use. The plain singer link with no venue in it still opens the owner's venue, as before.
+- **Known gap:** a singer who opens an old `?venue=` link sees an empty song list with no message. A wrong `?code=` link already shows the "enter venue code" box. Making old `?venue=` links show that box too needs a small singer-page change. It is not in this release.
+
+## CHANGED in v3.9.8: admin logins end after 12 hours of no use
+
+- **Before:** a dashboard login lasted until the server restarted.
+- **Now:** a login that nobody uses for 12 hours ends, and the dashboard asks you to log in again.
+- **During a show nothing changes.** An open dashboard or a linked browser player keeps the login alive on its own, so you will not be logged out in the middle of a show.
+- Changing your password still logs out your other sessions (other computers, other tabs). Resetting a host's password still logs that host out everywhere.
+
+## CHANGED in v3.9.8: error messages
+
+- When something goes wrong, the page now shows a short message ("Bad request." or "Something went wrong on the server. Please try again.") instead of internal programming text. The full detail goes to the server log, for whoever looks after the server.
+- Messages you need to act on are the same as before, for example "Logo must be a PNG, JPG, GIF, or WebP image", the CSV import errors, and the email test errors.
+
+## CHANGED in v3.9.8: email library updated (needs Node 20 or newer)
+
+- The library that sends notification emails (nodemailer) is updated from 6.x to 10.x. The old version had known security problems. Suggestion and comment notices and both "send test email" buttons work as before.
+- **Node.js 20 or newer is now required.** `install.sh` now upgrades Node to 20 if the server has 18. The Docker image already uses Node 22.
+
+## For whoever maintains the code
+
+- **Automated tests:** `npm test` now runs 43 tests (server start, pages, login, routing, errors, email, session timeout, and the XML write-back). They run on a throwaway copy of the server and never touch real data. See TESTS.md.
+- **`package-lock.json` is now in the repo**, so every install gets the same library versions. Use `npm ci` for a clean install.
+
+---
+
 # Karaoke Request System v3.9.7 - Changes (2026-12-03)
 
 ## FIXED in v3.9.7: "Sync changes to LYRX XML" could corrupt database.xml
