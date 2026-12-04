@@ -486,6 +486,16 @@ const DEFAULT_SETTINGS = {
     // singer. When off, the filler only plays when the host
     // starts it by hand.
     autoMusic: true,
+    // Filler mode (v3.9.37): whether filler music is on at all.
+    // It used to live only in memory (state.filler, default
+    // false), so a tab reload silently turned the filler off
+    // while autoMusic still read ON: a song then ended into
+    // dead air, and the silence cutover never fired, because
+    // every automatic-filler gate (onTrackEnded, and
+    // fillerLooksStartable for the cutover) requires the mode.
+    // Persisted per venue like autoMusic, so a reload restores
+    // the mode exactly as the host left it.
+    filler: false,
     // Filler folder name (v3.9.12): the display name of the
     // background-music folder picked in the filler settings.
     // The folder handle itself lives in the 'handles' store
@@ -565,6 +575,11 @@ async function loadSettings() {
             if (v !== undefined) state.settings[key] = v;
         }
     } catch (e) { /* settings stay default */ }
+    // v3.9.37: restore the filler mode with the settings, so a
+    // tab reload keeps it exactly as the host left it. It must
+    // land before applySettingsToUI, which paints the filler
+    // toggle button from state.filler.
+    state.filler = !!state.settings.filler;
     applySettingsToUI();
 }
 
@@ -3162,6 +3177,11 @@ function updateFillerToggleBtn() {
 // filling the gap until the host starts the next singer.
 async function setFiller(on) {
     state.filler = !!on;
+    // v3.9.37: persist the mode, so a tab reload restores it
+    // (see the filler setting). Every path that changes the
+    // mode goes through here, so the stored value always
+    // matches the button.
+    await saveSetting('filler', state.filler);
     updateFillerToggleBtn();
     if (state.filler) {
         // If a filler track is fading out (a recent Stop), wait
@@ -4193,6 +4213,17 @@ async function init() {
     await searchLibrary('');
     refreshQueue();
     updatePlayButton();
+    // v3.9.37: a reloaded tab whose filler mode was on resumes
+    // filling the gap at once, instead of sitting silent until
+    // the next song ends. Same rule as turning auto music on
+    // while the filler is on and nothing is singing (the
+    // filler-auto command): mode on, auto music on, nothing
+    // playing. When the filler folder has not re-attached yet
+    // (permission lapsed), startFillerTrack just reports that
+    // and nothing plays; the host Reconnects the folder.
+    if (state.filler && autoMusicOn() && !state.current && !state.spotifyFillerPlaying) {
+        startFillerTrack().catch(() => {});
+    }
     decoder.render(cdgCtx);
     requestAnimationFrame(tick);
     // v3.9.29: silence / dead-air cutover while the tab is hidden.
