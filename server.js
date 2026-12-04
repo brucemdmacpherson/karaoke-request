@@ -39,7 +39,7 @@ const Songbook = require('./public/player/lib/songbook.js');
 
 const app = express();
 const port = 12345;
-const VERSION = '3.9.41';
+const VERSION = '3.9.44';
 
 // === CONFIGURATION (.ENV LOADER) ===
 const envPath = path.join(__dirname, '.env');
@@ -2088,6 +2088,40 @@ app.post('/api/admin/venues/:id/player-backup', requireAdmin, (req, res) => {
     });
     try { fs.rmSync(dir, { recursive: true, force: true }); } catch (e) {}
     res.json({ success: true, count: cleaned.length });
+});
+
+// v3.9.44: fill in one track's duration in the stored library
+// backup, from the length the player measured when it loaded
+// the track. The XML only carries duration_ms for ~11,500 of
+// 373,368 tracks, so most records sit at -1 and the dashboard
+// Time column is blank for them; the player fills them in one
+// at a time as tracks are played, instead of a full re-import
+// (an ~8 hour job) or a full backup re-upload. Only a record
+// whose stored duration is unknown is touched, and only with
+// a measured duration, so a later fill can never clobber a
+// known value and a bogus value can never land. The backup
+// file's mtime changes on save, so the picker's search cache
+// (keyed by mtime) picks the new value up on the next search.
+// Body: { trackId, durationMs }.
+app.post('/api/admin/venues/:id/player-backup-duration', requireAdmin, (req, res) => {
+    const found = ownPlayerVenue(req, res);
+    if (!found) return;
+    const body = req.body || {};
+    const trackId = String(body.trackId || '');
+    const durationMs = parseInt(body.durationMs, 10);
+    if (!trackId || trackId.length > 100 || isNaN(durationMs) || durationMs <= 0 || durationMs > 86400000) {
+        return res.status(400).json({ error: 'Bad duration update: trackId and a durationMs of 1..86400000 are required.' });
+    }
+    const saved = loadPlayerBackup(found.venue);
+    if (!saved) return res.status(404).json({ error: 'No library backup yet for this venue.' });
+    const track = saved.library.find(t => String(t.id || '') === trackId);
+    if (!track) return res.status(404).json({ error: 'Track not in the library backup.' });
+    const existing = parseInt(track.durationMs, 10);
+    if (!isNaN(existing) && existing > 0) return res.json({ success: true, updated: false, durationMs: existing });
+    track.durationMs = durationMs;
+    saved.updatedAt = new Date().toISOString();
+    saveJson(playerBackupFile(found.venue.id), saved);
+    res.json({ success: true, updated: true, durationMs });
 });
 
 // Fetch the stored library backup (null when none exists yet).
