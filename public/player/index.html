@@ -64,6 +64,27 @@
     /* The Spotify redirect URI is one long unbreakable string; let
        it wrap so the operator page has no horizontal overflow. */
     .hint code { overflow-wrap: anywhere; }
+    /* Warm-up overlay (v3.9.52): full-page, black at 50% opacity,
+       above everything, so the player is unclickable until the
+       warm-up completes and app.js hides it. */
+    #warmupOverlay {
+        position: fixed; inset: 0; z-index: 300;
+        background: rgba(0, 0, 0, 0.5);
+        display: flex; align-items: center; justify-content: center;
+    }
+    .warmup-box {
+        background: #1a1a1a; border: 1px solid #555; border-radius: 10px;
+        padding: 22px 26px; width: min(440px, 92vw); text-align: center;
+    }
+    .warmup-title { font-size: 19px; font-weight: bold; color: #ffd23f; margin-bottom: 14px; }
+    .warmup-bar {
+        height: 12px; background: #333; border-radius: 6px; overflow: hidden;
+    }
+    #warmupBarFill {
+        height: 100%; width: 0%; background: #ffd23f;
+        transition: width 0.3s ease;
+    }
+    .warmup-note { margin-top: 12px; font-size: 14px; color: #bbb; }
     #overlaysDialog #editorStatus { color: #ffd23f; font-size: 14px; min-height: 20px; margin-top: 10px; }
     #overlaysDialog .preset-row { display: flex; gap: 8px; align-items: center; margin-top: 12px; }
     #overlaysDialog .preset-row select {
@@ -74,6 +95,18 @@
 </style>
 </head>
 <body>
+<!-- v3.9.52: warm-up overlay. Covers the player (black at 50%
+     opacity, clicks blocked) from first paint until the warm-up
+     finishes priming the audio engine, pitch, decoder and zip
+     reader and pre-reading the first queued track, so the first
+     Play is fast. app.js hides it when warm-up completes. -->
+<div id="warmupOverlay">
+    <div class="warmup-box">
+        <div class="warmup-title">Warming up the player...</div>
+        <div class="warmup-bar"><div id="warmupBarFill"></div></div>
+        <div class="warmup-note" id="warmupNote">Getting everything ready so the first song starts instantly.</div>
+    </div>
+</div>
 <header>
     <h1>Karaoke Browser Player</h1>
     <span class="status" id="statusLine">Loading...</span>

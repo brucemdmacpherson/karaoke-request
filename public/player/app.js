@@ -1863,8 +1863,16 @@ async function loadTrack(item, autoplay, depth, fadeInMs, fadeOutMs) {
                 // work on every zipped track. The blob URLs are built
                 // from the same bytes instead; a Blob built from an
                 // ArrayBuffer holds exactly the entry bytes.
-                audioBuf = await audioEntry.async('arraybuffer');
-                cdgBuf = await cdgEntry.async('arraybuffer');
+                // v3.9.52: the warm-up prefetch may already hold
+                // this track's inflated bytes.
+                if (warmCache && warmCache.trackId === track.id &&
+                    warmCache.audioEntry === audioEntry.name && warmCache.cdgEntry === cdgEntry.name) {
+                    audioBuf = warmCache.audioBuf;
+                    cdgBuf = warmCache.cdgBuf;
+                } else {
+                    audioBuf = await audioEntry.async('arraybuffer');
+                    cdgBuf = await cdgEntry.async('arraybuffer');
+                }
                 current.audioUrl = trackBlobUrl(new Blob([audioBuf]));
                 current.cdgUrl = trackBlobUrl(new Blob([cdgBuf]));
             } else {
@@ -1874,19 +1882,36 @@ async function loadTrack(item, autoplay, depth, fadeInMs, fadeOutMs) {
                 if (!cdgFile) throw new Error('The .cdg file next to the mp3 is missing.');
                 current.audioUrl = trackBlobUrl(file);
                 current.cdgUrl = trackBlobUrl(cdgFile);
-                audioBuf = await file.arrayBuffer();
-                cdgBuf = await cdgFile.arrayBuffer();
+                if (warmCache && warmCache.trackId === track.id && warmCache.audioBuf && warmCache.cdgBuf) {
+                    audioBuf = warmCache.audioBuf;
+                    cdgBuf = warmCache.cdgBuf;
+                } else {
+                    audioBuf = await file.arrayBuffer();
+                    cdgBuf = await cdgFile.arrayBuffer();
+                }
             }
             ensureAudio();
-            current.audioBuffer = await audioCtx.decodeAudioData(audioBuf);
+            // v3.9.52: a warm-up-decoded buffer skips the decode.
+            if (warmCache && warmCache.trackId === track.id && warmCache.audioBuffer) {
+                current.audioBuffer = warmCache.audioBuffer;
+                warmCache = null;
+            } else {
+                current.audioBuffer = await audioCtx.decodeAudioData(audioBuf);
+            }
             current.cdgData = new Uint8Array(cdgBuf);
         } else if (track.kind === 'audio') {
             const file = await fileForTrack(track);
             if (!file) throw new Error('File is no longer on the drive.');
             current.audioUrl = trackBlobUrl(file);
-            const audioBuf = await file.arrayBuffer();
+            const audioBuf = (warmCache && warmCache.trackId === track.id && warmCache.audioBuf)
+                ? warmCache.audioBuf : await file.arrayBuffer();
             ensureAudio();
-            current.audioBuffer = await audioCtx.decodeAudioData(audioBuf);
+            if (warmCache && warmCache.trackId === track.id && warmCache.audioBuffer) {
+                current.audioBuffer = warmCache.audioBuffer;
+                warmCache = null;
+            } else {
+                current.audioBuffer = await audioCtx.decodeAudioData(audioBuf);
+            }
             // Synced lyrics: a sidecar .lrc with the same name.
             try {
                 const lrcName = track.path.replace(/\.[^.]+$/, '.lrc');
@@ -4462,6 +4487,136 @@ async function fetchServerVersion() {
         if (el && data.version) el.textContent = 'v' + data.version;
     } catch (e) { /* offline or unreachable: leave the placeholder */ }
 }
+// --- Warm-up (v3.9.52) -------------------------------------------------------
+// Bruce item 17: the FIRST karaoke Play of a session was very
+// slow and later plays fast. The cold costs are the audio
+// context and codec priming, the pitch engine's first run, the
+// zip reader's first load, and the first read + decode of a
+// song off the external drive. On load, the player warms all of
+// them behind a full-page overlay (black at 50% opacity, a
+// loading bar, clicks blocked) so the first real Play is as
+// fast as the rest. Warm-up is best-effort: any step may fail
+// (no folder, empty queue) and the overlay still lifts, and a
+// hard timeout guarantees the overlay can never trap the page.
+let warmCache = null; // {trackId, audioBuf, cdgBuf, audioBuffer, audioEntry, cdgEntry}
+let warmupInfo = { done: false, steps: [] };
+
+function setWarmupProgress(pct, note) {
+    const fill = $('warmupBarFill');
+    if (fill) fill.style.width = pct + '%';
+    const el = $('warmupNote');
+    if (el && note) el.textContent = note;
+}
+
+function hideWarmupOverlay() {
+    const overlay = $('warmupOverlay');
+    if (overlay) overlay.style.display = 'none';
+}
+
+// A tiny valid WAV (a few samples of silence) for priming
+// decodeAudioData without any real file.
+function tinyWavBytes() {
+    const sampleRate = 44100;
+    const frames = 64;
+    const buf = new ArrayBuffer(44 + frames * 2);
+    const v = new DataView(buf);
+    const writeStr = (off, s) => { for (let i = 0; i < s.length; i++) v.setUint8(off + i, s.charCodeAt(i)); };
+    writeStr(0, 'RIFF'); v.setUint32(4, 36 + frames * 2, true); writeStr(8, 'WAVE');
+    writeStr(12, 'fmt '); v.setUint32(16, 16, true); v.setUint16(20, 1, true);
+    v.setUint16(22, 1, true); v.setUint32(24, sampleRate, true);
+    v.setUint32(28, sampleRate * 2, true); v.setUint16(32, 2, true); v.setUint16(34, 16, true);
+    writeStr(36, 'data'); v.setUint32(40, frames * 2, true);
+    return buf;
+}
+
+function primePitchEngine() {
+    // Construct the SoundTouch chain once and pull samples
+    // through it, so the first real song does not pay the
+    // engine's startup cost. Output is never connected.
+    const len = Math.floor(audioCtx.sampleRate * 0.05);
+    const buf = audioCtx.createBuffer(2, len, audioCtx.sampleRate);
+    const src = new WebAudioBufferSource(buf);
+    const st = new SoundTouch();
+    const filter = new SimpleFilter(src, st);
+    const target = new Float32Array(2048);
+    for (let i = 0; i < 4; i++) filter.extract(target, 1024);
+}
+
+async function primeZip() {
+    if (typeof JSZip === 'undefined') return;
+    const zip = new JSZip();
+    zip.file('warmup.txt', 'warmup');
+    const buf = await zip.generateAsync({ type: 'arraybuffer' });
+    const back = await JSZip.loadAsync(buf);
+    await back.file('warmup.txt').async('string');
+}
+
+// Read + inflate + decode the first playable queued track into
+// warmCache, so its Play skips the cold drive read and decode.
+// Read-only on the track record (entry matching mirrors
+// loadTrack's rules without writing back).
+async function prefetchFirstTrack() {
+    if (!state.queue) return;
+    const item = state.queue.state.queue.find(i => i.trackId);
+    if (!item) return;
+    const track = state.libraryById.get(item.trackId);
+    if (!track || track.missing || (track.kind !== 'cdg' && track.kind !== 'audio')) return;
+    const file = await fileForTrack(track);
+    if (!file) return;
+    let audioBuf = null, cdgBuf = null, audioEntry = '', cdgEntry = '';
+    if (track.kind === 'cdg' && track.source === 'zip') {
+        const zip = await JSZip.loadAsync(file);
+        let aE = track.audioEntry ? zip.file(track.audioEntry) : null;
+        let cE = track.graphicsEntry ? zip.file(track.graphicsEntry) : null;
+        const matched = ResolveLib.findZipPairForTrack(Object.keys(zip.files), track);
+        if (matched && ResolveLib.zipPairMatchesTrack(matched, track)) {
+            aE = zip.file(matched.audioEntry); cE = zip.file(matched.graphicsEntry);
+        } else if ((!aE || !cE) && matched) {
+            aE = zip.file(matched.audioEntry); cE = zip.file(matched.graphicsEntry);
+        }
+        if (!aE || !cE) return;
+        audioEntry = aE.name; cdgEntry = cE.name;
+        audioBuf = await aE.async('arraybuffer');
+        cdgBuf = await cE.async('arraybuffer');
+    } else if (track.kind === 'cdg') {
+        const cdgFile = await siblingFile(track, track.graphicsPath);
+        if (!cdgFile) return;
+        audioBuf = await file.arrayBuffer();
+        cdgBuf = await cdgFile.arrayBuffer();
+    } else {
+        audioBuf = await file.arrayBuffer();
+    }
+    ensureAudio();
+    // Decode a copy: decodeAudioData detaches its input, and the
+    // cached bytes are still needed for the blob URL at Play.
+    const audioBuffer = await audioCtx.decodeAudioData(audioBuf.slice(0));
+    warmCache = { trackId: track.id, audioBuf, cdgBuf, audioBuffer, audioEntry, cdgEntry };
+}
+
+async function warmUpPlayer() {
+    const steps = [];
+    const run = (async () => {
+        try {
+            setWarmupProgress(10, 'Starting the audio engine...');
+            await ensureAudio();
+            steps.push('audio');
+            setWarmupProgress(30, 'Priming the pitch engine...');
+            try { primePitchEngine(); steps.push('pitch'); } catch (e) {}
+            setWarmupProgress(50, 'Priming the decoder...');
+            try { await audioCtx.decodeAudioData(tinyWavBytes()); steps.push('decode'); } catch (e) {}
+            setWarmupProgress(65, 'Priming the zip reader...');
+            try { await primeZip(); steps.push('zip'); } catch (e) {}
+            setWarmupProgress(85, 'Preparing the first song...');
+            try { await prefetchFirstTrack(); steps.push('prefetch'); } catch (e) {}
+            setWarmupProgress(100, 'Ready.');
+        } catch (e) { /* best-effort: the overlay lifts regardless */ }
+    })();
+    // The overlay can never trap the page: 25 s at the outside.
+    await Promise.race([run, new Promise(res => setTimeout(res, 25000))]);
+    warmupInfo = { done: true, steps };
+    hideWarmupOverlay();
+}
+
 async function init() {
     state.queue = QueueLib.createQueue({ placement: 'bottom' });
     wireUI();
@@ -4529,6 +4684,12 @@ async function init() {
     await searchLibrary('');
     refreshQueue();
     updatePlayButton();
+    // v3.9.52: warm up the cold first-Play paths behind the
+    // overlay (audio engine, pitch, decoder, zip reader, and
+    // the first queued track read + decoded). Not awaited: the
+    // overlay blocks clicks until warmUpPlayer lifts it, and
+    // the rest of startup (show link, filler resume) proceeds.
+    warmUpPlayer().catch(() => { hideWarmupOverlay(); });
     // v3.9.37: a reloaded tab whose filler mode was on resumes
     // filling the gap at once, instead of sitting silent until
     // the next song ends. Same rule as turning auto music on
@@ -4572,6 +4733,8 @@ async function init() {
             return true;
         },
         loadLibraryFromDb, searchLibrary, loadTrack,
+        // v3.9.52: warm-up state for tests.
+        warmUpPlayer, getWarmupInfo: () => warmupInfo, getWarmCache: () => warmCache,
         resolver: function () { return resolver; },
         initServerLink, applyServerCommands, applyServerRequests,
         handleAcceptRequest, requestChangeFile,
