@@ -293,6 +293,28 @@
             }
         }
 
+        // v3.9.51: Spotify's February 2026 Web API migration
+        // renamed the playlist contents endpoint from
+        // /playlists/{id}/tracks to /playlists/{id}/items (the old
+        // path now answers 403 Forbidden for Development Mode
+        // apps) and moved each entry's track object from `track`
+        // to `item`. trackOf reads either shape, and
+        // normalizePlaylistItems copies `item` onto `track` so
+        // existing readers of a page keep working unchanged.
+        function trackOf(entry) {
+            if (!entry) return null;
+            return entry.item || entry.track || null;
+        }
+
+        function normalizePlaylistItems(data) {
+            var entries = (data && data.items) || [];
+            for (var i = 0; i < entries.length; i++) {
+                var t = trackOf(entries[i]);
+                if (t && !entries[i].track) entries[i].track = t;
+            }
+            return data;
+        }
+
         return {
             ensureToken: ensureToken,
             api: api,
@@ -319,10 +341,13 @@
             getLikedTracks: function (limit) {
                 return api('/me/tracks?limit=' + (limit || 50));
             },
-            getPlaylistTracks: function (playlistId, limit, offset) {
-                var q = '/playlists/' + encodeURIComponent(playlistId) + '/tracks?limit=' + (limit || 50);
+            // v3.9.51: reads the /items endpoint (see trackOf
+            // above) and normalizes the page so callers can keep
+            // reading each entry's `track`.
+            getPlaylistTracks: async function (playlistId, limit, offset) {
+                var q = '/playlists/' + encodeURIComponent(playlistId) + '/items?limit=' + (limit || 50);
                 if (offset) q += '&offset=' + offset;
-                return api(q);
+                return normalizePlaylistItems(await api(q));
             },
             // v3.9.47: every track URI in a playlist, in playlist
             // order, across as many pages as it takes (100 per
@@ -345,10 +370,11 @@
                 var offset = 0;
                 var limit = 100;
                 for (var page = 0; page < 20; page++) {
-                    var data = await api('/playlists/' + encodeURIComponent(playlistId) + '/tracks?limit=' + limit + '&offset=' + offset);
+                    var data = await api('/playlists/' + encodeURIComponent(playlistId) + '/items?limit=' + limit + '&offset=' + offset);
                     var items = (data && data.items) || [];
                     for (var i = 0; i < items.length; i++) {
-                        if (items[i].track && items[i].track.uri) uris.push(items[i].track.uri);
+                        var tr = trackOf(items[i]);
+                        if (tr && tr.uri) uris.push(tr.uri);
                     }
                     if (items.length < limit) break;
                     offset += limit;

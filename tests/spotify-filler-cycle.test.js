@@ -14,6 +14,11 @@
 // (playlist branch fetches, shuffles, and plays the URI list, with the
 // context play only as a fetch-failure fallback) is covered by the
 // consolidated Node harness's v3.9.47 static section.
+// v3.9.51: Spotify's February 2026 API migration renamed the playlist
+// contents endpoint to /playlists/{id}/items (the old /tracks path
+// answers 403 for Development Mode apps) and moved each entry's
+// track from `track` to `item`; these tests now page the new shape
+// and pin the new URLs.
 // Run with: npm test
 'use strict';
 const test = require('node:test');
@@ -27,8 +32,10 @@ function page(items) {
 }
 
 function trackPage(from, count) {
+    // v3.9.51: pages use the post-migration /items shape, where
+    // each entry carries its track under `item`, not `track`.
     const items = [];
-    for (let i = 0; i < count; i++) items.push({ track: { uri: 'spotify:track:t' + (from + i) } });
+    for (let i = 0; i < count; i++) items.push({ item: { uri: 'spotify:track:t' + (from + i) } });
     return items;
 }
 
@@ -81,9 +88,9 @@ test('getPlaylistTrackUris pages a 250-track playlist (100/100/50) and returns e
     assert.deepStrictEqual(
         calls.map(c => c.url),
         [
-            'https://api.spotify.com/v1/playlists/playlist-1/tracks?limit=100&offset=0',
-            'https://api.spotify.com/v1/playlists/playlist-1/tracks?limit=100&offset=100',
-            'https://api.spotify.com/v1/playlists/playlist-1/tracks?limit=100&offset=200'
+            'https://api.spotify.com/v1/playlists/playlist-1/items?limit=100&offset=0',
+            'https://api.spotify.com/v1/playlists/playlist-1/items?limit=100&offset=100',
+            'https://api.spotify.com/v1/playlists/playlist-1/items?limit=100&offset=200'
         ],
         'expected one GET per page, in offset order'
     );
@@ -99,10 +106,10 @@ test('getPlaylistTrackUris stops on a short first page and never asks for page t
 
 test('getPlaylistTrackUris skips items with no playable track and returns [] for an empty playlist', async () => {
     const { fetchFn } = pagingFetch({
-        0: [{ track: null }, { track: {} }, { track: { uri: 'spotify:track:ok' } }, {}, { track: { uri: '' } }]
+        0: [{ item: null }, { item: {} }, { item: { uri: 'spotify:track:ok' } }, {}, { item: { uri: '' } }, { track: { uri: 'spotify:track:legacy' } }]
     });
     const client = makeClient(fetchFn);
-    assert.deepStrictEqual(await client.getPlaylistTrackUris('playlist-1'), ['spotify:track:ok']);
+    assert.deepStrictEqual(await client.getPlaylistTrackUris('playlist-1'), ['spotify:track:ok', 'spotify:track:legacy']);
     const empty = pagingFetch({ 0: [] });
     assert.deepStrictEqual(await makeClient(empty.fetchFn).getPlaylistTrackUris('playlist-1'), []);
 });
@@ -117,7 +124,18 @@ test('getPlaylistTracks forwards limit and offset in the request URL', async () 
     const client = makeClient(fetchFn);
     await client.getPlaylistTracks('playlist-1', 100, 200);
     assert.strictEqual(calls.length, 1);
-    assert.strictEqual(calls[0].url, 'https://api.spotify.com/v1/playlists/playlist-1/tracks?limit=100&offset=200');
+    assert.strictEqual(calls[0].url, 'https://api.spotify.com/v1/playlists/playlist-1/items?limit=100&offset=200');
+});
+
+test('getPlaylistTracks normalizes the /items shape so readers still find .track', async () => {
+    const { fetchFn } = pagingFetch({
+        0: [{ item: { uri: 'spotify:track:x', name: 'Song X' } }, { track: { uri: 'spotify:track:y', name: 'Song Y' } }, { item: null }]
+    });
+    const client = makeClient(fetchFn);
+    const data = await client.getPlaylistTracks('playlist-1', 50);
+    assert.strictEqual(data.items[0].track.uri, 'spotify:track:x');
+    assert.strictEqual(data.items[1].track.uri, 'spotify:track:y');
+    assert.strictEqual(data.items[2].track, undefined);
 });
 
 test('shuffleUris returns a fresh permutation of the full list and leaves the input untouched', () => {
