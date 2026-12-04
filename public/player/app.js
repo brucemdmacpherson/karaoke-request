@@ -215,6 +215,14 @@ function broadcastSong() {
         videoUrl: c.videoUrl || null,
         duration: state.duration,
         lyricsText: c.lyricsText || null,
+        // v3.9.23: send the CDG bytes themselves, not just a blob
+        // URL. A blob URL created in the operator tab is not
+        // reliably fetchable from the singer display (a separate
+        // window), so the singer display's fetch failed and the
+        // lyrics never painted even though the file has graphics.
+        // The bytes travel over the channel (structured clone) and
+        // work in any window. The blob URL stays as a fallback.
+        cdgData: (c.kind === 'cdg' && c.cdgData && !c.cdgEmpty) ? c.cdgData : null,
         // v3.9.14: the singer shows the song title instead of a
         // black canvas when the .cdg has no graphics.
         cdgEmpty: !!c.cdgEmpty
