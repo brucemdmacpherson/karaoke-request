@@ -39,7 +39,7 @@
 # ============================================================
 set -e
 
-VERSION="3.9.26"
+VERSION="3.9.27"
 APP_DIR="${APP_DIR:-/opt/karaoke-system}"
 SRC_DIR="$(cd "$(dirname "$0")" && pwd)"
 BACKUP_ROOT="$APP_DIR/backups"

@@ -1,3 +1,21 @@
+# Karaoke Request System v3.9.27 - Changes (2026-12-03)
+
+Change record: `2026-12-03 | Buddy | Muse | Muse Spark | Crossfade durations split: 6 s between consecutive songs, 3 s for initial start and stop.`
+
+## NEW in v3.9.27: songs crossfade over 6 seconds; starting and stopping filler fades over 3 seconds
+
+- **Two named fade durations replace the single 2 second fade.** `FADE_MS` is now 3000: the plain fade for starting filler from silence and stopping it to silence. `CROSSFADE_MS` is 6000: the crossfade between consecutive songs. Both are named constants at the top of the fade block in `public/player/app.js`, so either is one edit to adjust.
+- **A track ending now crossfades into what follows.** When a song ends, the next singer's track fades in over 6 seconds (`onTrackEnded` passes `CROSSFADE_MS` into `loadTrack`, which drops the gain to 0 before playback starts and ramps it up), and the filler that follows a finished song fades in over 6 seconds the same way, local or Spotify. When a filler track ends and a waiting singer takes the stage, that singer fades in over 6 seconds too.
+- **Filler giving way to the next singer fades out over 6 seconds.** `loadTrack` fades a playing filler out over `CROSSFADE_MS` before the singer's track starts, and the same applies when the host presses Play/resume while filler is playing and when a Spotify filler track ends with a singer waiting. The outgoing fade is the crossfade there, so the incoming singer starts at full volume.
+- **Starting filler from silence and stopping it still use the 3 second fade.** Toggling filler on or off (`setFiller`), and the dashboard filler-source / playlist switches, use the plain `FADE_MS` default. A host-started song (Next button, clicking a queue item) is unchanged and starts at full volume.
+- **The fade mechanism is unchanged.** Same `rampTo` stepping, same generation counter, same gain stages. One honest limit: local audio shares a single gain stage, so the crossfade is sequential, not a sample-level overlap of two tracks at once (the side that still has audio fades over 6 seconds; when the outgoing track has already ended, the incoming one fades in over 6 seconds). A true overlap would need a separate gain per track, which is future work, not this change. Video tracks with no decoded audio buffer play through the video element rather than the gain stage, so the incoming fade-in does not apply to them.
+
+## How to test
+
+- Play a karaoke song and let it end: the next song (or the filler, with auto music on) should swell in over about 6 seconds, not cut in at full volume.
+- While filler is playing, press Play to bring the next singer up: the filler should fade out over about 6 seconds, then the song starts.
+- Start filler from silence (toggle filler on) and stop it (toggle filler off): the fade in and out should each take about 3 seconds.
+
 # Karaoke Request System v3.9.26 - Changes (2026-12-03)
 
 Change record: `2026-12-03 | Buddy | Muse | Muse Spark | Auto play after song end: the player advances when a track ends, even with the tab in the background.`
