@@ -1,3 +1,13 @@
+# Karaoke Request System v3.9.20 - Changes (2026-12-03)
+
+Change record: `2026-12-03 | Buddy | Muse | Muse Spark | Spotify playlists reach the dashboard (the player sync now carries them).`
+
+## NEW in v3.9.20: the dashboard playlist picker shows your playlists
+
+- **The dashboard Spotify playlist picker shows your playlists.** The player fetched the playlists into its own list (which filled the player's picker) but never wrote them to the player state that syncs to the server, so the dashboard's picker always saw an empty list. The fetch now keeps both in sync, and unlinking clears both. The dashboard picker shows the playlists once the player has synced after linking.
+
+---
+
 # Karaoke Request System v3.9.19 - Changes (2026-12-03)
 
 Change record: `2026-12-03 | Buddy | Muse | Muse Spark | Spotify api() reports a non-JSON response body instead of a bare JSON parse error.`
