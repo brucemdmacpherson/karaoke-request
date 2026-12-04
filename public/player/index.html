@@ -141,6 +141,17 @@
                 <button id="nextBtn" type="button" title="Next song">Next &#9197;</button>
                 <label>Volume <input type="range" id="volumeSlider" min="0" max="100" value="90"></label>
             </div>
+            <!-- v3.9.36: filler controls in the playback controls,
+                 right under the karaoke volume slider, so the
+                 filler can be driven from the main player view
+                 without opening Settings. Same settings as the
+                 Settings copies (fillerVolume, autoMusic) and the
+                 dashboard controls; the Settings copies stay. -->
+            <div class="filler-controls">
+                <label>Filler volume <input type="range" id="fillerVolumeSliderPlayback" min="0" max="100" value="90"></label>
+                <button id="fillerToggleBtn" type="button" title="Start or stop filler music">&#9654; Start filler</button>
+                <label title="Auto music: when on, filler starts automatically after a karaoke song ends"><input type="checkbox" id="autoMusicPlaybackChk"> Auto start</label>
+            </div>
             <div class="pitch">
                 <span>Pitch</span>
                 <button id="pitchDownBtn" type="button" title="Lower pitch one semitone">- 1</button>

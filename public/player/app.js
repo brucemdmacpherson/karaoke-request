@@ -585,6 +585,13 @@ function applySettingsToUI() {
     // controls, so a dashboard change shows up here on the
     // next settings broadcast.
     set('fillerVolumeSlider', Math.round(fillerVolumeLevel() * 100));
+    // v3.9.36: the playback-controls copies of the filler volume
+    // slider and the auto music checkbox drive the same settings,
+    // so they are written here too; either copy follows a change
+    // made in the other copy, in Settings, or on the dashboard.
+    set('fillerVolumeSliderPlayback', Math.round(fillerVolumeLevel() * 100));
+    setChecked('autoMusicPlaybackChk', s.autoMusic);
+    updateFillerToggleBtn();
     updateFillerFolderUI();
 }
 
@@ -3041,12 +3048,24 @@ async function startFillerTrack(fadeMs) {
     return playFillerFile(file, fadeMs);
 }
 
+// v3.9.36: the playback-controls Start/Stop filler button shows
+// the same state as the dashboard button. state.filler is the
+// mode; the label follows it. Every path that changes the mode
+// goes through setFiller, which calls this, so the label stays
+// right whether the filler was started here or from the dashboard.
+function updateFillerToggleBtn() {
+    const btn = $('fillerToggleBtn');
+    if (!btn) return;
+    btn.textContent = state.filler ? '■ Stop filler' : '▶ Start filler';
+}
+
 // v3.9.12: setFiller is async now, because stopping fades out
 // (about 3 s) instead of cutting off. Starting is a manual host
 // action: it starts the filler even when singers are waiting,
 // filling the gap until the host starts the next singer.
 async function setFiller(on) {
     state.filler = !!on;
+    updateFillerToggleBtn();
     if (state.filler) {
         // If a filler track is fading out (a recent Stop), wait
         // for it to finish, then start; otherwise the mode is on
@@ -3780,11 +3799,34 @@ function wireUI() {
     // global setting, so the dashboard slider shares it.
     // saveSetting updates state.settings at once, so the
     // re-apply below uses the new value immediately.
+    // v3.9.36: the re-apply also writes the playback-controls
+    // copy of the slider, so the two stay in sync while either
+    // is dragged.
     $('fillerVolumeSlider').addEventListener('input', () => {
         saveSetting('fillerVolume', Number($('fillerVolumeSlider').value) / 100);
+        applySettingsToUI();
         applyGain();
         applySpotifyVolume();
     });
+    // v3.9.36: filler volume slider in the playback controls,
+    // under the karaoke volume slider. Same setting as the
+    // Settings slider above (and the dashboard slider): one
+    // shared fillerVolume, re-applied to both copies on input.
+    $('fillerVolumeSliderPlayback').addEventListener('input', () => {
+        saveSetting('fillerVolume', Number($('fillerVolumeSliderPlayback').value) / 100);
+        applySettingsToUI();
+        applyGain();
+        applySpotifyVolume();
+    });
+    // v3.9.36: Start/Stop filler in the playback controls. Same
+    // action as the dashboard Start filler button: setFiller is
+    // the one function both paths use, and the next sync poll
+    // reports fillerOn to the server, so the dashboard button
+    // follows this one (and vice versa).
+    $('fillerToggleBtn').addEventListener('click', async () => {
+        await setFiller(!state.filler);
+    });
+    updateFillerToggleBtn();
     $('pitchDownBtn').addEventListener('click', () => setPitch(state.pitch - 1));
     $('pitchUpBtn').addEventListener('click', () => setPitch(state.pitch + 1));
     $('pitchResetBtn').addEventListener('click', () => setPitch(0));
@@ -3809,6 +3851,15 @@ function wireUI() {
     bindSetting('tickerFormatSel', 'tickerFormat');
     bindSetting('fillerSourceSel', 'fillerSource');
     bindSetting('autoMusicChk', 'autoMusic', el => el.checked);
+    // v3.9.36: auto start checkbox in the playback controls.
+    // Same autoMusic setting as the Settings checkbox above
+    // (and the dashboard toggle). A change in either checkbox
+    // re-applies the settings UI so the other one follows at
+    // once; a dashboard toggle arrives via the filler-auto
+    // command, which already re-applies.
+    bindSetting('autoMusicPlaybackChk', 'autoMusic', el => el.checked);
+    $('autoMusicChk').addEventListener('change', () => applySettingsToUI());
+    $('autoMusicPlaybackChk').addEventListener('change', () => applySettingsToUI());
     bindSetting('spotifyClientIdInput', 'spotifyClientId');
     bindSetting('spotifyPlaylistSel', 'spotifyPlaylistId');
     // Filler folder (v3.9.12): a separate folder for background

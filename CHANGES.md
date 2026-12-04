@@ -1,3 +1,14 @@
+# Karaoke Request System v3.9.36 - Changes (2026-12-04)
+
+Change record: `2026-12-04 | Buddy | Muse | Muse Spark | Filler controls in the player playback controls: filler volume slider under the karaoke volume slider, Start/Stop filler button, and auto start checkbox.`
+
+## NEW in v3.9.36: the filler can be driven from the main player view
+
+- **Filler volume slider under the karaoke volume slider.** The Player panel in the player now has a second filler volume slider sitting directly underneath the karaoke track volume slider. It drives the same shared `fillerVolume` setting (default 0.9) as the Settings slider and the dashboard slider, so dragging any of the three moves the same value and the other two follow live. The Settings copy stays where it is and still works.
+- **Start/Stop filler button in the playback controls.** The Player panel now has a Start filler button next to the new slider. It calls the same `setFiller` the dashboard button's command uses, so it starts filler even with singers waiting and fades it out on stop, and its label follows the mode (Start filler / Stop filler) whether the filler was started here or from the dashboard. The dashboard button follows this one too: the next sync poll reports the mode to the server.
+- **Auto start checkbox in the playback controls.** The Player panel now has an Auto start checkbox next to the button. It drives the same `autoMusic` setting as the Settings checkbox and the dashboard toggle: when on, filler starts automatically after a karaoke song ends, even with singers waiting; when off, filler only plays when started by hand. Either checkbox follows a change made in the other one or on the dashboard.
+- **How Bruce should test it.** Open the player and the dashboard. In the Player panel, drag the Filler volume slider under the karaoke Volume slider and check the Settings filler volume slider and the dashboard filler volume slider move to the same value (and vice versa). Tap Start filler in the Player panel and check filler music starts and the button reads Stop filler, and the dashboard button reads Stop filler too; tap it again and check the filler fades out and both buttons read Start filler. Uncheck Auto start in the Player panel and check the Settings Auto music checkbox and the dashboard Auto music toggle uncheck as well; with it off, let a karaoke song end and check no filler starts on its own, then tap Start filler and check it plays.
+
 # Karaoke Request System v3.9.31 - Changes (2026-12-03)
 
 Change record: `2026-12-03 | Buddy | Muse | Muse Spark | Restore the server-side filler volume code lost in the v3.9.29 rebase.`
