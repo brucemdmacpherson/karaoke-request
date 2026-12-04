@@ -1789,6 +1789,7 @@ async function loadTrack(item, autoplay, depth, fadeInMs, fadeOutMs) {
     const current = {
         item, kind: track.kind, trackId: track.id,
         artist: track.artist, title: track.title,
+        album: track.lyrxAlbum || '', // v3.9.52: for the preview line
         singer: item.singer || '',
         audioBuffer: null, cdgData: null,
         videoUrl: null, audioUrl: null, cdgUrl: null,
@@ -2132,8 +2133,13 @@ function finishLoad(current, autoplay) {
     singerSpan.className = 'singer';
     singerSpan.textContent = current.singer ? current.singer + ' - ' : '';
     $('nowLine').appendChild(singerSpan);
+    // v3.9.52: the preview's current-singer line also names the
+    // Album, so the host can see which version is playing. This
+    // line lives in the PLAYER window (under the preview); the
+    // singer screen itself does not show it.
     $('nowLine').appendChild(document.createTextNode(
-        (current.artist ? current.artist + ' - ' : '') + current.title));
+        (current.artist ? current.artist + ' - ' : '') + current.title +
+        (current.album ? ' (' + current.album + ')' : '')));
     $('nextLine').textContent = nextSingerName() ? 'Next up: ' + nextSingerName() : '';
     $('nextSingersLine').textContent = nextSingers(3).map(q =>
         (q.singer || 'Next singer') + ' - ' + (q.artist ? q.artist + ' - ' : '') + q.title
