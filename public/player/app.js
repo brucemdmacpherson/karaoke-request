@@ -393,7 +393,27 @@ function broadcastSong() {
 }
 
 function broadcastState() {
-    if (!bc || !state.current) return;
+    if (!bc) return;
+    // v3.9.39: when nothing is playing, say so explicitly instead
+    // of returning silently. The singer display (and the preview
+    // mirror) otherwise never learns the song ended: it keeps the
+    // finished track's kind, so its CDG canvas stays up with the
+    // last frame painted on it (the Sound Choice logo) over the
+    // background graphic. The idle state makes it go back to the
+    // background, with the singer/song cleared. Every path that
+    // clears state.current already calls broadcastState (or is
+    // given one in onTrackEnded below), so this reaches the
+    // display on every track end.
+    if (!state.current) {
+        bc.postMessage({
+            type: 'state',
+            idle: true,
+            playing: false,
+            position: 0,
+            trackId: null
+        });
+        return;
+    }
     const c = state.current;
     bc.postMessage({
         type: 'state',
@@ -2203,6 +2223,11 @@ async function onTrackEnded() {
         $('nextLine').textContent = '';
         $('nextSingersLine').textContent = '';
         $('lyricsBox').style.display = 'none';
+        // v3.9.39: tell the singer display the track is over. The
+        // queue message below already carries idle:true, but the
+        // state message is what clears the CDG canvas; without it
+        // the preview keeps the last lyrics frame up.
+        broadcastState();
         broadcastQueue();
         // Auto music (v3.9.12): the filler keeps filling the gap
         // until the host starts the next singer, even when singers
@@ -2284,6 +2309,10 @@ async function onTrackEnded() {
         $('nextLine').textContent = '';
         $('nextSingersLine').textContent = '';
         $('lyricsBox').style.display = 'none';
+        // v3.9.39: tell the singer display the track is over, so
+        // the preview clears the CDG canvas back to the background
+        // instead of keeping the last lyrics frame up.
+        broadcastState();
         broadcastQueue();
     }
 }
@@ -3130,6 +3159,9 @@ async function fadeOutFillerInner(ms) {
         state.current = null;
         $('nowLine').textContent = 'Nothing playing';
         $('lyricsBox').style.display = 'none';
+        // v3.9.39: the filler track is over too; tell the singer
+        // display so the preview goes back to the background.
+        broadcastState();
         broadcastQueue();
         fadeLevel = 1;
         applyGain();
