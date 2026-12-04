@@ -84,7 +84,7 @@
                         <div id="dbDropdown" class="absolute right-0 mt-2 w-48 bg-white rounded-xl shadow-xl py-2 hidden z-50 text-gray-800 border border-gray-200">
                             <input type="file" id="csvFile" accept=".csv" class="hidden" onchange="confirmUpdateDB()">
                             <button onclick="document.getElementById('csvFile').click()" class="w-full text-left px-4 py-2 hover:bg-gray-100 text-sm font-medium flex items-center gap-2">
-                                📥 Update / Replace DB
+                                📥 U/R Karaoke Track DB
                             </button>
                             <input type="file" id="importCsvFile" accept=".csv" class="hidden" onchange="openImportReview()">
                             <button onclick="document.getElementById('importCsvFile').click()" class="w-full text-left px-4 py-2 hover:bg-gray-100 text-sm font-medium flex items-center gap-2">
@@ -204,10 +204,6 @@
                 </div>
             </div>
 
-            <h2 class="text-xl font-bold mt-10 mb-3 text-gray-800">✅ Sung Tonight <span id="sungCount" class="text-sm font-semibold text-gray-500"></span></h2>
-            <div id="sungList" class="space-y-2 mb-3"></div>
-            <button onclick="clearSung()" class="text-sm text-gray-500 hover:text-red-600 hover:underline font-medium">Clear sung list</button>
-
             <!-- PLAYER PANEL (v3.9 browser player): the browser
                  player's synced state for the active venue,
                  refreshed every 10 seconds. This panel is the
@@ -283,7 +279,6 @@
                             <div class="flex flex-wrap items-center gap-2 mb-3">
                                 <button data-pc onclick="playerCommand('resume')" class="px-4 py-2 bg-green-600 hover:bg-green-500 text-white rounded-lg font-bold text-sm shadow-sm disabled:opacity-40">▶️ Play</button>
                                 <button data-pc onclick="playerCommand('pause')" class="px-4 py-2 bg-amber-500 hover:bg-amber-600 text-white rounded-lg font-bold text-sm shadow-sm disabled:opacity-40">⏸️ Pause</button>
-                                <button data-pc onclick="playerCommand('next')" class="px-4 py-2 bg-indigo-600 hover:bg-indigo-500 text-white rounded-lg font-bold text-sm shadow-sm disabled:opacity-40">⏭️ Next</button>
                                 <span class="text-sm text-gray-500 ml-2">Pitch:</span>
                                 <button data-pc onclick="playerPitchStep(-1)" class="px-3 py-2 bg-gray-200 hover:bg-gray-300 text-gray-800 rounded-lg font-bold text-sm disabled:opacity-40">-</button>
                                 <span id="playerPitchLabel" class="text-sm font-bold text-gray-800 w-8 text-center">0</span>
@@ -296,12 +291,19 @@
                             <div id="playerNowPlaying" class="mb-4"></div>
                         </div>
                     </div>
-                    <h3 class="font-bold text-gray-700 mb-2">Player library and settings <span class="text-sm font-semibold text-gray-500">(in the player tab)</span></h3>
-                    <p class="text-xs text-gray-500 mb-2">These need the Mac's local files, so they live in the player tab: LYRX XML import, library search and metadata editing, karaoke folder, writing edits back to the XML, and the library backup. Use "Open player" above.</p>
                     <h3 class="font-bold text-gray-700 mb-2">Needs Attention - Pending <span id="playerPendingCount" class="text-sm font-semibold text-gray-500"></span></h3>
                     <div id="playerPendingList" class="space-y-2"></div>
                 </div>
             </div>
+
+            <!-- v3.9.52: Sung Tonight lives at the bottom of the
+                 dashboard now, and the list is a fixed-height
+                 scroll area showing the last 5 songs (fetchSung
+                 scrolls it to the bottom on every render), so the
+                 page does not keep growing all night. -->
+            <h2 class="text-xl font-bold mt-10 mb-3 text-gray-800">✅ Sung Tonight <span id="sungCount" class="text-sm font-semibold text-gray-500"></span></h2>
+            <div id="sungList" class="space-y-2 mb-3 overflow-y-auto" style="max-height: 248px"></div>
+            <button onclick="clearSung()" class="text-sm text-gray-500 hover:text-red-600 hover:underline font-medium">Clear sung list</button>
         </div>
     </div>
 
@@ -3161,6 +3163,17 @@
             const s = Math.round(ms / 1000);
             return Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0');
         }
+        // v3.9.52: the Key column shows note names, not the raw
+        // stored pitch_key number. Bruce's flat mapping,
+        // chromatic from A=1 (mirror of the player's
+        // lib/keyname.js; keep the two in sync): 1=A, 2=Bb, 3=B,
+        // 4=C, 5=Db, 6=D, 7=Eb, 8=E, 9=F, 10=Gb, 11=G, 12=Ab.
+        // Stored 0 or anything above 12 is not a key: blank.
+        const PICKER_KEY_NAMES = { 1: 'A', 2: 'Bb', 3: 'B', 4: 'C', 5: 'Db', 6: 'D', 7: 'Eb', 8: 'E', 9: 'F', 10: 'Gb', 11: 'G', 12: 'Ab' };
+        function pickerKeyName(value) {
+            const n = Number(value);
+            return Number.isFinite(n) ? (PICKER_KEY_NAMES[n] || '') : '';
+        }
         function renderTrackPickerList(items) {
             const list = document.getElementById('trackPickerList');
             if (!items || !items.length) {
@@ -3172,7 +3185,7 @@
                     <td class="py-2 pr-3 font-medium text-gray-800">${escapeHTML(t.artist || '')}</td>
                     <td class="py-2 pr-3 text-gray-800">${escapeHTML(t.title || '')}</td>
                     <td class="py-2 pr-3 text-gray-500">${escapeHTML(t.album || '')}</td>
-                    <td class="py-2 pr-3 text-gray-500">${escapeHTML(t.key || '')}</td>
+                    <td class="py-2 pr-3 text-gray-500">${escapeHTML(pickerKeyName(t.key))}</td>
                     <td class="py-2 text-gray-500">${escapeHTML(fmtPickerTime(t.timeMs))}</td>
                 </tr>`).join('');
             list.querySelectorAll('tr[data-trackid]').forEach(row => {
@@ -3231,7 +3244,10 @@
             document.getElementById('trackPickerSub').textContent =
                 (ctx.artist ? ctx.artist + ' - ' : '') + ctx.title +
                 (isChange ? '' : ('  ·  Pitch ' + (ctx.pitch || '0') + '  ·  ' + (ctx.singers || 1) + ' singer' + ((ctx.singers || 1) > 1 ? 's' : '')));
-            document.getElementById('trackPickerSearch').value = ((ctx.artist ? ctx.artist + ' ' : '') + ctx.title).trim();
+            // v3.9.52: prefill with the song TITLE ONLY. Bruce
+            // had to delete the artist out of the old artist +
+            // title prefill to see the full list of versions.
+            document.getElementById('trackPickerSearch').value = (ctx.title || '').trim();
             document.getElementById('trackPickerDismissBtn').style.display = isChange ? 'none' : '';
             document.getElementById('trackPickerStatus').textContent = '';
             document.getElementById('trackPickerModal').classList.remove('hidden');
@@ -3242,9 +3258,9 @@
             document.getElementById('trackPickerModal').classList.add('hidden');
         }
         // The manual search: the field is pre-filled with the
-        // requested title and artist; editing it re-searches the
-        // library (debounced). Clearing it goes back to the exact
-        // versions.
+        // requested title only (v3.9.52); editing it re-searches
+        // the library (debounced). Clearing it goes back to the
+        // exact versions.
         document.getElementById('trackPickerSearch').addEventListener('input', () => {
             if (trackPickerTimer) clearTimeout(trackPickerTimer);
             trackPickerTimer = setTimeout(() => {
@@ -3477,6 +3493,12 @@
                         <span class="text-gray-400">${s.sungAt ? new Date(s.sungAt).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }) : ''}</span>
                     </div>
                 `).join('');
+            // v3.9.52: the list is a fixed-height scroll area at
+            // the bottom of the dashboard; keep it scrolled to the
+            // end so the last 5 songs are the visible ones and the
+            // rest are a scroll up.
+            const sungEl = document.getElementById('sungList');
+            sungEl.scrollTop = sungEl.scrollHeight;
         }
 
         async function clearSung() { if (confirm("Clear tonight's sung list?")) { await adminFetch('/api/sung/clear', { method: 'POST' }); fetchSung(); } }

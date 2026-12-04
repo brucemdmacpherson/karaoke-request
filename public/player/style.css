@@ -95,6 +95,9 @@ main {
 }
 .badge.video { background: #234; color: #7fd4ff; }
 .badge.audio { background: #2a1f3d; color: #c9a7ff; }
+/* v3.9.52: the library list shows the Album (disc) in the badge
+   slot instead of the file type; an empty album takes no space. */
+.badge.album:empty { display: none; }
 .list li.playing { background: #2a2408; }
 .list li.paused { opacity: 0.5; }
 .list li.divider {

@@ -634,6 +634,29 @@
             startHelloTimer();
             return;
         }
+        // v3.9.52: Stop is not Pause. A pause keeps the lyrics up
+        // (the generic handling below just freezes the clock); a
+        // Stop ends the song and resets it to 0, so the stage
+        // clears: wipe the decoder, blank the canvas, and hide
+        // the stage surfaces, back to the background and the song
+        // title. The song itself stays loaded (kind and track id
+        // are kept), so when the operator presses Play the state
+        // below repaints it from the top. Not showIdle: the song
+        // has not left the stage, it has only been stopped.
+        if (msg.stopped) {
+            playing = false;
+            lastBcPosition = 0;
+            songPausedAt = Date.now();
+            decoder.reset();
+            lastPacket = 0;
+            decoder.render(ctx);
+            canvas.style.display = 'none';
+            videoEl.style.display = 'none';
+            videoEl.pause();
+            $('lyricsBox').style.display = 'none';
+            updatePlayingClass();
+            return;
+        }
         playing = !!msg.playing;
         lastBcPosition = msg.position || 0;
         lastBcAt = Date.now();
@@ -649,6 +672,10 @@
             $('nextLine').textContent = msg.nextSinger ? 'Next up: ' + msg.nextSinger : '';
         }
         if (kind === 'cdg' && cdgData) {
+            // v3.9.52: a Play after a Stop repaints the stage the
+            // stop cleared (a CDG with no graphics keeps the title
+            // up instead, as in showSong).
+            if (playing) canvas.style.display = cdgEmpty ? 'none' : 'block';
             var target = Math.floor(lastBcPosition * decoder.packetsPerSecond);
             if (target < lastPacket) {
                 decoder.reset();
@@ -661,6 +688,7 @@
             }
         } else if (kind === 'video') {
             if (playing) {
+                videoEl.style.display = 'block'; // v3.9.52: undo a Stop's hide
                 if (Math.abs(videoEl.currentTime - lastBcPosition) > 0.4) {
                     videoEl.currentTime = lastBcPosition;
                 }
