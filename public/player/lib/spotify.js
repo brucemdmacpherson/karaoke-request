@@ -31,6 +31,11 @@
         'user-read-playback-state',
         'user-modify-playback-state',
         'user-read-email',
+        // v3.9.17: user-read-private is required for the /me
+        // endpoint to return the `product` field (premium/free);
+        // without it the player can never see a Premium account
+        // and always reports "free account".
+        'user-read-private',
         'playlist-read-private',
         'user-library-read'
     ];
