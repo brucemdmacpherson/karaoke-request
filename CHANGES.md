@@ -1,3 +1,12 @@
+# Karaoke Request System v3.9.28 - Changes (2026-12-03)
+
+Change record: `2026-12-03 | Buddy | Muse | Muse Spark | Filler volume slider in the dashboard and the player, synced.`
+
+## NEW in v3.9.28: a volume slider for the filler music
+
+- **The dashboard Filler music section has a Filler volume slider, and so does the player (Settings, Filler music).** Both sliders drive the same setting, so moving one moves the other on the next sync: the dashboard sends a `filler-volume` player command (0..1, validated server-side), the player saves it and reports it back in its sync body, and the dashboard poll writes it back to its slider (only when the host is not dragging it, like the other filler controls).
+- **The filler volume is a separate setting (`fillerVolume`, default 0.9), not the karaoke volume.** It multiplies only the filler paths: local filler through `applyGain` (only while the current track is a filler pseudo item) and Spotify filler through `applySpotifyVolume` (only while a Spotify filler track is playing). Karaoke tracks keep using the Player volume slider (`state.volume`) unchanged. Moving the slider while filler is playing changes the volume live.
+- **It persists as a global setting** (like the filler folder name: one Mac, one output level), so it survives player reloads and stays the same across venues.
 # Karaoke Request System v3.9.27 - Changes (2026-12-03)
 
 Change record: `2026-12-03 | Buddy | Muse | Muse Spark | Crossfade durations split: 6 s between consecutive songs, 3 s for initial start and stop.`
