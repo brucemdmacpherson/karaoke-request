@@ -3510,6 +3510,14 @@ async function startSpotifyFiller(fadeMs) {
         spotifyFillerStatus('Link your Spotify account to use Spotify filler.');
         return false;
     }
+    // v3.9.49: the Premium gate reads the cached profile, and a
+    // profile fetch that failed transiently at load (or never ran)
+    // leaves it null for the session, which used to refuse the
+    // filler even though the account is Premium and the tokens
+    // are fine. Retry the profile once here before refusing, so
+    // a reload after an update does not block the filler on a
+    // stale load-time failure.
+    if (!state.spotifyProfile) await refreshSpotifyProfile();
     if (!spotifyPremiumOk()) {
         spotifyFillerStatus('Spotify playback needs a Premium account.');
         return false;
@@ -3726,6 +3734,23 @@ async function initSpotify() {
     try { state.spotifyProfile = await DB.getMeta('spotifyProfile'); } catch (e) { state.spotifyProfile = null; }
     updateSpotifyUI();
     await handleSpotifyCallback();
+    // v3.9.49: restore the link on load, don't just display it.
+    // The stored access token is an hour old by the time the tab
+    // reloads after a server update, so it is expired on every
+    // reload that matters; the first API call used to be the one
+    // that refreshed it, and a failed refresh there wiped the
+    // stored tokens and left the player unlinked until Bruce
+    // re-linked (see ensureToken in lib/spotify.js). Refresh it
+    // here, up front, so the link is actually usable after the
+    // reload. A refresh that fails transiently now keeps the
+    // stored tokens, so the link stays linked and the next use
+    // retries it instead of showing "not linked".
+    if (state.spotifyTokens) {
+        const token = await spotifyClient().ensureToken();
+        if (!token && state.spotifyTokens) {
+            spotifySetStatus('Spotify is linked, but the saved login could not be refreshed just now. It will be retried when the filler starts.');
+        }
+    }
     if (state.spotifyTokens && !state.spotifyProfile) await refreshSpotifyProfile();
     if (state.spotifyTokens && spotifyPremiumOk()) await refreshSpotifyPlaylists();
     updateSpotifyUI();

@@ -106,8 +106,17 @@
         var data = null;
         try { data = await res.json(); } catch (e) {}
         if (!res.ok) {
-            throw new Error('Spotify token request failed (' + res.status + '): ' +
+            // v3.9.49: keep the failure structured, so ensureToken
+            // can tell a definitively dead refresh token
+            // (invalid_grant: revoked/expired, or invalid_client:
+            // Spotify no longer recognises the client ID) from a
+            // transient failure (network, 5xx, rate limit) that
+            // must NOT wipe the stored tokens.
+            var err = new Error('Spotify token request failed (' + res.status + '): ' +
                 ((data && data.error_description) || (data && data.error) || 'unknown error'));
+            err.status = res.status;
+            err.error = (data && data.error) || '';
+            throw err;
         }
         return data;
     }
@@ -163,6 +172,46 @@
         var getTokens = opts.getTokens;
         var saveTokens = opts.saveTokens;
         var fetchFn = opts.fetchFn || defaultFetch();
+        // v3.9.49: the refresh in flight, if any. Two callers
+        // refreshing at once used to POST the same refresh token
+        // twice; Spotify rotates the refresh token, so the second
+        // POST got invalid_grant and the old code wiped the fresh
+        // tokens the first POST had just saved. Callers now share
+        // one refresh, so the token endpoint is hit once per
+        // expiry and a loser can never wipe a winner's tokens.
+        var refreshPromise = null;
+
+        async function doRefresh(tokens) {
+            try {
+                var ex = await refreshTokens({ clientId: clientId, refreshToken: tokens.refreshToken, fetchFn: fetchFn });
+                var next = tokensFromExchange(ex, tokens.refreshToken);
+                await saveTokens(next);
+                return next.accessToken;
+            } catch (e) {
+                // v3.9.49: a failed refresh must NOT destroy the
+                // link. Before this, ANY failure (a transient
+                // network blip, a Spotify 5xx, a rate limit) called
+                // saveTokens(null), deleting the refresh token
+                // from IndexedDB: the next load found no tokens,
+                // the player showed "not linked", and only a full
+                // re-link restored it. That is what Bruce hit
+                // after every server update: the stored access
+                // token is an hour old by reload time, so the
+                // first API call at load refreshes, and any
+                // failure at that moment killed the link for good.
+                // Only a definitive rejection clears the stored
+                // tokens: invalid_grant (refresh token revoked or
+                // expired) or invalid_client (Spotify no longer
+                // recognises the client ID). Anything else keeps
+                // the stored tokens, so the next call retries
+                // with the same refresh token instead of forcing
+                // a re-link.
+                if (e && (e.error === 'invalid_grant' || e.error === 'invalid_client')) {
+                    await saveTokens(null);
+                }
+                return null;
+            }
+        }
 
         async function ensureToken(forceRefresh) {
             var tokens = await getTokens();
@@ -171,15 +220,14 @@
                 return tokens.accessToken;
             }
             if (!tokens.refreshToken) return null;
-            try {
-                var ex = await refreshTokens({ clientId: clientId, refreshToken: tokens.refreshToken, fetchFn: fetchFn });
-                var next = tokensFromExchange(ex, tokens.refreshToken);
-                await saveTokens(next);
-                return next.accessToken;
-            } catch (e) {
-                await saveTokens(null);
-                return null;
-            }
+            if (refreshPromise) return refreshPromise;
+            // The finally() wrapper settles after the refresh and
+            // clears the slot first, so a caller arriving just
+            // after the refresh reads the fresh tokens from the
+            // store and returns them without refreshing again.
+            refreshPromise = doRefresh(tokens);
+            refreshPromise = refreshPromise.finally(function () { refreshPromise = null; });
+            return refreshPromise;
         }
 
         async function api(path, options) {
@@ -296,6 +344,34 @@
         };
     }
 
+    // v3.9.49: the SDK script load, shared by every wrapper in
+    // this page. It used to live per wrapper, so two filler starts
+    // racing on a reload (the auto-resume and a dashboard command,
+    // say) each appended a script tag and each overwrote
+    // window.onSpotifyWebPlaybackSDKReady: the first wrapper's
+    // promise never resolved and its start failed with 'Spotify
+    // SDK timed out.' after 15 s. One shared load means the second
+    // wrapper just waits for the first one's load; a failed load
+    // clears the slot so a later start retries it.
+    var sdkLoadPromise = null;
+
+    function loadSdkShared() {
+        if (sdkLoadPromise) return sdkLoadPromise;
+        sdkLoadPromise = new Promise(function (resolve, reject) {
+            if (typeof window !== 'undefined' && window.Spotify && window.Spotify.Player) { resolve(); return; }
+            var done = false;
+            function ok() { if (!done) { done = true; resolve(); } }
+            function fail(msg) { if (!done) { done = true; sdkLoadPromise = null; reject(new Error(msg)); } }
+            window.onSpotifyWebPlaybackSDKReady = ok;
+            var s = document.createElement('script');
+            s.src = SDK_PATH;
+            s.onerror = function () { fail('Could not load the Spotify SDK.'); };
+            document.head.appendChild(s);
+            setTimeout(function () { fail('Spotify SDK timed out.'); }, 15000);
+        });
+        return sdkLoadPromise;
+    }
+
     // Web Playback SDK wrapper. The SDK loader is vendored
     // (vendor/spotify-player.js, same origin); it builds an
     // iframe at https://sdk.scdn.co/embedded/index.html, so the
@@ -310,23 +386,9 @@
         var onError = opts.onError || function () {};
         var player = null;
         var deviceId = null;
-        var sdkPromise = null;
 
         function loadSdk() {
-            if (sdkPromise) return sdkPromise;
-            sdkPromise = new Promise(function (resolve, reject) {
-                if (typeof window !== 'undefined' && window.Spotify && window.Spotify.Player) { resolve(); return; }
-                var done = false;
-                function ok() { if (!done) { done = true; resolve(); } }
-                function fail(msg) { if (!done) { done = true; reject(new Error(msg)); } }
-                window.onSpotifyWebPlaybackSDKReady = ok;
-                var s = document.createElement('script');
-                s.src = SDK_PATH;
-                s.onerror = function () { fail('Could not load the Spotify SDK.'); };
-                document.head.appendChild(s);
-                setTimeout(function () { fail('Spotify SDK timed out.'); }, 15000);
-            });
-            return sdkPromise;
+            return loadSdkShared();
         }
 
         async function connect() {
