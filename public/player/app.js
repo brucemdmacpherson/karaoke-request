@@ -3863,8 +3863,49 @@ function onSpotifyPlayerState(s) {
                 return;
             }
         }
-        if (state.spotifyPlayer) state.spotifyPlayer.resume().catch(() => {});
+        // v3.9.48: do not resume at once. A pause report that
+        // arrives at a track boundary (the SDK stalls while the
+        // next track buffers, or its state lags a start by a
+        // couple of seconds, as the v3.9.41 skip already assumes)
+        // is not a stop: resuming there restarts the track that
+        // just ended, so the room hears its last second again
+        // before the next song starts. Wait, then re-read the
+        // live state before resuming anything (see
+        // scheduleSpotifyResumeCheck below).
+        scheduleSpotifyResumeCheck();
     }
+}
+
+// v3.9.48: the delayed resume check for an unexpected Spotify
+// pause (see onSpotifyPlayerState). One check in flight at most:
+// a repeat pause report while one is pending just waits for it.
+// The check re-reads the SDK's own live state instead of trusting
+// the report that scheduled it. At a track boundary the SDK
+// advances to the next song inside the wait, so the live state
+// shows a new track (or playing again) and nothing resumes: the
+// old track's tail is never replayed. A genuine pause is still on
+// the same track and still paused when the check runs, so it
+// resumes, about SPOTIFY_RESUME_CHECK_MS after the report. The
+// filler must still be on and the pause still unintended when the
+// check runs, or the filler was stopped meanwhile and stays
+// stopped. A live state that cannot be read resumes nothing; the
+// next pause report schedules a fresh check.
+const SPOTIFY_RESUME_CHECK_MS = 1500;
+let spotifyResumeCheckTimer = null;
+function scheduleSpotifyResumeCheck() {
+    if (spotifyResumeCheckTimer) return;
+    const uri = state.spotifyLastTrackUri;
+    spotifyResumeCheckTimer = setTimeout(async () => {
+        spotifyResumeCheckTimer = null;
+        if (!state.filler || !state.spotifyFillerPlaying || state.spotifyPauseIntentional) return;
+        let cur = null;
+        try { cur = state.spotifyPlayer ? await state.spotifyPlayer.getCurrentState() : null; } catch (e) { return; }
+        if (!cur || !cur.paused) return;
+        const curTrack = cur.track_window && cur.track_window.current_track;
+        const curUri = curTrack ? curTrack.uri : '';
+        if (uri && curUri && curUri !== uri) return;
+        if (state.spotifyPlayer) state.spotifyPlayer.resume().catch(() => {});
+    }, SPOTIFY_RESUME_CHECK_MS);
 }
 
 async function initSpotify() {
