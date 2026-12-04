@@ -88,6 +88,10 @@
         var running = false;
         var polling = false;
         var stopped = false;
+        // v3.9.20: set by pollNow() when a poll is already in
+        // flight, so the round that is running polls again at once
+        // when it finishes instead of waiting the full interval.
+        var wakeNow = false;
         // v3.9.16: one chunked push of a kind at a time. The poll
         // and the "Back up now" button both call pushCatalog /
         // pushBackup, and a slow push (the full 373k-record library
@@ -293,8 +297,27 @@
                 onStatus('Show link: ' + (e && e.message ? e.message : 'error') + '. Retrying.');
             } finally {
                 polling = false;
-                if (running && !stopped) timer = setTimeout(poll, POLL_MS);
+                if (running && !stopped) {
+                    if (wakeNow) { wakeNow = false; timer = setTimeout(poll, 0); }
+                    else timer = setTimeout(poll, POLL_MS);
+                }
             }
+        }
+
+        // v3.9.20: poll at once instead of waiting for the next
+        // 5 s tick. The dashboard calls this (over the link
+        // BroadcastChannel) right after it queues a player
+        // command, so an accepted request lands in the player
+        // queue immediately instead of up to 5 s later. If a
+        // round is already running, wakeNow makes that round
+        // poll again the moment it finishes. The server poll
+        // stays the single source of truth; this only makes it
+        // happen sooner, so a command is never applied twice.
+        function pollNow() {
+            if (stopped) return;
+            if (polling) { wakeNow = true; return; }
+            if (timer) { clearTimeout(timer); timer = null; }
+            poll();
         }
 
         function start() {
@@ -314,6 +337,7 @@
             venueId: venueId,
             start: start,
             stop: stop,
+            pollNow: pollNow,
             isRunning: function () { return running && !stopped; },
             login: login,
             requestTokenHandoff: requestTokenHandoff,

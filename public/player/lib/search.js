@@ -17,7 +17,7 @@
     // over a large library does not rebuild strings per keystroke.
     function haystack(track) {
         return ((track.artist || '') + ' ' + (track.title || '') +
-            ' ' + (track.genre || '') + ' ' + (track.notes || '')).toLowerCase();
+            ' ' + (track.lyrxAlbum || '') + ' ' + (track.genre || '') + ' ' + (track.notes || '')).toLowerCase();
     }
 
     function termsFor(query) {

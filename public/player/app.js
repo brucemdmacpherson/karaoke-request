@@ -402,7 +402,6 @@ function applySettingsToUI() {
     if (!s) return;
     const set = (id, v) => { const el = $(id); if (el) el.value = v; };
     const setChecked = (id, v) => { const el = $(id); if (el) el.checked = !!v; };
-    set('placementSel', s.placement);
     set('showNameInput', s.showName);
     set('announcementInput', s.announcement);
     setChecked('tickerEnabledChk', s.tickerEnabled);
@@ -2144,8 +2143,7 @@ function openEdit(track) {
     editingTrackId = track.id;
     $('editArtist').value = track.artist || '';
     $('editTitle').value = track.title || '';
-    $('editGenre').value = track.genre || '';
-    $('editNotes').value = track.notes || '';
+    $('editAlbum').value = track.lyrxAlbum || '';
     $('editPanel').style.display = 'block';
     $('editPanel').scrollIntoView({ behavior: 'smooth', block: 'nearest' });
 }
@@ -2156,8 +2154,7 @@ async function saveEdit() {
     if (!track) return;
     track.artist = $('editArtist').value;
     track.title = $('editTitle').value;
-    track.genre = $('editGenre').value;
-    track.notes = $('editNotes').value;
+    track.lyrxAlbum = $('editAlbum').value;
     track.edited = true;
     track._hay = Search.haystack(track);
     try { await DB.putTrack(sanitiseTrack(track)); } catch (e) {
@@ -3299,6 +3296,23 @@ async function initServerLink() {
         }
     });
     state.link = link;
+    // v3.9.20: the dashboard posts a 'player-poll-now' message
+    // on the link channel right after it queues a player command
+    // (an accepted request, a filler change, ...), so the player
+    // polls at once instead of waiting for the next 5 s tick.
+    // The server poll stays the single source of truth; this
+    // only makes it happen sooner.
+    if (typeof BroadcastChannel !== 'undefined') {
+        try {
+            const wakeCh = new BroadcastChannel('karaoke-player-link');
+            wakeCh.onmessage = function (ev) {
+                const msg = ev.data || {};
+                if (msg.type === 'player-poll-now' && String(msg.venueId || '') === String(state.venueId || '') && link && typeof link.pollNow === 'function') {
+                    link.pollNow();
+                }
+            };
+        } catch (e) { /* same-browser fast path is best-effort */ }
+    }
     let token = null;
     try { token = sessionStorage.getItem('adminToken'); } catch (e) {}
     if (!token) {
@@ -3496,7 +3510,6 @@ function wireUI() {
         dropZone.classList.remove('over');
         await loadManualFiles(ev.dataTransfer.files);
     });
-    bindSetting('placementSel', 'placement');
     bindSetting('showNameInput', 'showName');
     bindSetting('announcementInput', 'announcement');
     bindSetting('tickerEnabledChk', 'tickerEnabled', el => el.checked);
@@ -3626,13 +3639,6 @@ async function init() {
     await migrateLogoOverlay();
     await initSpotify();
     state.queue.state.placement = state.settings.placement || 'bottom';
-    // Keep the placement rule in the queue in sync with settings.
-    const placementSel = $('placementSel');
-    if (placementSel) {
-        placementSel.addEventListener('change', () => {
-            state.queue.state.placement = placementSel.value;
-        });
-    }
     restoreQueueSession();
     const count = await loadLibraryFromDb();
     // Catalog/backup versions: a library imported before v3.9 has
