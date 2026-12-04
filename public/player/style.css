@@ -196,6 +196,10 @@ main {
 #nextLine { color: #999; font-size: 15px; margin-bottom: 10px; }
 .controls { display: flex; gap: 8px; justify-content: center; align-items: center; flex-wrap: wrap; margin: 10px 0; }
 .controls button { font-size: 18px; padding: 10px 18px; }
+/* v3.9.36: filler controls under the karaoke volume slider in the
+   playback controls: filler volume, Start/Stop filler, auto start. */
+.filler-controls { display: flex; gap: 12px; justify-content: center; align-items: center; flex-wrap: wrap; margin-top: 8px; }
+.filler-controls button { font-size: 18px; padding: 10px 18px; }
 #progress { width: min(900px, 100%); accent-color: #ffd23f; }
 #timeLabel { color: #999; font-size: 14px; min-width: 110px; }
 .pitch { display: flex; gap: 8px; justify-content: center; align-items: center; flex-wrap: wrap; margin-top: 8px; }
