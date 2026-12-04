@@ -1,0 +1,84 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" href="data:,">
+<title>Load Diagnostics - Karaoke Browser Player</title>
+<style>
+    body { margin: 0; background: #111; color: #eee; font-family: -apple-system, "Segoe UI", Helvetica, Arial, sans-serif; padding: 18px; }
+    h1 { font-size: 20px; color: #ffd23f; margin: 0 0 6px; }
+    p.note { color: #999; font-size: 14px; margin: 0 0 14px; max-width: 900px; }
+    .row { display: flex; gap: 8px; margin-bottom: 14px; flex-wrap: wrap; align-items: center; }
+    button { background: #2a2a2a; color: #fff; border: 1px solid #555; border-radius: 6px; padding: 8px 14px; font-size: 14px; cursor: pointer; }
+    button:hover { border-color: #ffd23f; }
+    #status { color: #999; font-size: 13px; }
+    table { border-collapse: collapse; width: 100%; font-size: 13px; }
+    th, td { text-align: left; padding: 5px 8px; border-bottom: 1px solid #2c2c2c; vertical-align: top; }
+    th { color: #ffd23f; position: sticky; top: 0; background: #111; }
+    td.ms { color: #999; white-space: nowrap; }
+    td.t { color: #999; white-space: nowrap; }
+    td.event { white-space: nowrap; }
+    #empty { color: #777; padding: 20px 0; }
+</style>
+</head>
+<body>
+<h1>Load Diagnostics</h1>
+<p class="note">Every track load and warm-up stage the player runs is logged here with a wall-clock
+timestamp and the elapsed time since the first entry of the session. The log lives in this browser
+(localStorage), so play a song in the player tab, then come here: Copy the log and send it to Muse
+to find the slow step. This page refreshes itself every second.</p>
+<div class="row">
+    <button id="copyBtn" type="button">Copy log</button>
+    <button id="clearBtn" type="button">Clear log</button>
+    <span id="status"></span>
+</div>
+<table>
+    <thead><tr><th>Time</th><th>Elapsed</th><th>Event</th><th>Detail</th></tr></thead>
+    <tbody id="rows"></tbody>
+</table>
+<div id="empty" style="display:none">No log entries yet. Load or play a track in the player, then check back.</div>
+<script src="lib/loadlog.js"></script>
+<script>
+    var Log = window.KaraokeLoadLog;
+    function esc(s) {
+        return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) {
+            return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
+        });
+    }
+    function render() {
+        var list = Log ? Log.entries() : [];
+        var tbody = document.getElementById('rows');
+        document.getElementById('empty').style.display = list.length ? 'none' : 'block';
+        tbody.innerHTML = list.map(function (e) {
+            return '<tr><td class="t">' + esc(e.t) + '</td><td class="ms">+' + esc(e.ms) +
+                'ms</td><td class="event">' + esc(e.event) + '</td><td>' + esc(e.detail) + '</td></tr>';
+        }).join('');
+        document.getElementById('status').textContent = list.length + ' entries';
+    }
+    document.getElementById('copyBtn').addEventListener('click', function () {
+        var text = Log ? Log.format() : '';
+        var done = function () {
+            document.getElementById('status').textContent = 'Copied ' + (Log ? Log.entries().length : 0) + ' entries to the clipboard.';
+        };
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+            navigator.clipboard.writeText(text).then(done, done);
+        } else {
+            var ta = document.createElement('textarea');
+            ta.value = text;
+            document.body.appendChild(ta);
+            ta.select();
+            try { document.execCommand('copy'); } catch (e) {}
+            document.body.removeChild(ta);
+            done();
+        }
+    });
+    document.getElementById('clearBtn').addEventListener('click', function () {
+        if (Log) Log.clear();
+        render();
+    });
+    render();
+    setInterval(render, 1000);
+</script>
+</body>
+</html>
