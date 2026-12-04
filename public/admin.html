@@ -204,10 +204,6 @@
                 </div>
             </div>
 
-            <h2 class="text-xl font-bold mt-10 mb-3 text-gray-800">✅ Sung Tonight <span id="sungCount" class="text-sm font-semibold text-gray-500"></span></h2>
-            <div id="sungList" class="space-y-2 mb-3"></div>
-            <button onclick="clearSung()" class="text-sm text-gray-500 hover:text-red-600 hover:underline font-medium">Clear sung list</button>
-
             <!-- PLAYER PANEL (v3.9 browser player): the browser
                  player's synced state for the active venue,
                  refreshed every 10 seconds. This panel is the
@@ -299,6 +295,15 @@
                     <div id="playerPendingList" class="space-y-2"></div>
                 </div>
             </div>
+
+            <!-- v3.9.52: Sung Tonight lives at the bottom of the
+                 dashboard now, and the list is a fixed-height
+                 scroll area showing the last 5 songs (fetchSung
+                 scrolls it to the bottom on every render), so the
+                 page does not keep growing all night. -->
+            <h2 class="text-xl font-bold mt-10 mb-3 text-gray-800">✅ Sung Tonight <span id="sungCount" class="text-sm font-semibold text-gray-500"></span></h2>
+            <div id="sungList" class="space-y-2 mb-3 overflow-y-auto" style="max-height: 248px"></div>
+            <button onclick="clearSung()" class="text-sm text-gray-500 hover:text-red-600 hover:underline font-medium">Clear sung list</button>
         </div>
     </div>
 
@@ -3474,6 +3479,12 @@
                         <span class="text-gray-400">${s.sungAt ? new Date(s.sungAt).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }) : ''}</span>
                     </div>
                 `).join('');
+            // v3.9.52: the list is a fixed-height scroll area at
+            // the bottom of the dashboard; keep it scrolled to the
+            // end so the last 5 songs are the visible ones and the
+            // rest are a scroll up.
+            const sungEl = document.getElementById('sungList');
+            sungEl.scrollTop = sungEl.scrollHeight;
         }
 
         async function clearSung() { if (confirm("Clear tonight's sung list?")) { await adminFetch('/api/sung/clear', { method: 'POST' }); fetchSung(); } }
