@@ -38,7 +38,7 @@ const nodemailer = require('nodemailer');
 const Songbook = require('./public/player/lib/songbook.js');
 
 const app = express();
-const port = 12345;
+const port = Number(process.env.KARAOKE_PORT || 12345);
 const VERSION = '3.9.50';
 
 // === CONFIGURATION (.ENV LOADER) ===
@@ -1643,6 +1643,34 @@ function loadPlayerCatalog(venue) {
     }
     return { venueId: venue.id, venueCode: venue.code || '', updatedAt: null, catalogVersion: 0, catalog: [], source: 'library', songbookCount: 0 };
 }
+// Live polls only need a few fields. Keep metadata in memory and
+// re-read the JSON when an upload, duration update, or restore replaces it.
+const playerMetadataCache = new Map();
+function cachedPlayerMetadata(file, readMetadata) {
+    const stat = fs.statSync(file, { throwIfNoEntry: false });
+    if (!stat) {
+        playerMetadataCache.delete(file);
+        return null;
+    }
+    const revision = `${stat.ino}:${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`;
+    const cached = playerMetadataCache.get(file);
+    if (cached?.revision === revision) return cached.metadata;
+    const metadata = readMetadata();
+    playerMetadataCache.set(file, { revision, metadata });
+    return metadata;
+}
+function playerCatalogMetadata(venue) {
+    return cachedPlayerMetadata(playerCatalogFile(venue.id), () => {
+        const { source, songbookCount, updatedAt } = loadPlayerCatalog(venue);
+        return { songbookSet: source === 'songbook', songbookCount, songbookUpdatedAt: source === 'songbook' ? updatedAt : null };
+    }) || { songbookSet: false, songbookCount: 0, songbookUpdatedAt: null };
+}
+function playerBackupMetadata(venue) {
+    return cachedPlayerMetadata(playerBackupFile(venue.id), () => {
+        const backup = loadPlayerBackup(venue);
+        return backup ? { backupUpdatedAt: backup.updatedAt, backupCount: backup.count } : null;
+    }) || { backupUpdatedAt: null, backupCount: 0 };
+}
 function savePlayerCatalog(venue, catalogVersion, catalog, source, songbookCount) {
     saveJson(playerCatalogFile(venue.id), {
         venueId: venue.id,
@@ -1857,8 +1885,8 @@ app.post('/api/admin/venues/:id/player-sync', requireAdmin, (req, res) => {
     // on the server, so it does not overwrite it with the
     // library-derived catalog (and re-pushes the library one when
     // the songbook is cleared).
-    const cat = loadPlayerCatalog(venue);
-    res.json({ success: true, browserPlayer: true, songbookSet: cat.source === 'songbook', songbookCount: cat.songbookCount || 0 });
+    const { songbookSet, songbookCount } = playerCatalogMetadata(venue);
+    res.json({ success: true, browserPlayer: true, songbookSet, songbookCount });
 });
 
 // The browser player picks up pending singer requests + host
@@ -1871,8 +1899,8 @@ app.get('/api/admin/venues/:id/player-inbox', requireAdmin, (req, res) => {
     savePlayerState(state);
     // v3.9.17: songbookSet rides along so the player learns it on
     // every poll (the sync response is not surfaced to the app).
-    const cat = loadPlayerCatalog(found.venue);
-    res.json({ requests: state.pendingRequests, commands: state.pendingCommands, songbookSet: cat.source === 'songbook', songbookCount: cat.songbookCount || 0 });
+    const { songbookSet, songbookCount } = playerCatalogMetadata(found.venue);
+    res.json({ requests: state.pendingRequests, commands: state.pendingCommands, songbookSet, songbookCount });
 });
 
 // v3.9.11: remembered pick. When the host Accepts a pending
@@ -2012,12 +2040,8 @@ app.post('/api/admin/venues/:id/songbook', requireAdmin, requireOwner, async (re
 app.get('/api/admin/venues/:id/songbook', requireAdmin, (req, res) => {
     const found = ownPlayerVenue(req, res);
     if (!found) return;
-    const cat = loadPlayerCatalog(found.venue);
-    res.json({
-        songbookSet: cat.source === 'songbook',
-        count: cat.songbookCount || 0,
-        updatedAt: cat.source === 'songbook' ? cat.updatedAt : null
-    });
+    const { songbookSet, songbookCount, songbookUpdatedAt } = playerCatalogMetadata(found.venue);
+    res.json({ songbookSet, count: songbookCount, updatedAt: songbookUpdatedAt });
 });
 app.post('/api/admin/venues/:id/songbook/clear', requireAdmin, requireOwner, (req, res) => {
     const found = ownPlayerVenue(req, res);
@@ -2160,8 +2184,6 @@ app.get('/api/admin/venues/:id/player', requireAdmin, (req, res) => {
     const found = ownPlayerVenue(req, res);
     if (!found) return;
     const state = loadPlayerState(found.venue);
-    const backup = loadPlayerBackup(found.venue);
-    const catalog = loadPlayerCatalog(found.venue);
     res.json({
         browserPlayer: !!found.venue.browserPlayer,
         lastSeen: state.lastSeen,
@@ -2175,9 +2197,7 @@ app.get('/api/admin/venues/:id/player', requireAdmin, (req, res) => {
         // v3.9.17: a Change file tap in the player (and the
         // songbook state) for the dashboard to act on.
         pendingChangeFile: state.pendingChangeFile || null,
-        songbookSet: catalog.source === 'songbook',
-        songbookCount: catalog.songbookCount || 0,
-        songbookUpdatedAt: catalog.source === 'songbook' ? catalog.updatedAt : null,
+        ...playerCatalogMetadata(found.venue),
         fillerOn: !!state.fillerOn,
         fillerSource: state.fillerSource || 'local',
         autoMusic: state.autoMusic !== undefined ? !!state.autoMusic : true,
@@ -2187,8 +2207,7 @@ app.get('/api/admin/venues/:id/player', requireAdmin, (req, res) => {
         spotifyLinked: !!state.spotifyLinked,
         spotifyPlaylistId: state.spotifyPlaylistId || '',
         spotifyPlaylists: Array.isArray(state.spotifyPlaylists) ? state.spotifyPlaylists : [],
-        backupUpdatedAt: backup ? backup.updatedAt : null,
-        backupCount: backup ? backup.count : 0
+        ...playerBackupMetadata(found.venue)
     });
 });
 
@@ -3028,15 +3047,15 @@ app.get('/api/songs', publicLimiter, (req, res) => {
         if (terms.length === 0) {
             return res.json({ total: catalog.catalog.length, items: [], source: 'player' });
         }
-        const filtered = catalog.catalog.filter(c =>
-            terms.every(term => foldText(c.title).includes(term) || foldText(c.artist).includes(term)));
-        return res.json({
-            total: catalog.catalog.length,
-            items: filtered.slice(0, 100).map(c => ({
-                artist: c.artist, title: c.title, key: c.key || '', genre: c.genre || '', trackId: c.trackId || ''
-            })),
-            source: 'player'
-        });
+        const items = [];
+        for (const c of catalog.catalog) {
+            const title = foldText(c.title);
+            const artist = foldText(c.artist);
+            if (!terms.every(term => title.includes(term) || artist.includes(term))) continue;
+            items.push({ artist: c.artist, title: c.title, key: c.key || '', genre: c.genre || '', trackId: c.trackId || '' });
+            if (items.length === 100) break;
+        }
+        return res.json({ total: catalog.catalog.length, items, source: 'player' });
     }
     const { terms, matches } = searchLibrary(rawQuery);
     if (terms.length === 0) {
@@ -4385,8 +4404,8 @@ app.use((err, req, res, next) => {
 // the public front door). Set BIND_HOST=0.0.0.0 in .env only if
 // you deliberately want direct :12345 access on the LAN.
 const bindHost = process.env.BIND_HOST || '127.0.0.1';
-app.listen(port, bindHost, () => {
-    console.log(`🎤 Karaoke server v${VERSION} running on ${bindHost}:${port} (${songs.length} songs loaded)`);
+const server = app.listen(port, bindHost, () => {
+    console.log(`🎤 Karaoke server v${VERSION} running on ${bindHost}:${server.address().port} (${songs.length} songs loaded)`);
     console.log(`   Accounts: ${accounts.length} (${accounts.filter(a => a.role === 'owner').length} owner, ${accounts.filter(a => a.role === 'host').length} hosts)`);
     if (!isSetupComplete()) console.log('   Setup wizard: open http://<this-server>:12345/ to finish first-run setup.');
 });
