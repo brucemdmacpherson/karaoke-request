@@ -64,6 +64,36 @@
     /* The Spotify redirect URI is one long unbreakable string; let
        it wrap so the operator page has no horizontal overflow. */
     .hint code { overflow-wrap: anywhere; }
+    /* Add to Karaoke Track DB dialogs (v3.9.52): same look as the
+       overlays dialog. Each parsed song is one block: the file
+       name on its own row, the editable fields under it. */
+    #addTracksDialog, #addAudioDialog {
+        background: #1a1a1a; color: #eee; border: 1px solid #555;
+        border-radius: 10px; padding: 0; width: min(760px, 96vw);
+        max-height: 92vh;
+    }
+    #addTracksDialog::backdrop, #addAudioDialog::backdrop { background: rgba(0, 0, 0, 0.6); }
+    #addTracksDialog header, #addAudioDialog header {
+        display: flex; align-items: center; gap: 12px;
+        padding: 12px 16px; background: #222; border-bottom: 1px solid #444;
+    }
+    #addTracksDialog header h1, #addAudioDialog header h1 { font-size: 18px; margin: 0; color: #ffd23f; flex: 1; }
+    #addTracksDialog main, #addAudioDialog main { padding: 14px 16px; overflow-y: auto; }
+    #addTracksDialog button, #addAudioDialog button {
+        background: #2a2a2a; color: #eee; border: 1px solid #555; border-radius: 6px;
+        padding: 8px 14px; font-size: 15px; cursor: pointer;
+    }
+    #addTracksDialog button.primary, #addAudioDialog button.primary { background: #ffd23f; color: #111; border-color: #ffd23f; font-weight: bold; }
+    #addTracksDialog button:disabled, #addAudioDialog button:disabled { opacity: 0.4; cursor: default; }
+    #addTracksList { max-height: 56vh; overflow-y: auto; }
+    .add-track-row { border-bottom: 1px solid #333; padding: 10px 0; }
+    .add-track-name { font-size: 14px; color: #999; margin-bottom: 6px; word-break: break-all; }
+    .add-track-fields { display: flex; gap: 10px; flex-wrap: wrap; }
+    .add-track-fields label { flex: 1; min-width: 160px; font-size: 13px; color: #ccc; }
+    .add-track-fields input {
+        width: 100%; background: #111; color: #eee; border: 1px solid #555;
+        border-radius: 6px; padding: 7px 9px; font-size: 15px; margin-top: 3px;
+    }
     #overlaysDialog #editorStatus { color: #ffd23f; font-size: 14px; min-height: 20px; margin-top: 10px; }
     #overlaysDialog .preset-row { display: flex; gap: 8px; align-items: center; margin-top: 12px; }
     #overlaysDialog .preset-row select {
@@ -117,6 +147,15 @@
         <input type="search" id="librarySearch" placeholder="Search artist, title, or album..." autocomplete="off">
         <ul class="list" id="libraryList"></ul>
         <p class="hint" id="libraryCount"></p>
+        <!-- v3.9.52: Add to Karaoke Track DB. Pick files or a
+             folder on the karaoke drive; the names are parsed
+             and every song is shown for editing before it is
+             committed to the database. Audio-only files are
+             offered to the filler folder instead. -->
+        <div class="row" style="margin-top:10px">
+            <button id="addTracksFilesBtn" type="button" class="primary">Add to Karaoke Track DB (files...)</button>
+            <button id="addTracksFolderBtn" type="button">Add to Karaoke Track DB (folder...)</button>
+        </div>
         <div id="editPanel" style="display:none; margin-top:12px; border-top:1px solid #333; padding-top:10px">
             <h3>Edit track</h3>
             <div class="field"><label>Artist <input type="text" id="editArtist"></label></div>
@@ -304,6 +343,32 @@
 </main>
 <!-- v3.9.17: the running server version, from /api/config -->
 <footer class="hint" style="text-align:center; padding: 4px 0 16px;">Karaoke Request Server <span id="serverVersionLabel">v…</span></footer>
+<!-- v3.9.52: Add to Karaoke Track DB review dialog. Every parsed
+     song is listed at once: the file name on one row, the editable
+     Artist / Title / Album fields below it. Nothing reaches the
+     database until Add all is clicked. -->
+<dialog id="addTracksDialog">
+    <header><h1>Add to Karaoke Track DB</h1><button id="addTracksCancelBtn" type="button">Cancel</button></header>
+    <main style="display:block">
+        <div id="addTracksList"></div>
+        <p class="hint" id="addTracksStatus"></p>
+        <div class="btn-row" style="margin-top:12px">
+            <button id="addTracksCommitBtn" type="button" class="primary">Add all to the database</button>
+        </div>
+    </main>
+</dialog>
+<!-- v3.9.52: audio-only files from an Add pick are not karaoke
+     tracks; this dialog offers them to the filler folder. -->
+<dialog id="addAudioDialog">
+    <header><h1>Audio-only files</h1><button id="addAudioSkipBtn" type="button">Skip</button></header>
+    <main style="display:block">
+        <div id="addAudioList"></div>
+        <p class="hint" id="addAudioStatus"></p>
+        <div class="btn-row" style="margin-top:12px">
+            <button id="addAudioCommitBtn" type="button" class="primary">Add to filler folder</button>
+        </div>
+    </main>
+</dialog>
 <dialog id="overlaysDialog">
     <header><h1>Edit Video Overlays</h1><button id="closeOverlaysBtn" type="button">Close</button></header>
     <main>
@@ -377,6 +442,7 @@
 
 <script src="vendor/jszip.min.js"></script>
 <script src="lib/cdg.js"></script>
+<script src="lib/addtracks.js"></script>
 <script src="lib/lrc.js"></script>
 <script src="lib/ticker.js"></script>
 <script src="lib/xml.js"></script>
