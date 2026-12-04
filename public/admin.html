@@ -3491,12 +3491,13 @@
         // mirroring, local endpoints when not.
         let queueIsPlayerMirror = false;
         let currentQueueItems = [];
-        // v3.9.42: songs stuck in the server's local queue while
-        // the browser player is on (phantom entries from before
-        // the add-from-history fix, or an Undo Sung restore).
-        // The dashboard renders the player mirror, so these never
-        // showed anywhere and nothing could remove them. They are
-        // listed below the mirror with Send to player / Remove.
+        // v3.9.42/v3.9.50: songs stuck in the server's local queue
+        // while the browser player is on (phantom entries from
+        // before the add-from-history fix, or an Undo Sung
+        // restore). v3.9.50: there is no separate section for
+        // them; fetchQueue merges them into Tonight's Rotation
+        // itself (flagged localOrphan), each with Send to player
+        // and Remove controls in its rotation row.
         let localOrphanQueue = [];
         function deriveInitials(name) {
             const parts = String(name || '').trim().split(/\s+/).filter(Boolean);
@@ -3524,15 +3525,31 @@
                         rotation: q.rotation || 1, paused: !!q.paused
                     }));
                 }
-                // v3.9.42: also read the local queue. With the
-                // player on it should normally be empty; anything
-                // in it is an orphan the mirror never shows, so
-                // it is rendered below with a way to clear it.
+                // v3.9.42/v3.9.50: also read the local queue. With
+                // the player on it should normally be empty;
+                // anything in it is merged into the rotation list
+                // below (v3.9.50), so it is visible and clearable
+                // from Tonight's Rotation itself.
                 try {
                     const localRes = await adminFetch('/api/queue');
                     localOrphanQueue = localRes.ok ? await localRes.json() : [];
                     if (!Array.isArray(localOrphanQueue)) localOrphanQueue = [];
                 } catch (e) { localOrphanQueue = []; }
+                // v3.9.50: merge any local-queue entries into the
+                // rotation list itself, in the current rotation,
+                // so Tonight's Rotation is the ONE queue display.
+                // They keep their local id and are flagged
+                // localOrphan so the row renders Send to player /
+                // Remove controls (the player commands cannot
+                // reach an entry the player does not hold).
+                queue = queue.concat(localOrphanQueue.map(q => ({
+                    id: q.id, localOrphan: true,
+                    trackId: q.trackId || null, kind: q.kind || 'cdg',
+                    name: q.name || '', initials: q.initials || deriveInitials(q.name || ''),
+                    title: q.title || '', artist: q.artist || '',
+                    singers: q.singers || 1, pitch: (q.pitch === undefined || q.pitch === null) ? '0' : String(q.pitch),
+                    rotation: currentRotation, paused: !!q.paused
+                })));
             } else {
                 localOrphanQueue = [];
                 queue = await (await adminFetch('/api/queue')).json();
@@ -3544,14 +3561,8 @@
 
             document.getElementById('queueCount').innerText = queue.length ? `(${queue.length} in line)` : '';
 
-            if (queue.length === 0 && localOrphanQueue.length === 0) {
-                document.getElementById('queueList').innerHTML = '<div class="p-8 bg-white rounded-xl text-center text-gray-500 border border-dashed border-gray-300">No singers in queue yet.</div>';
-                return;
-            }
             if (queue.length === 0) {
-                // Player queue is empty but orphans exist: show
-                // the empty state plus the orphan section below.
-                document.getElementById('queueList').innerHTML = '<div class="p-8 bg-white rounded-xl text-center text-gray-500 border border-dashed border-gray-300">No singers in queue yet.</div>' + orphanQueueHtml();
+                document.getElementById('queueList').innerHTML = '<div class="p-8 bg-white rounded-xl text-center text-gray-500 border border-dashed border-gray-300">No singers in queue yet.</div>';
                 return;
             }
 
@@ -3602,6 +3613,33 @@
                     // Player ids are 'q1', 'q2', ...; local ids are
                     // numbers, which work quoted too.
                     const rowId = "'" + String(req.id).replace(/'/g, "\\'") + "'";
+                    if (req.localOrphan) {
+                        // v3.9.50: a local-queue entry merged into
+                        // Tonight's Rotation. It is not in the
+                        // player, so the normal player-command
+                        // controls cannot reach it; its row carries
+                        // Send to player and Remove instead, and is
+                        // tinted/badge-marked so it stands out.
+                        html += `
+                        <div class="p-4 bg-amber-50 rounded-xl shadow-sm border-l-4 border-amber-500 flex justify-between items-center mb-3">
+                            <div class="flex-1">
+                                <div class="flex items-center gap-3 mb-1">
+                                    <span class="bg-gray-100 text-gray-800 text-xs font-bold px-2 py-1 rounded">#${position}</span>
+                                    <h3 class="font-bold text-lg">${escapeHTML(req.name)} <span class="text-gray-400 font-normal">(${escapeHTML(req.initials)})</span></h3>
+                                    <span class="text-xs bg-amber-200 text-amber-800 px-2 py-0.5 rounded font-bold">NOT IN PLAYER YET</span>
+                                </div>
+                                <p class="text-gray-900 font-medium text-lg">${escapeHTML(req.title)}</p>
+                                <p class="text-sm text-gray-500">${escapeHTML(req.artist)} \u2022 Singers: ${escapeHTML(String(req.singers))} \u2022 Pitch: ${escapeHTML(String(req.pitch))}</p>
+                                <p class="text-xs text-amber-700 mt-1">This song is in Tonight's Rotation but the player has not picked it up yet. Send it to the player to play it, or remove it.</p>
+                            </div>
+                            <div class="flex flex-col space-y-2 ml-4">
+                                <button onclick="sendLocalQueueToPlayer(${rowId})" class="px-3 py-1.5 bg-indigo-600 hover:bg-indigo-500 text-white rounded text-sm font-bold">Send to player</button>
+                                <button onclick="removeLocalQueueItem(${rowId})" title="Remove this singer from the rotation" class="px-3 py-1.5 bg-red-100 hover:bg-red-200 text-red-700 rounded text-sm font-bold">\u2715 Remove</button>
+                            </div>
+                        </div>
+                    `;
+                        return;
+                    }
                     html += `
                         <div class="p-4 ${paused ? 'bg-gray-100 opacity-70' : 'bg-white'} rounded-xl shadow-sm border-l-4 ${isCurrent ? 'border-gray-800' : 'border-purple-400'} flex justify-between items-center mb-3 cursor-grab active:cursor-grabbing" draggable="true" ondragstart="onSongDragStart(event, ${rowId})" ondragover="onQueueDragOver(event)" ondrop="onQueueDrop(event, ${req.globalIndex})" ondragleave="onQueueDragLeave(event)" ondragend="onSongDragEnd(event)">
                             <div class="flex-1">
@@ -3656,53 +3694,25 @@
                 }
             }
 
-            // v3.9.42: songs in the local queue that the player
-            // mirror never showed. Every one of them is listed
-            // here with a way to send it to the player or remove
-            // it, so a queued song can always be cleared.
-            html += orphanQueueHtml();
-
             document.getElementById('queueList').innerHTML = html;
         }
 
-        // v3.9.42: render for the local-queue orphans (see
-        // fetchQueue). Empty string when there are none.
-        function orphanQueueHtml() {
-            if (!localOrphanQueue.length) return '';
-            const rows = localOrphanQueue.map(q => `
-                <div class="p-3 bg-amber-50 border border-amber-200 rounded-xl flex justify-between items-center gap-2">
-                    <div class="flex-1 min-w-0">
-                        <div class="font-bold text-gray-800 truncate">${escapeHTML(q.name)} <span class="text-gray-400 font-normal">(${escapeHTML(q.initials || '')})</span></div>
-                        <div class="text-sm text-gray-700 truncate">${escapeHTML(q.title)} - ${escapeHTML(q.artist)}</div>
-                        <div class="text-xs text-gray-500">Singers: ${escapeHTML(String(q.singers || 1))} &bull; Pitch: ${escapeHTML(String(q.pitch || '0'))}</div>
-                    </div>
-                    <span class="flex gap-2 shrink-0">
-                        <button onclick="sendLocalQueueToPlayer(${q.id})" class="px-3 py-1.5 bg-indigo-600 hover:bg-indigo-500 text-white rounded text-sm font-bold">Send to player</button>
-                        <button onclick="removeLocalQueueItem(${q.id})" title="Remove from the server queue" class="px-3 py-1.5 bg-red-100 hover:bg-red-200 text-red-700 rounded text-sm font-bold">✕</button>
-                    </span>
-                </div>`).join('');
-            return `
-                <div class="mt-8 mb-3">
-                    <h3 class="font-bold text-amber-700">⚠️ Queued on the server, not in the player <span class="text-sm font-semibold text-amber-600">(${localOrphanQueue.length})</span></h3>
-                    <p class="text-sm text-gray-500">These songs are in the queue but the player never picked them up, so they do not show in the rotation above or on the player. Send one to the player to play it, or remove it.</p>
-                </div>
-                <div class="space-y-2">${rows}</div>`;
-        }
-
-        // v3.9.42: remove one local-queue orphan (it is not in the
-        // player queue, so the mirror's queue-remove command
-        // cannot reach it; the local remove endpoint can).
+        // v3.9.42/v3.9.50: remove one local-queue entry from its
+        // row inside Tonight's Rotation (it is not in the player
+        // queue, so the mirror's queue-remove command cannot
+        // reach it; the local remove endpoint can).
         async function removeLocalQueueItem(id) {
-            if (!confirm('Remove this singer from the server queue? (It is not in the player queue.)')) return;
+            if (!confirm('Remove this singer from the rotation? (It is not in the player queue yet.)')) return;
             await adminFetch(`/api/queue/${encodeURIComponent(id)}/remove`, { method: 'POST' });
             fetchQueue();
         }
 
-        // v3.9.42: send one local-queue orphan to the player.
+        // v3.9.42/v3.9.50: send one local-queue entry to the
+        // player from its row inside Tonight's Rotation.
         // Remembered pick first (one click, no picker, like an
         // inbox Accept); otherwise the track picker, like Accept.
         async function sendLocalQueueToPlayer(id) {
-            const item = (localOrphanQueue || []).find(q => q.id === id);
+            const item = (localOrphanQueue || []).find(q => String(q.id) === String(id));
             if (!item || !currentActiveVenueData) return;
             try {
                 const q = new URLSearchParams({ name: item.name || '', initials: item.initials || '', artist: item.artist || '', title: item.title || '' });
