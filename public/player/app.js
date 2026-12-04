@@ -27,6 +27,7 @@ const Files = window.KaraokeFiles;
 const ResolveLib = window.KaraokeResolve;
 const ServerLink = window.KaraokeServerLink;
 const XmlWrite = window.KaraokeXmlWrite;
+const KeyName = window.KaraokeKeyName;
 const AddTracks = window.KaraokeAddTracks;
 
 // --- state -------------------------------------------------------------
@@ -2610,14 +2611,12 @@ function renderQueue() {
             saveQueueSession();
             refreshQueue();
         }));
-        // v3.9.17: swap the karaoke file of a queued song (the
-        // wrong version was picked). The track picker lives in the
-        // dashboard now, so this asks the dashboard to open it for
-        // this song; the pick comes back as a queue-change-file
-        // command. The singer, pitch, rotation and position are
-        // kept.
+        // Swap the karaoke file of a queued song (the wrong
+        // version was picked). v3.9.52: the picker opens in THIS
+        // window (openChangeFileDialog); the singer, pitch,
+        // rotation and position are kept.
         li.appendChild(mkBtn('Change file', () => {
-            requestChangeFile(item);
+            openChangeFileDialog(item);
         }));
         li.appendChild(mkBtn('Up', () => {
             state.queue.move(item.queueId, 'up');
@@ -3521,39 +3520,85 @@ async function handleAcceptRequest(cmd) {
     setStatus('Added ' + track.title + ' for ' + req.name + '.');
 }
 
-// --- Change file (v3.9.17) ---------------------------------------------------
-// The host taps "Change file" on a queued song in this tab, but
-// the track picker lives in the dashboard, so this tab asks the
-// dashboard to open it for that song. The request rides the
-// server (pendingChangeFile, picked up on the dashboard's next
-// player-state poll) and the link BroadcastChannel (a dashboard
-// open in the same browser opens it at once). The dashboard
-// sends the new pick back as a queue-change-file command, which
-// applyServerCommand handles below.
-async function requestChangeFile(item) {
-    if (!item || !item.queueId) return;
-    const payload = {
-        queueId: String(item.queueId),
-        singer: String(item.singer || ''),
-        artist: String(item.artist || ''),
-        title: String(item.title || ''),
-        currentTrackId: String(item.trackId || '')
-    };
-    if (typeof BroadcastChannel !== 'undefined') {
-        try {
-            const ch = new BroadcastChannel('karaoke-player-link');
-            ch.postMessage(Object.assign({ type: 'change-file-request', venueId: state.venueId || '' }, payload));
-            ch.close();
-        } catch (e) { /* same-browser fast path is best-effort */ }
+// --- Change file -------------------------------------------------------------
+// v3.9.52: the picker lives HERE now. Up to v3.9.51, "Change
+// file" on a queued song asked the DASHBOARD to open its track
+// picker (the requestChangeFile round trip through the server
+// and the link channel); Bruce works in the player, so the
+// dialog opens in this window instead, over the player's own
+// library, and the pick applies at once. The dashboard can
+// still send a queue-change-file command (its own picker, e.g.
+// when the host is working in the dashboard), and
+// applyServerCommand still handles it. The search prefill is
+// the song TITLE ONLY (Bruce had to delete the artist from the
+// old artist + title prefill to see the full list), and the Key
+// column shows note names via lib/keyname.js.
+let changeFileItem = null;
+
+function openChangeFileDialog(item) {
+    if (!item) return;
+    changeFileItem = item;
+    $('changeFileTitle').textContent = 'Change file for ' + (item.singer || 'singer');
+    $('changeFileSearch').value = item.title || '';
+    renderChangeFileList();
+    $('changeFileDialog').showModal();
+    $('changeFileSearch').focus();
+    $('changeFileSearch').select();
+}
+
+function renderChangeFileList() {
+    const query = $('changeFileSearch').value.trim();
+    const visible = state.library.filter(t => t.kind !== 'audio');
+    const results = Search.searchTracks(visible, query, 100);
+    const list = $('changeFileList');
+    list.innerHTML = '';
+    if (!results.length) {
+        $('changeFileStatus').textContent = 'No tracks match. Try different words.';
+        return;
     }
-    if (state.link && state.venueId) {
-        try {
-            await state.link.adminFetch('/api/admin/venues/' + encodeURIComponent(state.venueId) + '/player-change-file-request', {
-                method: 'POST', body: JSON.stringify(payload)
-            });
-        } catch (e) { /* the dashboard poll is the fallback; a failed post just means no picker */ }
+    $('changeFileStatus').textContent = results.length + ' track(s). Click one to use it for this singer.';
+    for (const track of results) {
+        const row = document.createElement('button');
+        row.type = 'button';
+        row.className = 'change-file-row';
+        row.disabled = !!track.missing;
+        const main = document.createElement('span');
+        main.textContent = (track.artist ? track.artist + ' - ' : '') + track.title +
+            (track.missing ? ' (missing from disk)' : '');
+        row.appendChild(main);
+        const meta = document.createElement('span');
+        meta.className = 'change-file-meta';
+        const bits = [];
+        if (track.lyrxAlbum) bits.push(track.lyrxAlbum);
+        const key = KeyName.keyName(track.lyrxPitchKey);
+        if (key) bits.push('Key ' + key);
+        if (track.durationMs > 0) bits.push(fmtTime(track.durationMs / 1000));
+        meta.textContent = bits.join('  ·  ');
+        row.appendChild(meta);
+        row.addEventListener('click', () => applyChangeFile(track));
+        list.appendChild(row);
     }
-    setStatus('Change file: pick the new version in the dashboard.');
+}
+
+function applyChangeFile(track) {
+    const item = changeFileItem;
+    changeFileItem = null;
+    $('changeFileDialog').close();
+    if (!item || !track) return;
+    const wasPlaying = !!(state.queue && state.queue.nowPlaying === item && state.playing);
+    item.trackId = track.id;
+    item.artist = track.artist;
+    item.title = track.title;
+    item.kind = track.kind;
+    renderQueue();
+    syncNow();
+    if (wasPlaying) {
+        // Same rule as the dashboard's queue-change-file
+        // command: restart the singer on the new file.
+        state.playing = false;
+        loadTrack(item, track);
+    }
+    setStatus('Changed the file for ' + (item.singer || 'the singer') + ' to ' + (track.artist ? track.artist + ' - ' : '') + track.title + '.');
 }
 
 // Filler music: when filler mode is on, play background music
@@ -4607,6 +4652,12 @@ function wireUI() {
         clearTimeout(searchTimer);
         searchTimer = setTimeout(() => searchLibrary($('librarySearch').value.trim()), 200);
     });
+    // v3.9.52: the player-local change-file picker.
+    $('changeFileCloseBtn').addEventListener('click', () => {
+        changeFileItem = null;
+        $('changeFileDialog').close();
+    });
+    $('changeFileSearch').addEventListener('input', renderChangeFileList);
     $('singerBtn').addEventListener('click', () => {
         // The singer window reads the venue's background, logo, and
         // overlays from IndexedDB itself (v3.9.8: venue-scoped keys),
@@ -4949,7 +5000,7 @@ async function init() {
         loadLibraryFromDb, searchLibrary, loadTrack,
         resolver: function () { return resolver; },
         initServerLink, applyServerCommands, applyServerRequests,
-        handleAcceptRequest, requestChangeFile,
+        handleAcceptRequest, openChangeFileDialog, applyChangeFile,
         ackPendingRequest,
         setPendingReason,
         singerCapError,

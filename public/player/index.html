@@ -64,6 +64,34 @@
     /* The Spotify redirect URI is one long unbreakable string; let
        it wrap so the operator page has no horizontal overflow. */
     .hint code { overflow-wrap: anywhere; }
+    /* Change-file picker dialog (v3.9.52): same look as the
+       overlays dialog; results are full-width rows. */
+    #changeFileDialog {
+        background: #1a1a1a; color: #eee; border: 1px solid #555;
+        border-radius: 10px; padding: 0; width: min(680px, 96vw);
+    }
+    #changeFileDialog::backdrop { background: rgba(0, 0, 0, 0.6); }
+    #changeFileDialog header {
+        display: flex; align-items: center; gap: 12px;
+        padding: 12px 16px; background: #222; border-bottom: 1px solid #444;
+    }
+    #changeFileDialog header h1 { font-size: 18px; margin: 0; color: #ffd23f; flex: 1; }
+    #changeFileDialog main { padding: 14px 16px; }
+    #changeFileDialog button {
+        background: #2a2a2a; color: #eee; border: 1px solid #555; border-radius: 6px;
+        padding: 8px 14px; font-size: 15px; cursor: pointer;
+    }
+    #changeFileSearch {
+        width: 100%; background: #111; color: #eee; border: 1px solid #555;
+        border-radius: 6px; padding: 9px 11px; font-size: 16px; margin-bottom: 10px;
+    }
+    #changeFileList { max-height: 52vh; overflow-y: auto; display: flex; flex-direction: column; gap: 6px; }
+    .change-file-row {
+        display: flex; justify-content: space-between; gap: 12px; text-align: left;
+        width: 100%;
+    }
+    .change-file-row:disabled { opacity: 0.45; cursor: default; }
+    .change-file-meta { color: #999; font-size: 13px; white-space: nowrap; }
     /* Add to Karaoke Track DB dialogs (v3.9.52): same look as the
        overlays dialog. Each parsed song is one block: the file
        name on its own row, the editable fields under it. */
@@ -347,6 +375,17 @@
 </main>
 <!-- v3.9.17: the running server version, from /api/config -->
 <footer class="hint" style="text-align:center; padding: 4px 0 16px;">Karaoke Request Server <span id="serverVersionLabel">v…</span></footer>
+<!-- v3.9.52: the change-file picker lives in the player now.
+     Search is prefilled with the song title only; rows show the
+     album and the key as a note name. -->
+<dialog id="changeFileDialog">
+    <header><h1 id="changeFileTitle">Change file</h1><button id="changeFileCloseBtn" type="button">Cancel</button></header>
+    <main style="display:block">
+        <input type="search" id="changeFileSearch" placeholder="Search the library..." autocomplete="off">
+        <div id="changeFileList"></div>
+        <p class="hint" id="changeFileStatus"></p>
+    </main>
+</dialog>
 <!-- v3.9.52: Add to Karaoke Track DB review dialog. Every parsed
      song is listed at once: the file name on one row, the editable
      Artist / Title / Album fields below it. Nothing reaches the
@@ -446,6 +485,7 @@
 
 <script src="vendor/jszip.min.js"></script>
 <script src="lib/cdg.js"></script>
+<script src="lib/keyname.js"></script>
 <script src="lib/addtracks.js"></script>
 <script src="lib/lrc.js"></script>
 <script src="lib/ticker.js"></script>
