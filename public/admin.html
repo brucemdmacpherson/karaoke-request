@@ -7,6 +7,8 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Host Dashboard</title>
+    <!-- v3.9.17: data-URI favicon so the browser does not 404 on /favicon.ico -->
+    <link rel="icon" href="data:,">
     <!-- v3.8 (M4): Tailwind + QR libraries are vendored locally now (public/vendor/), no CDN loads. -->
     <script src="/vendor/tailwind.js"></script>
     <!-- QR code generator for venue QR codes (v3.0) -->
@@ -61,6 +63,8 @@
                 <div class="flex items-center gap-3 shrink-0">
                     <h1 class="text-xl font-bold whitespace-nowrap">🛠️ Dashboard</h1>
                     <a id="activeVenueLabel" class="text-xs bg-gray-700 px-2 py-1 rounded font-semibold text-blue-200"></a>
+                    <!-- v3.9.17: the running server version, from /api/config -->
+                    <span id="serverVersionLabel" class="text-xs text-gray-400 whitespace-nowrap" title="Server version">v…</span>
                 </div>
 
                 <div class="flex flex-wrap justify-end gap-2 items-center relative">
@@ -291,6 +295,25 @@
                 </div>
             </div>
         </div>
+    </div>
+
+    <!-- SINGER SONGBOOK (v3.9.17, owner only): Bruce's curated
+         songbook CSV is what singers search, instead of the full
+         library. The owner uploads it here; the server stores it
+         as the singer catalog. The player no longer uploads a
+         songbook and never overwrites this catalog with the
+         library-derived one while one is set. Clearing it sends
+         singers back to the full library (the player re-pushes
+         its library catalog on the next poll). -->
+    <div id="songbookSection" class="bg-white rounded-xl border border-gray-200 shadow-sm p-5 mt-6 hidden">
+        <h2 class="text-xl font-bold mb-1 text-gray-800">📖 Singer Songbook</h2>
+        <p class="text-sm text-gray-500 mb-3">The songs singers can search and request. Upload your curated songbook CSV (Artist,Title) and singers see only those songs; the player matches each request to a track in the full library. With no songbook, singers search the full library instead.</p>
+        <p id="songbookStatus" class="text-sm text-gray-600 mb-3">No songbook uploaded. Singers search the full library.</p>
+        <div class="flex flex-wrap gap-2">
+            <button id="uploadSongbookBtn" onclick="uploadSongbookCsv()" class="px-3 py-2 bg-green-600 hover:bg-green-700 text-white rounded-lg font-bold text-sm shadow-sm">Upload songbook CSV</button>
+            <button id="clearSongbookBtn" onclick="clearSongbookCsv()" class="px-3 py-2 bg-gray-200 hover:bg-gray-300 text-gray-700 rounded-lg font-bold text-sm hidden">Clear songbook</button>
+        </div>
+        <input type="file" id="songbookFileInput" accept=".csv,text/csv" class="hidden">
     </div>
 
     <!-- SETTINGS / NEW VENUE MODAL -->
@@ -818,6 +841,43 @@
         </div>
     </div>
 
+    <!-- TRACK PICKER MODAL (v3.9.17) - the host picks the karaoke
+         track for a singer request (Accept) or swaps the track of
+         a queued song (Change file). The picker searches the
+         server's library database (the full library, via
+         /library-search); the columns are Artist, Title, Album,
+         Key, and Time. The search is pre-filled with the requested
+         title and artist and is editable. One click attaches the
+         track and sends it to the player. -->
+    <div id="trackPickerModal" class="fixed inset-0 bg-black bg-opacity-50 hidden flex items-center justify-center p-4 z-50">
+        <div class="bg-white rounded-xl shadow-xl p-6 w-full max-w-3xl max-h-[90vh] overflow-y-auto">
+            <h2 id="trackPickerTitle" class="text-xl font-bold mb-1 text-gray-800">Pick a karaoke track</h2>
+            <p id="trackPickerSub" class="text-sm text-gray-500 mb-3"></p>
+            <input id="trackPickerSearch" type="text" placeholder="Search the karaoke library..." autocomplete="off" class="w-full px-3 py-2 border border-gray-300 rounded-lg mb-3">
+            <div class="overflow-x-auto">
+                <table class="w-full text-sm">
+                    <thead>
+                        <tr class="text-left text-gray-500 border-b">
+                            <th class="py-2 pr-3">Artist</th>
+                            <th class="py-2 pr-3">Title</th>
+                            <th class="py-2 pr-3">Album</th>
+                            <th class="py-2 pr-3">Key</th>
+                            <th class="py-2">Time</th>
+                        </tr>
+                    </thead>
+                    <tbody id="trackPickerList"></tbody>
+                </table>
+            </div>
+            <p id="trackPickerStatus" class="text-sm text-amber-600 font-semibold mt-3 min-h-5"></p>
+            <button id="trackPickerNeedsAttentionBtn" onclick="sendTrackPickerToNeedsAttention()" class="hidden mt-2 py-2 px-4 bg-amber-100 hover:bg-amber-200 text-amber-800 rounded-lg font-semibold text-sm">Send to Needs Attention</button>
+            <div class="flex gap-3 mt-4">
+                <button id="trackPickerDismissBtn" onclick="dismissTrackPickerRequest()" class="py-2.5 px-4 bg-red-100 hover:bg-red-200 text-red-700 rounded-lg font-semibold">Dismiss request</button>
+                <button onclick="closeTrackPicker()" class="flex-1 py-2.5 bg-gray-200 text-gray-800 rounded-lg font-semibold">Not now</button>
+            </div>
+            <p class="text-xs text-gray-400 mt-3">Tap a row to attach that track. Dismiss drops the request; Not now leaves it waiting for later.</p>
+        </div>
+    </div>
+
     <!-- SONG DATABASE MODAL (v2.4) -->
     <div id="songsModal" class="fixed inset-0 bg-black bg-opacity-50 hidden flex items-center justify-center p-4 z-50">
         <div class="bg-white rounded-xl shadow-xl px-6 pt-6 pb-0 w-full max-w-3xl max-h-[90vh] overflow-y-auto">
@@ -937,6 +997,7 @@
                 }
             });
             fetchSystemStatus();
+            fetchServerVersion();
         });
 
         function toggleDropdown(id) {
@@ -1072,6 +1133,20 @@
             if (pollInterval) clearInterval(pollInterval);
             if (playerPanelInterval) clearInterval(playerPanelInterval);
             loadVenues();
+        }
+
+        // v3.9.17: show the running server version in the nav bar
+        // (from GET /api/config, which returns the server's VERSION
+        // constant), so the host can tell which version is running.
+        // The endpoint is public and needs no auth.
+        async function fetchServerVersion() {
+            try {
+                const res = await fetch('/api/config');
+                if (!res.ok) return;
+                const data = await res.json();
+                const el = document.getElementById('serverVersionLabel');
+                if (el && data.version) el.textContent = 'v' + data.version;
+            } catch (e) { /* offline or unreachable: leave the placeholder */ }
         }
 
         async function fetchSystemStatus() {
@@ -2366,6 +2441,21 @@
             const linkChannel = new BroadcastChannel('karaoke-player-link');
             linkChannel.onmessage = function (ev) {
                 const msg = ev.data || {};
+                if (msg.type === 'change-file-request') {
+                    // v3.9.17: the host tapped "Change file" on a
+                    // queue item in the player tab (same browser).
+                    // Open the dashboard track picker for that
+                    // song at once; the server poll is the fallback
+                    // for a dashboard on another device.
+                    if (!currentActiveVenueData || String(msg.venueId) !== String(currentActiveVenueData.id)) return;
+                    if (trackPickerCtx) return;
+                    openTrackPicker({
+                        mode: 'change-file', queueId: msg.queueId || '',
+                        singer: msg.singer || '', artist: msg.artist || '',
+                        title: msg.title || '', trackId: msg.currentTrackId || ''
+                    });
+                    return;
+                }
                 if (msg.type !== 'player-hello') return;
                 if (!currentActiveVenueData || String(msg.venueId) !== String(currentActiveVenueData.id)) return;
                 const token = sessionStorage.getItem('adminToken');
@@ -2767,6 +2857,21 @@
                         <button data-reqid="${escapeHTML(String(r.id))}" onclick="dismissPlayerRequest(this.dataset.reqid)" class="px-3 py-1.5 bg-gray-200 hover:bg-gray-300 text-gray-700 rounded text-sm font-bold">Dismiss</button>
                         </span>
                     </div>`).join('');
+            // v3.9.17: a Change file tap in the player asks the
+            // dashboard to open the track picker for that queued
+            // song. Open it once (and clear the request so it does
+            // not pop up again on the next poll). The picker is
+            // the same one Tonight's Rotation uses.
+            if (data.pendingChangeFile && !trackPickerCtx) {
+                const cf = data.pendingChangeFile;
+                openTrackPicker({
+                    mode: 'change-file', queueId: cf.queueId,
+                    singer: cf.singer || '', artist: cf.artist || '',
+                    title: cf.title || '', trackId: cf.currentTrackId || ''
+                });
+                adminFetch(`/api/admin/venues/${encodeURIComponent(venueId)}/player-change-file-clear`, { method: 'POST' }).catch(() => {});
+            }
+            refreshSongbookStatus();
         }
         // Sends one command to the player via the server queue.
         // `extra` carries the command payload (accept-request,
@@ -2805,19 +2910,21 @@
         function playerAutoMusicChange(on) {
             playerCommand('filler-auto', undefined, { on });
         }
-        // v3.9.11: Accept sends the whole pending request to the
-        // player as an accept-request command. The player opens
-        // the version dialog for it (or adds the remembered pick
-        // with one click). The request leaves the pending list
-        // when the player adds or dismisses it.
+        // v3.9.17: Accept on a Needs Attention item retries the
+        // pick in the dashboard track picker. The request is
+        // already in the player's pending list; picking a track
+        // sends it as an accept-request command with the track
+        // attached, and the player adds it and acks the request.
         async function acceptPlayerRequest(requestId) {
             if (!currentActiveVenueData) return;
             const r = (playerPendingRequests || []).find(x => String(x.id) === String(requestId));
             if (!r) return;
-            await playerCommand('accept-request', undefined, {
-                requestId: r.id, name: r.name, initials: r.initials,
-                artist: r.artist, title: r.title, pitch: r.pitch,
-                singers: r.singers, trackId: r.trackId || undefined
+            openTrackPicker({
+                mode: 'request', pendingRequestId: r.id,
+                name: r.name, initials: r.initials,
+                artist: r.artist, title: r.title,
+                pitch: r.pitch, singers: r.singers,
+                trackId: r.trackId || ''
             });
         }
         // The player is served by this server, so its address is
@@ -2836,6 +2943,70 @@
             await adminFetch(`/api/admin/venues/${encodeURIComponent(currentActiveVenueData.id)}/player-dismiss-request`, {
                 method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ requestId })
             });
+            loadPlayerPanel();
+        }
+
+        // --- SINGER SONGBOOK (v3.9.17, owner only) ---------------------
+        // The owner uploads the curated CSV here; the server parses
+        // it and stores it as the singer catalog. The file input
+        // reads the CSV as text and POSTs it as JSON (no multipart
+        // upload needed). The status refreshes from the server on
+        // every player-panel poll.
+        async function refreshSongbookStatus() {
+            const section = document.getElementById('songbookSection');
+            const isOwner = typeof isOwnerAccount === 'function' ? isOwnerAccount() : false;
+            if (!section) return;
+            section.classList.toggle('hidden', !isOwner);
+            if (!isOwner || !currentActiveVenueData) return;
+            const res = await adminFetch(`/api/admin/venues/${encodeURIComponent(currentActiveVenueData.id)}/songbook`);
+            if (!res.ok) return;
+            const data = await res.json();
+            const statusEl = document.getElementById('songbookStatus');
+            const clearBtn = document.getElementById('clearSongbookBtn');
+            if (data.songbookSet) {
+                const when = data.updatedAt ? new Date(data.updatedAt).toLocaleString() : '';
+                statusEl.textContent = 'Singers search the songbook: ' + (data.count || 0).toLocaleString() + ' songs' + (when ? ' (uploaded ' + when + ')' : '') + '.';
+                if (clearBtn) clearBtn.classList.remove('hidden');
+            } else {
+                statusEl.textContent = 'No songbook uploaded. Singers search the full library.';
+                if (clearBtn) clearBtn.classList.add('hidden');
+            }
+        }
+        function uploadSongbookCsv() {
+            const input = document.getElementById('songbookFileInput');
+            if (input) input.click();
+        }
+        document.getElementById('songbookFileInput').addEventListener('change', async (ev) => {
+            const file = ev.target.files && ev.target.files[0];
+            ev.target.value = '';
+            if (!file || !currentActiveVenueData) return;
+            const statusEl = document.getElementById('songbookStatus');
+            statusEl.textContent = 'Reading ' + (file.name || 'songbook.csv') + '...';
+            let text;
+            try { text = await file.text(); } catch (e) {
+                statusEl.textContent = 'Could not read ' + (file.name || 'the songbook file') + '.';
+                return;
+            }
+            statusEl.textContent = 'Uploading and parsing the songbook...';
+            const res = await adminFetch(`/api/admin/venues/${encodeURIComponent(currentActiveVenueData.id)}/songbook`, {
+                method: 'POST', headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ csv: text })
+            });
+            if (!res.ok) {
+                const d = await res.json().catch(() => ({}));
+                statusEl.textContent = 'Could not upload the songbook: ' + (d.error || 'server error');
+                return;
+            }
+            const data = await res.json();
+            statusEl.textContent = 'Singer songbook ready: ' + (data.count || 0).toLocaleString() + ' songs. Singers search the songbook now.';
+            refreshSongbookStatus();
+            loadPlayerPanel();
+        });
+        async function clearSongbookCsv() {
+            if (!currentActiveVenueData) return;
+            if (!confirm('Clear the singer songbook? Singers will search the full library again.')) return;
+            await adminFetch(`/api/admin/venues/${encodeURIComponent(currentActiveVenueData.id)}/songbook/clear`, { method: 'POST' });
+            refreshSongbookStatus();
             loadPlayerPanel();
         }
 
@@ -2862,19 +3033,240 @@
                 `).join('');
         }
 
+        // --- TRACK PICKER (v3.9.17) ----------------------------------------
+        // The host picks the karaoke track in the dashboard now, not
+        // in the player. The picker searches the server's library
+        // database (the full library, via /library-search) and shows
+        // Artist, Title, Album, Key, and Time. The search is
+        // pre-filled with the requested title and artist and is
+        // editable. One click attaches the track and sends it to
+        // the player. Two modes: 'request' (Accept a singer
+        // request) and 'change-file' (swap the track of a queued
+        // song, from Tonight's Rotation or from the player).
+        let trackPickerCtx = null;
+        let trackPickerTimer = null;
+        function fmtPickerTime(timeMs) {
+            const ms = parseInt(timeMs, 10);
+            if (isNaN(ms) || ms <= 0) return '';
+            const s = Math.round(ms / 1000);
+            return Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0');
+        }
+        function renderTrackPickerList(items) {
+            const list = document.getElementById('trackPickerList');
+            if (!items || !items.length) {
+                list.innerHTML = '<tr><td colspan="5" class="py-4 text-center text-gray-400">No tracks match. Try different words, or dismiss the request.</td></tr>';
+                return;
+            }
+            list.innerHTML = items.map(t => `
+                <tr class="border-b hover:bg-indigo-50 cursor-pointer" data-trackid="${escapeHTML(String(t.trackId || ''))}">
+                    <td class="py-2 pr-3 font-medium text-gray-800">${escapeHTML(t.artist || '')}</td>
+                    <td class="py-2 pr-3 text-gray-800">${escapeHTML(t.title || '')}</td>
+                    <td class="py-2 pr-3 text-gray-500">${escapeHTML(t.album || '')}</td>
+                    <td class="py-2 pr-3 text-gray-500">${escapeHTML(t.key || '')}</td>
+                    <td class="py-2 text-gray-500">${escapeHTML(fmtPickerTime(t.timeMs))}</td>
+                </tr>`).join('');
+            list.querySelectorAll('tr[data-trackid]').forEach(row => {
+                row.addEventListener('click', () => {
+                    const id = row.getAttribute('data-trackid');
+                    const track = (trackPickerCtx && trackPickerCtx.lastItems || []).find(x => String(x.trackId) === id);
+                    if (track) pickTrack(track);
+                });
+            });
+        }
+        async function loadTrackPickerVersions() {
+            const ctx = trackPickerCtx;
+            if (!ctx) return;
+            const artist = ctx.artist || '';
+            const title = ctx.title || '';
+            const params = new URLSearchParams({ mode: 'versions', artist, title });
+            if (ctx.trackId) params.set('trackId', ctx.trackId);
+            const res = await adminFetch(`/api/admin/venues/${encodeURIComponent(currentActiveVenueData.id)}/library-search?` + params.toString());
+            const data = res.ok ? await res.json() : null;
+            if (!data) { renderTrackPickerList([]); return; }
+            if (!data.backup) {
+                document.getElementById('trackPickerStatus').textContent = 'The library backup is not on the server yet. Back up the library from the player first, then pick a track.';
+                renderTrackPickerList([]);
+                return;
+            }
+            if (ctx) ctx.lastItems = data.items || [];
+            renderTrackPickerList(data.items || []);
+            const empty = !(data.items || []).length;
+            const naBtn = document.getElementById('trackPickerNeedsAttentionBtn');
+            if (naBtn) naBtn.classList.toggle('hidden', !empty || ctx.mode === 'change-file' || !ctx.inboxId);
+            if (empty) {
+                document.getElementById('trackPickerStatus').textContent = 'No version of this song is in the library. Try the search, or send it to Needs Attention.';
+            } else {
+                document.getElementById('trackPickerStatus').textContent = '';
+            }
+        }
+        async function searchTrackPicker(q) {
+            const ctx = trackPickerCtx;
+            if (!ctx) return;
+            if (!q.trim()) { loadTrackPickerVersions(); return; }
+            const res = await adminFetch(`/api/admin/venues/${encodeURIComponent(currentActiveVenueData.id)}/library-search?` + new URLSearchParams({ q }).toString());
+            const data = res.ok ? await res.json() : null;
+            if (!data) { renderTrackPickerList([]); return; }
+            if (ctx) ctx.lastItems = data.items || [];
+            renderTrackPickerList(data.items || []);
+        }
+        function openTrackPicker(ctx) {
+            trackPickerCtx = ctx;
+            const isChange = ctx.mode === 'change-file';
+            document.getElementById('trackPickerTitle').textContent = isChange
+                ? 'Change file for ' + (ctx.singer || '')
+                : 'Pick a version for ' + (ctx.name || '');
+            document.getElementById('trackPickerSub').textContent =
+                (ctx.artist ? ctx.artist + ' - ' : '') + ctx.title +
+                (isChange ? '' : ('  ·  Pitch ' + (ctx.pitch || '0') + '  ·  ' + (ctx.singers || 1) + ' singer' + ((ctx.singers || 1) > 1 ? 's' : '')));
+            document.getElementById('trackPickerSearch').value = ((ctx.artist ? ctx.artist + ' ' : '') + ctx.title).trim();
+            document.getElementById('trackPickerDismissBtn').style.display = isChange ? 'none' : '';
+            document.getElementById('trackPickerStatus').textContent = '';
+            document.getElementById('trackPickerModal').classList.remove('hidden');
+            loadTrackPickerVersions();
+        }
+        function closeTrackPicker() {
+            trackPickerCtx = null;
+            document.getElementById('trackPickerModal').classList.add('hidden');
+        }
+        // The manual search: the field is pre-filled with the
+        // requested title and artist; editing it re-searches the
+        // library (debounced). Clearing it goes back to the exact
+        // versions.
+        document.getElementById('trackPickerSearch').addEventListener('input', () => {
+            if (trackPickerTimer) clearTimeout(trackPickerTimer);
+            trackPickerTimer = setTimeout(() => {
+                const q = document.getElementById('trackPickerSearch').value || '';
+                searchTrackPicker(q);
+            }, 200);
+        });
+        async function pickTrack(track) {
+            const ctx = trackPickerCtx;
+            if (!ctx || !track || !currentActiveVenueData) return;
+            const venueId = currentActiveVenueData.id;
+            if (ctx.mode === 'change-file') {
+                // Swap the karaoke track of a queued song. The
+                // player applies it (and the mirror updates) when
+                // mirroring; the local queue item's artist/title
+                // are updated when the player is off.
+                if (ctx.isPlayerMirror) {
+                    await playerCommand('queue-change-file', undefined, {
+                        queueId: ctx.queueId, trackId: track.trackId,
+                        artist: track.artist, title: track.title, kind: track.kind || 'cdg'
+                    });
+                } else if (ctx.localId !== null && ctx.localId !== undefined) {
+                    await adminFetch(`/api/queue/${encodeURIComponent(ctx.localId)}/edit`, {
+                        method: 'POST', headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({
+                            name: ctx.name, initials: ctx.initials,
+                            artist: track.artist, title: track.title,
+                            singers: ctx.singers || 1, pitch: ctx.pitch || '0'
+                        })
+                    });
+                }
+                closeTrackPicker();
+                refreshDashboard();
+                return;
+            }
+            if (ctx.pendingRequestId) {
+                // Retry from Needs Attention: the request is already
+                // in the player's pending list, so send the pick as
+                // an accept-request command with the picked track.
+                await playerCommand('accept-request', undefined, {
+                    requestId: ctx.pendingRequestId, name: ctx.name, initials: ctx.initials,
+                    artist: ctx.artist, title: ctx.title, pitch: ctx.pitch,
+                    singers: ctx.singers, trackId: track.trackId
+                });
+            } else {
+                // Accept from New Requests: the dashboard picks the
+                // track first, then the server routes it to the
+                // player with the track attached.
+                await adminFetch(`/api/admin/venues/${encodeURIComponent(venueId)}/inbox/${encodeURIComponent(ctx.inboxId)}/accept`, {
+                    method: 'POST', headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ trackId: track.trackId })
+                });
+            }
+            closeTrackPicker();
+            refreshDashboard();
+        }
+        async function dismissTrackPickerRequest() {
+            const ctx = trackPickerCtx;
+            if (!ctx) { closeTrackPicker(); return; }
+            if (ctx.mode === 'change-file') { closeTrackPicker(); return; }
+            if (ctx.pendingRequestId) {
+                await dismissPlayerRequest(ctx.pendingRequestId);
+            } else if (ctx.inboxId) {
+                await dismissReq(ctx.inboxId);
+            }
+            closeTrackPicker();
+            refreshDashboard();
+        }
+        // No version in the library: move the request to Needs
+        // Attention with the reason, so the host sees it there with
+        // Dismiss and Accept (retry the pick).
+        async function sendTrackPickerToNeedsAttention() {
+            const ctx = trackPickerCtx;
+            if (!ctx || ctx.mode === 'change-file' || !ctx.inboxId || !currentActiveVenueData) return;
+            const res = await adminFetch(`/api/admin/venues/${encodeURIComponent(currentActiveVenueData.id)}/inbox/${encodeURIComponent(ctx.inboxId)}/accept`, { method: 'POST' });
+            if (res.ok) {
+                const data = await res.json().catch(() => ({}));
+                if (data.requestId) {
+                    await adminFetch(`/api/admin/venues/${encodeURIComponent(currentActiveVenueData.id)}/player-request-reason`, {
+                        method: 'POST', headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ requestId: data.requestId, reason: 'No version in the library' })
+                    });
+                }
+            }
+            closeTrackPicker();
+            refreshDashboard();
+        }
+
         // v3.9.13: Accept goes through the venue endpoint, so
         // the server can route it to the browser player when it
         // is on (the request moves to Needs Attention and an
-        // accept-request command opens the version dialog in the
-        // player tab) or to the local rotation when it is off.
-        // No active venue: fall back to the local inbox Accept.
+        // accept-request command goes to the player) or to the
+        // local rotation when it is off.
+        // v3.9.17: the host picks the karaoke track HERE, in the
+        // dashboard, before the request moves to the player. The
+        // remembered pick is checked first (a repeat request from
+        // the same singer for the same song is a one-click add
+        // with no picker). No active venue, or the player off:
+        // fall back to the local inbox Accept.
         async function acceptReq(id) {
-            if (currentActiveVenueData) {
-                await adminFetch(`/api/admin/venues/${encodeURIComponent(currentActiveVenueData.id)}/inbox/${encodeURIComponent(id)}/accept`, { method: 'POST' });
-            } else {
+            if (!currentActiveVenueData) {
                 await adminFetch(`/api/inbox/${id}/accept`, { method: 'POST' });
+                refreshDashboard();
+                return;
             }
-            refreshDashboard();
+            const inbox = await (await adminFetch('/api/inbox')).json();
+            const item = (inbox || []).find(q => q.id === id);
+            if (!item) { refreshDashboard(); return; }
+            if (!playerPanelState || !playerPanelState.browserPlayer) {
+                await adminFetch(`/api/admin/venues/${encodeURIComponent(currentActiveVenueData.id)}/inbox/${encodeURIComponent(id)}/accept`, { method: 'POST' });
+                refreshDashboard();
+                return;
+            }
+            // Remembered pick: same singer, same song, same file as
+            // last time. One click, no picker.
+            try {
+                const q = new URLSearchParams({ name: item.name || '', initials: item.initials || '', artist: item.artist || '', title: item.title || '' });
+                const r = await adminFetch(`/api/admin/venues/${encodeURIComponent(currentActiveVenueData.id)}/remembered-pick?` + q.toString());
+                const d = r.ok ? await r.json() : null;
+                if (d && d.found && d.trackId) {
+                    await adminFetch(`/api/admin/venues/${encodeURIComponent(currentActiveVenueData.id)}/inbox/${encodeURIComponent(id)}/accept`, {
+                        method: 'POST', headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ trackId: d.trackId })
+                    });
+                    refreshDashboard();
+                    return;
+                }
+            } catch (e) { /* a failed lookup just opens the picker */ }
+            openTrackPicker({
+                mode: 'request', inboxId: item.id,
+                name: item.name, initials: item.initials,
+                artist: item.artist, title: item.title,
+                pitch: item.pitch, singers: item.singers,
+                trackId: item.trackId || ''
+            });
         }
         async function dismissReq(id) { await adminFetch(`/api/inbox/${id}/dismiss`, { method: 'POST' }); refreshDashboard(); }
 
@@ -2895,19 +3287,57 @@
 
         async function clearSung() { if (confirm("Clear tonight's sung list?")) { await adminFetch('/api/sung/clear', { method: 'POST' }); fetchSung(); } }
 
+        // v3.9.17 queue mirror: Tonight's Rotation mirrors the
+        // player's queue when the browser player is on (same items,
+        // order, and rotation divider), and the local queue when it
+        // is off. Player items are normalized to the local shape
+        // (name/initials/singers/pitch) so one renderer serves
+        // both; the mutation functions below branch on
+        // queueIsPlayerMirror and send player commands when
+        // mirroring, local endpoints when not.
+        let queueIsPlayerMirror = false;
+        let currentQueueItems = [];
+        function deriveInitials(name) {
+            const parts = String(name || '').trim().split(/\s+/).filter(Boolean);
+            if (!parts.length) return '';
+            if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase();
+            return (parts[0][0] + parts[parts.length - 1][0]).toUpperCase();
+        }
         async function fetchQueue() {
-            const queue = await (await adminFetch('/api/queue')).json();
-            const statusRes = await adminFetch('/api/rotation/status');
-            const status = statusRes.ok ? await statusRes.json() : { currentRotation: 1, rotations: {} };
-            const currentRotation = status.currentRotation || 1;
-            
+            let queue = [];
+            let currentRotation = 1;
+            queueIsPlayerMirror = !!(playerPanelState && playerPanelState.browserPlayer);
+            if (queueIsPlayerMirror && currentActiveVenueData) {
+                // Fresh player queue: the 10 s player panel poll is
+                // too stale for drag-and-drop feedback.
+                const res = await adminFetch(`/api/admin/venues/${encodeURIComponent(currentActiveVenueData.id)}/player`);
+                const data = res.ok ? await res.json() : null;
+                if (data) {
+                    currentRotation = data.currentRotation || 1;
+                    queue = (data.queue || []).map(q => ({
+                        id: String(q.queueId), queueId: String(q.queueId),
+                        trackId: q.trackId || null, kind: q.kind || 'cdg',
+                        name: q.singer || '', initials: deriveInitials(q.singer || ''),
+                        title: q.title || '', artist: q.artist || '',
+                        singers: 1, pitch: (q.pitch === undefined || q.pitch === null) ? '0' : String(q.pitch),
+                        rotation: q.rotation || 1, paused: !!q.paused
+                    }));
+                }
+            } else {
+                queue = await (await adminFetch('/api/queue')).json();
+                const statusRes = await adminFetch('/api/rotation/status');
+                const status = statusRes.ok ? await statusRes.json() : { currentRotation: 1, rotations: {} };
+                currentRotation = status.currentRotation || 1;
+            }
+            currentQueueItems = queue;
+
             document.getElementById('queueCount').innerText = queue.length ? `(${queue.length} in line)` : '';
-            
+
             if (queue.length === 0) {
                 document.getElementById('queueList').innerHTML = '<div class="p-8 bg-white rounded-xl text-center text-gray-500 border border-dashed border-gray-300">No singers in queue yet.</div>';
                 return;
             }
-            
+
             // Group queue by rotation, in order
             const rotations = {};
             queue.forEach((req, index) => {
@@ -2916,13 +3346,13 @@
                 rotations[r].push({ ...req, globalIndex: index });
             });
             const rotationNumbers = Object.keys(rotations).map(Number).sort((a, b) => a - b);
-            
+
             let html = '';
             let position = 0;
             rotationNumbers.forEach(rotNum => {
                 const isCurrent = rotNum === currentRotation;
                 const items = rotations[rotNum];
-                
+
                 // Rotation header
                 if (rotNum > currentRotation) {
                     html += `
@@ -2943,13 +3373,20 @@
                         </div>
                     `;
                 }
-                
+
                 items.forEach(req => {
                     position++;
                     const isFirstInRotation = items.indexOf(req) === 0;
                     const paused = !!req.paused;
+                    // The row id is a single-quoted JS string inside
+                    // the double-quoted onclick attribute. (A
+                    // double-quoted id here would close the attribute
+                    // early and break every button on the row.)
+                    // Player ids are 'q1', 'q2', ...; local ids are
+                    // numbers, which work quoted too.
+                    const rowId = "'" + String(req.id).replace(/'/g, "\\'") + "'";
                     html += `
-                        <div class="p-4 ${paused ? 'bg-gray-100 opacity-70' : 'bg-white'} rounded-xl shadow-sm border-l-4 ${isCurrent ? 'border-gray-800' : 'border-purple-400'} flex justify-between items-center mb-3 cursor-grab active:cursor-grabbing" draggable="true" ondragstart="onSongDragStart(event, ${req.id})" ondragover="onQueueDragOver(event)" ondrop="onQueueDrop(event, ${req.globalIndex})" ondragleave="onQueueDragLeave(event)" ondragend="onSongDragEnd(event)">
+                        <div class="p-4 ${paused ? 'bg-gray-100 opacity-70' : 'bg-white'} rounded-xl shadow-sm border-l-4 ${isCurrent ? 'border-gray-800' : 'border-purple-400'} flex justify-between items-center mb-3 cursor-grab active:cursor-grabbing" draggable="true" ondragstart="onSongDragStart(event, ${rowId})" ondragover="onQueueDragOver(event)" ondrop="onQueueDrop(event, ${req.globalIndex})" ondragleave="onQueueDragLeave(event)" ondragend="onSongDragEnd(event)">
                             <div class="flex-1">
                                 <div class="flex items-center gap-3 mb-1">
                                     <span class="bg-gray-100 text-gray-800 text-xs font-bold px-2 py-1 rounded">#${position}</span>
@@ -2962,21 +3399,22 @@
                             </div>
                             <div class="flex flex-col space-y-2 ml-4">
                                 <div class="flex space-x-1">
-                                    <button onclick="moveReq(${req.id}, 'up')" class="p-2 bg-gray-100 hover:bg-gray-200 rounded text-gray-600" ${req.globalIndex === 0 ? 'disabled' : ''}>⬆️</button>
-                                    <button onclick="moveReq(${req.id}, 'down')" class="p-2 bg-gray-100 hover:bg-gray-200 rounded text-gray-600" ${req.globalIndex === queue.length - 1 ? 'disabled' : ''}>⬇️</button>
-                                    <button onclick="pauseReq(${req.id})" title="${paused ? 'Resume this singer' : 'Pause this singer (stepped away, keeps their spot)'}" class="p-2 ${paused ? 'bg-amber-200 hover:bg-amber-300 text-amber-800' : 'bg-amber-100 hover:bg-amber-200 text-amber-700'} rounded font-bold">${paused ? '▶️' : '⏸️'}</button>
-                                    <button onclick="openEditQueueModal(${req.id})" title="Edit song details" class="p-2 bg-blue-100 hover:bg-blue-200 rounded text-blue-600 font-bold">✏️</button>
-                                    <button onclick="removeReq(${req.id})" title="Remove (singer left or changed their mind)" class="p-2 bg-red-100 hover:bg-red-200 rounded text-red-600 font-bold">✕</button>
+                                    <button onclick="moveReq(${rowId}, 'up')" class="p-2 bg-gray-100 hover:bg-gray-200 rounded text-gray-600" ${req.globalIndex === 0 ? 'disabled' : ''}>⬆️</button>
+                                    <button onclick="moveReq(${rowId}, 'down')" class="p-2 bg-gray-100 hover:bg-gray-200 rounded text-gray-600" ${req.globalIndex === queue.length - 1 ? 'disabled' : ''}>⬇️</button>
+                                    <button onclick="pauseReq(${rowId})" title="${paused ? 'Resume this singer' : 'Pause this singer (stepped away, keeps their spot)'}" class="p-2 ${paused ? 'bg-amber-200 hover:bg-amber-300 text-amber-800' : 'bg-amber-100 hover:bg-amber-200 text-amber-700'} rounded font-bold">${paused ? '▶️' : '⏸️'}</button>
+                                    <button onclick="openEditQueueModal(${rowId})" title="Edit song details" class="p-2 bg-blue-100 hover:bg-blue-200 rounded text-blue-600 font-bold">✏️</button>
+                                    <button onclick="openChangeFilePicker(${rowId})" title="Change the karaoke track for this song" class="p-2 bg-indigo-100 hover:bg-indigo-200 rounded text-indigo-700 font-bold">🎵</button>
+                                    <button onclick="removeReq(${rowId})" title="Remove (singer left or changed their mind)" class="p-2 bg-red-100 hover:bg-red-200 rounded text-red-600 font-bold">✕</button>
                                 </div>
                                 <label class="flex items-center justify-center gap-1.5 py-1.5 bg-green-500 hover:bg-green-600 text-white rounded text-sm font-bold shadow-sm cursor-pointer px-2">
-                                    <input type="checkbox" onchange="markSung(${req.id})" class="w-4 h-4 accent-white"> Sung
+                                    <input type="checkbox" onchange="markSung(${rowId})" class="w-4 h-4 accent-white"> Sung
                                 </label>
                             </div>
                         </div>
                     `;
                 });
             });
-            
+
             // Next Rotation button (if there are singers in the next rotation)
             const hasNextRotation = rotationNumbers.some(r => r > currentRotation);
             if (hasNextRotation) {
@@ -3000,12 +3438,17 @@
                     `;
                 }
             }
-            
+
             document.getElementById('queueList').innerHTML = html;
         }
 
         async function startNextRotation() {
             if (!confirm("Start the next rotation? Remaining singers in the current rotation will move to the next rotation, not be removed.")) return;
+            if (queueIsPlayerMirror) {
+                await playerCommand('rotation-next');
+                fetchQueue();
+                return;
+            }
             const res = await adminFetch('/api/rotation/next', { method: 'POST' });
             if (res.ok) {
                 refreshDashboard();
@@ -3015,6 +3458,11 @@
         }
 
         async function moveBoundary(direction) {
+            if (queueIsPlayerMirror) {
+                await playerCommand('queue-move-boundary', undefined, { direction });
+                fetchQueue();
+                return;
+            }
             const res = await adminFetch('/api/rotation/move-boundary', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
@@ -3068,6 +3516,11 @@
             const data = event.dataTransfer.getData('text/plain');
             if (data === 'rotation-boundary') {
                 // Move the boundary to just above the song at queueIndex.
+                if (queueIsPlayerMirror) {
+                    await playerCommand('queue-move-boundary-to', undefined, { index: queueIndex });
+                    fetchQueue();
+                    return;
+                }
                 const res = await adminFetch('/api/rotation/move-boundary-to', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
@@ -3081,8 +3534,13 @@
                 }
             } else if (data && data.startsWith('queue-song:')) {
                 // Move the dragged song to the dropped position.
-                const songId = parseInt(data.split(':')[1]);
-                const res = await adminFetch(`/api/queue/${songId}/move-to`, {
+                const songId = data.split(':')[1];
+                if (queueIsPlayerMirror) {
+                    await playerCommand('queue-move-to', undefined, { queueId: songId, index: queueIndex });
+                    fetchQueue();
+                    return;
+                }
+                const res = await adminFetch(`/api/queue/${encodeURIComponent(songId)}/move-to`, {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({ index: queueIndex })
@@ -3096,11 +3554,71 @@
             }
         }
 
-        async function clearQueue() { if(confirm("Clear entire rotation? (New Requests inbox is not touched)")) { await adminFetch('/api/queue/clear', { method: 'POST' }); fetchQueue(); } }
-        async function markSung(id) { await adminFetch(`/api/queue/${id}/sung`, { method: 'POST' }); refreshDashboard(); }
-        async function removeReq(id) { if(confirm("Remove this singer from the rotation?")) { await adminFetch(`/api/queue/${id}/remove`, { method: 'POST' }); fetchQueue(); } }
-        async function moveReq(id, direction) { await adminFetch(`/api/queue/${id}/move`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ direction }) }); fetchQueue(); }
-        async function pauseReq(id) { await adminFetch(`/api/queue/${id}/pause`, { method: 'POST' }); fetchQueue(); }
+        async function clearQueue() {
+            if (!confirm("Clear entire rotation? (New Requests inbox is not touched)")) return;
+            if (queueIsPlayerMirror) {
+                await playerCommand('queue-clear');
+                fetchQueue();
+                return;
+            }
+            await adminFetch('/api/queue/clear', { method: 'POST' });
+            fetchQueue();
+        }
+        async function markSung(id) {
+            if (queueIsPlayerMirror) {
+                await playerCommand('queue-mark-sung', undefined, { queueId: String(id) });
+                refreshDashboard();
+                return;
+            }
+            await adminFetch(`/api/queue/${encodeURIComponent(id)}/sung`, { method: 'POST' });
+            refreshDashboard();
+        }
+        async function removeReq(id) {
+            if (!confirm("Remove this singer from the rotation?")) return;
+            if (queueIsPlayerMirror) {
+                await playerCommand('queue-remove', undefined, { queueId: String(id) });
+                fetchQueue();
+                return;
+            }
+            await adminFetch(`/api/queue/${encodeURIComponent(id)}/remove`, { method: 'POST' });
+            fetchQueue();
+        }
+        async function moveReq(id, direction) {
+            if (queueIsPlayerMirror) {
+                await playerCommand('queue-move', undefined, { queueId: String(id), direction });
+                fetchQueue();
+                return;
+            }
+            await adminFetch(`/api/queue/${encodeURIComponent(id)}/move`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ direction }) });
+            fetchQueue();
+        }
+        async function pauseReq(id) {
+            if (queueIsPlayerMirror) {
+                const item = (currentQueueItems || []).find(q => String(q.id) === String(id));
+                await playerCommand('pause-singer', undefined, { queueId: String(id), paused: !(item && item.paused) });
+                fetchQueue();
+                return;
+            }
+            await adminFetch(`/api/queue/${encodeURIComponent(id)}/pause`, { method: 'POST' });
+            fetchQueue();
+        }
+        // Change file (v3.9.17): open the dashboard track picker
+        // for one queued song, so the host can pick a different
+        // karaoke track for it. The pick replaces the attached
+        // track and syncs to the other side of the mirror.
+        function openChangeFilePicker(id) {
+            const item = (currentQueueItems || []).find(q => String(q.id) === String(id));
+            if (!item) return;
+            openTrackPicker({
+                mode: 'change-file', queueId: item.queueId || String(item.id),
+                localId: item.queueId ? null : item.id,
+                isPlayerMirror: queueIsPlayerMirror,
+                singer: item.name || '', artist: item.artist || '',
+                title: item.title || '', trackId: item.trackId || '',
+                name: item.name || '', initials: item.initials || '',
+                pitch: item.pitch || '0', singers: item.singers || 1
+            });
+        }
         async function undoSung() {
             const res = await adminFetch('/api/sung/undo', { method: 'POST' });
             if (res.ok) {
@@ -3114,8 +3632,7 @@
         // --- EDIT QUEUE ENTRY (v2.4) ---
         let editQueueData = null;
         async function openEditQueueModal(id) {
-            const queue = await (await adminFetch('/api/queue')).json();
-            const item = queue.find(q => q.id === id);
+            const item = (currentQueueItems || []).find(q => String(q.id) === String(id));
             if (!item) return alert('Queue entry not found.');
             editQueueData = item;
             document.getElementById('editQueueId').value = item.id;
@@ -3138,7 +3655,17 @@
                 singers: parseInt(document.getElementById('editQueueSingers').value) || 1,
                 pitch: document.getElementById('editQueuePitch').value || '0'
             };
-            const res = await adminFetch(`/api/queue/${id}/edit`, {
+            if (queueIsPlayerMirror) {
+                // v3.9.17 queue mirror: edit the player's queue item.
+                await playerCommand('queue-edit', undefined, {
+                    queueId: String(id), singer: body.name,
+                    artist: body.artist, title: body.title, pitch: body.pitch
+                });
+                closeEditQueueModal();
+                fetchQueue();
+                return;
+            }
+            const res = await adminFetch(`/api/queue/${encodeURIComponent(id)}/edit`, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify(body)

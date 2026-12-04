@@ -45,16 +45,26 @@ main {
     gap: 12px;
     padding: 12px;
 }
-/* Top row (v3.9.4): the song preview takes the left quadrant and
-   the player controls sit in the right quadrant next to it. */
-.top-row {
+/* Two columns (v3.9.17, Bruce's confirmed layout): the left column
+   is the Preview (singer-display mirror) on top and the Library
+   under it; the right column is the Player controls on top and
+   the Queue nestled directly underneath them. The Library is the
+   same width as the Preview (both fill the left column), and the
+   Queue sits next to the Library (right column, adjacent). */
+.columns {
     grid-column: 1 / -1;
     display: grid;
     grid-template-columns: 1fr 1fr;
     gap: 12px;
     align-items: start;
 }
-.top-row .stage { grid-column: auto; }
+.col-left, .col-right {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    min-width: 0;
+}
+.col-left .stage { min-height: 0; }
 .panel {
     background: #1a1a1a;
     border: 1px solid #333;

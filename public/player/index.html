@@ -70,42 +70,7 @@
         flex: 1; background: #111; color: #eee; border: 1px solid #555;
         border-radius: 6px; padding: 8px 10px; font-size: 15px;
     }
-    /* Pick-a-version dialog (v3.9.11): the host picks the karaoke
-       file for a pending request, or swaps the file of a queued
-       song. Same dark dialog as the overlays editor. */
-    #versionDialog {
-        background: #1a1a1a; color: #eee; border: 1px solid #555;
-        border-radius: 10px; padding: 0; width: min(680px, 96vw);
-        max-height: 92vh;
-    }
-    #versionDialog::backdrop { background: rgba(0, 0, 0, 0.6); }
-    #versionDialog header {
-        display: flex; align-items: center; gap: 12px;
-        padding: 12px 16px; background: #222; border-bottom: 1px solid #444;
-    }
-    #versionDialog header h1 { font-size: 18px; margin: 0; color: #ffd23f; flex: 1; }
-    #versionDialog main { padding: 14px 16px; }
-    #versionDialog button {
-        background: #2a2a2a; color: #eee; border: 1px solid #555; border-radius: 6px;
-        padding: 8px 14px; font-size: 15px; cursor: pointer;
-    }
-    #versionDialog button:hover { background: #3a3a3a; }
-    #versionDialog button.danger { background: #7a1f1f; border-color: #a03030; }
-    #versionDialog .hint { color: #888; font-size: 13px; margin: 0 0 10px; }
-    #versionDialog #versionSearch { width: 100%; box-sizing: border-box; padding: 8px 10px; margin: 0 0 10px; background: #1c1c1c; color: #eee; border: 1px solid #444; border-radius: 6px; font-size: 14px; }
-    #versionDialog #versionList {
-        list-style: none; margin: 0 0 10px; padding: 0; min-height: 60px; max-height: 46vh;
-        overflow-y: auto; background: #111; border: 2px solid #4a90d9; border-radius: 6px;
-    }
-    #versionDialog #versionList li { border-bottom: 1px solid #2a2a2a; }
-    #versionDialog #versionList li.empty { color: #777; padding: 14px; text-align: center; }
-    #versionDialog button.version-pick {
-        display: block; width: 100%; text-align: left; border: none; border-radius: 0;
-        background: transparent; padding: 12px 14px; font-size: 15px;
-    }
-    #versionDialog button.version-pick:hover { background: #2456a6; }
-    #versionDialog #versionDialogStatus { color: #ffd23f; font-size: 14px; min-height: 20px; margin: 6px 0; }
-    #versionDialog .btn-row { display: flex; gap: 8px; flex-wrap: wrap; }
+    
 </style>
 </head>
 <body>
@@ -116,8 +81,9 @@
     <button id="singerBtn" type="button">Singer display</button>
 </header>
 <main>
-    <div class="top-row">
-        <section class="stage">
+    <div class="columns">
+        <div class="col-left">
+<section class="stage">
             <!-- The preview is a live mirror of the singer display
                  (v3.9.14): an embedded copy of singer.html, so the
                  operator sees exactly what the singers see — the
@@ -144,7 +110,27 @@
                 <div id="lyricsBox" style="display:none"></div>
             </div>
         </section>
-        <section class="panel transport">
+<section class="panel">
+        <h2>Library</h2>
+        <input type="search" id="librarySearch" placeholder="Search artist, title, genre, or notes..." autocomplete="off">
+        <ul class="list" id="libraryList"></ul>
+        <p class="hint" id="libraryCount"></p>
+        <div id="editPanel" style="display:none; margin-top:12px; border-top:1px solid #333; padding-top:10px">
+            <h3>Edit track</h3>
+            <div class="field"><label>Artist <input type="text" id="editArtist"></label></div>
+            <div class="field"><label>Title <input type="text" id="editTitle"></label></div>
+            <div class="field"><label>Genre <input type="text" id="editGenre"></label></div>
+            <div class="field"><label>Notes / keywords <input type="text" id="editNotes"></label></div>
+            <div class="row">
+                <button id="editSaveBtn" type="button" class="primary">Save</button>
+                <button id="editCancelBtn" type="button">Cancel</button>
+                <span class="hint">Edits survive re-imports. Use "Sync changes to LYRX XML" in the Show link section to write them back to the database.</span>
+            </div>
+        </div>
+    </section>
+        </div>
+        <div class="col-right">
+<section class="panel transport">
             <h2>Player</h2>
             <input type="range" id="progress" min="0" max="0" step="0.1" value="0">
             <div id="timeLabel">0:00 / 0:00</div>
@@ -164,35 +150,7 @@
                 <span class="hint">Range -5 to +5. Pitch changes the key, never the tempo.</span>
             </div>
         </section>
-    </div>
-    <section class="panel">
-        <h2>Library</h2>
-        <input type="search" id="librarySearch" placeholder="Search artist, title, genre, or notes..." autocomplete="off">
-        <ul class="list" id="libraryList"></ul>
-        <p class="hint" id="libraryCount"></p>
-        <div id="editPanel" style="display:none; margin-top:12px; border-top:1px solid #333; padding-top:10px">
-            <h3>Edit track</h3>
-            <div class="field"><label>Artist <input type="text" id="editArtist"></label></div>
-            <div class="field"><label>Title <input type="text" id="editTitle"></label></div>
-            <div class="field"><label>Genre <input type="text" id="editGenre"></label></div>
-            <div class="field"><label>Notes / keywords <input type="text" id="editNotes"></label></div>
-            <div class="row">
-                <button id="editSaveBtn" type="button" class="primary">Save</button>
-                <button id="editCancelBtn" type="button">Cancel</button>
-                <span class="hint">Edits survive re-imports. Use "Sync changes to LYRX XML" in the Show link section to write them back to the database.</span>
-            </div>
-        </div>
-    </section>
-    <section class="panel">
-        <h2>Singer songbook</h2>
-        <p class="hint">The songs singers can search and request. Upload your curated songbook CSV (Artist,Title) and singers see only those songs; the player matches each request to a track in the full library. With no songbook, singers search the full library instead.</p>
-        <p class="hint" id="songbookStatus">No songbook uploaded. Singers search the full library.</p>
-        <div class="row">
-            <button id="uploadSongbookBtn" type="button" class="primary">Upload songbook CSV</button>
-            <button id="clearSongbookBtn" type="button" style="display:none">Clear songbook</button>
-        </div>
-    </section>
-    <section class="panel">
+<section class="panel">
         <h2>Queue</h2>
         <div class="row">
             <input type="text" id="singerInput" placeholder="Singer name for next add" autocomplete="off">
@@ -205,6 +163,11 @@
         </div>
         <p class="hint">Add songs from the library. The first song in the queue plays when you press Play. Paused singers stay in their rotation and never block the show. The queue lives in this tab only and is gone when the tab closes.</p>
     </section>
+        </div>
+    </div>
+    
+    
+    
     <section class="panel" style="grid-column: 1 / -1">
         <h2>Load a track directly</h2>
         <div class="row">
@@ -334,6 +297,8 @@
         <p class="hint">Sync changes to LYRX XML writes your edited tracks back into the local database.xml (a timestamped backup is kept first). The dashboard drives this player, and singer requests arrive here, once it is linked.</p>
     </section>
 </main>
+<!-- v3.9.17: the running server version, from /api/config -->
+<footer class="hint" style="text-align:center; padding: 4px 0 16px;">Karaoke Request Server <span id="serverVersionLabel">v…</span></footer>
 <dialog id="overlaysDialog">
     <header><h1>Edit Video Overlays</h1><button id="closeOverlaysBtn" type="button">Close</button></header>
     <main>
@@ -404,20 +369,7 @@
         </section>
     </main>
 </dialog>
-<dialog id="versionDialog">
-    <header><h1 id="versionDialogTitle">Pick a version</h1><button id="closeVersionBtn" type="button">Close</button></header>
-    <main>
-        <p class="hint" id="versionDialogSub"></p>
-        <input id="versionSearch" type="text" placeholder="Search the library..." autocomplete="off">
-        <ul id="versionList"></ul>
-        <div id="versionDialogStatus"></div>
-        <div class="btn-row">
-            <button id="dismissVersionBtn" type="button" class="danger">Dismiss request</button>
-            <button id="notNowVersionBtn" type="button">Not now</button>
-        </div>
-        <p class="hint" style="margin-top:10px">Tap a version to add it. Dismiss drops the request; Not now leaves it waiting for later.</p>
-    </main>
-</dialog>
+
 <script src="vendor/jszip.min.js"></script>
 <script src="lib/cdg.js"></script>
 <script src="lib/lrc.js"></script>
@@ -428,7 +380,6 @@
 <script src="lib/files.js"></script>
 <script src="lib/resolve.js"></script>
 <script src="lib/db.js"></script>
-<script src="lib/songbook.js"></script>
 <script src="lib/overlays.js"></script>
 <script src="lib/spotify.js"></script>
 <script src="lib/serverlink.js"></script>

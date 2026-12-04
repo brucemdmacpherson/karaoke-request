@@ -210,6 +210,84 @@
                 return true;
             },
 
+            // Drag-and-drop reorder (v3.9.17 queue mirror): move one
+            // queue item to a target index. Mirrors the server's
+            // /api/queue/:id/move-to: the item adopts the rotation
+            // of the neighbour at the landing spot, so dropping it
+            // across the divider is a rotation change.
+            moveTo: function (queueId, target) {
+                var from = state.queue.findIndex(function (q) { return q.queueId === queueId; });
+                if (from < 0) return false;
+                if (isNaN(target) || target < 0 || target >= state.queue.length) return false;
+                if (from === target) return true;
+                var moved = state.queue.splice(from, 1)[0];
+                state.queue.splice(target, 0, moved);
+                var neighbor = state.queue[target + (target > from ? -1 : 1)] ||
+                    state.queue[target - 1] || state.queue[target + 1];
+                if (neighbor && rotOf(moved) !== rotOf(neighbor)) {
+                    moved.rotation = rotOf(neighbor);
+                }
+                sortQueueByRotation();
+                return true;
+            },
+
+            // Move the rotation divider (v3.9.17 queue mirror):
+            // 'up' pulls the first next-rotation song into the
+            // current rotation; 'down' pushes the last current
+            // song into the next rotation. Mirrors the server's
+            // /api/rotation/move-boundary.
+            moveBoundary: function (direction) {
+                var current = state.currentRotation;
+                if (direction === 'up') {
+                    var idx = -1;
+                    for (var i = 0; i < state.queue.length; i++) {
+                        if (rotOf(state.queue[i]) > current) { idx = i; break; }
+                    }
+                    if (idx < 0) return false;
+                    state.queue[idx].rotation = current;
+                } else if (direction === 'down') {
+                    var last = -1;
+                    for (var j = state.queue.length - 1; j >= 0; j--) {
+                        if (rotOf(state.queue[j]) === current) { last = j; break; }
+                    }
+                    if (last < 0) return false;
+                    state.queue[last].rotation = current + 1;
+                } else {
+                    return false;
+                }
+                sortQueueByRotation();
+                return true;
+            },
+
+            // Drag the rotation divider onto a queue position
+            // (v3.9.17 queue mirror): songs above the position stay
+            // in the current rotation, songs at and below it move
+            // to the next rotation. Songs in higher rotations (3+)
+            // are untouched. Mirrors /api/rotation/move-boundary-to.
+            moveBoundaryTo: function (index) {
+                if (isNaN(index) || index < 0 || index > state.queue.length) return false;
+                var current = state.currentRotation;
+                state.queue.forEach(function (item, i) {
+                    var rot = rotOf(item);
+                    if (rot !== current && rot !== current + 1) return;
+                    item.rotation = i < index ? current : current + 1;
+                });
+                sortQueueByRotation();
+                return true;
+            },
+
+            // Set one queue item's rotation (used when a dashboard
+            // drag crosses the divider).
+            setRotation: function (queueId, rotation) {
+                var entry = state.queue.find(function (q) { return q.queueId === queueId; });
+                if (!entry) return false;
+                var rot = parseInt(rotation, 10);
+                if (isNaN(rot) || rot < 1) return false;
+                entry.rotation = rot;
+                sortQueueByRotation();
+                return true;
+            },
+
             clear: function () {
                 state.queue = [];
                 state.nowPlaying = null;

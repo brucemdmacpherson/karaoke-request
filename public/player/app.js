@@ -50,8 +50,6 @@ const state = {
     linkAuthed: false,      // an admin token is available
     catalogVersion: 0,      // bumped on import/edit; pushed when ahead of catalogSyncedVersion
     catalogSyncedVersion: 0,
-    songbook: [],           // singer songbook rows (v3.9.15): { id, artist, title } from the curated CSV
-    songbookMeta: null,     // { count, fileName, uploadedAt, skipped } or null when no songbook is set
     backupVersion: 0,       // bumped on each backup push
     backupDirty: false,     // library changed since the last backup push
     lastBackupPushAt: 0,
@@ -234,7 +232,11 @@ function broadcastState() {
         pitch: state.pitch,
         singer: c.singer,
         nextSinger: nextSingerName(),
-        kind: c.kind
+        kind: c.kind,
+        // v3.9.17: the track id, so the singer display can tell
+        // whether it is showing the current song or a stale one
+        // (and re-ask for the full song when it is stale).
+        trackId: c.trackId || (c.item && c.item.trackId ? c.item.trackId : null)
     });
 }
 
@@ -270,6 +272,18 @@ if (bc) {
         }
     };
 }
+
+// v3.9.17: heartbeat. The singer display (and the preview mirror
+// in particular) can miss the one song/state broadcast at song
+// start (timing, a slow load, a reloaded iframe), and then it
+// shows nothing until the next song. While a song is playing,
+// re-broadcast the state every 3 s so a display that missed the
+// start picks the song up within seconds. The state carries the
+// trackId, so the display can tell whether it is showing the
+// current song or a stale one and re-ask for the full song.
+setInterval(() => {
+    if (state.current && state.playing) broadcastState();
+}, 3000);
 
 // --- settings --------------------------------------------------------------
 const DEFAULT_SETTINGS = {
@@ -985,6 +999,9 @@ function trackRecordFromXml(attrs) {
         lyrxTrack: String(attrs.trck || ''),
         lyrxPath: fnam,
         lyrxPitchKey: String(attrs.pitch_key || ''),
+        // v3.9.17: the XML duration_ms (ms; -1 when unknown).
+        // The dashboard track picker shows it as the Time column.
+        durationMs: (attrs.duration_ms === undefined || attrs.duration_ms === null) ? -1 : (isNaN(parseInt(attrs.duration_ms, 10)) ? -1 : parseInt(attrs.duration_ms, 10)),
         explicit: attrs.explicit === 'true',
         ostatus: String(attrs.ostatus || ''),
         mediatype: mediatype,
@@ -1946,7 +1963,20 @@ function renderQueue() {
             const div = document.createElement('li');
             div.className = 'divider';
             if (rot === q.currentRotation) div.textContent = 'Rotation ' + rot + ' (current)';
-            else if (rot === q.currentRotation + 1) div.textContent = 'Next Rotation';
+            else if (rot === q.currentRotation + 1) {
+                div.textContent = 'Next Rotation';
+                // v3.9.17 queue mirror: the Next Rotation divider
+                // drags like the dashboard's. Drag it onto a song
+                // row to move the rotation line to just above that
+                // song.
+                div.draggable = true;
+                div.title = 'Drag to move the rotation line, or use the arrows';
+                div.addEventListener('dragstart', (ev) => {
+                    ev.dataTransfer.setData('text/plain', 'rotation-boundary');
+                    ev.dataTransfer.effectAllowed = 'move';
+                    ev.stopPropagation();
+                });
+            }
             else div.textContent = 'Rotation ' + rot;
             list.appendChild(div);
             lastRotation = rot;
@@ -1954,6 +1984,39 @@ function renderQueue() {
         const li = document.createElement('li');
         if (item.queueId === q.nowPlaying) li.className = 'playing';
         if (item.paused) li.className += ' paused';
+        // v3.9.17 queue mirror: drag-and-drop reorder, like the
+        // dashboard's Tonight's Rotation. Drag a row onto another
+        // row to move it there (crossing the divider changes its
+        // rotation); drag the Next Rotation divider onto a row to
+        // move the rotation line to just above that row.
+        li.draggable = true;
+        li.addEventListener('dragstart', (ev) => {
+            ev.dataTransfer.setData('text/plain', 'queue-song:' + item.queueId);
+            ev.dataTransfer.effectAllowed = 'move';
+            li.style.opacity = '0.5';
+        });
+        li.addEventListener('dragend', () => { li.style.opacity = ''; });
+        li.addEventListener('dragover', (ev) => {
+            const types = ev.dataTransfer.types || [];
+            if (!types.includes('text/plain')) return;
+            ev.preventDefault();
+            ev.dataTransfer.dropEffect = 'move';
+            li.style.outline = '3px dashed #ffd23f';
+            li.style.outlineOffset = '-3px';
+        });
+        li.addEventListener('dragleave', () => { li.style.outline = ''; });
+        li.addEventListener('drop', (ev) => {
+            ev.preventDefault();
+            li.style.outline = '';
+            const data = ev.dataTransfer.getData('text/plain');
+            if (data === 'rotation-boundary') {
+                state.queue.moveBoundaryTo(idx);
+            } else if (data && data.indexOf('queue-song:') === 0) {
+                state.queue.moveTo(data.slice('queue-song:'.length), idx);
+            }
+            saveQueueSession();
+            refreshQueue();
+        });
         const num = document.createElement('span');
         num.textContent = (idx + 1) + '.';
         const singer = document.createElement('span');
@@ -1987,12 +2050,14 @@ function renderQueue() {
             saveQueueSession();
             refreshQueue();
         }));
-        // v3.9.11: swap the karaoke file of a queued song (the
-        // wrong version was picked). The dialog lists the other
-        // versions of the same song; the singer, pitch, rotation
-        // and position are kept.
+        // v3.9.17: swap the karaoke file of a queued song (the
+        // wrong version was picked). The track picker lives in the
+        // dashboard now, so this asks the dashboard to open it for
+        // this song; the pick comes back as a queue-change-file
+        // command. The singer, pitch, rotation and position are
+        // kept.
         li.appendChild(mkBtn('Change file', () => {
-            openVersionDialog({ mode: 'change-file', queueId: item.queueId, singer: item.singer, artist: item.artist, title: item.title, currentTrackId: item.trackId });
+            requestChangeFile(item);
         }));
         li.appendChild(mkBtn('Up', () => {
             state.queue.move(item.queueId, 'up');
@@ -2136,119 +2201,14 @@ function bumpCatalogVersion() {
     DB.setMeta('catalogVersion', state.catalogVersion).catch(() => {});
 }
 
-// --- Singer songbook (v3.9.15) ---------------------------------------------
-// Bruce's curated songbook CSV is what singers search, instead of
-// the full library. The songbook lives in IndexedDB ('songbook'
-// store, lib/db.js) and is global like the library, not per venue.
-// Uploading or clearing it bumps the catalog version, so the next
-// poll pushes the songbook (or the library-derived catalog again)
-// to the server as this venue's catalog. The songbook is never a
-// backup: it is Bruce's file, re-uploaded when it changes.
-function updateSongbookStatus() {
-    const el = $('songbookStatus');
-    const clearBtn = $('clearSongbookBtn');
-    if (!el) return;
-    if (state.songbook && state.songbook.length) {
-        const meta = state.songbookMeta || {};
-        const when = meta.uploadedAt ? new Date(meta.uploadedAt).toLocaleString() : '';
-        el.textContent = 'Singers search the songbook: ' + state.songbook.length.toLocaleString() + ' songs' +
-            (meta.fileName ? ' from ' + meta.fileName : '') + (when ? ' (uploaded ' + when + ')' : '') + '.';
-        if (clearBtn) clearBtn.style.display = '';
-    } else {
-        el.textContent = 'No songbook uploaded. Singers search the full library.';
-        if (clearBtn) clearBtn.style.display = 'none';
-    }
-}
-function setSongbookStatus(text) {
-    const el = $('songbookStatus');
-    if (el) el.textContent = text;
-}
-async function loadSongbookFromDb() {
-    try {
-        const rows = await DB.getAllSongbook();
-        state.songbook = Array.isArray(rows) ? rows : [];
-        state.songbookMeta = await DB.getMeta('songbookMeta');
-    } catch (e) {
-        state.songbook = [];
-        state.songbookMeta = null;
-    }
-    updateSongbookStatus();
-}
-async function pickSongbookFile() {
-    if (typeof window.showOpenFilePicker !== 'function') {
-        setSongbookStatus('This browser cannot pick a file. Use Chrome.');
-        return null;
-    }
-    try {
-        const handles = await window.showOpenFilePicker({
-            types: [{ description: 'Songbook CSV', accept: { 'text/csv': ['.csv'] } }],
-            multiple: false
-        });
-        if (handles && handles.length) return await handles[0].getFile();
-    } catch (e) {
-        if (e && e.name !== 'AbortError') setSongbookStatus('Could not pick the songbook file: ' + e.message);
-    }
-    return null;
-}
-async function uploadSongbookFile(file) {
-    if (!file) return false;
-    setSongbookStatus('Reading ' + (file.name || 'songbook.csv') + '...');
-    let text;
-    try {
-        text = await file.text();
-    } catch (e) {
-        setSongbookStatus('Could not read ' + (file.name || 'the songbook file') + '.');
-        return false;
-    }
-    setSongbookStatus('Parsing the songbook...');
-    let parsed;
-    try {
-        parsed = await KaraokeSongbook.parseSongbookCsv(text, (p) => {
-            setSongbookStatus('Parsing the songbook... ' + p.songs.toLocaleString() + ' songs so far.');
-        });
-    } catch (e) {
-        setSongbookStatus('Could not parse the songbook: ' + (e && e.message ? e.message : String(e)));
-        return false;
-    }
-    if (!parsed.songs.length) {
-        setSongbookStatus('No songs found in ' + (file.name || 'the file') + '. It should be a CSV with an Artist,Title header.');
-        return false;
-    }
-    setSongbookStatus('Saving ' + parsed.songs.length.toLocaleString() + ' songs...');
-    try {
-        await DB.clearSongbook();
-        await DB.putSongbook(parsed.songs, (p) => {
-            setSongbookStatus('Saving the songbook... ' + p.done.toLocaleString() + ' of ' + p.total.toLocaleString() + '.');
-        });
-        const meta = { count: parsed.songs.length, fileName: file.name || '', uploadedAt: new Date().toISOString(), skipped: parsed.skipped || 0 };
-        await DB.setMeta('songbookMeta', meta);
-        state.songbook = parsed.songs;
-        state.songbookMeta = meta;
-        bumpCatalogVersion();
-        catalogForcePush = true;
-        updateSongbookStatus();
-        setStatus('Singer songbook ready: ' + parsed.songs.length.toLocaleString() + ' songs. Singers search the songbook now.');
-        return true;
-    } catch (e) {
-        setSongbookStatus('Could not save the songbook: ' + (e && e.message ? e.message : String(e)));
-        return false;
-    }
-}
-async function clearSongbook() {
-    if (!state.songbook.length && !state.songbookMeta) return false;
-    if (!confirm('Clear the singer songbook? Singers will search the full library again.')) return false;
-    try {
-        await DB.clearSongbook();
-        await DB.setMeta('songbookMeta', null);
-    } catch (e) {}
-    state.songbook = [];
-    state.songbookMeta = null;
-    bumpCatalogVersion();
-    catalogForcePush = true;
-    updateSongbookStatus();
-    setStatus('Singer songbook cleared. Singers search the full library again.');
-    return true;
-}
+// --- Singer songbook (v3.9.17) --------------------------------------------
+// The songbook moved to the admin dashboard (owner-only) in v3.9.17:
+// the owner uploads the curated CSV there and the server stores it
+// as the singer catalog. The player no longer uploads, clears, or
+// pushes a songbook; it only checks the server's songbookSet flag
+// (see catalogForPush) so it does not overwrite a songbook catalog
+// with the library-derived one. The IndexedDB 'songbook' store in
+// lib/db.js is left in place, unused.
 
 function syncBody() {
     const q = state.queue.state;
@@ -2256,7 +2216,8 @@ function syncBody() {
         queue: q.queue.map(item => ({
             queueId: item.queueId, trackId: item.trackId, artist: item.artist,
             title: item.title, singer: item.singer, kind: item.kind,
-            rotation: item.rotation, paused: !!item.paused
+            rotation: item.rotation, paused: !!item.paused,
+            pitch: (typeof item.pitch === 'number' && !isNaN(item.pitch)) ? item.pitch : 0
         })),
         nowPlaying: q.nowPlaying,
         pitch: state.pitch,
@@ -2289,30 +2250,44 @@ function syncBody() {
 let catalogCache = null;
 let catalogCacheVersion = -1;
 let lastCatalogAttemptAt = 0;
-let catalogForcePush = false; // a songbook upload/clear pushes at once, not after the 60 s throttle
+let catalogForcePush = false; // a songbook clear forces a re-push at once, not after the 60 s throttle
+// v3.9.17: whether the server has a songbook catalog set (the
+// owner uploaded it in the dashboard). The player learns it from
+// the sync/inbox responses (see updateServerSongbookSet). While
+// it is set, the player must NOT push the library-derived
+// catalog over it; when it clears, the library catalog is
+// re-pushed at once.
+let serverSongbookSet = false;
+function updateServerSongbookSet(value) {
+    const next = !!value;
+    if (next === serverSongbookSet) return;
+    const wasSet = serverSongbookSet;
+    serverSongbookSet = next;
+    if (wasSet && !next) {
+        // The songbook was cleared in the dashboard: the server
+        // catalog is empty now, so re-push the library catalog.
+        // Bump the version so catalogForPush rebuilds it.
+        bumpCatalogVersion();
+        catalogForcePush = true;
+    }
+}
 function catalogForPush() {
+    // v3.9.17: a songbook catalog on the server wins. The player
+    // never pushes the library catalog while one is set.
+    if (serverSongbookSet) return null;
     if (state.catalogVersion <= state.catalogSyncedVersion) return null;
     if (!catalogForcePush && Date.now() - lastCatalogAttemptAt < 60000) return null;
     catalogForcePush = false;
     if (!catalogCache || catalogCacheVersion !== state.catalogVersion) {
-        // v3.9.15: a songbook is set, so singers search the curated
-        // songbook, not the full library. Songbook entries carry no
-        // library trackId and no genre/key; their synthetic 'sb:'
-        // id rides along so the request can be matched back here by
-        // artist+title (see findVersions).
-        if (state.songbook && state.songbook.length) {
-            catalogCache = state.songbook.map(s => ({ trackId: s.id, artist: s.artist, title: s.title, key: '', genre: '' }));
-        } else {
-            // v3.9.12: audio-only files are not karaoke tracks, so
-            // they are left out of the singer catalog/songbook and
-            // singers cannot request them. The filter is here, so it
-            // applies to the existing library at once (the catalog
-            // version is bumped once on upgrade, see init, so the
-            // filtered catalog is re-pushed with no re-import).
-            catalogCache = state.library
-                .filter(t => !t.missing && t.ostatus !== '1' && t.kind !== 'audio')
-                .map(t => ({ trackId: t.id, artist: t.artist, title: t.title, key: t.lyrxPitchKey || '', genre: t.genre || '' }));
-        }
+        // v3.9.12: audio-only files are not karaoke tracks, so
+        // they are left out of the singer catalog/songbook and
+        // singers cannot request them. The filter is here, so it
+        // applies to the existing library at once (the catalog
+        // version is bumped once on upgrade, see init, so the
+        // filtered catalog is re-pushed with no re-import).
+        catalogCache = state.library
+            .filter(t => !t.missing && t.ostatus !== '1' && t.kind !== 'audio')
+            .map(t => ({ trackId: t.id, artist: t.artist, title: t.title, key: t.lyrxPitchKey || '', genre: t.genre || '' }));
         catalogCacheVersion = state.catalogVersion;
     }
     lastCatalogAttemptAt = Date.now();
@@ -2409,6 +2384,108 @@ async function applyServerCommand(cmd) {
             state.queue.setPaused(cmd.queueId, !!cmd.paused);
             saveQueueSession();
             refreshQueue();
+        } else if (cmd.type === 'queue-move') {
+            // Dashboard Tonight's Rotation arrow buttons (v3.9.17
+            // queue mirror): move one queue item up/down, staying
+            // inside its rotation.
+            state.queue.move(cmd.queueId, cmd.direction);
+            saveQueueSession();
+            refreshQueue();
+        } else if (cmd.type === 'queue-move-to') {
+            // Dashboard drag-and-drop reorder (v3.9.17 queue
+            // mirror): move one queue item to a target index.
+            // Crossing the divider is a rotation change.
+            state.queue.moveTo(cmd.queueId, cmd.index);
+            saveQueueSession();
+            refreshQueue();
+        } else if (cmd.type === 'queue-remove') {
+            // Dashboard Tonight's Rotation remove (v3.9.17 queue
+            // mirror). If the song on stage is removed, stop it.
+            const wasPlaying = state.queue.state.nowPlaying === cmd.queueId;
+            state.queue.remove(cmd.queueId);
+            saveQueueSession();
+            refreshQueue();
+            if (wasPlaying) {
+                stopPlayback();
+                state.current = null;
+                $('nowLine').textContent = 'Nothing playing';
+            }
+        } else if (cmd.type === 'queue-mark-sung') {
+            // Dashboard Tonight's Rotation Sung checkbox (v3.9.17
+            // queue mirror): mark one queued song sung. The sung
+            // entry rides the next sync to the server's history.
+            const wasPlaying = state.queue.state.nowPlaying === cmd.queueId;
+            const res = state.queue.markSung(cmd.queueId);
+            saveQueueSession();
+            refreshQueue();
+            if (res && wasPlaying) {
+                // The song on stage was marked sung: stop it and
+                // let the host start the next one.
+                stopPlayback();
+                state.current = null;
+                $('nowLine').textContent = 'Nothing playing';
+            }
+        } else if (cmd.type === 'queue-change-file') {
+            // Dashboard track picker pick (v3.9.17 Change file):
+            // swap the karaoke track attached to a queued song.
+            // The singer, pitch, rotation, and position are kept.
+            const item = state.queue.state.queue.find(q => q.queueId === cmd.queueId);
+            if (item) {
+                const wasPlaying = state.queue.state.nowPlaying === cmd.queueId;
+                item.trackId = cmd.trackId;
+                item.artist = cmd.artist;
+                item.title = cmd.title;
+                item.kind = cmd.kind || 'cdg';
+                saveQueueSession();
+                refreshQueue();
+                setStatus('Changed the file for ' + (item.singer || '') + ' to ' + cmd.title + '.');
+                if (wasPlaying) {
+                    // The song on stage just changed file: restart
+                    // it from the new file instead of finishing the
+                    // old one.
+                    stopPlayback();
+                    state.current = null;
+                    await loadTrack(item, true);
+                }
+            }
+        } else if (cmd.type === 'queue-move-boundary') {
+            // Dashboard rotation divider arrows (v3.9.17 queue
+            // mirror): move the Next Rotation line up or down.
+            state.queue.moveBoundary(cmd.direction);
+            saveQueueSession();
+            refreshQueue();
+        } else if (cmd.type === 'queue-move-boundary-to') {
+            // Dashboard rotation divider drag-and-drop (v3.9.17
+            // queue mirror): move the Next Rotation line to just
+            // above the queue item at the given index.
+            state.queue.moveBoundaryTo(cmd.index);
+            saveQueueSession();
+            refreshQueue();
+        } else if (cmd.type === 'queue-edit') {
+            // Dashboard edit modal (v3.9.17 queue mirror): edit a
+            // queued song's singer/artist/title/pitch. The track
+            // itself does not change; Change file does that.
+            const item = state.queue.state.queue.find(q => q.queueId === cmd.queueId);
+            if (item) {
+                item.singer = cmd.singer;
+                item.artist = cmd.artist;
+                item.title = cmd.title;
+                item.pitch = cmd.pitch || 0;
+                saveQueueSession();
+                refreshQueue();
+            }
+        } else if (cmd.type === 'queue-clear') {
+            // Dashboard Clear Rotation (v3.9.17 queue mirror).
+            // If a song is on stage, stop it.
+            const wasPlaying = !!state.queue.state.nowPlaying;
+            state.queue.clear();
+            saveQueueSession();
+            refreshQueue();
+            if (wasPlaying) {
+                stopPlayback();
+                state.current = null;
+                $('nowLine').textContent = 'Nothing playing';
+            }
         } else if (cmd.type === 'ticker') {
             if (cmd.enabled !== undefined) await saveSetting('tickerEnabled', !!cmd.enabled);
             if (cmd.text !== undefined) await saveSetting('tickerText', cmd.text);
@@ -2498,20 +2575,8 @@ function singerCapError(name, artist, title) {
     return null;
 }
 
-// Ask the server for the most recent file this singer sang this
-// song from. Returns the pick ({ trackId, filePath, ... }) or null.
-async function lookupRememberedPick(req) {
-    if (!state.link || !state.venueId) return null;
-    try {
-        const q = new URLSearchParams({ name: req.name || '', initials: req.initials || '', artist: req.artist || '', title: req.title || '' });
-        const res = await state.link.adminFetch('/api/admin/venues/' + encodeURIComponent(state.venueId) + '/remembered-pick?' + q.toString(), { method: 'GET' });
-        if (res.status !== 200 || !res.data || !res.data.found) return null;
-        return res.data;
-    } catch (e) { return null; }
-}
-
 // Tell the server a pending request was added (it leaves the
-// pending list) or dismissed (it never reaches the queue).
+// pending list).
 async function ackPendingRequest(requestId) {
     if (!state.link || !state.venueId || !requestId) return false;
     try {
@@ -2521,21 +2586,12 @@ async function ackPendingRequest(requestId) {
         return res.status === 200;
     } catch (e) { return false; }
 }
-async function dismissPendingRequest(requestId) {
-    if (!state.link || !state.venueId || !requestId) return false;
-    try {
-        const res = await state.link.adminFetch('/api/admin/venues/' + encodeURIComponent(state.venueId) + '/player-dismiss-request', {
-            method: 'POST', body: JSON.stringify({ requestId: String(requestId) })
-        });
-        return res.status === 200;
-    } catch (e) { return false; }
-}
 
 // Tell the server why an accepted request could not be added
 // (v3.9.13): no version in the library, the singer hit the cap,
 // a duplicate, a missing file. The reason shows on that request
 // in Needs Attention, so the host knows what is wrong with it.
-// Fire-and-forget: a failed report must never block the dialog.
+// Fire-and-forget: a failed report must never block the pick.
 function setPendingReason(requestId, reason) {
     if (!state.link || !state.venueId || !requestId) return;
     state.link.adminFetch('/api/admin/venues/' + encodeURIComponent(state.venueId) + '/player-request-reason', {
@@ -2543,6 +2599,17 @@ function setPendingReason(requestId, reason) {
     }).catch(() => {});
 }
 
+// --- Host-picked song versions (v3.9.17) -------------------------------------
+// The host picks the karaoke track in the ADMIN DASHBOARD now
+// (the track picker there searches the server's library), and the
+// accept-request command carries the picked trackId here. This
+// tab adds that exact track to its queue (with the singer's
+// pitch, under the same placement/rotation rules) and acks the
+// request. There is no version dialog in this tab any more. The
+// remembered pick is checked in the dashboard before the picker
+// opens, so this tab does not look it up. A blocked pick (cap,
+// duplicate) or a track that is gone/missing reports the reason
+// so the request shows in Needs Attention, and stays pending.
 async function handleAcceptRequest(cmd) {
     const req = {
         requestId: String(cmd.requestId || ''),
@@ -2558,254 +2625,68 @@ async function handleAcceptRequest(cmd) {
         setStatus('Accept: the request was missing its singer or song.');
         return;
     }
-    // Remembered pick first: same singer, same song, same file as
-    // last time, with one click and no dialog.
-    const remembered = await lookupRememberedPick(req);
-    if (remembered && remembered.trackId) {
-        const track = state.libraryById.get(String(remembered.trackId));
-        if (track && !track.missing && track.ostatus !== '1') {
-            const blocked = singerCapError(req.name, track.artist, track.title);
-            if (!blocked) {
-                const item = state.queue.add(track, req.name);
-                const pitch = parseInt(req.pitch, 10);
-                if (!isNaN(pitch)) item.pitch = Math.max(-5, Math.min(5, pitch));
-                saveQueueSession();
-                refreshQueue();
-                await ackPendingRequest(req.requestId);
-                setStatus('Added ' + track.title + ' for ' + req.name + ' (same version as last time).');
-                return;
-            }
-            // The singer hit the cap or already has the song: the
-            // request stays pending for the host to dismiss.
-            // Report the reason so it shows in Needs Attention.
-            setPendingReason(req.requestId, blocked);
-            setStatus(blocked);
-            return;
-        }
-        // The remembered file is gone or unplayable now: fall
-        // through to the dialog so the host can pick another
-        // version instead.
-    }
-    openVersionDialog({ mode: 'request', request: req });
-}
-
-// Every playable version of a song in this library: the same
-// artist (accent-insensitive) and the same title, or the same title
-// with a parenthetical version tag ("Title (Remix)"). The version
-// tag is part of the title in LYRX, so the base title and its
-// tagged variants are different rows for the same song; the
-// requested title may itself carry a tag, in which case the base
-// title is searched too, so the host can switch between them.
-// Missing files and KCP streaming tracks (ostatus "1") are not
-// playable and are left out. The request's own trackId (the
-// version the singer tapped) sorts first when it is in the list.
-function findVersions(artist, title, preferredTrackId) {
-    // v3.9.15: accent-insensitive. The singer songbook is ASCII
-    // (accents stripped when Bruce cleaned it) while library
-    // tracks may carry them, so the artist and title are folded
-    // before comparing (the same fold as the manual search). The
-    // parenthetical version tag is still matched on the raw title,
-    // so "Dancing Queen Bee" is not a version of "Dancing Queen".
-    const a = foldPlayerText(artist);
-    const t = foldPlayerText(title);
-    if (!a || !t) return [];
-    const rawT = String(title || '').trim().toLowerCase();
-    const base = rawT.replace(/\s*\([^)]*\)$/, '');
-    const roots = base === rawT ? [rawT] : [rawT, base];
-    const baseFold = foldPlayerText(base);
-    const foldRoots = baseFold === t ? [t] : [t, baseFold];
-    const out = [];
-    for (const track of state.library) {
-        if (foldPlayerText(track.artist) !== a) continue;
-        const tt = (track.title || '').trim().toLowerCase();
-        const tf = foldPlayerText(track.title);
-        const hit = foldRoots.some(r => tf === r) ||
-            roots.some(r => tt === r || (tt.startsWith(r + ' (') && tt.endsWith(')')));
-        if (!hit) continue;
-        if (track.missing || track.ostatus === '1') continue;
-        out.push(track);
-    }
-    out.sort((x, y) => {
-        if (preferredTrackId) {
-            const xp = String(x.id) === String(preferredTrackId);
-            const yp = String(y.id) === String(preferredTrackId);
-            if (xp && !yp) return -1;
-            if (yp && !xp) return 1;
-        }
-        const byTitle = String(x.title || '').localeCompare(String(y.title || ''));
-        if (byTitle) return byTitle;
-        return String(x.id || '').localeCompare(String(y.id || ''));
-    });
-    return out;
-}
-
-// Accent-insensitive fold, the same rule as the server's
-// foldText (NFD, strip combining diacritics, lowercase, strip
-// punctuation). The singer catalog search on the server folds
-// this way, so a request spelled without accents still matches
-// a library track spelled with them.
-function foldPlayerText(t) {
-    return String(t || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase()
-        .replace(/[.,/#!$%^&*;:{}=\-_`~()'"\\]/g, '').trim();
-}
-
-// Manual search for the version dialog (v3.9.13). The host edits
-// the pre-filled title/artist to find a track the exact match
-// missed (a typo, an alternate title, a different artist
-// spelling). Every folded term must appear in the folded
-// artist + title, in any order. Missing files, KCP streaming
-// tracks, and audio-only files are not playable and are left
-// out. Capped at 50 rows, in library order.
-function searchVersions(query) {
-    const terms = foldPlayerText(query).split(/\s+/).filter(Boolean);
-    if (!terms.length) return [];
-    const out = [];
-    for (const track of state.library) {
-        if (track.missing || track.ostatus === '1' || track.kind === 'audio') continue;
-        const hay = foldPlayerText((track.artist || '') + ' ' + (track.title || ''));
-        if (terms.every(term => hay.indexOf(term) !== -1)) {
-            out.push(track);
-            if (out.length >= 50) break;
-        }
-    }
-    return out;
-}
-
-// The version dialog: one dialog for both jobs. In 'request' mode
-// the host picks the file for a pending singer request; in
-// 'change-file' mode the host swaps the file of a queue item that
-// is already queued. Each version row is one click: no separate
-// confirm. Dismiss (request mode only) drops the pending request
-// on the server; Close / Not now leaves it pending.
-let versionDialogCtx = null;
-// v3.9.13: the manual search. The field is pre-filled with the
-// requested title and artist; the host edits it to find a track
-// the exact match missed. Editing the search re-searches the
-// library and lists the matches; clearing it goes back to the
-// exact versions. The search box is a tool, not the filter: the
-// list on open is always the exact versions.
-let versionSearchTimer = null;
-function updateVersionListFromSearch() {
-    const ctx = versionDialogCtx;
-    if (!ctx) return;
-    const q = ($('versionSearch').value || '').trim();
-    if (!q) {
-        const isRequest = ctx.mode === 'request';
-        const artist = isRequest ? ctx.request.artist : ctx.artist;
-        const title = isRequest ? ctx.request.title : ctx.title;
-        renderVersionList(findVersions(artist, title, isRequest ? ctx.request.trackId : ctx.currentTrackId));
+    if (!req.trackId) {
+        // No track was attached in the dashboard (no version in
+        // the library). It stays pending with the reason, so the
+        // host sees it in Needs Attention and can retry or dismiss.
+        setPendingReason(req.requestId, 'No version in the library');
+        setStatus('No version of ' + req.title + ' in the library. The request stays in Needs Attention.');
         return;
     }
-    renderVersionList(searchVersions(q), 'No tracks match that search. Try different words, or dismiss the request.');
-}
-function openVersionDialog(ctx) {
-    versionDialogCtx = ctx;
-    const isRequest = ctx.mode === 'request';
-    const artist = isRequest ? ctx.request.artist : ctx.artist;
-    const title = isRequest ? ctx.request.title : ctx.title;
-    const singer = isRequest ? ctx.request.name : ctx.singer;
-    $('versionDialogTitle').textContent = isRequest ? 'Pick a version for ' + singer : 'Change file for ' + singer;
-    $('versionDialogSub').textContent = (artist ? artist + ' - ' : '') + title +
-        (isRequest ? '  ·  Pitch ' + (ctx.request.pitch || '0') + '  ·  ' + (ctx.request.singers || 1) + ' singer' + ((ctx.request.singers || 1) > 1 ? 's' : '') : '');
-    const versions = findVersions(artist, title, isRequest ? ctx.request.trackId : ctx.currentTrackId);
-    // v3.9.13: pre-fill the manual search with the requested
-    // title and artist. The list on open is the exact versions;
-    // the search only takes over once the host edits it.
-    $('versionSearch').value = ((artist ? artist + ' ' : '') + title).trim();
-    renderVersionList(versions);
-    if (!versions.length) {
-        // No exact version: run the pre-filled search at once,
-        // so the host sees close matches (a typo, an accent, a
-        // different spelling) without having to type first. If
-        // the search finds nothing either, the empty state stays.
-        updateVersionListFromSearch();
-    }
-    if (isRequest && !versions.length) {
-        // No version in this library: report it so the request
-        // shows the reason in Needs Attention. The host can
-        // still find one with the manual search below.
-        setPendingReason(ctx.request.requestId, 'No version in the library');
-    }
-    $('dismissVersionBtn').style.display = isRequest ? '' : 'none';
-    $('versionDialogStatus').textContent = '';
-    const dlg = $('versionDialog');
-    if (dlg && !dlg.open) dlg.showModal();
-}
-function renderVersionList(versions, emptyText) {
-    const list = $('versionList');
-    list.innerHTML = '';
-    if (!versions.length) {
-        const li = document.createElement('li');
-        li.className = 'empty';
-        li.textContent = emptyText || 'No version of this song is in this library, or every copy is missing from the drive. Dismiss the request, or close this and add the file first.';
-        list.appendChild(li);
+    const track = state.libraryById.get(String(req.trackId));
+    if (!track || track.missing || track.ostatus === '1') {
+        setPendingReason(req.requestId, 'File missing from the drive');
+        setStatus('The picked file for ' + req.title + ' is missing from the drive. The request stays in Needs Attention.');
         return;
     }
-    for (const track of versions) {
-        const li = document.createElement('li');
-        const b = document.createElement('button');
-        b.type = 'button';
-        b.className = 'version-pick';
-        const fileName = (track.lyrxPath || '').split('/').filter(Boolean).pop() || String(track.id || '');
-        const kind = track.kind === 'video' ? 'VIDEO' : (track.kind === 'audio' ? 'AUDIO' : 'CDG');
-        b.textContent = (track.artist ? track.artist + ' - ' : '') + track.title + '  [' + kind + ']  ' + fileName;
-        b.addEventListener('click', () => pickVersion(track));
-        li.appendChild(b);
-        list.appendChild(li);
+    const blocked = singerCapError(req.name, track.artist, track.title);
+    if (blocked) {
+        setPendingReason(req.requestId, blocked);
+        setStatus(blocked);
+        return;
     }
+    const item = state.queue.add(track, req.name);
+    const pitch = parseInt(req.pitch, 10);
+    if (!isNaN(pitch)) item.pitch = Math.max(-5, Math.min(5, pitch));
+    saveQueueSession();
+    refreshQueue();
+    await ackPendingRequest(req.requestId);
+    setStatus('Added ' + track.title + ' for ' + req.name + '.');
 }
-async function pickVersion(track) {
-    const ctx = versionDialogCtx;
-    if (!ctx || !track) return;
-    if (ctx.mode === 'request') {
-        const req = ctx.request;
-        const blocked = singerCapError(req.name, track.artist, track.title);
-        if (blocked) {
-            // Report the reason so it shows in Needs Attention.
-            setPendingReason(req.requestId, blocked);
-            $('versionDialogStatus').textContent = blocked + ' The request stays pending.';
-            return;
-        }
-        const item = state.queue.add(track, req.name);
-        const pitch = parseInt(req.pitch, 10);
-        if (!isNaN(pitch)) item.pitch = Math.max(-5, Math.min(5, pitch));
-        saveQueueSession();
-        refreshQueue();
-        await ackPendingRequest(req.requestId);
-        closeVersionDialog();
-        setStatus('Added ' + track.title + ' for ' + req.name + '.');
-    } else {
-        const item = state.queue.state.queue.find(q => q.queueId === ctx.queueId);
-        if (!item) { closeVersionDialog(); return; }
-        const wasPlaying = state.queue.state.nowPlaying === ctx.queueId;
-        item.trackId = track.id;
-        item.artist = track.artist;
-        item.title = track.title;
-        item.kind = track.kind;
-        saveQueueSession();
-        refreshQueue();
-        closeVersionDialog();
-        setStatus('Changed the file for ' + (item.singer || '') + ' to ' + track.title + '.');
-        if (wasPlaying) {
-            // The song on stage just changed file: restart it
-            // from the new file instead of finishing the old one.
-            stopPlayback();
-            state.current = null;
-            await loadTrack(item, true);
-        }
+
+// --- Change file (v3.9.17) ---------------------------------------------------
+// The host taps "Change file" on a queued song in this tab, but
+// the track picker lives in the dashboard, so this tab asks the
+// dashboard to open it for that song. The request rides the
+// server (pendingChangeFile, picked up on the dashboard's next
+// player-state poll) and the link BroadcastChannel (a dashboard
+// open in the same browser opens it at once). The dashboard
+// sends the new pick back as a queue-change-file command, which
+// applyServerCommand handles below.
+async function requestChangeFile(item) {
+    if (!item || !item.queueId) return;
+    const payload = {
+        queueId: String(item.queueId),
+        singer: String(item.singer || ''),
+        artist: String(item.artist || ''),
+        title: String(item.title || ''),
+        currentTrackId: String(item.trackId || '')
+    };
+    if (typeof BroadcastChannel !== 'undefined') {
+        try {
+            const ch = new BroadcastChannel('karaoke-player-link');
+            ch.postMessage(Object.assign({ type: 'change-file-request', venueId: state.venueId || '' }, payload));
+            ch.close();
+        } catch (e) { /* same-browser fast path is best-effort */ }
     }
-}
-async function dismissVersionRequest() {
-    const ctx = versionDialogCtx;
-    if (!ctx || ctx.mode !== 'request') { closeVersionDialog(); return; }
-    await dismissPendingRequest(ctx.request.requestId);
-    closeVersionDialog();
-    setStatus('Request dismissed.');
-}
-function closeVersionDialog() {
-    versionDialogCtx = null;
-    const dlg = $('versionDialog');
-    if (dlg && dlg.open) dlg.close();
+    if (state.link && state.venueId) {
+        try {
+            await state.link.adminFetch('/api/admin/venues/' + encodeURIComponent(state.venueId) + '/player-change-file-request', {
+                method: 'POST', body: JSON.stringify(payload)
+            });
+        } catch (e) { /* the dashboard poll is the fallback; a failed post just means no picker */ }
+    }
+    setStatus('Change file: pick the new version in the dashboard.');
 }
 
 // Filler music: when filler mode is on, play background music
@@ -3388,6 +3269,10 @@ async function initServerLink() {
         },
         getSyncBody: syncBody,
         onInbox: async (inbox) => {
+            // v3.9.17: the inbox carries the server's songbook
+            // flag, so the player learns a songbook was set or
+            // cleared on every poll.
+            if (inbox && typeof inbox.songbookSet === 'boolean') updateServerSongbookSet(inbox.songbookSet);
             const commandIds = await applyServerCommands(inbox.commands || []);
             const requestIds = await applyServerRequests(inbox.requests || []);
             return { requestIds: requestIds, commandIds: commandIds };
@@ -3511,14 +3396,6 @@ function wireUI() {
             try { await DB.setMeta('lyrxXmlHandle', { handle: h, name: h.name }); } catch (e) {}
             setImportStatus('LYRX database file picked: ' + h.name + '. Click "Import LYRX database".');
         }
-    });
-    // Singer songbook (v3.9.15): the curated CSV singers search.
-    $('uploadSongbookBtn').addEventListener('click', async () => {
-        const f = await pickSongbookFile();
-        if (f) await uploadSongbookFile(f);
-    });
-    $('clearSongbookBtn').addEventListener('click', async () => {
-        await clearSongbook();
     });
     $('librarySearch').addEventListener('input', () => {
         clearTimeout(searchTimer);
@@ -3675,20 +3552,6 @@ function wireUI() {
     $('editOverlaysBtn').addEventListener('click', () => {
         if (window.KaraokeOverlaysEditor) window.KaraokeOverlaysEditor.open(state.venueId);
     });
-    // Version dialog (v3.9.11): Close / Not now leave a pending
-    // request pending; Dismiss drops it on the server.
-    $('closeVersionBtn').addEventListener('click', closeVersionDialog);
-    $('notNowVersionBtn').addEventListener('click', closeVersionDialog);
-    $('dismissVersionBtn').addEventListener('click', dismissVersionRequest);
-    // v3.9.13: the manual search in the version dialog. The host
-    // edits the pre-filled title/artist; the list re-searches
-    // the library as they type (debounced, like the library
-    // search). Clearing the search goes back to the exact
-    // versions.
-    $('versionSearch').addEventListener('input', () => {
-        if (versionSearchTimer) clearTimeout(versionSearchTimer);
-        versionSearchTimer = setTimeout(updateVersionListFromSearch, 200);
-    });
     // --- show link (v3.9) -------------------------------------------------
     const loginForm = $('serverLogin');
     if (loginForm) loginForm.addEventListener('submit', async (ev) => {
@@ -3718,9 +3581,23 @@ function wireUI() {
 }
 
 // --- init ------------------------------------------------------------------------
+// v3.9.17: show the running server version in the footer (from
+// GET /api/config, which returns the server's VERSION constant),
+// so the host can tell which version is running. The endpoint is
+// public and needs no auth; same origin, so a relative URL works.
+async function fetchServerVersion() {
+    try {
+        const res = await fetch('/api/config');
+        if (!res.ok) return;
+        const data = await res.json();
+        const el = $('serverVersionLabel');
+        if (el && data.version) el.textContent = 'v' + data.version;
+    } catch (e) { /* offline or unreachable: leave the placeholder */ }
+}
 async function init() {
     state.queue = QueueLib.createQueue({ placement: 'bottom' });
     wireUI();
+    fetchServerVersion();
     // The venue must be known before settings load (v3.9.8):
     // display settings are namespaced by venue, and the old
     // globals migrate into this venue once, before anything reads
@@ -3751,10 +3628,6 @@ async function init() {
     }
     restoreQueueSession();
     const count = await loadLibraryFromDb();
-    // Singer songbook (v3.9.15): load it before the first poll,
-    // so the catalog pushed to the server is the songbook when
-    // one is set, not the library-derived catalog.
-    await loadSongbookFromDb();
     // Catalog/backup versions: a library imported before v3.9 has
     // no stored version, so it pushes its catalog once (version 1)
     // and marks a backup due.
@@ -3817,12 +3690,11 @@ async function init() {
         loadLibraryFromDb, searchLibrary, loadTrack,
         resolver: function () { return resolver; },
         initServerLink, applyServerCommands, applyServerRequests,
-        handleAcceptRequest, findVersions, openVersionDialog, closeVersionDialog,
-        pickVersion, lookupRememberedPick, ackPendingRequest, dismissPendingRequest,
-        setPendingReason, searchVersions, foldPlayerText, updateVersionListFromSearch,
+        handleAcceptRequest, requestChangeFile,
+        ackPendingRequest,
+        setPendingReason,
         singerCapError,
-        syncBody, catalogForPush, backupForPush,
-        loadSongbookFromDb, uploadSongbookFile, clearSongbook, updateSongbookStatus,
+        syncBody, catalogForPush, backupForPush, updateServerSongbookSet,
         setFiller, startFillerTrack, writeBackXml, restoreBackup,
         backupNow, resumePlayback, bumpCatalogVersion,
         loadOverlays, saveOverlays, migrateLogoOverlay, broadcastOverlays,
