@@ -2039,6 +2039,42 @@ async function loadManualFiles(fileList) {
     return finishLoad(current, true);
 }
 
+// v3.9.44: fill in a track's duration from the length the
+// player just measured. The LYRX XML only carries duration_ms
+// for ~11,500 of 373,368 tracks, so most library records sit
+// at -1 and the dashboard Time column is blank for them. The
+// decoded audio (or the video element) knows the real length,
+// so the first time a track loads, record it: the server
+// backup first, then the local record, so the two never
+// disagree about whether a duration is known. A failed server
+// report leaves the record unknown, so the next load retries
+// it; a track whose duration is already known is never
+// re-measured. Never throws, and never blocks playback.
+const durationsPushing = new Set();
+async function recordKnownDuration(trackId, seconds) {
+    try {
+        if (!trackId) return;
+        const ms = Math.round(Number(seconds) * 1000);
+        if (!isFinite(ms) || ms <= 0 || ms > 86400000) return;
+        const track = state.libraryById && state.libraryById.get(trackId);
+        if (!track) return;
+        const known = parseInt(track.durationMs, 10);
+        if (!isNaN(known) && known > 0) return;
+        if (durationsPushing.has(trackId)) return;
+        if (!state.link || typeof state.link.pushDuration !== 'function') return;
+        durationsPushing.add(trackId);
+        try {
+            const res = await state.link.pushDuration(trackId, ms);
+            if (!res || !res.ok) return;
+            const savedMs = parseInt(res.durationMs, 10);
+            track.durationMs = (!isNaN(savedMs) && savedMs > 0) ? savedMs : ms;
+            try { await DB.putTrack(sanitiseTrack(track)); } catch (e) {}
+        } finally {
+            durationsPushing.delete(trackId);
+        }
+    } catch (e) {}
+}
+
 function finishLoad(current, autoplay) {
     state.loadingQueueId = null;
     stopNode();
@@ -2056,6 +2092,10 @@ function finishLoad(current, autoplay) {
     state.duration = current.audioBuffer
         ? current.audioBuffer.duration
         : (current.kind === 'video' ? (videoEl.duration || 0) : 0);
+    // v3.9.44: a decoded track knows its own length even when
+    // the XML did not. Record it (server backup + IndexedDB)
+    // so the dashboard Time column fills in.
+    if (current.audioBuffer) recordKnownDuration(current.trackId, current.audioBuffer.duration);
     decoder.reset();
     lastCdgPacket = 0;
     decoder.render(cdgCtx);
@@ -3995,6 +4035,9 @@ videoEl.addEventListener('loadedmetadata', () => {
         state.duration = videoEl.duration || 0;
         $('progress').max = state.duration;
         updateProgress();
+        // v3.9.44: the video element knows the length the XML
+        // did not. Record it like the decoded-audio path above.
+        recordKnownDuration(state.current.trackId, videoEl.duration);
     }
 });
 

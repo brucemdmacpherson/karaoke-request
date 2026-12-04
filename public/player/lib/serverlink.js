@@ -246,6 +246,29 @@
             return res.data || null;
         }
 
+        // v3.9.44: report one track's measured duration to the
+        // server, so the dashboard Time column fills in for a
+        // track whose XML had no duration_ms. Returns
+        // {ok, updated, durationMs} or {ok:false, error}; it
+        // never throws, so a failed report never blocks
+        // playback — the player retries it the next time the
+        // track loads.
+        async function pushDuration(trackId, durationMs) {
+            var res;
+            try {
+                res = await adminFetch(venuePath('/player-backup-duration'), {
+                    method: 'POST',
+                    body: JSON.stringify({ trackId: String(trackId || ''), durationMs: durationMs })
+                });
+            } catch (e) {
+                return { ok: false, error: e && e.message ? e.message : String(e) };
+            }
+            if (res.status === 401) return { ok: false, error: 'unauthorized' };
+            if (res.status !== 200) return { ok: false, error: (res.data && res.data.error) || res.error || 'duration update failed' };
+            var data = res.data || {};
+            return { ok: true, updated: !!data.updated, durationMs: data.durationMs };
+        }
+
         // One poll round: pick up the inbox first, ack what the
         // player applied, then sync state (built from the queue
         // AFTER the inbox was applied), then push a due
@@ -373,6 +396,7 @@
             requestTokenHandoff: requestTokenHandoff,
             pushCatalogNow: pushCatalog,
             pushBackupNow: pushBackup,
+            pushDuration: pushDuration,
             fetchBackup: fetchBackup,
             adminFetch: adminFetch
         };
