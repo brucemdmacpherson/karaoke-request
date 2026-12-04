@@ -281,6 +281,17 @@
                     method: 'PUT',
                     body: body
                 });
+            },
+            // v3.9.41: skip to the next track in the queue. The
+            // filler restart uses it when a fresh start replays
+            // the track that was playing when the filler stopped
+            // (see advanceSpotifyFillerIfStale in app.js): a plain
+            // play of the same playlist context starts it from
+            // the top again instead of advancing, so the restart
+            // has to move on one track itself. Scope
+            // user-modify-playback-state is already granted.
+            next: function (deviceId) {
+                return api('/me/player/next' + (deviceId ? '?device_id=' + encodeURIComponent(deviceId) : ''), { method: 'POST' });
             }
         };
     }

@@ -106,6 +106,15 @@ let fillerFolderName = '';
 let fillerFolderAttached = false;
 let fillerFiles = [];       // [{handle, name, path}] audio files found in the folder
 let lastFillerFileName = ''; // avoid playing the same filler file twice in a row
+// v3.9.41: URI of the Spotify filler track last heard. A plain
+// play of the same playlist context starts it from the top
+// again, so a manual restart replayed the track that was playing
+// when the filler stopped. Remembering the URI across Stop/Start
+// (pauseSpotifyFiller deliberately does NOT clear it) lets the
+// restart skip past it. Updated whenever the SDK reports a track
+// while the filler is playing; local filler has its own
+// last-file guard above and needs no equivalent.
+let lastSpotifyFillerTrackUri = '';
 
 const SESSION_QUEUE_KEY = 'karaoke-browser-player-queue-v1';
 
@@ -3505,6 +3514,13 @@ async function startSpotifyFiller(fadeMs) {
         spotifyFillerStatus('Spotify playback needs a Premium account.');
         return false;
     }
+    // v3.9.41: remember which track the filler stopped on before
+    // this start plays anything. A plain play of the same playlist
+    // context starts it from the top again, so the restart can
+    // replay that track from 0:00 instead of playing a new song;
+    // advanceSpotifyFillerIfStale (below) skips past it once the
+    // start has taken effect.
+    const prevUri = lastSpotifyFillerTrackUri;
     // A local filler track gives way to the Spotify filler.
     if (isFillerCurrent()) await fadeOutFiller();
     const client = spotifyClient();
@@ -3557,12 +3573,55 @@ async function startSpotifyFiller(fadeMs) {
         // playing on this tab's SDK device (see below); a mismatch
         // is reported in the filler status instead of silence.
         verifySpotifyFillerPlaying(deviceId);
+        // v3.9.41: a restart that replayed the track the filler
+        // stopped on moves on to the next song instead (below).
+        // Fire-and-forget, like the verify above: the filler is
+        // already playing, and a slow check must not hold the
+        // poll round the way the v3.9.34 fades used to.
+        advanceSpotifyFillerIfStale(deviceId, prevUri);
         return true;
     } catch (e) {
         spotifyFadeLevel = 1;
         applySpotifyVolume();
         spotifyFillerStatus('Spotify filler could not start: ' + (e && e.message ? e.message : e));
         return false;
+    }
+}
+
+// v3.9.41: a manual Start Filler after a Stop replayed the track
+// that was playing when the filler stopped, from the top, instead
+// of playing a new song. Why: startSpotifyFiller plays the same
+// playlist context again with no offset, and Spotify starts a
+// context from the top of its current (shuffled) order, which
+// does not reshuffle on a plain play; a paused context likewise
+// resumes its current track from 0:00. The Liked Songs path
+// reshuffles its own URI list on every start, so it usually
+// escapes this, but the same guard covers it when the reshuffle
+// lands on the same track again. (Local filler never had this:
+// pickFillerFolderFile already excludes the last file played.)
+// After a start, check what Spotify is actually playing and,
+// when it is still the track the filler stopped on, skip once to
+// the next track in the shuffled context. The skip only fires
+// while Spotify reports is_playing on that track: just after a
+// start its state can lag a couple of seconds, and skipping on a
+// stale paused report could move the queue under a play that had
+// not taken effect yet, so a not-yet-playing state is retried, not
+// acted on. When a different track is already playing, or the
+// state cannot be read, playback is left alone. One skip only; a
+// one-track playlist wraps to the same track under repeat, and
+// there is nothing else to play.
+async function advanceSpotifyFillerIfStale(deviceId, prevUri) {
+    if (!prevUri) return; // fresh start: no track to move past
+    for (let attempt = 0; attempt < 3; attempt++) {
+        await new Promise(r => setTimeout(r, attempt === 0 ? 1200 : 1500));
+        if (!state.filler || !state.spotifyFillerPlaying) return;
+        let playback = null;
+        try { playback = await spotifyClient().getPlaybackState(); } catch (e) { return; }
+        if (!playback || !playback.item || !playback.item.uri) continue; // state lagging: try again
+        if (!playback.is_playing) continue; // play has not taken effect yet: try again
+        if (playback.item.uri !== prevUri) return; // already a new song: nothing to skip
+        try { await spotifyClient().next(deviceId); } catch (e) { /* leave playback alone */ }
+        return;
     }
 }
 
@@ -3620,6 +3679,12 @@ function onSpotifyPlayerState(s) {
     if (!s || !state.spotifyFillerPlaying) return;
     const track = s.track_window && s.track_window.current_track;
     const uri = track ? track.uri : '';
+    // v3.9.41: remember every filler track the SDK reports, so a
+    // later restart knows which track it stopped on (see
+    // lastSpotifyFillerTrackUri). Recorded on every state change,
+    // not only on a track change, so the paused track is remembered
+    // too: pausing reports the same URI, not a change.
+    if (uri) lastSpotifyFillerTrackUri = uri;
     if (uri && state.spotifyLastTrackUri && uri !== state.spotifyLastTrackUri) {
         state.spotifyLastTrackUri = uri;
         if (track) $('nowLine').textContent = 'Filler music (Spotify): ' + spotifyTrackLabel(track);
