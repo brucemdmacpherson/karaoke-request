@@ -1110,7 +1110,7 @@
             refreshMessagesBadge();
             refreshDashboard();
             if (pollInterval) clearInterval(pollInterval);
-            pollInterval = setInterval(refreshDashboard, 3000);
+            pollInterval = setInterval(refreshDashboard, 2000); // v3.9.30: 2 s, so the Live Queue mirror shows an accepted song promptly after the player syncs it.
             loadPlayerPanel();
             if (playerPanelInterval) clearInterval(playerPanelInterval);
             playerPanelInterval = setInterval(loadPlayerPanel, 10000);
@@ -2899,6 +2899,35 @@
                 adminFetch(`/api/admin/venues/${encodeURIComponent(venueId)}/player-change-file-clear`, { method: 'POST' }).catch(() => {});
             }
         }
+        // v3.9.30: wake the player tab at once (same browser) after
+        // a command is queued on the server, so it polls now
+        // instead of waiting for its next 2 s tick. The server
+        // poll is the fallback when the player is in another
+        // browser, and stays the single source of truth, so a
+        // command is never applied twice. Extracted from
+        // playerCommand so the inbox-accept path can wake the
+        // player too: v3.9.20 only wired the wake to
+        // playerCommand, but a normal New Request accept never
+        // calls playerCommand (it POSTs the inbox accept
+        // endpoint), so it never woke anything.
+        function wakePlayer() {
+            if (typeof BroadcastChannel === 'undefined') return;
+            try {
+                const ch = new BroadcastChannel('karaoke-player-link');
+                ch.postMessage({ type: 'player-poll-now', venueId: String(currentActiveVenueData.id) });
+                ch.close();
+            } catch (e) { /* same-browser fast path is best-effort */ }
+        }
+        // v3.9.30: run right after an accept is queued on the
+        // server. Wakes the player (same browser) so it polls at
+        // once, and re-reads the dashboard a second later: the
+        // player syncs the new queue back in the same round it
+        // applies the accept, so the Live Queue shows it about a
+        // second after the click instead of on the next poll cycle.
+        function afterAccept() {
+            wakePlayer();
+            setTimeout(refreshDashboard, 1000);
+        }
         // Sends one command to the player via the server queue.
         // `extra` carries the command payload (accept-request,
         // filler, pause-singer, ticker, ...). Play is resume:
@@ -2912,18 +2941,7 @@
             });
             if (res.ok) {
                 loadPlayerPanel();
-                // v3.9.20: wake the player tab at once (same browser)
-                // so it polls now instead of waiting for its next
-                // 5 s tick. An accepted request lands in the player
-                // queue immediately; the server poll is the fallback
-                // when the player is in another browser.
-                if (typeof BroadcastChannel !== 'undefined') {
-                    try {
-                        const ch = new BroadcastChannel('karaoke-player-link');
-                        ch.postMessage({ type: 'player-poll-now', venueId: String(currentActiveVenueData.id) });
-                        ch.close();
-                    } catch (e) { /* same-browser fast path is best-effort */ }
-                }
+                wakePlayer();
             } else {
                 const d = await res.json().catch(() => ({}));
                 alert(d.error || 'Command failed.');
@@ -3165,10 +3183,14 @@
                 // Accept from New Requests: the dashboard picks the
                 // track first, then the server routes it to the
                 // player with the track attached.
-                await adminFetch(`/api/admin/venues/${encodeURIComponent(venueId)}/inbox/${encodeURIComponent(ctx.inboxId)}/accept`, {
+                const accRes = await adminFetch(`/api/admin/venues/${encodeURIComponent(venueId)}/inbox/${encodeURIComponent(ctx.inboxId)}/accept`, {
                     method: 'POST', headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({ trackId: track.trackId })
                 });
+                // v3.9.30: wake the player and re-read the mirror
+                // shortly after (this path never calls
+                // playerCommand, so v3.9.20 never woke it).
+                if (accRes.ok) afterAccept();
             }
             closeTrackPicker();
             refreshDashboard();
@@ -3200,6 +3222,10 @@
                         body: JSON.stringify({ requestId: data.requestId, reason: 'No version in the library' })
                     });
                 }
+                // v3.9.30: wake the player so it picks the pending
+                // request up at once (this path never calls
+                // playerCommand, so v3.9.20 never woke it).
+                afterAccept();
             }
             closeTrackPicker();
             refreshDashboard();
@@ -3237,10 +3263,14 @@
                 const r = await adminFetch(`/api/admin/venues/${encodeURIComponent(currentActiveVenueData.id)}/remembered-pick?` + q.toString());
                 const d = r.ok ? await r.json() : null;
                 if (d && d.found && d.trackId) {
-                    await adminFetch(`/api/admin/venues/${encodeURIComponent(currentActiveVenueData.id)}/inbox/${encodeURIComponent(id)}/accept`, {
+                    const accRes = await adminFetch(`/api/admin/venues/${encodeURIComponent(currentActiveVenueData.id)}/inbox/${encodeURIComponent(id)}/accept`, {
                         method: 'POST', headers: { 'Content-Type': 'application/json' },
                         body: JSON.stringify({ trackId: d.trackId })
                     });
+                    // v3.9.30: wake the player and re-read the
+                    // mirror shortly after (this path never calls
+                    // playerCommand, so v3.9.20 never woke it).
+                    if (accRes.ok) afterAccept();
                     refreshDashboard();
                     return;
                 }
