@@ -1,3 +1,24 @@
+# Karaoke Request System v3.9.29 - Changes (2026-12-03)
+
+Change record: `2026-12-03 | Buddy | Muse | Muse Spark | Silence / dead-air cutover: a karaoke track that goes quiet with at least 20 seconds left ends early and the auto filler music starts.`
+
+## NEW in v3.9.29: a silent tail ends the track early and the filler takes over
+
+- **The guard is 20 seconds left.** A karaoke track is only cut over when it still has at least 20 seconds to play (`SILENCE_MIN_REMAINING_S`). A track with less than 20 seconds left plays out naturally even if it goes quiet, so a normal ending is never cut short.
+- **The trigger is sustained silence, not one quiet moment.** The player measures the real output of the SoundTouch pipeline with an `AnalyserNode` inserted between the playback node and the gain stage (a pass-through, so nothing audible changes, and the volume slider and fades act after it, so they cannot fool the measurement). Silence is an RMS level below 0.01, about -40 dBFS (`SILENCE_RMS_THRESHOLD`), sustained for 2.5 seconds (`SILENCE_CUTOVER_MS`). A brief gap between phrases does not trigger it.
+- **The cutover ends the track as if it had finished.** `onSilenceCutover()` calls the existing `onTrackEnded()`, so the song is marked sung and the filler starts, fading in over `CROSSFADE_MS` (6 s, v3.9.27). The `trackEnding` guard from v3.9.26 dedupes the cutover against the position check and the pipeline end callback.
+- **It only cuts over when the filler can actually take over.** Filler mode and auto music must both be on, and the filler source must look startable: a folder attached for local filler, or a linked Premium account for Spotify (`fillerLooksStartable()`). `startFillerTrack()`'s own result is the final arbiter inside `onTrackEnded()`, which falls back to the next singer when the filler cannot start. A track is never ended early into silence when there is no filler to take over. Karaoke tracks only: a filler track never cuts over.
+- **It works while the player tab is in the background.** The check runs from `tick()` while the tab is visible and from a 500 ms interval (`SILENCE_CHECK_MS`, started in `init()`) while it is hidden, because Chrome pauses `requestAnimationFrame` for a hidden tab. One honest limit: if the browser throttles that interval to ~1 Hz, the cutover fires up to ~1 s after the sustained silence elapses. A tab playing audio is exempt from Chrome's intensive timer throttling, so it normally stays near 500 ms.
+- **Two things it does not cover.** A video track with no decoded audio plays through the video element, past the analyser, so its silent tail is not cut over. And a track that opens with more than ~2.5 s of true digital silence will cut over early, exactly as the rule states (remaining time is what is guarded, not elapsed time); if that ever bites, an intro exemption is a one-constant follow-up.
+- **Nothing else changed.** The fade constants (`FADE_MS`, `CROSSFADE_MS`), the end-detection guard, and the filler-volume setting are untouched. The silence clock resets on every new track, seek, restart, and pause.
+
+## How to test
+
+- Play a karaoke track that has a long silent tail (or a track with a quiet intro/outro) with auto music ON and filler on: once the audio goes silent with at least 20 seconds left, the track should end and the filler music should start instead of dead air.
+- Play a track that goes quiet with less than 20 seconds left: it should play out naturally to the end, no early cutover.
+- With filler off, or auto music off, or no filler folder picked (local) / Spotify unlinked (Spotify): a silent tail should play out naturally, the track is not ended early.
+- While a filler track is playing, silence in it should not end it early: filler tracks never cut over.
+
 # Karaoke Request System v3.9.28 - Changes (2026-12-03)
 
 Change record: `2026-12-03 | Buddy | Muse | Muse Spark | Filler volume slider in the dashboard and the player, synced.`

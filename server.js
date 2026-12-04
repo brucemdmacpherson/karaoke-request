@@ -39,7 +39,7 @@ const Songbook = require('./public/player/lib/songbook.js');
 
 const app = express();
 const port = 12345;
-const VERSION = '3.9.28';
+const VERSION = '3.9.29';
 
 // === CONFIGURATION (.ENV LOADER) ===
 const envPath = path.join(__dirname, '.env');
@@ -1595,9 +1595,6 @@ function defaultPlayerState(venue) {
         fillerOn: false,
         fillerSource: 'local',
         autoMusic: true,
-        // v3.9.28: filler volume (0..1) the player reports in
-        // its sync body; the dashboard slider reads it back.
-        fillerVolume: 0.9,
         fillerStatus: '',
         fillerFolderName: '',
         spotifyLinked: false,
@@ -1823,8 +1820,6 @@ app.post('/api/admin/venues/:id/player-sync', requireAdmin, (req, res) => {
     // player build does not wipe them.
     if (body.fillerSource === 'local' || body.fillerSource === 'spotify') state.fillerSource = body.fillerSource;
     if (typeof body.autoMusic === 'boolean') state.autoMusic = body.autoMusic;
-    // v3.9.28: filler volume the dashboard slider reads back.
-    if (typeof body.fillerVolume === 'number' && isFinite(body.fillerVolume)) state.fillerVolume = Math.max(0, Math.min(1, body.fillerVolume));
     if (typeof body.fillerStatus === 'string') state.fillerStatus = body.fillerStatus.slice(0, 300);
     if (typeof body.fillerFolderName === 'string') state.fillerFolderName = body.fillerFolderName.slice(0, 200);
     if (typeof body.spotifyLinked === 'boolean') state.spotifyLinked = body.spotifyLinked;
@@ -2144,7 +2139,6 @@ app.get('/api/admin/venues/:id/player', requireAdmin, (req, res) => {
         fillerOn: !!state.fillerOn,
         fillerSource: state.fillerSource || 'local',
         autoMusic: state.autoMusic !== undefined ? !!state.autoMusic : true,
-        fillerVolume: state.fillerVolume !== undefined ? state.fillerVolume : 0.9,
         fillerStatus: state.fillerStatus || '',
         fillerFolderName: state.fillerFolderName || '',
         spotifyLinked: !!state.spotifyLinked,
@@ -2297,7 +2291,6 @@ function acceptRequestCommandFor(item, requestId) {
 //   filler {on}.
 //   filler-source {source: 'local' | 'spotify'},
 //   filler-auto {on}, spotify-playlist {playlistId} (v3.9.12).
-//   filler-volume {volume: 0..1} (v3.9.28).
 // Extra, dashboard-only type (server-side only for now; the player
 // handler lands in integration, see README "Dashboard hub"):
 //   ticker {enabled?, text?, includeNext?, count?, format?}.
@@ -2312,7 +2305,7 @@ function acceptRequestCommandFor(item, requestId) {
 // singer, queue-mark-sung marks one sung, queue-change-file swaps
 // the karaoke track of a queued song, queue-move-boundary /
 // queue-move-boundary-to move the rotation divider.
-const PLAYER_COMMAND_TYPES = ['next', 'pause', 'resume', 'set-pitch', 'accept-request', 'rotation-next', 'rotation-add', 'pause-singer', 'filler', 'filler-source', 'filler-auto', 'filler-volume', 'spotify-playlist', 'ticker', 'queue-move', 'queue-move-to', 'queue-remove', 'queue-mark-sung', 'queue-change-file', 'queue-move-boundary', 'queue-move-boundary-to', 'queue-edit', 'queue-clear'];
+const PLAYER_COMMAND_TYPES = ['next', 'pause', 'resume', 'set-pitch', 'accept-request', 'rotation-next', 'rotation-add', 'pause-singer', 'filler', 'filler-source', 'filler-auto', 'spotify-playlist', 'ticker', 'queue-move', 'queue-move-to', 'queue-remove', 'queue-mark-sung', 'queue-change-file', 'queue-move-boundary', 'queue-move-boundary-to', 'queue-edit', 'queue-clear'];
 app.post('/api/admin/venues/:id/player-command', requireAdmin, (req, res) => {
     const found = ownPlayerVenue(req, res);
     if (!found) return;
@@ -2322,7 +2315,7 @@ app.post('/api/admin/venues/:id/player-command', requireAdmin, (req, res) => {
     const body = req.body || {};
     const type = String(body.type || '');
     if (!PLAYER_COMMAND_TYPES.includes(type)) {
-        return res.status(400).json({ error: 'Command type must be next, pause, resume, set-pitch, accept-request, rotation-next, rotation-add, pause-singer, filler, filler-source, filler-auto, filler-volume, spotify-playlist, or ticker.' });
+        return res.status(400).json({ error: 'Command type must be next, pause, resume, set-pitch, accept-request, rotation-next, rotation-add, pause-singer, filler, filler-source, filler-auto, spotify-playlist, or ticker.' });
     }
     const command = { id: 'cmd-' + Date.now().toString(36) + crypto.randomBytes(4).toString('hex'), type };
     if (type === 'set-pitch') {
@@ -2377,15 +2370,6 @@ app.post('/api/admin/venues/:id/player-command', requireAdmin, (req, res) => {
             return res.status(400).json({ error: 'filler-auto needs an on boolean.' });
         }
         command.on = body.on;
-    } else if (type === 'filler-volume') {
-        // Dashboard filler volume slider (v3.9.28). Volume is
-        // 0..1; anything outside is clamped, a non-number is
-        // a 400. The player saves it as a global setting.
-        const vol = Number(body.volume);
-        if (!isFinite(vol)) {
-            return res.status(400).json({ error: 'filler-volume needs a volume number from 0 to 1.' });
-        }
-        command.volume = Math.max(0, Math.min(1, vol));
     } else if (type === 'spotify-playlist') {
         // Dashboard Spotify playlist picker (v3.9.12). An empty
         // playlistId means Liked Songs.
