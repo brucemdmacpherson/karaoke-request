@@ -135,16 +135,25 @@
             if (p[0] !== 0x09) return; // Not a graphics packet.
             var inst = p[1] & 0x3F;
             var d = p.subarray(4, 20);
+            // Instruction values per the CD+G spec (CD+G Revealed,
+            // Jim Bumgardner, from the Philips Red Book): 1 memory
+            // preset, 2 border preset, 6 tile block, 20 scroll
+            // preset, 24 scroll copy, 28 transparent color,
+            // 30 CLUT low, 31 CLUT high, 38 tile block XOR.
+            // v3.9.32: the old 0-8 numbering was wrong, so real
+            // tile blocks (6) were read as CLUT loads, real CLUT
+            // loads (30/31) were ignored as unknown, and no lyric
+            // tiles were ever drawn.
             switch (inst) {
-                case 0: fill(d[0]); break;                       // Memory preset
-                case 1: borderColor = d[0] & 0x0F; fillBorder(borderColor); break;
-                case 2: drawTile(d, false); break;               // Tile block
-                case 3: scroll(d, false); break;                 // Scroll preset
-                case 4: scroll(d, true); break;                  // Scroll copy
-                case 5: transparentColor = d[0] & 0x0F; break;   // Transparent color
-                case 6: loadClut(d, false); break;               // CLUT low (0-7)
-                case 7: loadClut(d, true); break;                // CLUT high (8-15)
-                case 8: drawTile(d, true); break;                // Tile block XOR
+                case 1: fill(d[0]); break;                       // Memory preset
+                case 2: borderColor = d[0] & 0x0F; fillBorder(borderColor); break;
+                case 6: drawTile(d, false); break;               // Tile block
+                case 20: scroll(d, false); break;                // Scroll preset
+                case 24: scroll(d, true); break;                 // Scroll copy
+                case 28: transparentColor = d[0] & 0x0F; break;  // Transparent color
+                case 30: loadClut(d, false); break;              // CLUT low (0-7)
+                case 31: loadClut(d, true); break;               // CLUT high (8-15)
+                case 38: drawTile(d, true); break;               // Tile block XOR
                 default: break; // Unknown instruction, ignore.
             }
         }
