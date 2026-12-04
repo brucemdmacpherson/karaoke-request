@@ -1,3 +1,15 @@
+# Karaoke Request System v3.9.22 - Changes (2026-12-03)
+
+Change record: `2026-12-03 | Buddy | Muse | Muse Spark | Songbook upload back in the Database menu, catalog 200k cap removed.`
+
+## NEW in v3.9.22: the songbook upload is back, in the Database menu
+
+- **The Database menu has a "📖 Update Songbook" option.** The Singer Songbook section was removed from the dashboard in v3.9.20 on the understanding that the Database button covered it, but it does not: "Update / Replace DB" replaces the SHARED library (all 373k tracks), not the singer songbook. So re-uploading the songbook CSV through the Database button went to the shared library and singers still saw the 200,000-song library catalog. The new option uploads the curated CSV (Artist,Title) for the active venue to the songbook endpoint, so singers search only those songs. Owner-only, like the rest of the Database menu.
+
+## NEW in v3.9.22: the singer catalog is no longer capped at 200,000
+
+- **`cleanPlayerCatalog` no longer slices to 200,000.** The old cap truncated the library catalog (373,368 tracks) so the singer page showed exactly 200,000 even when the full library was the catalog. The backup was uncapped in v3.9.17; the catalog matches it now, so the singer page shows the true count: 96,006 with the songbook set, 373,368 with the full library. A songbook (96k) was never affected by the cap.
+
 # Karaoke Request System v3.9.21 - Changes (2026-12-03)
 
 Change record: `2026-12-03 | Buddy | Muse | Muse Spark | Add Rotation only in the live queue, accepted requests land in the player at once, player settings tidy-up, Spotify shuffle 200 tolerated.`

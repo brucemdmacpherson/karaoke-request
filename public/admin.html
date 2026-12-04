@@ -90,6 +90,10 @@
                             <button onclick="document.getElementById('importCsvFile').click()" class="w-full text-left px-4 py-2 hover:bg-gray-100 text-sm font-medium flex items-center gap-2">
                                 ➕ Import Songs (add to DB)
                             </button>
+                            <input type="file" id="songbookCsvFile" accept=".csv" class="hidden" onchange="uploadSongbookCsv()">
+                            <button onclick="document.getElementById('songbookCsvFile').click()" class="w-full text-left px-4 py-2 hover:bg-gray-100 text-sm font-medium flex items-center gap-2">
+                                📖 Update Songbook
+                            </button>
                         </div>
                     </div>
 
@@ -2530,6 +2534,33 @@
             } else {
                 alert('❌ Failed to upload database.');
             }
+        }
+
+        // --- SINGER SONGBOOK CSV UPLOAD (v3.9.22) ---
+        // The Database menu's "Update / Replace DB" replaces the
+        // SHARED library (all 373k tracks); it does NOT set the
+        // singer songbook. This uploads the curated songbook CSV
+        // (Artist,Title) for the active venue, so singers search
+        // only those songs. Owner-only, like the Database menu.
+        async function uploadSongbookCsv() {
+            const fileInput = document.getElementById('songbookCsvFile');
+            if (!fileInput.files.length) return;
+            const venueId = currentActiveVenueData && currentActiveVenueData.id;
+            if (!venueId) { alert('No venue selected.'); fileInput.value = ''; return; }
+            const text = await fileInput.files[0].text();
+            const res = await adminFetch(`/api/admin/venues/${encodeURIComponent(venueId)}/songbook`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ csv: text })
+            });
+            if (res.ok) {
+                const data = await res.json();
+                alert(`✅ Songbook updated! ${data.count.toLocaleString()} songs. Singers now search the songbook, not the full library.`);
+            } else {
+                const data = await res.json().catch(() => ({}));
+                alert('❌ Failed to upload the songbook. ' + (data.error || ''));
+            }
+            fileInput.value = '';
         }
 
         // --- ADDITIVE SONG IMPORT (v3.0) ---
