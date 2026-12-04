@@ -1,3 +1,12 @@
+# Karaoke Request System v3.9.31 - Changes (2026-12-03)
+
+Change record: `2026-12-03 | Buddy | Muse | Muse Spark | Restore the server-side filler volume code lost in the v3.9.29 rebase.`
+
+## NEW in v3.9.31: the filler volume slider works again
+
+- **The server-side filler volume code is restored.** It was present in v3.9.28 (PR #31) and was lost when the v3.9.29 rebase took the branch copy of server.js, which predated it. The player and dashboard still had their filler-volume code, so the dashboard slider sent commands the server rejected with 400. Restored verbatim from v3.9.28: `fillerVolume: 0.9` in `defaultPlayerState`, sync storage (clamped 0..1), GET /player exposure, `'filler-volume'` in `PLAYER_COMMAND_TYPES` and in the 400 error text, and the validation block (non-number is a 400, out-of-range is clamped). No other code changed.
+- **How it was caught:** the consolidated Node harness (223 checks) found 6 failures, all one cause. The harness is now at v3.9.30 with 223 checks and passes in full once this lands.
+
 # Karaoke Request System v3.9.30 - Changes (2026-12-03)
 
 Change record: `2026-12-03 | Buddy | Muse | Muse Spark | Accept-to-queue delay fixed: the inbox-accept path never woke the player, and the poll pushed a round-stale queue.`
