@@ -1,21 +1,22 @@
-// Tests for the Auto start end-window silence cutover (v3.9.52):
+// Tests for the Auto start end-window silence cutover (v3.9.53):
 // the Auto start checkbox (auto music) has exactly one job, start
-// the filler. It never starts a karaoke track. Most songs have
-// sound until the last ~20 s, so on top of the v3.9.29 mid-track
-// cutover (sustained silence with more than 20 s left), sustained
-// REAL silence inside the final 20 s now fires the cutover too:
-// the filler starts over the silent tail instead of the room
-// sitting in dead air until the duration runs out. On the pre-fix
-// player the end window was guarded off, so the first test fails
-// there (the track plays out its silent tail untouched).
+// the filler. It never starts a karaoke track. The cutover is an
+// end-of-track detector only: the current track must first have
+// produced non-silent audio, its duration must be known and
+// finite, and sustained REAL silence must occur inside the final
+// 20 s. Silence at the start of a track (the usual karaoke
+// intro), silence earlier in the track, and silence on a track
+// with an unknown duration never fire it. On the v3.9.52 player
+// the non-end-window regime still fired, so the position-0,
+// unknown-duration, and intro-then-ending tests fail there.
 //
 // These tests load the real player (public/player/app.js) in a vm
 // with stubbed DOM/audio, like tests/play-speed.test.js. The
 // analyser is fed digital silence (all bytes 128, RMS 0) or loud
-// audio (bytes 200) per test, the decoded track length is chosen
-// per test (a 15 s track sits inside the end window from position
-// 0), and a controllable performance.now() drives the
-// sustained-silence clock, so no test waits out the real 2.5 s.
+// audio (bytes 200) per test, the decoded track length and the
+// fake playback position are chosen per test, and a controllable
+// performance.now() drives the sustained-silence clock, so no
+// test waits out the real 2.5 s.
 // Run with: npm test
 'use strict';
 const test = require('node:test');
@@ -162,7 +163,7 @@ async function loadEngine() {
     assert.ok(importRe.test(code), 'expected the soundtouch import line in app.js');
     code = code.replace(importRe,
         'class SoundTouch { constructor() { this.pitchSemitones = 0; } }\n' +
-        'class SimpleFilter { constructor(source, soundTouch, onEnd) { this.source = source; this.soundTouch = soundTouch; this.onEnd = onEnd || null; this.sourcePosition = 0; } }\n' +
+        'class SimpleFilter { constructor(source, soundTouch, onEnd) { this.source = source; this.soundTouch = soundTouch; this.onEnd = onEnd || null; this.sourcePosition = 0; window.__lastSimpleFilter = this; } }\n' +
         'class WebAudioBufferSource { constructor(buffer) { this.buffer = buffer; } }\n' +
         'function getWebAudioNode(ctx, filter) { return { connect: function () {}, disconnect: function () {} }; }');
     vm.runInContext(code, sandbox);
@@ -171,6 +172,11 @@ async function loadEngine() {
         if (Date.now() - t0 > 10000) throw new Error('player init() never exposed window.__engine');
         await sleep(50);
     }
+    sandbox.window.__engine.setFilterPositionForTest = (seconds) => {
+        const filter = sandbox.window.__lastSimpleFilter;
+        assert.ok(filter, 'a playback filter exists');
+        filter.sourcePosition = Math.floor(seconds * filter.source.buffer.sampleRate);
+    };
     return sandbox.window.__engine;
 }
 
@@ -217,12 +223,14 @@ function stopLink(engine) {
 }
 
 test('silence inside the final 20 s fires the cutover (the end window is covered)', async () => {
-    analyserByte = 128; // digital silence
+    analyserByte = 200; // audible audio first: the track has made sound
     decodeDuration = 15; // the whole track is inside the end window
     fakeNow = 100000;
     const engine = await loadEngine();
     try {
         await seedPlayingSong(engine);
+        engine.checkSilenceCutover(); // registers non-silent audio
+        analyserByte = 128; // digital silence
         engine.checkSilenceCutover(); // silent run starts
         fakeNow += 2600; // past SILENCE_CUTOVER_MS (2500)
         engine.checkSilenceCutover(); // sustained: fires
@@ -235,18 +243,69 @@ test('silence inside the final 20 s fires the cutover (the end window is covered
     }
 });
 
-test('mid-track silence still cuts over (the v3.9.29 behavior is unchanged)', async () => {
-    analyserByte = 128;
-    decodeDuration = 180; // 180 s left at position 0: mid-track regime
+test('silence at position 0 with the full track remaining does not fire', async () => {
+    analyserByte = 128; // the silent intro many karaoke tracks begin with
+    decodeDuration = 180;
     fakeNow = 200000;
     const engine = await loadEngine();
     try {
         await seedPlayingSong(engine);
+        engine.checkSilenceCutover(); // position 0, 180 s remaining
+        fakeNow += 10000; // far longer than the sustained-silence threshold
         engine.checkSilenceCutover();
-        fakeNow += 2600;
+        engine.onSilenceCutover(false); // the non-end-window regime must never fire
+        await sleep(100);
+        assert.ok(engine.state.current, 'track still loaded after its silent intro');
+        assert.strictEqual((engine.state.queue.state.sung || []).length, 0, 'nothing marked sung');
+    } finally {
+        stopLink(engine);
+    }
+});
+
+test('silence with an unknown duration does not fire', async () => {
+    analyserByte = 200;
+    decodeDuration = NaN; // no known, finite duration: remaining time cannot be proven
+    fakeNow = 250000;
+    const engine = await loadEngine();
+    try {
+        await seedPlayingSong(engine);
+        engine.checkSilenceCutover(); // registers non-silent audio
+        analyserByte = 128;
+        engine.checkSilenceCutover();
+        fakeNow += 10000;
+        engine.checkSilenceCutover();
+        engine.onSilenceCutover(true); // even a claimed end window is gated by duration
+        await sleep(100);
+        assert.ok(engine.state.current, 'track still loaded with unknown duration');
+        assert.strictEqual((engine.state.queue.state.sung || []).length, 0, 'nothing marked sung');
+    } finally {
+        stopLink(engine);
+    }
+});
+
+test('intro silence, then audio, then end-window silence fires only at the end', async () => {
+    analyserByte = 128;
+    decodeDuration = 180;
+    fakeNow = 275000;
+    const engine = await loadEngine();
+    try {
+        await seedPlayingSong(engine);
+        engine.checkSilenceCutover(); // silent intro at position 0
+        fakeNow += 10000;
         engine.checkSilenceCutover();
         await sleep(100);
-        assert.strictEqual((engine.state.queue.state.sung || []).length, 1, 'mid-track cutover fired');
+        assert.ok(engine.state.current, 'intro silence did not end the track');
+
+        analyserByte = 200; // the song's audio begins
+        engine.checkSilenceCutover();
+        engine.setFilterPositionForTest(170); // 10 s remain: inside the end window
+        analyserByte = 128;
+        engine.checkSilenceCutover(); // end-window silent run starts
+        fakeNow += 2600;
+        engine.checkSilenceCutover(); // sustained end silence: fires
+        await sleep(100);
+        assert.strictEqual((engine.state.queue.state.sung || []).length, 1, 'cutover fired at the silent ending');
+        assert.strictEqual(engine.state.current, null, 'nothing left playing after the cutover');
     } finally {
         stopLink(engine);
     }
