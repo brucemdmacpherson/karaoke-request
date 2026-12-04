@@ -39,7 +39,7 @@ const Songbook = require('./public/player/lib/songbook.js');
 
 const app = express();
 const port = 12345;
-const VERSION = '3.9.21';
+const VERSION = '3.9.22';
 
 // === CONFIGURATION (.ENV LOADER) ===
 const envPath = path.join(__dirname, '.env');
@@ -1741,7 +1741,12 @@ function cleanPlayerSung(list) {
 }
 function cleanPlayerCatalog(list) {
     if (!Array.isArray(list)) return [];
-    return list.slice(0, 200000).map(c => ({
+    // v3.9.22: no cap. The old 200,000 slice truncated the
+    // library catalog (373,368 tracks) so singers saw exactly
+    // 200,000 even when the full library was the catalog, and it
+    // hid the real count. The backup was uncapped in v3.9.17;
+    // the catalog matches it now. A songbook (96k) is unaffected.
+    return list.map(c => ({
         trackId: String(c.trackId ?? '').slice(0, 100),
         artist: String(c.artist || '').slice(0, 200),
         title: String(c.title || '').slice(0, 200),
