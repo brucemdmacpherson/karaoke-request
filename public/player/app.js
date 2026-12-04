@@ -414,7 +414,19 @@ function currentPosition() {
 // --- broadcast to the singer window --------------------------------------
 function nextSingers(count) {
     const q = state.queue.state.queue;
-    const idx = q.findIndex(item => item.queueId === state.queue.state.nowPlaying);
+    // v3.9.54: the list starts after the singer whose song has
+    // actually STARTED (state.current), not after the queue's
+    // nowPlaying pointer. queue.add() points nowPlaying at the
+    // first queued item the moment it is added, long before it
+    // plays, so the old start-after-nowPlaying dropped the head
+    // of the queue from the ticker while nothing was playing
+    // (Will first, DJ Bruce second read as "1) DJ Bruce"). With
+    // nothing started, or filler on stage, the list starts at
+    // the head of the queue; a singer leaves the list when
+    // their song starts, not before.
+    const currentId = state.current && state.current.item
+        ? state.current.item.queueId : null;
+    const idx = currentId ? q.findIndex(item => item.queueId === currentId) : -1;
     const out = [];
     for (let i = idx + 1; i < q.length && out.length < (count || 3); i++) {
         if (!q[i].paused) out.push(q[i]);
@@ -2234,10 +2246,20 @@ function finishLoad(current, autoplay) {
     $('nowLine').appendChild(document.createTextNode(
         (current.artist ? current.artist + ' - ' : '') + current.title +
         (current.album ? ' (' + current.album + ')' : '')));
-    $('nextLine').textContent = nextSingerName() ? 'Next up: ' + nextSingerName() : '';
-    $('nextSingersLine').textContent = nextSingers(3).map(q =>
-        (q.singer || 'Next singer') + ' - ' + (q.artist ? q.artist + ' - ' : '') + q.title
-    ).join('  |  ');
+    // v3.9.54: the Next up line and the queued-songs strip under
+    // the preview belong to a singer song on stage. A filler
+    // track is not a singer song: while it plays (and whenever
+    // nothing is playing, see the guard in tick) queued singers
+    // appear ONLY in the ticker, never on these lines.
+    if (String(current.item && current.item.queueId || '').indexOf('filler-') === 0) {
+        $('nextLine').textContent = '';
+        $('nextSingersLine').textContent = '';
+    } else {
+        $('nextLine').textContent = nextSingerName() ? 'Next up: ' + nextSingerName() : '';
+        $('nextSingersLine').textContent = nextSingers(3).map(q =>
+            (q.singer || 'Next singer') + ' - ' + (q.artist ? q.artist + ' - ' : '') + q.title
+        ).join('  |  ');
+    }
     $('progress').max = state.duration || 0;
     $('progress').value = 0;
     updateProgress();
@@ -2358,6 +2380,18 @@ function autoMarkSungAt90() {
 
 function tick() {
     const c = state.current;
+    // v3.9.54: idle means no Next up line and no queued-songs
+    // strip under the preview, whatever path cleared the track
+    // (a queue remove, a dashboard mark-sung, a clear: several
+    // of those set "Nothing playing" without clearing these
+    // lines, so the last song's Next up lingered over an idle
+    // screen). While idle or on filler, queued singers appear
+    // ONLY in the ticker. Enforced here, every frame, so no
+    // path can leak them back.
+    if (!c || isFillerCurrent()) {
+        if ($('nextLine').textContent) $('nextLine').textContent = '';
+        if ($('nextSingersLine').textContent) $('nextSingersLine').textContent = '';
+    }
     if (c) {
         const pos = currentPosition();
         if (state.playing) {
