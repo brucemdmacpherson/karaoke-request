@@ -1,0 +1,176 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Spotify Tester - Karaoke Browser Player</title>
+<style>
+    * { box-sizing: border-box; }
+    body { font-family: system-ui, sans-serif; background: #111; color: #eee; margin: 0; padding: 16px; }
+    a { color: #8cf; }
+    header { display: flex; align-items: baseline; gap: 16px; flex-wrap: wrap; margin-bottom: 12px; }
+    header h1 { font-size: 20px; margin: 0; }
+    header p { margin: 0; color: #aaa; font-size: 13px; }
+    section { background: #1c1c1c; border: 1px solid #444; border-radius: 8px; padding: 12px 14px; margin-bottom: 12px; }
+    section h2 { font-size: 15px; margin: 0 0 8px; }
+    section p { margin: 6px 0; font-size: 13px; color: #ccc; }
+    button { background: #333; color: #eee; border: 1px solid #666; border-radius: 6px; padding: 7px 12px; font-size: 14px; cursor: pointer; margin-right: 6px; margin-bottom: 6px; }
+    button:disabled { opacity: 0.4; cursor: default; }
+    button.primary { background: #14532d; border-color: #22c55e; }
+    button.danger { background: #451a1a; border-color: #ef4444; }
+    input[type="text"], select { background: #111; color: #eee; border: 1px solid #555; border-radius: 6px; padding: 8px 10px; font-size: 14px; width: 420px; max-width: 100%; }
+    select { width: 320px; }
+    dl.stats { display: grid; grid-template-columns: 190px 1fr; gap: 3px 12px; margin: 0; font-size: 14px; }
+    dl.stats dt { color: #aaa; }
+    dl.stats dd { margin: 0; font-variant-numeric: tabular-nums; word-break: break-word; }
+    dl.stats dd.bad { color: #f87171; font-weight: bold; }
+    dl.stats dd.good { color: #4ade80; font-weight: bold; }
+    #audioBanner { font-size: 16px; font-weight: bold; padding: 12px 14px; border-radius: 8px; margin-bottom: 12px; border: 1px solid #666; background: #1c1c1c; }
+    #audioBanner.bad { background: #451a1a; border-color: #ef4444; color: #fecaca; }
+    #audioBanner.good { background: #14532d; border-color: #22c55e; color: #bbf7d0; }
+    #audioBanner.idle { background: #1c1c1c; border-color: #666; color: #ccc; }
+    #routingVerdict { font-size: 14px; padding: 10px 12px; border-radius: 8px; margin: 8px 0; border: 1px solid #666; background: #1c1c1c; }
+    #routingVerdict.bad { background: #451a1a; border-color: #ef4444; color: #fecaca; }
+    #routingVerdict.good { background: #14532d; border-color: #22c55e; color: #bbf7d0; }
+    #routingVerdict.idle { background: #1c1c1c; border-color: #666; color: #ccc; }
+    #deviceList { list-style: none; margin: 8px 0 0; padding: 0; font-size: 13px; }
+    #deviceList li { padding: 5px 8px; border-bottom: 1px solid #333; }
+    #deviceList li .tag { font-weight: bold; }
+    #timelineList { list-style: none; margin: 0; padding: 0; max-height: 320px; overflow-y: auto; font-size: 13px; }
+    #timelineList li { padding: 6px 0; border-bottom: 1px solid #2a2a2a; }
+    #timelineList li .t { color: #888; margin-right: 6px; font-family: ui-monospace, monospace; }
+    #timelineList li .ms { color: #a7f3d0; font-family: ui-monospace, monospace; }
+    #trackResults { list-style: none; margin: 8px 0 0; padding: 0; max-height: 220px; overflow-y: auto; }
+    #trackResults li { padding: 6px 8px; border-bottom: 1px solid #333; cursor: pointer; font-size: 14px; }
+    #trackResults li:hover { background: #2a2a2a; }
+    #trackResults li.selected { background: #14532d; }
+    #trackResults li .uri { color: #aaa; font-size: 12px; font-family: ui-monospace, monospace; }
+    #callLog { list-style: none; margin: 0; padding: 0; max-height: 480px; overflow-y: auto; font-size: 13px; }
+    #callLog li { padding: 8px 0; border-bottom: 1px solid #2a2a2a; word-break: break-word; }
+    #callLog li .t { color: #888; margin-right: 6px; font-family: ui-monospace, monospace; }
+    #callLog li .req { font-family: ui-monospace, monospace; }
+    #callLog li .resp { font-family: ui-monospace, monospace; white-space: pre-wrap; color: #ccc; }
+    #callLog li .err { color: #fca5a5; font-weight: bold; }
+    #callLog li .ok { color: #4ade80; }
+    #callLog li.sdk-event .req { color: #a7f3d0; }
+    pre.raw { background: #111; border: 1px solid #333; border-radius: 6px; padding: 8px 10px; font-size: 12px; overflow-x: auto; white-space: pre-wrap; word-break: break-word; color: #ccc; margin: 6px 0; }
+    .hint { color: #888; font-size: 13px; }
+</style>
+</head>
+<body>
+<header>
+    <h1>Spotify Tester</h1>
+    <p>Diagnostic page: live Spotify playback state, the SDK device in this tab, and a raw log of every Spotify API call. If the player thinks it is playing but nothing comes out, this page shows where the audio actually went.</p>
+    <a href="index.html">Back to player</a>
+</header>
+
+<section>
+    <h2>Where is the audio?</h2>
+    <div id="audioBanner" class="idle">No playback state yet. Hit "Refresh State".</div>
+    <p class="hint">The player decides it is playing because it sent the play command. The sound only comes out of the device Spotify is actually playing on. If that device is not this tab's SDK device, you hear nothing here.</p>
+</section>
+
+<section>
+    <h2>1. Link status</h2>
+    <dl class="stats">
+        <dt>Account</dt><dd id="statAccount">checking...</dd>
+        <dt>Plan</dt><dd id="statPlan">-</dd>
+        <dt>Client ID</dt><dd id="statClientId">-</dd>
+        <dt>Access token</dt><dd id="statToken">-</dd>
+        <dt>Token expires</dt><dd id="statTokenExpiry">-</dd>
+    </dl>
+    <p>
+        <button id="linkBtn" type="button" class="primary">Link Spotify account</button>
+        <button id="unlinkBtn" type="button" class="danger">Unlink</button>
+        <button id="refreshProfileBtn" type="button">Refresh account</button>
+    </p>
+    <p id="linkStatus" class="hint"></p>
+    <p class="hint">Linking uses the same PKCE login as the player (same Spotify developer app, same redirect URI). After Spotify sends you back to the player page, it returns you here automatically. Tokens live in this browser's IndexedDB, same as the player; they never leave the browser except to Spotify.</p>
+</section>
+
+<section>
+    <h2>2. SDK device (this tab)</h2>
+    <dl class="stats">
+        <dt>SDK player</dt><dd id="statSdkReady">not connected</dd>
+        <dt>Device ID</dt><dd id="statSdkDeviceId">-</dd>
+        <dt>Device name</dt><dd id="statSdkDeviceName">Karaoke Player Filler</dd>
+        <dt>SDK last state</dt><dd id="statSdkState">-</dd>
+        <dt>SDK volume</dt><dd id="statSdkVolume">-</dd>
+        <dt>SDK position</dt><dd id="statSdkPosition">-</dd>
+        <dt>SDK rendering audio?</dt><dd id="statSdkRendering">-</dd>
+        <dt>Tab audio probe</dt><dd id="statAudioProbe">-</dd>
+    </dl>
+    <p>
+        <button id="connectSdkBtn" type="button">Connect SDK device</button>
+        <button id="disconnectSdkBtn" type="button">Disconnect SDK device</button>
+        <button id="refreshSdkBtn" type="button">Refresh SDK state</button>
+        <button id="refreshDevicesBtn" type="button">Refresh device list</button>
+        <button id="resumeAudioBtn" type="button">Resume tab audio</button>
+    </p>
+    <div id="routingVerdict" class="idle">No playback state yet. Hit "Refresh State" or "Test Play".</div>
+    <p class="hint">The Web Playback SDK device is what actually makes sound in this tab. "Test Play" connects it if needed, transfers playback to it, then plays the chosen track on it.</p>
+    <p class="hint">This tab's audio path is proven: karaoke/CDG audio plays fine in this same tab, so the tab is not muted and the Mac output (speakers) works. If the SDK below says it is playing but its position never advances, the Spotify SDK itself is rendering nothing, and that is a Spotify SDK problem, not a Mac, speaker, or tab problem.</p>
+    <p class="hint">All Spotify devices (from GET /me/player/devices). The SDK device is this tab; the active one is where Spotify is actually playing.</p>
+    <ul id="deviceList"><li>No device list fetched yet.</li></ul>
+</section>
+
+<section>
+    <h2>3. Current playback state (GET /me/player)</h2>
+    <dl class="stats">
+        <dt>Playing?</dt><dd id="statPlaying">-</dd>
+        <dt>Active device</dt><dd id="statActiveDevice">-</dd>
+        <dt>Active device ID</dt><dd id="statActiveDeviceId">-</dd>
+        <dt>Track</dt><dd id="statTrack">-</dd>
+        <dt>Track URI</dt><dd id="statTrackUri">-</dd>
+        <dt>Progress</dt><dd id="statProgress">-</dd>
+        <dt>Volume</dt><dd id="statVolume">-</dd>
+        <dt>Shuffle / repeat</dt><dd id="statShuffleRepeat">-</dd>
+        <dt>Last refresh</dt><dd id="statStateAt">never</dd>
+    </dl>
+    <pre class="raw" id="stateRaw">No state fetched yet.</pre>
+    <p>
+        <button id="refreshStateBtn" type="button" class="primary">Refresh State</button>
+        <button id="transferBtn" type="button">Transfer Playback (to this tab's SDK device)</button>
+    </p>
+</section>
+
+<section>
+    <h2>4. Pick a track</h2>
+    <p>
+        <select id="playlistSel">
+            <option value="">Liked Songs</option>
+        </select>
+        <button id="loadTracksBtn" type="button">Load tracks</button>
+    </p>
+    <ul id="trackResults"><li>Pick a source and hit "Load tracks".</li></ul>
+    <p>
+        <input type="text" id="trackUriInput" placeholder="Or paste a Spotify track URI, e.g. spotify:track:..." autocomplete="off">
+    </p>
+    <p>Selected track: <strong id="selectedTrackLabel">none</strong></p>
+    <p>
+        <button id="testPlayBtn" type="button" class="primary">Test Play (transfer to SDK device, then play this track)</button>
+    </p>
+    <p id="testPlayStatus" class="hint"></p>
+</section>
+
+<section>
+    <h2>5. Call log (every Spotify API call, with the raw response body)</h2>
+    <p>
+        <button id="clearLogBtn" type="button">Clear log</button>
+    </p>
+    <ul id="callLog"><li>No calls yet.</li></ul>
+    <p class="hint">Access and refresh tokens are redacted in this log. Everything else is shown raw, including plain-text (non-JSON) bodies, so a 200 that is not really a success is visible.</p>
+</section>
+
+<section>
+    <h2>6. Test Play timeline (where the delay is)</h2>
+    <p class="hint">Every step of a Test Play run is timestamped: when the command was sent, when Spotify answered, when the SDK first reported playing, and when the state was read back. The gap between two steps is the delay in that hop. If the play command answers fast but the SDK takes seconds to report playing, the delay is in the SDK / buffering, not the command round-trip. The 1.5 s wait before reading state back is deliberate (it gives Spotify a moment to settle) and is labelled as such, so it is not mistaken for delay.</p>
+    <p id="timelineSummary" class="hint">No Test Play run yet.</p>
+    <ul id="timelineList"><li>No Test Play run yet.</li></ul>
+</section>
+
+<script src="lib/db.js"></script>
+<script src="lib/spotify.js"></script>
+<script src="spotify-tester.js"></script>
+</body>
+</html>

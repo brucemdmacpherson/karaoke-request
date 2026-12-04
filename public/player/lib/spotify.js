@@ -246,6 +246,24 @@
                 }
                 return uris;
             },
+            // v3.9.33 (Spotify tester): the track picker needs
+            // names/artists, not just URIs, and the tester needs
+            // the live playback state. Both are plain GETs through
+            // the same api() helper, so they get the same token
+            // refresh and 401 retry as every other call.
+            getLikedTracks: function (limit) {
+                return api('/me/tracks?limit=' + (limit || 50));
+            },
+            getPlaylistTracks: function (playlistId, limit) {
+                return api('/playlists/' + encodeURIComponent(playlistId) + '/tracks?limit=' + (limit || 50));
+            },
+            // Current playback state: is_playing, the active
+            // device, the track, progress, volume, shuffle/repeat.
+            // Returns null when Spotify reports 204 (no active
+            // playback at all).
+            getPlaybackState: function () {
+                return api('/me/player');
+            },
             transferPlayback: function (deviceId, play) {
                 return api('/me/player', {
                     method: 'PUT',
@@ -338,6 +356,15 @@
             pause: function () { if (player) return player.pause().catch(function () {}); return Promise.resolve(); },
             resume: function () { if (player) return player.resume().catch(function () {}); return Promise.resolve(); },
             setVolume: function (v) { if (player) return player.setVolume(v).catch(function () {}); return Promise.resolve(); },
+            // v3.9.33 (Spotify tester): read-only probes so the
+            // tester can show the SDK's own volume and live
+            // state next to what /me/player reports. The SDK's
+            // getCurrentState is how the tester learns whether
+            // the position is actually advancing while Spotify
+            // says "playing". Both resolve to null when the
+            // player is not connected; neither changes playback.
+            getVolume: function () { if (player) return player.getVolume().catch(function () { return null; }); return Promise.resolve(null); },
+            getCurrentState: function () { if (player) return player.getCurrentState().catch(function () { return null; }); return Promise.resolve(null); },
             disconnect: function () {
                 if (player) { player.disconnect(); player = null; deviceId = null; }
                 return Promise.resolve();
