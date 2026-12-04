@@ -27,6 +27,7 @@ const Files = window.KaraokeFiles;
 const ResolveLib = window.KaraokeResolve;
 const ServerLink = window.KaraokeServerLink;
 const XmlWrite = window.KaraokeXmlWrite;
+const AddTracks = window.KaraokeAddTracks;
 
 // --- state -------------------------------------------------------------
 const state = {
@@ -2725,6 +2726,252 @@ async function saveEdit() {
     markBackupDirty();
 }
 
+// --- Add to Karaoke Track DB (v3.9.52) --------------------------------------
+// The host picks files, or a whole folder, on the karaoke drive;
+// the file names are parsed (lib/addtracks.js: the disc name in
+// the name becomes the Album) and ONE dialog lists every parsed
+// song at once (file name on one row, editable Artist / Title /
+// Album below it) for checking before anything is committed.
+// Committing writes the same store as a library edit: an
+// IndexedDB track record (pushed to state.library, the catalog,
+// and the server backup like any edit), and because the new
+// records have no lyrxId, "Sync changes to LYRX XML" writes them
+// into database.xml as new tracks, the same write-back path
+// edits use. Audio-only files are NOT karaoke tracks and never
+// enter the DB: a separate dialog offers to copy them into the
+// filler music folder instead.
+let addTrackCounter = 0;
+let pendingAddTracks = []; // [{name, rel, artist, title, album, kind}]
+let pendingAddAudio = [];  // [{handle, name}]
+
+async function walkAddFolder(dirHandle, segs, out) {
+    try {
+        for await (const entry of dirHandle.values()) {
+            if (entry.kind === 'file') {
+                out.push({ handle: entry, name: entry.name, rel: segs.concat(entry.name) });
+            } else if (entry.kind === 'directory') {
+                await walkAddFolder(entry, segs.concat(entry.name), out);
+            }
+        }
+    } catch (e) { /* an unreadable subfolder just contributes nothing */ }
+}
+
+// Split picked files into karaoke candidates and audio-only
+// files. A .cdg is never a candidate on its own (it is the
+// graphics half of an mp3+g pair); an .mp3 with a sibling .cdg
+// among the picked files is a karaoke track, an .mp3 without
+// one (and every other audio extension) is audio-only.
+function classifyAddFiles(files) {
+    const cdgStems = new Set();
+    for (const f of files) {
+        if (Files.extOf(f.name) === '.cdg') {
+            const dir = f.rel ? f.rel.slice(0, -1).join('/') : '';
+            cdgStems.add(dir + '/' + f.name.replace(/\.cdg$/i, '').toLowerCase());
+        }
+    }
+    const karaoke = [];
+    const audio = [];
+    for (const f of files) {
+        const ext = Files.extOf(f.name);
+        if (ext === '.cdg') continue;
+        const dir = f.rel ? f.rel.slice(0, -1).join('/') : '';
+        const hasSiblingCdg = ext === '.mp3' && cdgStems.has(dir + '/' + f.name.replace(/\.mp3$/i, '').toLowerCase());
+        const kind = Files.kindFor(f.name, '', hasSiblingCdg);
+        if (kind === 'audio') audio.push(f);
+        else if (ext === '.zip' || Files.isVideoExt(ext) || ext === '.mp3') karaoke.push(Object.assign({}, f, { kind }));
+    }
+    return { karaoke, audio };
+}
+
+async function resolveRelToRoot(handle) {
+    if (!rootHandle || typeof rootHandle.resolve !== 'function') return null;
+    try {
+        const segs = await rootHandle.resolve(handle);
+        return Array.isArray(segs) && segs.length ? segs : null;
+    } catch (e) { return null; }
+}
+
+async function pickAddFiles() {
+    if (typeof window.showOpenFilePicker !== 'function') {
+        setStatus('This browser cannot pick files. Use Chrome.');
+        return;
+    }
+    let handles;
+    try { handles = await window.showOpenFilePicker({ multiple: true }); }
+    catch (e) { return; } // the host cancelled the picker
+    const files = [];
+    for (const h of handles) {
+        files.push({ handle: h, name: h.name, rel: await resolveRelToRoot(h) });
+    }
+    await beginAddTracks(files);
+}
+
+async function pickAddFolder() {
+    if (!folderSupported()) {
+        setStatus('This browser cannot pick folders. Use Chrome.');
+        return;
+    }
+    let handle;
+    try { handle = await window.showDirectoryPicker({ mode: 'read' }); }
+    catch (e) { return; } // the host cancelled the picker
+    const files = [];
+    await walkAddFolder(handle, [], files);
+    // The walk paths are relative to the picked folder; the DB
+    // wants paths the karaoke-folder resolver can find, so
+    // re-resolve each file against the karaoke root when it
+    // lives there.
+    for (const f of files) {
+        const rel = await resolveRelToRoot(f.handle);
+        if (rel) f.rel = rel;
+    }
+    await beginAddTracks(files);
+}
+
+async function beginAddTracks(files) {
+    const { karaoke, audio } = classifyAddFiles(files);
+    pendingAddAudio = audio;
+    if (!karaoke.length) {
+        if (audio.length) { openAddAudioDialog(); return; }
+        setStatus('No karaoke files in that pick. Nothing was added.');
+        return;
+    }
+    const existingPaths = new Set(state.library.map(t => String(t.lyrxPath || '').toLowerCase()));
+    pendingAddTracks = [];
+    let skipped = 0;
+    for (const f of karaoke) {
+        const parsed = AddTracks.parseFileName(f.name);
+        const lyrxPath = f.rel ? '/' + [rootName].concat(f.rel).join('/') : '/' + f.name;
+        if (existingPaths.has(lyrxPath.toLowerCase())) { skipped++; continue; }
+        pendingAddTracks.push({
+            name: f.name, rel: f.rel, kind: f.kind, lyrxPath,
+            artist: parsed.artist, title: parsed.title, album: parsed.album
+        });
+    }
+    if (!pendingAddTracks.length) {
+        setStatus('All ' + skipped + ' picked track(s) are already in the database. Nothing was added.');
+        if (pendingAddAudio.length) openAddAudioDialog();
+        return;
+    }
+    renderAddTracksDialog(skipped);
+    $('addTracksDialog').showModal();
+}
+
+function renderAddTracksDialog(skipped) {
+    const list = $('addTracksList');
+    list.innerHTML = '';
+    pendingAddTracks.forEach((p, i) => {
+        const wrap = document.createElement('div');
+        wrap.className = 'add-track-row';
+        const name = document.createElement('div');
+        name.className = 'add-track-name';
+        name.textContent = p.name;
+        wrap.appendChild(name);
+        const fields = document.createElement('div');
+        fields.className = 'add-track-fields';
+        const mkField = (label, key) => {
+            const lab = document.createElement('label');
+            lab.textContent = label + ' ';
+            const input = document.createElement('input');
+            input.type = 'text';
+            input.value = p[key] || '';
+            input.dataset.addIdx = String(i);
+            input.dataset.addKey = key;
+            lab.appendChild(input);
+            return lab;
+        };
+        fields.appendChild(mkField('Artist', 'artist'));
+        fields.appendChild(mkField('Title', 'title'));
+        fields.appendChild(mkField('Album', 'album'));
+        wrap.appendChild(fields);
+        list.appendChild(wrap);
+    });
+    $('addTracksStatus').textContent = pendingAddTracks.length + ' song(s) parsed from the file names. Check the fields, then Add all.' +
+        (skipped ? ' ' + skipped + ' picked track(s) are already in the database and were skipped.' : '');
+}
+
+async function commitAddTracks() {
+    const inputs = $('addTracksList').querySelectorAll('input[data-add-idx]');
+    inputs.forEach(input => {
+        const p = pendingAddTracks[Number(input.dataset.addIdx)];
+        if (p) p[input.dataset.addKey] = input.value.trim();
+    });
+    let added = 0;
+    for (const p of pendingAddTracks) {
+        if (!p.title) continue; // a row with no title cannot be a track
+        const track = {
+            id: 'local:' + Date.now().toString(36) + '-' + (addTrackCounter++),
+            lyrxId: '',
+            artist: p.artist, title: p.title, genre: '', notes: '',
+            kind: p.kind, origin: 'added',
+            lyrxAlbum: p.album, lyrxTrack: '',
+            lyrxPath: p.lyrxPath,
+            lyrxPitchKey: '', durationMs: -1,
+            explicit: false, ostatus: '', mediatype: '',
+            dir: '', path: '', missing: false, pathResolved: '',
+            source: 'file',
+            audioEntry: '', graphicsEntry: '', audioPath: '', graphicsPath: '',
+            zipUnverified: false, key: null, edited: false, _rel: null
+        };
+        // Resolve against the karaoke folder right away (sets
+        // _rel, the real kind/source, and the missing flag), so
+        // the track can play tonight; a file outside the picked
+        // folder simply lands marked missing until it is in the
+        // folder and the library is re-imported or re-resolved.
+        if (resolver && folderAttached) {
+            try { await resolver.resolveTrackFiles(track); } catch (e) {}
+        } else {
+            track.missing = true;
+        }
+        try { await DB.putTrack(sanitiseTrack(track)); } catch (e) { continue; }
+        state.library.push(track);
+        added++;
+    }
+    pendingAddTracks = [];
+    indexLibrary();
+    bumpCatalogVersion();
+    markBackupDirty();
+    await searchLibrary($('librarySearch').value.trim());
+    setStatus(added
+        ? 'Added ' + added + ' track(s) to the karaoke track DB. Use "Sync changes to LYRX XML" below to write them into database.xml.'
+        : 'Nothing was added (every row needs a title).');
+}
+
+function openAddAudioDialog() {
+    const list = $('addAudioList');
+    list.innerHTML = '';
+    for (const f of pendingAddAudio) {
+        const row = document.createElement('div');
+        row.className = 'add-track-name';
+        row.textContent = f.name;
+        list.appendChild(row);
+    }
+    $('addAudioStatus').textContent = pendingAddAudio.length + ' audio-only file(s): not karaoke tracks, so they are not added to the track DB.' +
+        (fillerHandle ? ' Add them to the filler music folder ("' + fillerFolderName + '") instead?' : ' No filler folder is picked yet: pick one in Settings first, then run this again.');
+    $('addAudioCommitBtn').disabled = !fillerHandle;
+    $('addAudioDialog').showModal();
+}
+
+async function commitAddAudio() {
+    if (!fillerHandle) return;
+    try { await fillerHandle.requestPermission({ mode: 'readwrite' }); } catch (e) {}
+    let copied = 0;
+    for (const f of pendingAddAudio) {
+        try {
+            const dest = await fillerHandle.getFileHandle(f.name, { create: true });
+            const writable = await dest.createWritable();
+            await writable.write(await f.handle.getFile());
+            await writable.close();
+            copied++;
+        } catch (e) { /* one bad file does not stop the rest */ }
+    }
+    pendingAddAudio = [];
+    fillerFiles = await enumerateFillerFiles(fillerHandle, '');
+    updateFillerFolderUI();
+    setStatus(copied
+        ? 'Added ' + copied + ' audio file(s) to the filler music folder.'
+        : 'Could not copy the audio files into the filler folder.');
+}
+
 // --- show link (v3.9): the request server ---------------------------------
 // The player talks to the request server with the host's admin
 // token, so singer requests reach this tab and the dashboard can
@@ -4300,6 +4547,36 @@ function wireUI() {
     });
     $('forgetFolderBtn').addEventListener('click', forgetFolder);
     $('importXmlBtn').addEventListener('click', importXml);
+    // v3.9.52: Add to Karaoke Track DB (files or a whole folder),
+    // its review dialog, and the audio-only dialog.
+    $('addTracksFilesBtn').addEventListener('click', pickAddFiles);
+    $('addTracksFolderBtn').addEventListener('click', pickAddFolder);
+    $('addTracksCancelBtn').addEventListener('click', () => {
+        $('addTracksDialog').close();
+        pendingAddTracks = [];
+        if (pendingAddAudio.length) openAddAudioDialog();
+    });
+    $('addTracksCommitBtn').addEventListener('click', async () => {
+        $('addTracksCommitBtn').disabled = true;
+        try { await commitAddTracks(); }
+        finally {
+            $('addTracksCommitBtn').disabled = false;
+            $('addTracksDialog').close();
+            if (pendingAddAudio.length) openAddAudioDialog();
+        }
+    });
+    $('addAudioSkipBtn').addEventListener('click', () => {
+        pendingAddAudio = [];
+        $('addAudioDialog').close();
+    });
+    $('addAudioCommitBtn').addEventListener('click', async () => {
+        $('addAudioCommitBtn').disabled = true;
+        try { await commitAddAudio(); }
+        finally {
+            $('addAudioCommitBtn').disabled = false;
+            $('addAudioDialog').close();
+        }
+    });
     $('pickXmlBtn').addEventListener('click', async () => {
         if (!folderAttached) { setStatus('Pick your karaoke folder first.'); return; }
         const h = await pickXmlFile();
@@ -4673,6 +4950,8 @@ async function init() {
         // explicit Play uses the short fade while an automatic
         // transition keeps the crossfade.
         getFadeConstants: () => ({ fadeMs: FADE_MS, crossfadeMs: CROSSFADE_MS, playFadeMs: PLAY_FADE_MS }),
+        // v3.9.52: Add to Karaoke Track DB.
+        addTracks: { classifyAddFiles, beginAddTracks, commitAddTracks, commitAddAudio, getPending: () => ({ tracks: pendingAddTracks, audio: pendingAddAudio }) },
         setFillerFolderHandleForTest: function (handle, name) {
             attachFillerFolder(handle, name || handle.name || 'test');
             return true;
