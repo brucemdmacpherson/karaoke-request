@@ -210,7 +210,15 @@
                 throw new Error('Spotify API error ' + res.status + ' on ' + path);
             }
             if (res.status === 204) return null;
-            return res.json();
+            // Read as text first so a non-JSON body (a stale token,
+            // a proxy error page, a plain-text reply) produces a
+            // diagnosable error instead of a bare JSON parse failure.
+            var text = await res.text();
+            try {
+                return JSON.parse(text);
+            } catch (e) {
+                throw new Error('Spotify API returned non-JSON on ' + path + ' (status ' + res.status + '): ' + String(text || '').slice(0, 120));
+            }
         }
 
         return {

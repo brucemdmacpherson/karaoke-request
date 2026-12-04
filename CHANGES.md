@@ -1,3 +1,13 @@
+# Karaoke Request System v3.9.19 - Changes (2026-12-03)
+
+Change record: `2026-12-03 | Buddy | Muse | Muse Spark | Spotify api() reports a non-JSON response body instead of a bare JSON parse error.`
+
+## NEW in v3.9.19: Spotify API errors say what Spotify actually returned
+
+- **Spotify API errors are diagnosable.** The Spotify Web API client read every response with `res.json()`, so a non-JSON reply (a stale token, a proxy error page, a plain-text reply) surfaced as a bare "Unexpected token ... is not valid JSON" with no hint of what came back. It now reads the body as text first and, when the body is not JSON, throws an error naming the endpoint, the status, and the first 120 characters of what Spotify actually returned.
+
+---
+
 # Karaoke Request System v3.9.18 - Changes (2026-12-03)
 
 Change record: `2026-12-03 | Buddy | Muse | Muse Spark | Spotify OAuth scopes gain user-read-private so /me returns the product field and a Premium account is recognised.`
