@@ -66,7 +66,8 @@ const state = {
     spotifyLastTrackUri: ''  // current Spotify track, to spot track changes
 };
 
-let audioCtx = null, gainNode = null;
+let audioCtx = null, gainNode = null, analyserNode = null;
+let analyserBuf = null; // reused time-domain scratch buffer for the silence check (v3.9.29)
 let soundTouch = null, filter = null, webNode = null;
 let decoder = window.CdgDecoder.createDecoder();
 let lastCdgPacket = 0;
@@ -124,6 +125,16 @@ function ensureAudio() {
         gainNode = audioCtx.createGain();
         gainNode.gain.value = state.volume * fadeLevel;
         gainNode.connect(audioCtx.destination);
+        // v3.9.29: silence / dead-air cutover. The analyser sits
+        // between the playback node and the gain stage, so it
+        // measures the decoded track audio itself: the volume
+        // slider and the fades (which act on the gain stage
+        // after it) cannot fool the measurement, and it is a
+        // pass-through, so nothing audible changes.
+        analyserNode = audioCtx.createAnalyser();
+        analyserNode.fftSize = 2048;
+        analyserBuf = new Uint8Array(analyserNode.fftSize);
+        analyserNode.connect(gainNode);
     }
     if (audioCtx.state === 'suspended') audioCtx.resume();
     return audioCtx;
@@ -195,6 +206,116 @@ async function fadeLocalTo(target, ms) {
 
 async function fadeSpotifyTo(target, ms) {
     return rampTo(() => spotifyFadeLevel, v => { spotifyFadeLevel = v; applySpotifyVolume(); }, target, ms);
+}
+
+// --- silence / dead-air cutover (v3.9.29) ---------------------------------
+// A karaoke track with a long silent tail (or a quiet intro/outro
+// gap) used to sit in dead air until its duration ran out. When
+// the track has gone quiet with at least SILENCE_MIN_REMAINING_S
+// still to play, end it as if it had finished and let the auto
+// filler music take over instead. The guard is the point: a
+// track with less than 20 s left plays out naturally even if it
+// goes quiet, so a normal ending is never cut short.
+// The level is the real output of the SoundTouch pipeline: the
+// AnalyserNode (created in ensureAudio) sits between the playback
+// node and the gain stage, so it sees the decoded track audio
+// before the volume slider and the fades. Silence is an RMS level
+// below SILENCE_RMS_THRESHOLD sustained for SILENCE_CUTOVER_MS
+// (a single quiet sample, or a brief gap between phrases, does
+// not trigger it). The check runs from tick() while the tab is
+// visible and from a 500 ms interval (started in init) while it
+// is hidden: Chrome pauses requestAnimationFrame for a hidden
+// tab, so a tick()-only check would never fire in the background.
+// The interval is the honest limit here: a tab playing audio is
+// exempt from Chrome's intensive timer throttling, so it stays
+// near 500 ms, but if the browser throttles it to ~1 Hz the
+// cutover fires up to ~1 s after the sustained silence elapses.
+// Only tracks that play through the Web Audio pipeline are
+// covered (audioBuffer tracks: CDG, audio, and video tracks
+// whose audio was decoded). A video track with no decoded audio
+// plays through the video element, past the analyser, so its
+// silent tail is not cut over.
+const SILENCE_MIN_REMAINING_S = 20; // guard: only cut over with this much of the track left
+const SILENCE_CUTOVER_MS = 2500;    // silence must be sustained this long
+const SILENCE_RMS_THRESHOLD = 0.01; // RMS level (0..1, about -40 dBFS) below which audio counts as silent
+const SILENCE_CHECK_MS = 500;       // how often the hidden-tab interval re-checks
+let silenceSinceMs = 0;             // performance.now() when the current silent run began, 0 when not silent
+let silenceCheckTimer = null;       // the hidden-tab interval, started once in init()
+
+// RMS level of the audio currently passing through the analyser
+// (0 for digital silence, ~1 for full scale). Null when the
+// analyser does not exist yet (no audio has been set up).
+function analyserRms() {
+    if (!analyserNode || !analyserBuf) return null;
+    analyserNode.getByteTimeDomainData(analyserBuf);
+    let sum = 0;
+    for (let i = 0; i < analyserBuf.length; i++) {
+        const v = (analyserBuf[i] - 128) / 128;
+        sum += v * v;
+    }
+    return Math.sqrt(sum / analyserBuf.length);
+}
+
+// Does the filler look startable right now, so a cutover has
+// something to take over? Filler mode and auto music must both
+// be on. For Spotify the account must be linked and Premium; for
+// local filler a folder must be attached. Whether an attached
+// folder actually holds playable files is only known when
+// startFillerTrack tries (the file list is enumerated lazily in
+// the background), so this is a looks-startable check, not a
+// guarantee: startFillerTrack's own result is the final arbiter
+// inside onTrackEnded, which falls back to the next singer when
+// the filler cannot start.
+function fillerLooksStartable() {
+    if (!state.filler || !autoMusicOn()) return false;
+    if ((state.settings && state.settings.fillerSource) === 'spotify') {
+        return !!state.spotifyTokens && spotifyPremiumOk();
+    }
+    return !!(fillerFolderAttached && fillerHandle);
+}
+
+// One silence sample. Called from tick() (visible tab) and from
+// the SILENCE_CHECK_MS interval (hidden tab). Resets the silent
+// run whenever anything disqualifies the cutover, so the
+// sustained-silence clock only ever measures one unbroken quiet
+// run on a karaoke track that still has time left and has filler
+// waiting to take over.
+function checkSilenceCutover() {
+    const c = state.current;
+    // Karaoke tracks only, while playing, through the pipeline.
+    // A filler track never cuts over: it is the thing the
+    // cutover starts.
+    if (!c || !c.audioBuffer || !state.playing || isFillerCurrent()) { silenceSinceMs = 0; return; }
+    // The guard: a track about to end naturally is left alone.
+    if (c.audioBuffer.duration - currentPosition() < SILENCE_MIN_REMAINING_S) { silenceSinceMs = 0; return; }
+    // Never end a track early into silence when there is no
+    // filler to take over.
+    if (!fillerLooksStartable()) { silenceSinceMs = 0; return; }
+    const rms = analyserRms();
+    if (rms === null || rms >= SILENCE_RMS_THRESHOLD) { silenceSinceMs = 0; return; }
+    const now = performance.now();
+    if (!silenceSinceMs) { silenceSinceMs = now; return; }
+    if (now - silenceSinceMs >= SILENCE_CUTOVER_MS) {
+        silenceSinceMs = 0;
+        onSilenceCutover();
+    }
+}
+
+// The cutover itself: re-check the guards at the moment of
+// firing, then end the track exactly as if it had finished.
+// onTrackEnded marks it sung, then starts the filler (fading in
+// over CROSSFADE_MS) and falls back to the next singer when the
+// filler cannot start, so the room never gets dead air from a
+// cutover that had nothing to take over. The trackEnding guard
+// dedupes this against tick()'s end check and the pipeline end
+// callback.
+function onSilenceCutover() {
+    const c = state.current;
+    if (!c || !c.audioBuffer || !state.playing || isFillerCurrent()) return;
+    if (c.audioBuffer.duration - currentPosition() < SILENCE_MIN_REMAINING_S) return;
+    if (!fillerLooksStartable()) return;
+    setStatus('Silent tail: ending the track early and starting filler music.');
+    onTrackEnded();
 }
 
 function currentPosition() {
@@ -1411,9 +1532,14 @@ function startAt(offset) {
     filter = new SimpleFilter(source, soundTouch, onAudioPipelineEnded);
     filter.sourcePosition = Math.floor(offset * c.audioBuffer.sampleRate);
     webNode = getWebAudioNode(audioCtx, filter);
-    webNode.connect(gainNode);
+    // v3.9.29: through the analyser (silence measurement) into
+    // the gain stage. The analyser is a pass-through; when it
+    // does not exist (it is created in ensureAudio above) the
+    // gain stage is the fallback, as before.
+    webNode.connect(analyserNode || gainNode);
     state.position = offset;
     state.playing = true;
+    silenceSinceMs = 0; // a (re)start or seek restarts the silence clock
     if (c.kind === 'video') {
         if (videoEl.readyState >= 1) videoEl.currentTime = offset;
         videoEl.play().catch(() => {});
@@ -1807,6 +1933,7 @@ function finishLoad(current, autoplay) {
     }
     state.current = current;
     trackEnding = false; // v3.9.26: a new track re-arms the end guard
+    silenceSinceMs = 0; // v3.9.29: a new track restarts the silence clock
     state.position = 0;
     state.playing = false;
     state.duration = current.audioBuffer
@@ -1921,6 +2048,10 @@ function tick() {
                 onTrackEnded();
             }
         }
+        // v3.9.29: silence / dead-air cutover, while the tab is
+        // visible. The interval started in init() covers a hidden
+        // tab, where this loop is paused; see checkSilenceCutover.
+        checkSilenceCutover();
         if (!state.seeking) {
             $('progress').value = pos;
             $('timeLabel').textContent = fmtTime(pos) + ' / ' + fmtTime(state.duration);
@@ -3785,6 +3916,14 @@ async function init() {
     updatePlayButton();
     decoder.render(cdgCtx);
     requestAnimationFrame(tick);
+    // v3.9.29: silence / dead-air cutover while the tab is hidden.
+    // Chrome pauses requestAnimationFrame for a hidden tab, so
+    // tick() stops; this 500 ms interval keeps the check running.
+    // A tab playing audio is exempt from Chrome's intensive timer
+    // throttling, so it stays near 500 ms; worst case it is
+    // throttled to ~1 Hz and the cutover fires up to ~1 s after
+    // the sustained silence elapses.
+    if (!silenceCheckTimer) silenceCheckTimer = setInterval(checkSilenceCutover, SILENCE_CHECK_MS);
     // The show link starts in the background (it waits up to 3 s
     // for the dashboard handoff); the player is usable meanwhile.
     initServerLink().catch(() => {});
@@ -3816,6 +3955,9 @@ async function init() {
         resolveVenueId, migrateVenueSettings, updateSingerMirror,
         saveSetting, setFillerStatus, fadeOutFiller, autoMusicOn,
         isFillerCurrent, onTrackEnded,
+        // v3.9.29: silence / dead-air cutover.
+        checkSilenceCutover, onSilenceCutover, fillerLooksStartable,
+        getSilenceConstants: () => ({ minRemainingS: SILENCE_MIN_REMAINING_S, cutoverMs: SILENCE_CUTOVER_MS, rmsThreshold: SILENCE_RMS_THRESHOLD, checkMs: SILENCE_CHECK_MS }),
         setFillerFolderHandleForTest: function (handle, name) {
             attachFillerFolder(handle, name || handle.name || 'test');
             return true;
