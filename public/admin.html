@@ -3161,6 +3161,17 @@
             const s = Math.round(ms / 1000);
             return Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0');
         }
+        // v3.9.52: the Key column shows note names, not the raw
+        // stored pitch_key number. Bruce's flat mapping,
+        // chromatic from A=1 (mirror of the player's
+        // lib/keyname.js; keep the two in sync): 1=A, 2=Bb, 3=B,
+        // 4=C, 5=Db, 6=D, 7=Eb, 8=E, 9=F, 10=Gb, 11=G, 12=Ab.
+        // Stored 0 or anything above 12 is not a key: blank.
+        const PICKER_KEY_NAMES = { 1: 'A', 2: 'Bb', 3: 'B', 4: 'C', 5: 'Db', 6: 'D', 7: 'Eb', 8: 'E', 9: 'F', 10: 'Gb', 11: 'G', 12: 'Ab' };
+        function pickerKeyName(value) {
+            const n = Number(value);
+            return Number.isFinite(n) ? (PICKER_KEY_NAMES[n] || '') : '';
+        }
         function renderTrackPickerList(items) {
             const list = document.getElementById('trackPickerList');
             if (!items || !items.length) {
@@ -3172,7 +3183,7 @@
                     <td class="py-2 pr-3 font-medium text-gray-800">${escapeHTML(t.artist || '')}</td>
                     <td class="py-2 pr-3 text-gray-800">${escapeHTML(t.title || '')}</td>
                     <td class="py-2 pr-3 text-gray-500">${escapeHTML(t.album || '')}</td>
-                    <td class="py-2 pr-3 text-gray-500">${escapeHTML(t.key || '')}</td>
+                    <td class="py-2 pr-3 text-gray-500">${escapeHTML(pickerKeyName(t.key))}</td>
                     <td class="py-2 text-gray-500">${escapeHTML(fmtPickerTime(t.timeMs))}</td>
                 </tr>`).join('');
             list.querySelectorAll('tr[data-trackid]').forEach(row => {
@@ -3231,7 +3242,10 @@
             document.getElementById('trackPickerSub').textContent =
                 (ctx.artist ? ctx.artist + ' - ' : '') + ctx.title +
                 (isChange ? '' : ('  ·  Pitch ' + (ctx.pitch || '0') + '  ·  ' + (ctx.singers || 1) + ' singer' + ((ctx.singers || 1) > 1 ? 's' : '')));
-            document.getElementById('trackPickerSearch').value = ((ctx.artist ? ctx.artist + ' ' : '') + ctx.title).trim();
+            // v3.9.52: prefill with the song TITLE ONLY. Bruce
+            // had to delete the artist out of the old artist +
+            // title prefill to see the full list of versions.
+            document.getElementById('trackPickerSearch').value = (ctx.title || '').trim();
             document.getElementById('trackPickerDismissBtn').style.display = isChange ? 'none' : '';
             document.getElementById('trackPickerStatus').textContent = '';
             document.getElementById('trackPickerModal').classList.remove('hidden');
@@ -3242,9 +3256,9 @@
             document.getElementById('trackPickerModal').classList.add('hidden');
         }
         // The manual search: the field is pre-filled with the
-        // requested title and artist; editing it re-searches the
-        // library (debounced). Clearing it goes back to the exact
-        // versions.
+        // requested title only (v3.9.52); editing it re-searches
+        // the library (debounced). Clearing it goes back to the
+        // exact versions.
         document.getElementById('trackPickerSearch').addEventListener('input', () => {
             if (trackPickerTimer) clearTimeout(trackPickerTimer);
             trackPickerTimer = setTimeout(() => {
