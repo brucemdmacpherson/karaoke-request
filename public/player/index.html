@@ -112,15 +112,14 @@
         </section>
 <section class="panel">
         <h2>Library</h2>
-        <input type="search" id="librarySearch" placeholder="Search artist, title, genre, or notes..." autocomplete="off">
+        <input type="search" id="librarySearch" placeholder="Search artist, title, or album..." autocomplete="off">
         <ul class="list" id="libraryList"></ul>
         <p class="hint" id="libraryCount"></p>
         <div id="editPanel" style="display:none; margin-top:12px; border-top:1px solid #333; padding-top:10px">
             <h3>Edit track</h3>
             <div class="field"><label>Artist <input type="text" id="editArtist"></label></div>
             <div class="field"><label>Title <input type="text" id="editTitle"></label></div>
-            <div class="field"><label>Genre <input type="text" id="editGenre"></label></div>
-            <div class="field"><label>Notes / keywords <input type="text" id="editNotes"></label></div>
+            <div class="field"><label>Album <input type="text" id="editAlbum"></label></div>
             <div class="row">
                 <button id="editSaveBtn" type="button" class="primary">Save</button>
                 <button id="editCancelBtn" type="button">Cancel</button>
@@ -180,17 +179,6 @@
         <h2>Settings</h2>
         <div class="settings-grid">
             <div>
-                <h3>Rotation</h3>
-                <div class="field"><label>New singer placement
-                    <select id="placementSel">
-                        <option value="bottom">Bottom of the rotation</option>
-                        <option value="after-current">After the current singer</option>
-                        <option value="after-full-round">After a full round (next rotation)</option>
-                        <option value="after-last-added">After the last added singer</option>
-                    </select></label></div>
-                <p class="hint">A singer who is already in the current rotation always goes to the next rotation, so nobody sings twice in one round.</p>
-            </div>
-            <div>
                 <h3>Singer display</h3>
                 <div class="field"><label>Show name <input type="text" id="showNameInput" placeholder="Village Idiot Karaoke"></label></div>
                 <div class="field"><label>Announcement <input type="text" id="announcementInput" placeholder="Sign up at the bar"></label></div>
@@ -239,6 +227,9 @@
                 </div>
                 <p class="hint" id="fillerStatusLine"></p>
                 <p class="hint">Filler plays in the gap after a song ends and fades out when the next singer starts. The dashboard's Start filler button turns it on and off, and its filler controls set the source and auto music too.</p>
+            </div>
+            <div>
+                <h3>Spotify</h3>
                 <div class="field"><label>Spotify Client ID <input type="text" id="spotifyClientIdInput" placeholder="Your Spotify app client ID" autocomplete="off"></label></div>
                 <div class="row">
                     <button id="spotifyLinkBtn" type="button" class="primary">Link Spotify account</button>

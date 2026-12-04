@@ -39,7 +39,7 @@ const Songbook = require('./public/player/lib/songbook.js');
 
 const app = express();
 const port = 12345;
-const VERSION = '3.9.18';
+const VERSION = '3.9.21';
 
 // === CONFIGURATION (.ENV LOADER) ===
 const envPath = path.join(__dirname, '.env');
@@ -1940,6 +1940,19 @@ app.post('/api/admin/venues/:id/player-catalog', requireAdmin, (req, res) => {
             return res.status(400).json({ error: `Catalog chunk ${i} is unreadable. Re-send the upload.` });
         }
     }
+    // v3.9.21: the player must not overwrite a songbook catalog
+    // with the library one. After an install the player reloads
+    // and bumps its catalog version, so it tries to push the
+    // library catalog before it has learned (from the inbox) that
+    // a songbook is set; without this guard that push wipes the
+    // songbook and the owner has to re-upload the CSV. If a
+    // songbook is set, drop the library push and report success
+    // so the player marks the version synced and stops retrying.
+    const existing = loadPlayerCatalog(found.venue);
+    if (existing.source === 'songbook') {
+        try { fs.rmSync(dir, { recursive: true, force: true }); } catch (e) {}
+        return res.json({ success: true, count: all.length, keptSongbook: true });
+    }
     savePlayerCatalog(found.venue, version, cleanPlayerCatalog(all), 'library', 0);
     try { fs.rmSync(dir, { recursive: true, force: true }); } catch (e) {}
     res.json({ success: true, count: all.length });
@@ -1970,6 +1983,11 @@ app.post('/api/admin/venues/:id/songbook', requireAdmin, requireOwner, async (re
     const catalog = parsed.songs.map(s => ({ trackId: s.id, artist: s.artist, title: s.title, key: '', genre: '' }));
     const version = Date.now();
     savePlayerCatalog(found.venue, version, cleanPlayerCatalog(catalog), 'songbook', parsed.songs.length);
+    // v3.9.21: keep the uploaded CSV itself on the server (next
+    // to the parsed catalog) so the songbook source is retained
+    // across installs like the karaoke database, and the owner
+    // does not have to re-upload the file after an update.
+    try { fs.writeFileSync(path.join(playersRoot, String(found.venue.id), 'songbook.csv'), csvText); } catch (e) {}
     res.json({ success: true, count: parsed.songs.length, rows: parsed.rows, skipped: parsed.skipped, catalogVersion: version });
 });
 app.get('/api/admin/venues/:id/songbook', requireAdmin, (req, res) => {
@@ -1989,6 +2007,9 @@ app.post('/api/admin/venues/:id/songbook/clear', requireAdmin, requireOwner, (re
     // back to the shared library until the player re-pushes its
     // library catalog on the next poll.
     savePlayerCatalog(found.venue, Date.now(), [], 'library', 0);
+    // v3.9.21: drop the retained CSV too, so a cleared songbook
+    // does not leave a stale source file behind.
+    try { fs.rmSync(path.join(playersRoot, String(found.venue.id), 'songbook.csv'), { force: true }); } catch (e) {}
     res.json({ success: true });
 });
 

@@ -213,10 +213,17 @@
             // Read as text first so a non-JSON body (a stale token,
             // a proxy error page, a plain-text reply) produces a
             // diagnosable error instead of a bare JSON parse failure.
+            // A command (PUT/POST/DELETE) that returns 2xx has
+            // succeeded even if Spotify sent back a plain-text body
+            // instead of the usual empty 204: the shuffle endpoint
+            // does this for the Web Playback SDK device (200 with a
+            // short plain-text body). Only a data read (GET) needs
+            // JSON, so only a GET throws here.
             var text = await res.text();
             try {
                 return JSON.parse(text);
             } catch (e) {
+                if ((options.method || 'GET') !== 'GET') return null;
                 throw new Error('Spotify API returned non-JSON on ' + path + ' (status ' + res.status + '): ' + String(text || '').slice(0, 120));
             }
         }
