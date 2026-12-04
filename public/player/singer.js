@@ -41,6 +41,24 @@
     function settingKey(name) { return window.KaraokeDB.venueSettingKey(venueId, name); }
     function mediaKey(kind) { return window.KaraokeDB.venueMediaKey(venueId, kind); }
     var bc = ('BroadcastChannel' in window) ? new BroadcastChannel('karaoke-browser-player') : null;
+    // The track id of the song this display is showing (v3.9.17).
+    // The operator's state heartbeat carries the current track id,
+    // so the display can tell when it is stale (or has no song)
+    // and re-ask for the full song.
+    var currentTrackId = null;
+    // Re-ask timer (v3.9.17): keep sending 'hello' until a song
+    // arrives, so a display that missed the song broadcast at
+    // start (timing, a slow load, a reloaded iframe) recovers
+    // within seconds instead of waiting for the next song.
+    var helloTimer = null;
+    function sendHello() { if (bc) bc.postMessage({ type: 'hello' }); }
+    function startHelloTimer() {
+        if (helloTimer || !bc) return;
+        helloTimer = setInterval(sendHello, 2000);
+    }
+    function stopHelloTimer() {
+        if (helloTimer) { clearInterval(helloTimer); helloTimer = null; }
+    }
     // Embedded preview (v3.9.14): the operator tab embeds this
     // page as a live mirror of the singer display
     // (singer.html?embed=1). The mirror has no Full screen button
@@ -446,6 +464,9 @@
     function showSong(msg) {
         kind = msg.kind;
         currentQueueId = msg.queueId || currentQueueId;
+        currentTrackId = msg.trackId || null;
+        // A song arrived: stop re-asking for one (v3.9.17).
+        stopHelloTimer();
         songStartedAt = Date.now();
         songPausedTotal = 0;
         songPausedAt = null;
@@ -474,18 +495,37 @@
             // title stays up instead of a black screen.
             canvas.style.display = cdgEmpty ? 'none' : 'block';
             if (msg.cdgUrl && !cdgEmpty) {
-                fetch(msg.cdgUrl).then(function (r) { return r.arrayBuffer(); }).then(function (buf) {
-                    cdgData = new Uint8Array(buf);
-                    lastPacket = 0;
-                    // No graphics in the file: no visual to show,
-                    // so the song title stays up instead of a black
-                    // canvas (the operator shows the same status).
-                    if (window.CdgDecoder.countGraphicsPackets(cdgData) === 0) {
-                        cdgEmpty = true;
-                        canvas.style.display = 'none';
-                    }
-                    updatePlayingClass();
-                }).catch(function () { cdgData = null; cdgEmpty = true; canvas.style.display = 'none'; updatePlayingClass(); });
+                // v3.9.17: retry the fetch a few times before giving
+                // up. A blob URL the operator just created can fail
+                // transiently (the iframe asked before the operator
+                // finished writing it, or the first fetch raced a
+                // reload); a retry a moment later usually succeeds,
+                // and the title fallback stays for a genuinely bad
+                // file. Each attempt re-reads the same URL the
+                // operator broadcast for this song.
+                var cdgUrl = msg.cdgUrl;
+                var cdgAttempts = 0;
+                (function fetchCdg() {
+                    fetch(cdgUrl).then(function (r) { return r.arrayBuffer(); }).then(function (buf) {
+                        cdgData = new Uint8Array(buf);
+                        lastPacket = 0;
+                        // No graphics in the file: no visual to show,
+                        // so the song title stays up instead of a black
+                        // canvas (the operator shows the same status).
+                        if (window.CdgDecoder.countGraphicsPackets(cdgData) === 0) {
+                            cdgEmpty = true;
+                            canvas.style.display = 'none';
+                        }
+                        updatePlayingClass();
+                    }).catch(function () {
+                        cdgAttempts++;
+                        if (cdgAttempts < 3) {
+                            setTimeout(fetchCdg, 500);
+                        } else {
+                            cdgData = null; cdgEmpty = true; canvas.style.display = 'none'; updatePlayingClass();
+                        }
+                    });
+                })();
             } else if (!msg.cdgUrl) {
                 cdgEmpty = true;
                 canvas.style.display = 'none';
@@ -505,7 +545,17 @@
     }
 
     function applyState(msg) {
-        if (!kind) return;
+        // v3.9.17: the operator's heartbeat carries the current
+        // track id. If this display has no song, or is showing a
+        // different track than the operator is playing, it missed
+        // the song broadcast: ask for the full song. This is what
+        // recovers the preview mirror when it loads mid-song or
+        // misses the start.
+        if (!kind || (msg.trackId && currentTrackId && msg.trackId !== currentTrackId)) {
+            sendHello();
+            startHelloTimer();
+            return;
+        }
         playing = !!msg.playing;
         lastBcPosition = msg.position || 0;
         lastBcAt = Date.now();
@@ -574,16 +624,38 @@
             else if (msg.type === 'overlays') applyOverlaysFromDb();
         };
         // Ask the operator window for the current song and state.
-        bc.postMessage({ type: 'hello' });
-        // Ask again shortly after load, in case the operator window
-        // was busy when the first hello arrived.
-        setTimeout(function () { bc.postMessage({ type: 'hello' }); }, 1000);
+        // v3.9.17: keep asking every 2 s until a song arrives, so
+        // a display that loads while a song is already playing (or
+        // misses the start broadcast) recovers on its own. The
+        // timer stops as soon as showSong runs.
+        sendHello();
+        startHelloTimer();
     }
 
     // Load the stored background/logo and overlays on start, so a
     // fresh singer window shows them even with no operator tab open.
     applyMedia();
     applyOverlaysFromDb();
+
+    // v3.9.17: test/debug hook (like the operator's window.__engine).
+    // Exposes the singer display's internal state so a test can tell
+    // whether the preview received the song, fetched the CDG, and is
+    // playing, without reaching into the closure.
+    window.__singer = function () {
+        return {
+            kind: kind,
+            playing: playing,
+            cdgEmpty: cdgEmpty,
+            currentTrackId: currentTrackId,
+            hasCdgData: !!cdgData,
+            cdgBytes: cdgData ? cdgData.length : 0,
+            cdgGraphicsPackets: cdgData ? window.CdgDecoder.countGraphicsPackets(cdgData) : 0,
+            lastPacket: lastPacket,
+            position: songPosition(),
+            canvasDisplay: canvas.style.display,
+            bodyPlayingVisual: document.body.classList.contains('playing-visual')
+        };
+    };
 
     requestAnimationFrame(tick);
 })();

@@ -31,10 +31,15 @@ const path = require('path');
 const fs = require('fs');
 const crypto = require('crypto');
 const nodemailer = require('nodemailer');
+// v3.9.17: the songbook CSV parser lives in the player lib
+// (UMD, so the server can require it too). The dashboard
+// uploads the songbook now (owner-only); the server parses it
+// and stores it as the singer catalog.
+const Songbook = require('./public/player/lib/songbook.js');
 
 const app = express();
 const port = 12345;
-const VERSION = '3.9.16';
+const VERSION = '3.9.17';
 
 // === CONFIGURATION (.ENV LOADER) ===
 const envPath = path.join(__dirname, '.env');
@@ -1567,6 +1572,12 @@ function defaultPlayerState(venue) {
         sung: [],
         pendingRequests: [],
         pendingCommands: [],
+        // v3.9.17: a Change file tap in the player asks the
+        // dashboard to open the track picker for one queued
+        // song (the picker lives in the dashboard now). The
+        // player sets this via player-change-file-request; the
+        // dashboard opens the picker and clears it.
+        pendingChangeFile: null,
         // v3.7 dashboard hub: fillerOn mirrors the player's
         // filler-music state back to the dashboard; the player
         // reports it in its sync body. (The v3.7 playerBaseUrl
@@ -1602,25 +1613,47 @@ function loadPlayerState(venue) {
 function savePlayerState(state) { saveJson(playerStateFile(state.venueId), state); }
 function loadPlayerCatalog(venue) {
     const saved = loadJson(playerCatalogFile(venue.id), null);
-    if (saved && typeof saved === 'object' && Array.isArray(saved.catalog)) return saved;
-    return { venueId: venue.id, venueCode: venue.code || '', updatedAt: null, catalogVersion: 0, catalog: [] };
+    if (saved && typeof saved === 'object' && Array.isArray(saved.catalog)) {
+        return {
+            venueId: venue.id,
+            venueCode: venue.code || '',
+            updatedAt: saved.updatedAt || null,
+            catalogVersion: saved.catalogVersion || 0,
+            catalog: saved.catalog,
+            // v3.9.17: 'songbook' when the catalog is Bruce's
+            // curated songbook (uploaded in the dashboard,
+            // owner-only); 'library' when it is the player's
+            // library-derived catalog. The player must not
+            // overwrite a songbook catalog with the library one.
+            source: saved.source === 'songbook' ? 'songbook' : 'library',
+            songbookCount: saved.songbookCount || 0
+        };
+    }
+    return { venueId: venue.id, venueCode: venue.code || '', updatedAt: null, catalogVersion: 0, catalog: [], source: 'library', songbookCount: 0 };
 }
-function savePlayerCatalog(venue, catalogVersion, catalog) {
+function savePlayerCatalog(venue, catalogVersion, catalog, source, songbookCount) {
     saveJson(playerCatalogFile(venue.id), {
         venueId: venue.id,
         venueCode: venue.code || '',
         updatedAt: new Date().toISOString(),
         catalogVersion,
-        catalog
+        catalog,
+        source: source === 'songbook' ? 'songbook' : 'library',
+        songbookCount: songbookCount || 0
     });
 }
 // Bound + clean what a library backup may store. Backup
 // records are library metadata only (no file contents, no live
 // handles); the _hay search text is derived on restore, so it
 // is dropped here. Same field caps as the catalog cleaner.
+// v3.9.17: NO record cap. The dashboard track picker searches
+// the server backup, and the full library is 373k tracks, so
+// capping at 200k would leave a third of the library
+// unsearchable. durationMs is the XML duration_ms (ms, -1 when
+// unknown); the picker shows it as the Time column when known.
 function cleanLibraryBackup(list) {
     if (!Array.isArray(list)) return [];
-    return list.slice(0, 200000).map(t => ({
+    return list.map(t => ({
         id: String(t.id ?? '').slice(0, 100),
         lyrxId: (t.lyrxId === undefined || t.lyrxId === null) ? '' : String(t.lyrxId).slice(0, 100),
         artist: String(t.artist || '').slice(0, 200),
@@ -1633,6 +1666,7 @@ function cleanLibraryBackup(list) {
         lyrxTrack: (t.lyrxTrack === undefined || t.lyrxTrack === null) ? '' : String(t.lyrxTrack).slice(0, 20),
         lyrxPath: (t.lyrxPath === undefined || t.lyrxPath === null) ? '' : String(t.lyrxPath).slice(0, 500),
         lyrxPitchKey: (t.lyrxPitchKey === undefined || t.lyrxPitchKey === null) ? '' : String(t.lyrxPitchKey).slice(0, 20),
+        durationMs: (t.durationMs === undefined || t.durationMs === null) ? -1 : (isNaN(parseInt(t.durationMs)) ? -1 : parseInt(t.durationMs)),
         explicit: !!t.explicit,
         ostatus: (t.ostatus === undefined || t.ostatus === null) ? '' : String(t.ostatus).slice(0, 20),
         mediatype: (t.mediatype === undefined || t.mediatype === null) ? '' : String(t.mediatype).slice(0, 20),
@@ -1677,7 +1711,10 @@ function cleanPlayerQueue(list) {
         singer: String(q.singer || '').slice(0, 60),
         kind: String(q.kind || '').slice(0, 40),
         rotation: Math.max(1, parseInt(q.rotation) || 1),
-        paused: !!q.paused
+        paused: !!q.paused,
+        // v3.9.17: the per-song pitch, so the dashboard mirror
+        // shows it (the player sets it when a request is added).
+        pitch: (q.pitch === undefined || q.pitch === null) ? 0 : (isNaN(parseInt(q.pitch, 10)) ? 0 : Math.max(-5, Math.min(5, parseInt(q.pitch, 10))))
     }));
 }
 function cleanPlayerSung(list) {
@@ -1791,7 +1828,12 @@ app.post('/api/admin/venues/:id/player-sync', requireAdmin, (req, res) => {
         delete venue.playerTokenHash;
         saveHost(found.h.accountId);
     }
-    res.json({ success: true, browserPlayer: true });
+    // v3.9.17: tell the player whether a songbook catalog is set
+    // on the server, so it does not overwrite it with the
+    // library-derived catalog (and re-pushes the library one when
+    // the songbook is cleared).
+    const cat = loadPlayerCatalog(venue);
+    res.json({ success: true, browserPlayer: true, songbookSet: cat.source === 'songbook', songbookCount: cat.songbookCount || 0 });
 });
 
 // The browser player picks up pending singer requests + host
@@ -1802,7 +1844,10 @@ app.get('/api/admin/venues/:id/player-inbox', requireAdmin, (req, res) => {
     const state = loadPlayerState(found.venue);
     state.lastSeen = new Date().toISOString();
     savePlayerState(state);
-    res.json({ requests: state.pendingRequests, commands: state.pendingCommands });
+    // v3.9.17: songbookSet rides along so the player learns it on
+    // every poll (the sync response is not surfaced to the app).
+    const cat = loadPlayerCatalog(found.venue);
+    res.json({ requests: state.pendingRequests, commands: state.pendingCommands, songbookSet: cat.source === 'songbook', songbookCount: cat.songbookCount || 0 });
 });
 
 // v3.9.11: remembered pick. When the host Accepts a pending
@@ -1895,9 +1940,56 @@ app.post('/api/admin/venues/:id/player-catalog', requireAdmin, (req, res) => {
             return res.status(400).json({ error: `Catalog chunk ${i} is unreadable. Re-send the upload.` });
         }
     }
-    savePlayerCatalog(found.venue, version, cleanPlayerCatalog(all));
+    savePlayerCatalog(found.venue, version, cleanPlayerCatalog(all), 'library', 0);
     try { fs.rmSync(dir, { recursive: true, force: true }); } catch (e) {}
     res.json({ success: true, count: all.length });
+});
+
+// v3.9.17: the singer songbook lives in the dashboard now
+// (owner-only), not in the player. The owner uploads the
+// curated songbook CSV (Artist,Title); the server parses it
+// with the same RFC 4180 parser the player used, dedupes it,
+// and stores it as the singer catalog (source 'songbook', with
+// the stable 'sb:' ids), so singers search only those songs.
+// The player must not overwrite it with the library catalog
+// (it checks songbookSet on sync/inbox). Clearing it drops the
+// catalog back to empty, and the player re-pushes the library
+// catalog on its next poll.
+app.post('/api/admin/venues/:id/songbook', requireAdmin, requireOwner, async (req, res) => {
+    const found = ownPlayerVenue(req, res);
+    if (!found) return;
+    const csvText = (req.body && typeof req.body.csv === 'string') ? req.body.csv : '';
+    if (!csvText.trim()) return res.status(400).json({ error: 'No CSV text sent.' });
+    if (csvText.length > 20 * 1024 * 1024) return res.status(400).json({ error: 'Songbook CSV is too large (max 20 MB).' });
+    let parsed;
+    try {
+        parsed = await Songbook.parseSongbookCsv(csvText);
+    } catch (e) {
+        return res.status(400).json({ error: 'Could not parse the songbook CSV: ' + (e && e.message ? e.message : e) });
+    }
+    const catalog = parsed.songs.map(s => ({ trackId: s.id, artist: s.artist, title: s.title, key: '', genre: '' }));
+    const version = Date.now();
+    savePlayerCatalog(found.venue, version, cleanPlayerCatalog(catalog), 'songbook', parsed.songs.length);
+    res.json({ success: true, count: parsed.songs.length, rows: parsed.rows, skipped: parsed.skipped, catalogVersion: version });
+});
+app.get('/api/admin/venues/:id/songbook', requireAdmin, (req, res) => {
+    const found = ownPlayerVenue(req, res);
+    if (!found) return;
+    const cat = loadPlayerCatalog(found.venue);
+    res.json({
+        songbookSet: cat.source === 'songbook',
+        count: cat.songbookCount || 0,
+        updatedAt: cat.source === 'songbook' ? cat.updatedAt : null
+    });
+});
+app.post('/api/admin/venues/:id/songbook/clear', requireAdmin, requireOwner, (req, res) => {
+    const found = ownPlayerVenue(req, res);
+    if (!found) return;
+    // Empty catalog, source library: the singer search falls
+    // back to the shared library until the player re-pushes its
+    // library catalog on the next poll.
+    savePlayerCatalog(found.venue, Date.now(), [], 'library', 0);
+    res.json({ success: true });
 });
 
 // Chunked library-backup upload, same pattern as the catalog.
@@ -1995,6 +2087,7 @@ app.get('/api/admin/venues/:id/player', requireAdmin, (req, res) => {
     if (!found) return;
     const state = loadPlayerState(found.venue);
     const backup = loadPlayerBackup(found.venue);
+    const catalog = loadPlayerCatalog(found.venue);
     res.json({
         browserPlayer: !!found.venue.browserPlayer,
         lastSeen: state.lastSeen,
@@ -2005,6 +2098,12 @@ app.get('/api/admin/venues/:id/player', requireAdmin, (req, res) => {
         sung: state.sung,
         pendingRequests: state.pendingRequests,
         pendingCommands: state.pendingCommands,
+        // v3.9.17: a Change file tap in the player (and the
+        // songbook state) for the dashboard to act on.
+        pendingChangeFile: state.pendingChangeFile || null,
+        songbookSet: catalog.source === 'songbook',
+        songbookCount: catalog.songbookCount || 0,
+        songbookUpdatedAt: catalog.source === 'songbook' ? catalog.updatedAt : null,
         fillerOn: !!state.fillerOn,
         fillerSource: state.fillerSource || 'local',
         autoMusic: state.autoMusic !== undefined ? !!state.autoMusic : true,
@@ -2016,6 +2115,115 @@ app.get('/api/admin/venues/:id/player', requireAdmin, (req, res) => {
         backupUpdatedAt: backup ? backup.updatedAt : null,
         backupCount: backup ? backup.count : 0
     });
+});
+
+// v3.9.17: cached parsed library backup per venue, keyed by
+// file mtime, so the dashboard track picker can search the full
+// library without re-reading and re-parsing a large JSON file on
+// every keystroke. The folded artist/title are precomputed once
+// per backup, so each search is plain string comparisons.
+const librarySearchCache = {};
+function cachedLibraryBackup(venue) {
+    const file = playerBackupFile(venue.id);
+    let mtime = 0;
+    try { mtime = fs.statSync(file).mtimeMs; } catch (e) { return null; }
+    const hit = librarySearchCache[venue.id];
+    if (hit && hit.mtime === mtime) return hit;
+    const saved = loadPlayerBackup(venue);
+    if (!saved) return null;
+    const lib = Array.isArray(saved.library) ? saved.library : [];
+    const folds = lib.map(t => ({
+        foldArtist: foldText(t.artist),
+        foldTitle: foldText(t.title),
+        lowerTitle: String(t.title || '').trim().toLowerCase()
+    }));
+    librarySearchCache[venue.id] = { mtime, library: lib, folds };
+    return librarySearchCache[venue.id];
+}
+
+// v3.9.17: dashboard track picker search. Searches the server's
+// library backup (the full library; the 200k cap is gone, so no
+// track is unsearchable) and the host picks a karaoke track in
+// the dashboard. Two modes:
+//   mode=versions&artist=&title=  exact versions (same artist,
+//     same title or title + parenthetical tag), mirroring the
+//     player's findVersions, with the singer's trackId first.
+//   q=  free-text manual search: every folded term in the folded
+//     artist + title, mirroring the player's searchVersions.
+// Both exclude missing files, KCP streaming (ostatus 1) and
+// audio-only tracks, and cap at 50 rows. Each row carries the
+// picker columns: artist, title, album (lyrxAlbum), key
+// (lyrxPitchKey), timeMs (durationMs, -1 when unknown), plus
+// trackId, kind, and the file name.
+app.get('/api/admin/venues/:id/library-search', requireAdmin, (req, res) => {
+    const found = ownPlayerVenue(req, res);
+    if (!found) return;
+    const cached = cachedLibraryBackup(found.venue);
+    if (!cached) return res.json({ total: 0, items: [], backup: false });
+    const lib = cached.library;
+    const folds = cached.folds;
+    const limit = 50;
+    const playable = t => !t.missing && String(t.ostatus || '') !== '1' && String(t.kind || '') !== 'audio';
+    const row = t => ({
+        trackId: String(t.id || ''),
+        artist: String(t.artist || ''),
+        title: String(t.title || ''),
+        album: String(t.lyrxAlbum || ''),
+        key: String(t.lyrxPitchKey || ''),
+        timeMs: (t.durationMs === undefined || t.durationMs === null) ? -1 : (isNaN(parseInt(t.durationMs)) ? -1 : parseInt(t.durationMs)),
+        kind: String(t.kind || ''),
+        fileName: String(t.lyrxPath || '').split('/').filter(Boolean).pop() || ''
+    });
+    if (String(req.query.mode || 'search') === 'versions') {
+        const artist = String(req.query.artist || '');
+        const title = String(req.query.title || '');
+        const preferredTrackId = String(req.query.trackId || '');
+        const a = foldText(artist);
+        const t = foldText(title);
+        if (!a || !t) return res.json({ total: lib.length, items: [], backup: true });
+        const rawT = title.trim().toLowerCase();
+        const base = rawT.replace(/\s*\([^)]*\)$/, '');
+        const roots = base === rawT ? [rawT] : [rawT, base];
+        const baseFold = foldText(base);
+        const foldRoots = baseFold === t ? [t] : [t, baseFold];
+        const out = [];
+        for (let i = 0; i < lib.length; i++) {
+            const track = lib[i];
+            if (folds[i].foldArtist !== a) continue;
+            const tt = folds[i].lowerTitle;
+            const tf = folds[i].foldTitle;
+            const hit = foldRoots.some(r => tf === r) ||
+                roots.some(r => tt === r || (tt.startsWith(r + ' (') && tt.endsWith(')')));
+            if (!hit) continue;
+            if (!playable(track)) continue;
+            out.push(track);
+        }
+        out.sort((x, y) => {
+            if (preferredTrackId) {
+                const xp = String(x.id) === preferredTrackId;
+                const yp = String(y.id) === preferredTrackId;
+                if (xp && !yp) return -1;
+                if (yp && !xp) return 1;
+            }
+            const byTitle = String(x.title || '').localeCompare(String(y.title || ''));
+            if (byTitle) return byTitle;
+            return String(x.id || '').localeCompare(String(y.id || ''));
+        });
+        return res.json({ total: lib.length, items: out.slice(0, limit).map(row), backup: true });
+    }
+    const terms = foldText(String(req.query.q || '')).split(/\s+/).filter(Boolean);
+    if (!terms.length) return res.json({ total: lib.length, items: [], backup: true });
+    const out = [];
+    for (let i = 0; i < lib.length; i++) {
+        const track = lib[i];
+        if (!playable(track)) continue;
+        const hay = folds[i].foldArtist + ' ' + folds[i].foldTitle;
+        if (terms.every(term => hay.indexOf(term) !== -1)) {
+            out.push(track);
+            if (out.length >= limit) break;
+        }
+    }
+    return res.json({ total: lib.length, items: out.map(row), backup: true });
 });
 
 // Build the accept-request command for one inbox item (the
@@ -2058,7 +2266,14 @@ function acceptRequestCommandFor(item, requestId) {
 // removed; the host picks versions in the player instead).
 // Every payload field is validated and capped here; a bad payload
 // is a 400 and nothing is queued.
-const PLAYER_COMMAND_TYPES = ['next', 'pause', 'resume', 'set-pitch', 'accept-request', 'rotation-next', 'rotation-add', 'pause-singer', 'filler', 'filler-source', 'filler-auto', 'spotify-playlist', 'ticker'];
+// Queue mirror (v3.9.17): the dashboard's Tonight's Rotation
+// and the player's Queue are mirror images, so the dashboard
+// sends queue mutations to the player as commands. queue-move /
+// queue-move-to reorder (drag-and-drop), queue-remove drops a
+// singer, queue-mark-sung marks one sung, queue-change-file swaps
+// the karaoke track of a queued song, queue-move-boundary /
+// queue-move-boundary-to move the rotation divider.
+const PLAYER_COMMAND_TYPES = ['next', 'pause', 'resume', 'set-pitch', 'accept-request', 'rotation-next', 'rotation-add', 'pause-singer', 'filler', 'filler-source', 'filler-auto', 'spotify-playlist', 'ticker', 'queue-move', 'queue-move-to', 'queue-remove', 'queue-mark-sung', 'queue-change-file', 'queue-move-boundary', 'queue-move-boundary-to', 'queue-edit', 'queue-clear'];
 app.post('/api/admin/venues/:id/player-command', requireAdmin, (req, res) => {
     const found = ownPlayerVenue(req, res);
     if (!found) return;
@@ -2159,6 +2374,93 @@ app.post('/api/admin/venues/:id/player-command', requireAdmin, (req, res) => {
             }
             command.format = body.format;
         }
+    } else if (type === 'queue-move') {
+        // Reorder one queue item up/down (the dashboard's arrow
+        // buttons). The player keeps moves inside one rotation.
+        const queueId = String(body.queueId || '').trim().slice(0, 100);
+        const direction = String(body.direction || '').trim();
+        if (!queueId || (direction !== 'up' && direction !== 'down')) {
+            return res.status(400).json({ error: 'queue-move needs a queueId and a direction of up or down.' });
+        }
+        command.queueId = queueId;
+        command.direction = direction;
+    } else if (type === 'queue-move-to') {
+        // Drag-and-drop reorder: move one queue item to a target
+        // index in the player's queue. The player adopts the
+        // rotation of the landing spot (crossing the divider is a
+        // rotation change), mirroring /api/queue/:id/move-to.
+        const queueId = String(body.queueId || '').trim().slice(0, 100);
+        const index = parseInt(body.index);
+        if (!queueId || isNaN(index) || index < 0) {
+            return res.status(400).json({ error: 'queue-move-to needs a queueId and an index.' });
+        }
+        command.queueId = queueId;
+        command.index = index;
+    } else if (type === 'queue-remove') {
+        const queueId = String(body.queueId || '').trim().slice(0, 100);
+        if (!queueId) return res.status(400).json({ error: 'queue-remove needs a queueId.' });
+        command.queueId = queueId;
+    } else if (type === 'queue-mark-sung') {
+        const queueId = String(body.queueId || '').trim().slice(0, 100);
+        if (!queueId) return res.status(400).json({ error: 'queue-mark-sung needs a queueId.' });
+        command.queueId = queueId;
+    } else if (type === 'queue-change-file') {
+        // Change file (v3.9.17): swap the karaoke track attached
+        // to a queued song. The dashboard picked the track in the
+        // track picker; the player applies it to the queue item.
+        const queueId = String(body.queueId || '').trim().slice(0, 100);
+        const trackId = String(body.trackId || '').trim().slice(0, 100);
+        const artist = String(body.artist || '').trim().slice(0, 200);
+        const title = String(body.title || '').trim().slice(0, 200);
+        const kind = String(body.kind || '').trim().slice(0, 40);
+        if (!queueId || !trackId || !artist || !title) {
+            return res.status(400).json({ error: 'queue-change-file needs a queueId, a trackId, an artist, and a title.' });
+        }
+        command.queueId = queueId;
+        command.trackId = trackId;
+        command.artist = artist;
+        command.title = title;
+        command.kind = kind || 'cdg';
+    } else if (type === 'queue-move-boundary') {
+        // Move the rotation divider up/down (the dashboard's
+        // boundary arrows): up pulls the first next-rotation song
+        // into the current rotation, down pushes the last current
+        // song into the next rotation.
+        const direction = String(body.direction || '').trim();
+        if (direction !== 'up' && direction !== 'down') {
+            return res.status(400).json({ error: 'queue-move-boundary needs a direction of up or down.' });
+        }
+        command.direction = direction;
+    } else if (type === 'queue-move-boundary-to') {
+        // Drag the rotation divider onto a queue position: songs
+        // above the position stay in the current rotation, songs
+        // at and below it move to the next rotation.
+        const index = parseInt(body.index);
+        if (isNaN(index) || index < 0) {
+            return res.status(400).json({ error: 'queue-move-boundary-to needs an index.' });
+        }
+        command.index = index;
+    } else if (type === 'queue-edit') {
+        // Edit a queued song's details (the dashboard's edit
+        // modal, v3.9.17 queue mirror). The track itself does not
+        // change; Change file does that.
+        const queueId = String(body.queueId || '').trim().slice(0, 100);
+        const singer = String(body.singer || '').trim().slice(0, 60);
+        const artist = String(body.artist || '').trim().slice(0, 200);
+        const title = String(body.title || '').trim().slice(0, 200);
+        const pitchNum = parseInt(body.pitch, 10);
+        if (!queueId || !singer || !artist || !title) {
+            return res.status(400).json({ error: 'queue-edit needs a queueId, a singer, an artist, and a title.' });
+        }
+        command.queueId = queueId;
+        command.singer = singer;
+        command.artist = artist;
+        command.title = title;
+        command.pitch = !isNaN(pitchNum) ? Math.max(-5, Math.min(5, pitchNum)) : 0;
+    } else if (type === 'queue-clear') {
+        // Clear the whole player queue (the dashboard's Clear
+        // Rotation button, v3.9.17 queue mirror). The inbox is
+        // untouched, and the rotation counter resets to 1.
     }
     const state = loadPlayerState(found.venue);
     if (state.pendingCommands.length >= 500) {
@@ -2205,7 +2507,13 @@ app.post('/api/admin/venues/:id/inbox/:requestId/accept', requireAdmin, (req, re
             timestamp: new Date().toISOString(),
             ...(item.trackId ? { trackId: item.trackId } : {})
         });
-        ps.pendingCommands.push(acceptRequestCommandFor(item, requestId));
+        // v3.9.17: the dashboard picks the karaoke track first
+        // (in the track picker) and sends its trackId here; the
+        // player adds that exact track, no dialog. A body trackId
+        // (the host's pick) wins over the singer's own trackId.
+        const pickedTrackId = (req.body && typeof req.body.trackId === 'string') ? req.body.trackId.trim().slice(0, 100) : '';
+        const cmdItem = pickedTrackId ? Object.assign({}, item, { trackId: pickedTrackId }) : item;
+        ps.pendingCommands.push(acceptRequestCommandFor(cmdItem, requestId));
         ps.updatedAt = new Date().toISOString();
         savePlayerState(ps);
         saveHost(h.accountId);
@@ -2245,6 +2553,44 @@ app.post('/api/admin/venues/:id/player-dismiss-request', requireAdmin, (req, res
     const requestId = String((req.body || {}).requestId || '');
     const state = loadPlayerState(found.venue);
     state.pendingRequests = state.pendingRequests.filter(r => String(r.id) !== requestId);
+    savePlayerState(state);
+    res.json({ success: true });
+});
+
+// v3.9.17: Change file, player side. The host taps "Change
+// file" on a queue item in the player, but the track picker
+// lives in the dashboard, so the player asks the dashboard to
+// open it for that queued song. The dashboard sees
+// pendingChangeFile on its next player-state poll (and the
+// player also posts it over the link BroadcastChannel for a
+// dashboard open in the same browser), opens the picker, and
+// clears the request. The pick comes back as a
+// queue-change-file command.
+app.post('/api/admin/venues/:id/player-change-file-request', requireAdmin, (req, res) => {
+    const found = ownPlayerVenue(req, res);
+    if (!found) return;
+    const body = req.body || {};
+    const queueId = String(body.queueId || '').trim().slice(0, 100);
+    const singer = String(body.singer || '').trim().slice(0, 60);
+    const artist = String(body.artist || '').trim().slice(0, 200);
+    const title = String(body.title || '').trim().slice(0, 200);
+    const currentTrackId = String(body.currentTrackId || '').trim().slice(0, 100);
+    if (!queueId || !artist || !title) {
+        return res.status(400).json({ error: 'player-change-file-request needs a queueId, an artist, and a title.' });
+    }
+    const state = loadPlayerState(found.venue);
+    state.pendingChangeFile = {
+        queueId, singer, artist, title, currentTrackId,
+        requestedAt: new Date().toISOString()
+    };
+    savePlayerState(state);
+    res.json({ success: true });
+});
+app.post('/api/admin/venues/:id/player-change-file-clear', requireAdmin, (req, res) => {
+    const found = ownPlayerVenue(req, res);
+    if (!found) return;
+    const state = loadPlayerState(found.venue);
+    state.pendingChangeFile = null;
     savePlayerState(state);
     res.json({ success: true });
 });
