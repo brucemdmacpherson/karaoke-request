@@ -16,12 +16,6 @@
     #lyricsBox { margin: 3vh auto 0; width: min(90vw, 900px); display: none; }
     #lyricsBox .lrc-prev, #lyricsBox .lrc-next { font-size: min(3.5vh, 28px); color: #888; }
     #lyricsBox .lrc-now { font-size: min(6vh, 48px); font-weight: bold; color: #fff; margin: 1vh 0; }
-    #nextLine { font-size: min(3.5vh, 28px); color: #888; padding: 1vh 10px; }
-    #waiting { font-size: min(6vh, 48px); color: #666; padding-top: 12vh; }
-    #nextSingersList { list-style: none; margin: 2vh auto 0; padding: 0; width: min(80vw, 800px); text-align: left; }
-    #nextSingersList li { font-size: min(5vh, 40px); padding: 1vh 10px; border-bottom: 1px solid #333; }
-    #nextSingersList li .num { color: #ffd23f; font-weight: bold; margin-right: 12px; }
-    #nextSingersList li .song { color: #ccc; }
     #messageBar { position: relative; z-index: 2; background: rgba(20,20,20,0.85); color: #ffd23f; font-size: min(3.2vh, 26px); padding: 1vh 10px; display: none; }
     /* v3.9.52: the ticker bar hugs the bottom of the screen with
        no top margin, and its sides are inset 10 px so the graphic
@@ -73,8 +67,7 @@
     body.playing-visual #bgImage,
     body.playing-visual #logoImg,
     body.playing-visual #singerName,
-    body.playing-visual #songTitle,
-    body.playing-visual #nextLine { display: none !important; }
+    body.playing-visual #songTitle { display: none !important; }
     #fsBtn { position: fixed; top: 12px; right: 12px; z-index: 4; background: rgba(20,20,20,0.85); color: #fff; border: 1px solid #666; border-radius: 6px; padding: 8px 14px; font-size: 15px; cursor: pointer; }
     #fsBtn:hover { border-color: #ffd23f; }
     #fsStatus { position: fixed; left: 50%; bottom: 64px; transform: translateX(-50%); z-index: 4; background: rgba(20,20,20,0.9); color: #ffd23f; border: 1px solid #666; border-radius: 6px; padding: 8px 16px; font-size: 16px; display: none; }
@@ -89,15 +82,12 @@
 <div id="content">
     <div id="singerName"></div>
     <div id="songTitle"></div>
-    <div id="waiting">Waiting for the next song...</div>
-    <div id="nextSingersWrap" style="display:none">
-        <div style="font-size:min(4vh,32px); color:#ffd23f; margin-top:2vh">Coming up</div>
-        <ul id="nextSingersList"></ul>
-    </div>
+    <!-- v3.9.52: no waiting placeholder and no separate Coming
+         up list: queued singers appear on this screen ONLY in
+         the ticker. -->
     <canvas id="cdgCanvas" width="300" height="216" style="display:none"></canvas>
     <video id="videoEl" muted playsinline style="display:none"></video>
     <div id="lyricsBox"></div>
-    <div id="nextLine"></div>
 </div>
 <div id="overlayLayer"></div>
 <div id="messageBar"></div>

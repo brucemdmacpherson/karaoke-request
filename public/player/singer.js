@@ -381,39 +381,18 @@
         decoder.reset();
         decoder.render(ctx);
         updatePlayingClass();
-        $('waiting').style.display = 'none';
-        $('nextSingersWrap').style.display = 'block';
         canvas.style.display = 'none';
         videoEl.style.display = 'none';
         videoEl.pause();
         $('lyricsBox').style.display = 'none';
         $('singerName').textContent = '';
         $('songTitle').textContent = '';
-        $('nextLine').textContent = '';
-        var list = $('nextSingersList');
-        list.innerHTML = '';
-        var shown = nextSingers.slice(0, 3);
-        if (!shown.length) {
-            $('waiting').style.display = 'block';
-            $('nextSingersWrap').style.display = 'none';
-            $('waiting').textContent = 'Waiting for the next song...';
-        } else {
-            shown.forEach(function (q, i) {
-                var li = document.createElement('li');
-                var num = document.createElement('span');
-                num.className = 'num';
-                num.textContent = (i + 1) + '.';
-                var name = document.createElement('span');
-                name.textContent = (q.singer || 'Next singer') + ' ';
-                var song = document.createElement('span');
-                song.className = 'song';
-                song.textContent = (q.artist ? q.artist + ' - ' : '') + q.title;
-                li.appendChild(num);
-                li.appendChild(name);
-                li.appendChild(song);
-                list.appendChild(li);
-            });
-        }
+        // v3.9.52: idle shows NOTHING but the ticker. The old
+        // idle screen listed the next singers separately and,
+        // with an empty queue, showed a "Waiting for the next
+        // song..." placeholder; Bruce's rule is that queued
+        // singers appear nowhere on this screen except in the
+        // ticker, and there is never a waiting placeholder.
         updateTicker();
     }
 
@@ -470,6 +449,12 @@
 
     function applyQueue(msg) {
         nextSingers = msg.nextSingers || [];
+        // v3.9.52: the queue broadcast has always carried the
+        // ticker settings; this handler used to ignore them, so
+        // the ticker only picked settings up when a state
+        // message happened to follow. Apply them here, where the
+        // next-singers list itself arrives.
+        if (msg.settings) settings = msg.settings;
         // v3.9.39: the operator's queue message carries idle:true
         // when nothing is playing (it always did; nobody read it).
         // Going idle here covers every path that clears the track
@@ -524,12 +509,9 @@
         // v3.9.14: the operator says when the .cdg has no graphics;
         // the fetch below confirms it once the bytes arrive.
         cdgEmpty = !!msg.cdgEmpty;
-        $('waiting').style.display = 'none';
-        $('nextSingersWrap').style.display = 'none';
         currentSinger = msg.singer ? msg.singer : '';
         $('singerName').textContent = currentSinger;
         $('songTitle').textContent = (msg.artist ? msg.artist + ' - ' : '') + msg.title;
-        $('nextLine').textContent = msg.nextSinger ? 'Next up: ' + msg.nextSinger : '';
         decoder.reset();
         lastPacket = 0;
         cdgData = null;
@@ -667,9 +649,6 @@
         if (msg.singer !== undefined) {
             currentSinger = msg.singer ? msg.singer : '';
             $('singerName').textContent = currentSinger;
-        }
-        if (msg.nextSinger !== undefined) {
-            $('nextLine').textContent = msg.nextSinger ? 'Next up: ' + msg.nextSinger : '';
         }
         if (kind === 'cdg' && cdgData) {
             // v3.9.52: a Play after a Stop repaints the stage the
