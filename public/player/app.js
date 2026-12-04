@@ -2511,7 +2511,9 @@ function renderQueue() {
         num.textContent = (idx + 1) + '.';
         const singer = document.createElement('span');
         singer.className = 'singer';
-        singer.textContent = item.singer ? item.singer : '';
+        // v3.9.52: initials (edited with the pencil button) ride
+        // along in parens when the host set them.
+        singer.textContent = item.singer ? item.singer + (item.initials ? ' (' + item.initials + ')' : '') : '';
         const title = document.createElement('span');
         title.className = 'title';
         title.textContent = (item.artist ? item.artist + ' - ' : '') + item.title;
@@ -2522,14 +2524,18 @@ function renderQueue() {
         if (item.singer) li.appendChild(singer);
         li.appendChild(title);
         li.appendChild(badge);
-        const mkBtn = (label, fn) => {
+        // v3.9.52: the queue row buttons are symbols, not words
+        // (Bruce item 12); the word lives in the title tooltip.
+        const mkBtn = (label, titleText, fn) => {
             const b = document.createElement('button');
             b.type = 'button';
             b.textContent = label;
+            b.title = titleText;
+            b.setAttribute('aria-label', titleText);
             b.addEventListener('click', fn);
             return b;
         };
-        li.appendChild(mkBtn('Play', async () => {
+        li.appendChild(mkBtn('▶', 'Play', async () => {
             state.queue.play(item.queueId);
             saveQueueSession();
             refreshQueue();
@@ -2537,31 +2543,33 @@ function renderQueue() {
             // the 6 s automatic crossfade.
             await loadTrack(item, true, 0, undefined, PLAY_FADE_MS);
         }));
-        li.appendChild(mkBtn(item.paused ? 'Resume' : 'Pause', () => {
+        li.appendChild(mkBtn(item.paused ? '▶' : '⏸', item.paused ? 'Resume singer' : 'Pause singer', () => {
             state.queue.setPaused(item.queueId);
             saveQueueSession();
             refreshQueue();
         }));
-        // v3.9.17: swap the karaoke file of a queued song (the
-        // wrong version was picked). The track picker lives in the
-        // dashboard now, so this asks the dashboard to open it for
-        // this song; the pick comes back as a queue-change-file
-        // command. The singer, pitch, rotation and position are
-        // kept.
-        li.appendChild(mkBtn('Change file', () => {
+        // Swap the karaoke file of a queued song (the wrong
+        // version was picked); the pick comes back as a
+        // queue-change-file command. The singer, pitch, rotation
+        // and position are kept.
+        li.appendChild(mkBtn('🎵', 'Change file', () => {
             requestChangeFile(item);
         }));
-        li.appendChild(mkBtn('Up', () => {
+        // v3.9.52: edit the singer's name and initials.
+        li.appendChild(mkBtn('✎', 'Edit singer name and initials', () => {
+            openEditSingerDialog(item);
+        }));
+        li.appendChild(mkBtn('↑', 'Move up', () => {
             state.queue.move(item.queueId, 'up');
             saveQueueSession();
             refreshQueue();
         }));
-        li.appendChild(mkBtn('Down', () => {
+        li.appendChild(mkBtn('↓', 'Move down', () => {
             state.queue.move(item.queueId, 'down');
             saveQueueSession();
             refreshQueue();
         }));
-        li.appendChild(mkBtn('Remove', () => {
+        li.appendChild(mkBtn('✕', 'Remove', () => {
             const wasPlaying = state.queue.state.nowPlaying === item.queueId;
             state.queue.remove(item.queueId);
             saveQueueSession();
@@ -2705,7 +2713,7 @@ function syncBody() {
     return {
         queue: q.queue.map(item => ({
             queueId: item.queueId, trackId: item.trackId, artist: item.artist,
-            title: item.title, singer: item.singer, kind: item.kind,
+            title: item.title, singer: item.singer, initials: item.initials || '', kind: item.kind,
             rotation: item.rotation, paused: !!item.paused,
             pitch: (typeof item.pitch === 'number' && !isNaN(item.pitch)) ? item.pitch : 0
         })),
@@ -3167,6 +3175,37 @@ async function handleAcceptRequest(cmd) {
     refreshQueue();
     await ackPendingRequest(req.requestId);
     setStatus('Added ' + track.title + ' for ' + req.name + '.');
+}
+
+// --- Edit singer (v3.9.52) ---------------------------------------------------
+// The pencil button on a queue row: fix a singer's name, or set
+// the initials the rotation uses for them, without removing and
+// re-adding the song. Initials ride along in the server sync
+// (syncBody) so the dashboard mirror shows the same ones;
+// blank initials clear back to the dashboard's name-derived
+// default.
+let editSingerItem = null;
+
+function openEditSingerDialog(item) {
+    if (!item) return;
+    editSingerItem = item;
+    $('editSingerName').value = item.singer || '';
+    $('editSingerInitials').value = item.initials || '';
+    $('editSingerDialog').showModal();
+    $('editSingerName').focus();
+    $('editSingerName').select();
+}
+
+function saveEditSinger() {
+    const item = editSingerItem;
+    editSingerItem = null;
+    $('editSingerDialog').close();
+    if (!item) return;
+    item.singer = $('editSingerName').value.trim();
+    item.initials = $('editSingerInitials').value.trim().toUpperCase();
+    saveQueueSession();
+    refreshQueue();
+    syncNow();
 }
 
 // --- Change file (v3.9.17) ---------------------------------------------------
@@ -4233,6 +4272,12 @@ function wireUI() {
         singerWindow = window.open(url, 'karaoke-singer', 'width=1280,height=720');
     });
     $('editSaveBtn').addEventListener('click', saveEdit);
+    // v3.9.52: the queue row's pencil button (edit singer).
+    $('editSingerSaveBtn').addEventListener('click', saveEditSinger);
+    $('editSingerCancelBtn').addEventListener('click', () => {
+        editSingerItem = null;
+        $('editSingerDialog').close();
+    });
     $('editCancelBtn').addEventListener('click', () => {
         $('editPanel').style.display = 'none';
         editingTrackId = null;
@@ -4574,7 +4619,7 @@ async function init() {
         loadLibraryFromDb, searchLibrary, loadTrack,
         resolver: function () { return resolver; },
         initServerLink, applyServerCommands, applyServerRequests,
-        handleAcceptRequest, requestChangeFile,
+        handleAcceptRequest, requestChangeFile, openEditSingerDialog, saveEditSinger,
         ackPendingRequest,
         setPendingReason,
         singerCapError,
