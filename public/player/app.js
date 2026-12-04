@@ -2654,7 +2654,12 @@ async function saveEdit() {
         setStatus('Could not save the edit.');
         return;
     }
-    setStatus('Saved. Edits survive re-imports; use "Sync changes to LYRX XML" below to write them back to the database.');
+    // v3.9.52: mid-song, the heavy push (catalog rebuild, library
+    // backup upload) waits until the song finishes so playback
+    // does not stutter; the edit itself is already saved above.
+    setStatus(karaokeSongPlaying()
+        ? 'Saved. A song is playing, so the catalog and backup sync after it finishes; use "Sync changes to LYRX XML" below to write edits back to the database.'
+        : 'Saved. Edits survive re-imports; use "Sync changes to LYRX XML" below to write them back to the database.');
     $('editPanel').style.display = 'none';
     editingTrackId = null;
     await searchLibrary($('librarySearch').value.trim());
@@ -2765,11 +2770,30 @@ function updateServerSongbookSet(value) {
         catalogForcePush = true;
     }
 }
+// v3.9.52: is a karaoke song playing right now (as opposed to
+// filler, or nothing)? The heavy library writes below (building
+// and uploading the full-library backup, rebuilding the singer
+// catalog) are deferred while one is: saving a track edit
+// mid-song used to kick off a full-library rebuild + chunked
+// upload on the next sync round and the playing song stuttered.
+// The edit itself is NOT deferred: it lands in memory and in
+// IndexedDB at once (saveEdit), only the heavy push waits for
+// the song to finish. Filler does not block: it is the gap
+// between songs, and its audio does not run through the local
+// decode pipeline the push would starve.
+function karaokeSongPlaying() {
+    return !!(state.current && state.playing && !isFillerCurrent());
+}
+
 function catalogForPush() {
     // v3.9.17: a songbook catalog on the server wins. The player
     // never pushes the library catalog while one is set.
     if (serverSongbookSet) return null;
     if (state.catalogVersion <= state.catalogSyncedVersion) return null;
+    // v3.9.52: defer the rebuild while a karaoke song plays (see
+    // karaokeSongPlaying). The version stays unsynced, so the
+    // first poll after the song ends pushes it.
+    if (karaokeSongPlaying()) return null;
     if (!catalogForcePush && Date.now() - lastCatalogAttemptAt < 60000) return null;
     catalogForcePush = false;
     if (!catalogCache || catalogCacheVersion !== state.catalogVersion) {
@@ -2801,6 +2825,14 @@ function markBackupDirty() {
 }
 function backupForPush() {
     if (!state.backupDirty) return null;
+    // v3.9.52: defer the automatic push while a karaoke song
+    // plays (see karaokeSongPlaying): building the full-library
+    // copy plus the chunked upload is the heavy file work that
+    // stuttered playback after a mid-song edit. The dirty flag
+    // stays set, so the first poll after the song ends pushes
+    // it. A manual "Back up now" (backupForce) is the host's
+    // explicit click and still goes at once.
+    if (!backupForce && karaokeSongPlaying()) return null;
     if (!backupForce && Date.now() - state.lastBackupPushAt < 60000) return null;
     backupForce = false;
     if (!backupCache || backupCacheVersion !== state.backupVersion) {
@@ -4584,7 +4616,7 @@ async function init() {
         loadOverlays, saveOverlays, migrateLogoOverlay, broadcastOverlays,
         resolveVenueId, migrateVenueSettings, updateSingerMirror,
         saveSetting, setFillerStatus, fadeOutFiller, autoMusicOn,
-        isFillerCurrent, onTrackEnded,
+        isFillerCurrent, onTrackEnded, karaokeSongPlaying,
         // v3.9.29: silence / dead-air cutover.
         checkSilenceCutover, onSilenceCutover, fillerLooksStartable,
         getSilenceConstants: () => ({ minRemainingS: SILENCE_MIN_REMAINING_S, cutoverMs: SILENCE_CUTOVER_MS, rmsThreshold: SILENCE_RMS_THRESHOLD, checkMs: SILENCE_CHECK_MS }),
