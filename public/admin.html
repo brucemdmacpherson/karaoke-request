@@ -3360,7 +3360,11 @@
             const sung = await (await adminFetch('/api/sung')).json();
             document.getElementById('sungCount').innerText = sung.length ? `(${sung.length})` : '';
             // Show the Undo button only when there's a sung item to restore.
-            document.getElementById('undoSungBtn').classList.toggle('hidden', sung.length === 0);
+            // v3.9.38: /api/sung now also carries songs the player
+            // marked sung (fromPlayer), and Undo only restores
+            // locally-marked ones, so the button needs a local
+            // entry, not just any entry.
+            document.getElementById('undoSungBtn').classList.toggle('hidden', !sung.some(s => !s.fromPlayer));
             document.getElementById('sungList').innerHTML = sung.length === 0
                 ? '<div class="text-sm text-gray-400">Nobody has sung yet tonight.</div>'
                 : sung.map(s => `

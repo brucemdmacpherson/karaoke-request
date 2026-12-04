@@ -368,10 +368,18 @@
     // --- next singers + ticker --------------------------------------------
     function showIdle() {
         kind = null;
+        currentTrackId = null;
         playing = false;
         songStartedAt = 0;
         cdgEmpty = false;
         currentSinger = '';
+        // v3.9.39: wipe the CDG decoder as well as hiding the
+        // canvas. The canvas keeps its last painted frame (the
+        // Sound Choice logo at the end of a song) until it is
+        // repainted, so a hidden-then-reshown canvas would flash
+        // the stale lyrics; reset + render leaves it blank.
+        decoder.reset();
+        decoder.render(ctx);
         updatePlayingClass();
         $('waiting').style.display = 'none';
         $('nextSingersWrap').style.display = 'block';
@@ -462,7 +470,12 @@
 
     function applyQueue(msg) {
         nextSingers = msg.nextSingers || [];
-        if (!kind) showIdle();
+        // v3.9.39: the operator's queue message carries idle:true
+        // when nothing is playing (it always did; nobody read it).
+        // Going idle here covers every path that clears the track
+        // and broadcasts the queue, including a song removed or
+        // marked sung mid-show, not just a natural track end.
+        if (msg.idle || !kind) showIdle();
         else updateTicker();
     }
 
@@ -599,6 +612,17 @@
     }
 
     function applyState(msg) {
+        // v3.9.39: the operator broadcasts an explicit idle state
+        // when the track ends (state.current cleared). Go back to
+        // the background graphic: hide the CDG canvas, clear the
+        // singer/song, show the next singers. This must come
+        // before the re-ask below: an idle display has no song,
+        // and asking for one would restart the hello timer for a
+        // song that does not exist.
+        if (msg.idle) {
+            showIdle();
+            return;
+        }
         // v3.9.17: the operator's heartbeat carries the current
         // track id. If this display has no song, or is showing a
         // different track than the operator is playing, it missed
@@ -699,6 +723,7 @@
     window.__singer = function () {
         return {
             kind: kind,
+            idle: !kind,
             playing: playing,
             cdgEmpty: cdgEmpty,
             cdgSource: cdgSource,
