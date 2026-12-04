@@ -267,27 +267,26 @@ async function fadeSpotifyTo(target, ms) {
 }
 
 // --- silence / dead-air cutover (v3.9.29) ---------------------------------
-// A karaoke track with a long silent tail (or a quiet intro/outro
-// gap) used to sit in dead air until its duration ran out. When
-// the track has gone quiet with at least SILENCE_MIN_REMAINING_S
-// still to play, end it as if it had finished and let the auto
-// filler music take over instead.
-// v3.9.52: the Auto start checkbox (auto music) has exactly one
-// job: start the filler. It never starts a karaoke track. Most
-// songs have sound right up to the last ~20 s, so the final
-// SILENCE_MIN_REMAINING_S of a track is now covered too: when the
-// track is inside that end window and the audio has really gone
-// silent (sustained RMS silence, measured on the analyser), the
-// cutover fires there as well, so the filler starts over the
-// silent tail instead of the room sitting in dead air until the
-// duration runs out and the host having to press a button. A
-// normal ending (sound until the track truly ends) is untouched:
-// no sustained silence, no cutover. Both regimes share the same
-// gates: a karaoke track playing through the pipeline, and filler
-// that looks startable (filler mode on AND auto music on), so the
-// cutover can never fire with nothing to take over, and it never
-// advances the queue by itself: onTrackEnded starts the filler
-// first when auto music is on.
+// The Auto start checkbox (auto music) has exactly one job: start
+// the filler when a karaoke track's audio has ended before its
+// file has. It never starts a karaoke track.
+// v3.9.53: the cutover is an END-OF-TRACK detector only. Karaoke
+// tracks commonly begin with silence, and that opening silence
+// must never end the song. A silent run counts only when all of
+// these are true: the current track has already produced real,
+// non-silent audio; its duration is known and finite; and the
+// playback position is inside the final
+// SILENCE_MIN_REMAINING_S. Sustained silence anywhere earlier in
+// the track (including a silent intro, however long) is ignored.
+// When those gates pass, the filler starts over the silent tail
+// instead of the room sitting in dead air until the duration runs
+// out and the host having to press a button. A normal ending
+// (sound until the track truly ends) is untouched: no sustained
+// end silence, no cutover. Filler must also look startable
+// (filler mode on AND auto music on), so the cutover can never
+// fire with nothing to take over, and it never advances the
+// queue by itself: onTrackEnded starts the filler first when
+// auto music is on.
 // The level is the real output of the SoundTouch pipeline: the
 // AnalyserNode (created in ensureAudio) sits between the playback
 // node and the gain stage, so it sees the decoded track audio
@@ -307,11 +306,13 @@ async function fadeSpotifyTo(target, ms) {
 // whose audio was decoded). A video track with no decoded audio
 // plays through the video element, past the analyser, so its
 // silent tail is not cut over.
-const SILENCE_MIN_REMAINING_S = 20; // guard: only cut over with this much of the track left
-const SILENCE_CUTOVER_MS = 2500;    // silence must be sustained this long
+const SILENCE_MIN_REMAINING_S = 20; // only silence inside this final window can cut over
+const SILENCE_CUTOVER_MS = 2500;    // end-window silence must be sustained this long
 const SILENCE_RMS_THRESHOLD = 0.01; // RMS level (0..1, about -40 dBFS) below which audio counts as silent
 const SILENCE_CHECK_MS = 500;       // how often the hidden-tab interval re-checks
-let silenceSinceMs = 0;             // performance.now() when the current silent run began, 0 when not silent
+let silenceSinceMs = 0;             // performance.now() when the current eligible silent run began, 0 when not silent
+let silenceAudioHeard = false;      // the current track has produced non-silent audio
+let silenceCurrentTrack = null;     // the track object the two silence state values belong to
 let silenceCheckTimer = null;       // the hidden-tab interval, started once in init()
 
 // RMS level of the audio currently passing through the analyser
@@ -326,6 +327,19 @@ function analyserRms() {
         sum += v * v;
     }
     return Math.sqrt(sum / analyserBuf.length);
+}
+
+// Seconds remaining on the current track, or null unless the
+// duration AND the playback position are both known, finite
+// numbers and the duration is positive. An unknown duration can
+// never prove the track is in its end window, so it can never
+// cut over.
+function silenceRemainingSeconds(c) {
+    if (!c || !c.audioBuffer) return null;
+    const duration = Number(c.audioBuffer.duration);
+    const position = Number(currentPosition());
+    if (!Number.isFinite(duration) || duration <= 0 || !Number.isFinite(position)) return null;
+    return duration - Math.max(0, position);
 }
 
 // Does the filler look startable right now, so a cutover has
@@ -347,60 +361,70 @@ function fillerLooksStartable() {
 }
 
 // One silence sample. Called from tick() (visible tab) and from
-// the SILENCE_CHECK_MS interval (hidden tab). Resets the silent
-// run whenever anything disqualifies the cutover, so the
-// sustained-silence clock only ever measures one unbroken quiet
-// run on a karaoke track that has filler waiting to take over.
-// v3.9.52: the run is measured in BOTH regimes (mid-track and the
-// final SILENCE_MIN_REMAINING_S end window); which regime the
-// track is in is decided at the moment the cutover fires, from
-// the remaining time then, so a quiet run that straddles the
-// boundary still counts as one unbroken run.
+// the SILENCE_CHECK_MS interval (hidden tab). The heard-audio
+// state is sampled before the filler gate, so audio played while
+// filler was not yet startable still proves this track made
+// sound. A silent run starts only after that proof AND only
+// inside the known end window; every disqualifying sample resets
+// the run, so the clock measures one unbroken run of eligible
+// end-of-track silence.
 function checkSilenceCutover() {
     const c = state.current;
     // Karaoke tracks only, while playing, through the pipeline.
     // A filler track never cuts over: it is the thing the
     // cutover starts.
     if (!c || !c.audioBuffer || !state.playing || isFillerCurrent()) { silenceSinceMs = 0; return; }
-    // Never end a track early into silence when there is no
-    // filler to take over. fillerLooksStartable already requires
-    // auto music (the Auto start checkbox) to be on, so the
-    // cutover can never start anything while it is off.
-    if (!fillerLooksStartable()) { silenceSinceMs = 0; return; }
+    if (c !== silenceCurrentTrack) {
+        silenceCurrentTrack = c;
+        silenceSinceMs = 0;
+        silenceAudioHeard = false;
+    }
     const rms = analyserRms();
-    if (rms === null || rms >= SILENCE_RMS_THRESHOLD) { silenceSinceMs = 0; return; }
+    if (rms === null) { silenceSinceMs = 0; return; }
+    if (rms >= SILENCE_RMS_THRESHOLD) {
+        silenceAudioHeard = true;
+        silenceSinceMs = 0;
+        return;
+    }
+    // Silence before this track has made any sound is an intro,
+    // not an ending, no matter how long it lasts.
+    if (!silenceAudioHeard) { silenceSinceMs = 0; return; }
+    // Never end a track into silence when there is no filler to
+    // take over. fillerLooksStartable already requires auto
+    // music (the Auto start checkbox) to be on, so the cutover
+    // can never start anything while it is off.
+    if (!fillerLooksStartable()) { silenceSinceMs = 0; return; }
+    const remaining = silenceRemainingSeconds(c);
+    if (remaining === null || remaining > SILENCE_MIN_REMAINING_S) { silenceSinceMs = 0; return; }
     const now = performance.now();
     if (!silenceSinceMs) { silenceSinceMs = now; return; }
     if (now - silenceSinceMs >= SILENCE_CUTOVER_MS) {
         silenceSinceMs = 0;
-        // In the end window (less than SILENCE_MIN_REMAINING_S
-        // left) the same sustained silence fires the cutover;
-        // onSilenceCutover re-checks the regime itself.
-        onSilenceCutover(c.audioBuffer.duration - currentPosition() < SILENCE_MIN_REMAINING_S);
+        onSilenceCutover(true);
     }
 }
 
-// The cutover itself: re-check the guards at the moment of
+// The cutover itself: re-check every guard at the moment of
 // firing, then end the track exactly as if it had finished.
 // onTrackEnded marks it sung, then starts the filler (fading in
 // over CROSSFADE_MS) and falls back to the next singer when the
 // filler cannot start, so the room never gets dead air from a
 // cutover that had nothing to take over. The trackEnding guard
 // dedupes this against tick()'s end check and the pipeline end
-// callback. v3.9.52: endWindow says the track is inside its final
-// SILENCE_MIN_REMAINING_S; a mid-track cutover (endWindow false)
-// still keeps the SILENCE_MIN_REMAINING_S guard, while an
-// end-window cutover is by definition inside it and is allowed
-// through: the sustained silence behind it is the track's audio
-// having ended early, which is exactly what Auto start is for.
+// callback. v3.9.53: only an end-window call can fire, and only
+// when this track has been heard making sound and its known,
+// finite duration proves it is inside the final
+// SILENCE_MIN_REMAINING_S. A non-end-window call, an unheard
+// track, and an unknown duration all return without effect.
 function onSilenceCutover(endWindow) {
     const c = state.current;
+    if (!endWindow) return;
     if (!c || !c.audioBuffer || !state.playing || isFillerCurrent()) return;
-    if (!endWindow && c.audioBuffer.duration - currentPosition() < SILENCE_MIN_REMAINING_S) return;
+    if (c !== silenceCurrentTrack || !silenceAudioHeard) return;
+    const remaining = silenceRemainingSeconds(c);
+    if (remaining === null || remaining > SILENCE_MIN_REMAINING_S) return;
     if (!fillerLooksStartable()) return;
-    setStatus(endWindow
-        ? 'Silent ending: starting filler music over the quiet tail.'
-        : 'Silent tail: ending the track early and starting filler music.');
+    setStatus('Silent ending: starting filler music over the quiet tail.');
     onTrackEnded();
 }
 
@@ -2195,7 +2219,9 @@ function finishLoad(current, autoplay) {
     state.current = current;
     trackEnding = false; // v3.9.26: a new track re-arms the end guard
     stageStopped = false; // v3.9.52: a fresh track is cued, never stopped
-    silenceSinceMs = 0; // v3.9.29: a new track restarts the silence clock
+    silenceSinceMs = 0; // v3.9.53: a new track resets all silence state
+    silenceAudioHeard = false;
+    silenceCurrentTrack = current;
     state.position = 0;
     state.playing = false;
     state.duration = current.audioBuffer

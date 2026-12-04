@@ -1,3 +1,15 @@
+# Karaoke Request System v3.9.53 - Changes (2026-12-04)
+
+Change record: `2026-12-04 | Buddy | Muse | Muse Spark | Hotfix: the silence cutover is an end-of-track detector only, so a karaoke track's silent intro can no longer end it after a few seconds.`
+
+## FIXED in v3.9.53: silent intros no longer end karaoke tracks
+
+- **What Bruce reported.** On v3.9.52, karaoke tracks ended after about 2 seconds when the start of the song was silent. Karaoke tracks usually have silence at the beginning, and that silence must never be treated as the end of the song.
+- **Root cause.** In `public/player/app.js`, `checkSilenceCutover` measured any sustained silence and passed its location to `onSilenceCutover` as an `endWindow` flag, but a non-end-window call was still allowed to fire whenever more than 20 seconds remained. A silent intro at position 0 therefore satisfied the old mid-track regime and ended the track once the 2.5 second sustained-silence threshold elapsed.
+- **The fix.** The cutover now fires only for an eligible silent ending: the current track must already have produced non-silent audio, its decoded duration and playback position must both be known and finite, and the sustained silence must occur inside the final 20 seconds. All silence state (the current silent run, the heard-audio proof, and the track identity) resets when a new track loads. Silence with an unknown, NaN, or zero duration can never fire. Sustained silence in the final 20 seconds after the song has made sound still starts the filler as intended.
+- **Tests.** `tests/silence-end-window.test.js` now covers silence at position 0 with the full track remaining, silence with an unknown duration, and an intro-silence -> audio -> end-window-silence sequence that fires only at the end; those three tests fail on the v3.9.52 code. The existing end-window, Auto start off, loud-audio, and brief-gap tests stay green.
+- **How Bruce should test it.** Update the server (`sudo ./install.sh`), reload the player tab, and play a karaoke track that begins with several seconds of silence: it should keep playing into the song. Then play a track whose audio ends before its file does: the filler should start over the silent tail near the end.
+
 # Karaoke Request System v3.9.52 - Changes (2026-12-04)
 
 Change record: `2026-12-04 | Buddy | Muse | Muse Spark | Bruce's player batch: auto-start only starts filler over a silent ending (never a karaoke track), Stop clears the lyrics and re-cues the same singer, ticker margins and next-singers fixed, mid-song edits no longer stutter playback, library list shows Album, Prev/Next removed, dashboard cleaned up (no Player library note, U/R Karaoke Track DB rename, Songs Sung at the bottom), volume percentages, Add to Karaoke Track DB, title-only picker prefill with the change-file dialog in the player and Key shown as note names, queue buttons as symbols with a singer edit pencil, player warm-up overlay, and the album in the preview's current-singer line.`
