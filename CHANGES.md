@@ -1,3 +1,17 @@
+# Karaoke Request System v3.9.33 - Changes (2026-12-04)
+
+Change record: `2026-12-04 | Buddy | Muse | Muse Spark | Spotify tester page: live playback diagnostics show where the audio actually went.`
+
+## NEW in v3.9.33: a Spotify tester page (`/player/spotify-tester.html`)
+
+- **The problem it diagnoses.** Bruce reported the Spotify player thinks it is playing a song, but no song actually plays. The player decides it is playing because it sent the play command, but the sound comes from the Web Playback SDK device in the operator tab, so if Spotify is playing on a different device, nothing comes out of this tab. This page makes that visible instead of guessable.
+- **What it shows.** Link status (linked account name/email, Premium vs free, token present and when it expires, Client ID present), the SDK device in this tab (device ID, ready or not, device name, last SDK player-state event), and the current playback state from GET /me/player (is_playing, the active device name and ID, the track name/artists/URI, progress, volume, shuffle/repeat), plus the raw JSON.
+- **Where is the audio?** A banner at the top says it plainly: green when Spotify is playing on this tab's SDK device, red "AUDIO IS ELSEWHERE" with the other device's name when Spotify is playing somewhere else, and idle when nothing is playing or paused.
+- **Call log, with raw bodies.** Every Spotify API call the tester makes (transferPlayback, setShuffle, setRepeat, playOn, GET /me/player, /me, playlists, tracks, and the token endpoint) is logged with the request (endpoint, device_id, body) and the response (status, raw body or error). Raw bodies are shown, not just the status, so a 200 with a plain-text body instead of the usual empty 204 is visible. Access and refresh tokens are redacted in the log.
+- **Controls.** Link/Unlink (same PKCE flow as the player, same IndexedDB tokens; after Spotify sends the tab back to the player page it returns here automatically), pick a track from a playlist or Liked Songs or paste a track URI, Test Play (connects the SDK device, transfers playback to it, plays the chosen track, then reads back /me/player), Transfer Playback, Refresh State. Each action logs its result in the call log.
+- **Reuse, not duplication.** The tester uses the player's own `lib/spotify.js` helpers (createClient, createSdkPlayer) and `lib/db.js` (same IndexedDB tokens/profile/client ID). Three small read-only helpers were added to `lib/spotify.js` for it: `getPlaybackState()` (GET /me/player), `getLikedTracks()` and `getPlaylistTracks()` (names/artists for the picker). The filler playback path is untouched. The player page links the tester next to the CDG Tester link.
+- **How Bruce should test it.** Open https://karaokesinger.bmacpherson.ddns.net/player/spotify-tester.html, link if needed, pick a track (or paste a URI), hit Test Play, and report the banner plus the call log and the /me/player state: if the banner says AUDIO IS ELSEWHERE, note the device name; if it says playing on this tab's SDK device and there is still no sound, the problem is volume, the speaker, or the browser, not which device Spotify picked.
+
 # Karaoke Request System v3.9.31 - Changes (2026-12-03)
 
 Change record: `2026-12-03 | Buddy | Muse | Muse Spark | Restore the server-side filler volume code lost in the v3.9.29 rebase.`

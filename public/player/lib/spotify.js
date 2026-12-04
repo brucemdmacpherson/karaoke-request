@@ -246,6 +246,24 @@
                 }
                 return uris;
             },
+            // v3.9.33 (Spotify tester): the track picker needs
+            // names/artists, not just URIs, and the tester needs
+            // the live playback state. Both are plain GETs through
+            // the same api() helper, so they get the same token
+            // refresh and 401 retry as every other call.
+            getLikedTracks: function (limit) {
+                return api('/me/tracks?limit=' + (limit || 50));
+            },
+            getPlaylistTracks: function (playlistId, limit) {
+                return api('/playlists/' + encodeURIComponent(playlistId) + '/tracks?limit=' + (limit || 50));
+            },
+            // Current playback state: is_playing, the active
+            // device, the track, progress, volume, shuffle/repeat.
+            // Returns null when Spotify reports 204 (no active
+            // playback at all).
+            getPlaybackState: function () {
+                return api('/me/player');
+            },
             transferPlayback: function (deviceId, play) {
                 return api('/me/player', {
                     method: 'PUT',
