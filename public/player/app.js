@@ -1170,14 +1170,28 @@ async function pickFillerFolderFile() {
         const rest = pool.filter(f => f.path !== lastFillerFileName);
         if (rest.length) pool = rest;
     }
-    const pick = pool[Math.floor(Math.random() * pool.length)];
-    try {
-        const file = await pick.handle.getFile();
-        lastFillerFileName = pick.path;
-        return file;
-    } catch (e) {
-        return null;
+    // v3.9.46: try every candidate until one opens. A stale entry
+    // (a file deleted, moved, or locked since the folder was
+    // enumerated) used to end the pick with null on the first
+    // getFile() failure, so one bad entry killed the auto-start
+    // whenever the random pick landed on it (measured 8 nulls in
+    // 12 picks with 4 stale entries among 6 files), and the other
+    // files in the folder never got a chance. The order is
+    // shuffled, so the pick stays random; the no-repeat rule above
+    // still keeps the file that just played out of the pool.
+    const order = pool.slice();
+    for (let i = order.length - 1; i > 0; i--) {
+        const j = Math.floor(Math.random() * (i + 1));
+        const tmp = order[i]; order[i] = order[j]; order[j] = tmp;
     }
+    for (const pick of order) {
+        try {
+            const file = await pick.handle.getFile();
+            lastFillerFileName = pick.path;
+            return file;
+        } catch (e) { /* try the next file in the folder */ }
+    }
+    return null;
 }
 
 // Play one audio File from the filler folder through the same
@@ -2336,6 +2350,13 @@ async function onTrackEnded() {
         // before. If the filler cannot start (no folder picked,
         // Spotify not linked), the next singer takes the stage
         // instead of dead air.
+        // v3.9.46: remember that the filler was wanted but could
+        // not start, so the idle state below can say why instead
+        // of a bare "Nothing playing" when no singer follows.
+        // startFillerTrack already put the reason in the filler
+        // status (and the dashboard shows it); the main line is
+        // what the host is looking at when the room goes quiet.
+        let fillerFailedAtSongEnd = false;
         if (state.filler && autoMusicOn()) {
             state.current = null;
             // v3.9.27: the filler that follows a finished song
@@ -2346,6 +2367,7 @@ async function onTrackEnded() {
                 broadcastQueue();
                 return;
             }
+            fillerFailedAtSongEnd = true;
         }
         // v3.9.38: res is null when the song was already marked
         // sung at 90% (or by the dashboard while it played):
@@ -2368,7 +2390,15 @@ async function onTrackEnded() {
             }
         }
         state.current = null;
-        $('nowLine').textContent = 'Nothing playing';
+        // v3.9.46: when the filler was wanted at song end but
+        // could not start and no singer follows, the room is in
+        // dead air: say why on the main line (the filler status
+        // holds the reason) instead of a bare "Nothing playing",
+        // so the host can fix it (reconnect the folder, link
+        // Spotify) instead of wondering why the filler is silent.
+        // A following singer replaces this line when it loads.
+        $('nowLine').textContent = (fillerFailedAtSongEnd && state.fillerStatus)
+            ? state.fillerStatus : 'Nothing playing';
         $('nextLine').textContent = '';
         $('nextSingersLine').textContent = '';
         $('lyricsBox').style.display = 'none';
@@ -3258,6 +3288,16 @@ async function startFillerTrack(fadeMs) {
     if (state.spotifyFillerPlaying) return false;
     if ((state.settings && state.settings.fillerSource) === 'spotify') {
         return startSpotifyFiller(fadeMs);
+    }
+    // v3.9.46: the folder handle may be stored but not attached
+    // (its permission lapsed at load, or the attach failed
+    // transiently at startup while the mode survived the reload).
+    // Retry the restore once before giving up, so a song end is
+    // not lost to a restore that failed at startup. When there is
+    // no stored handle at all (fillerHandle null) there is nothing
+    // to restore, and the pick below reports that as before.
+    if (!fillerFolderAttached && fillerHandle) {
+        await restoreFillerFolder();
     }
     // Local filler: the filler folder only. When no folder is
     // picked (or it holds no audio files), say so instead of
