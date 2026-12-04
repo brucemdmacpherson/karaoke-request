@@ -66,7 +66,8 @@ const state = {
     spotifyLastTrackUri: ''  // current Spotify track, to spot track changes
 };
 
-let audioCtx = null, gainNode = null;
+let audioCtx = null, gainNode = null, analyserNode = null;
+let analyserBuf = null; // reused time-domain scratch buffer for the silence check (v3.9.29)
 let soundTouch = null, filter = null, webNode = null;
 let decoder = window.CdgDecoder.createDecoder();
 let lastCdgPacket = 0;
@@ -78,6 +79,17 @@ let editingTrackId = null;
 const cdgCanvas = $('cdgCanvas');
 const cdgCtx = cdgCanvas.getContext('2d');
 const videoEl = $('videoEl');
+
+// v3.9.26: a video track whose audio could not be decoded has no
+// audio pipeline, so its end was only seen by tick()'s video
+// branch, which never runs while the tab is hidden
+// (requestAnimationFrame is paused). The element's own 'ended'
+// event fires regardless of tab visibility. It only advances such
+// a track; audio-driven tracks are handled by the pipeline
+// callback, and the onTrackEnded guard dedupes any overlap.
+videoEl.addEventListener('ended', () => {
+    if (state.current && state.current.kind === 'video' && !state.current.audioBuffer) onTrackEnded();
+});
 
 let rootHandle = null;      // FileSystemDirectoryHandle (retained)
 let rootName = '';
@@ -113,6 +125,16 @@ function ensureAudio() {
         gainNode = audioCtx.createGain();
         gainNode.gain.value = state.volume * fadeLevel;
         gainNode.connect(audioCtx.destination);
+        // v3.9.29: silence / dead-air cutover. The analyser sits
+        // between the playback node and the gain stage, so it
+        // measures the decoded track audio itself: the volume
+        // slider and the fades (which act on the gain stage
+        // after it) cannot fool the measurement, and it is a
+        // pass-through, so nothing audible changes.
+        analyserNode = audioCtx.createAnalyser();
+        analyserNode.fftSize = 2048;
+        analyserBuf = new Uint8Array(analyserNode.fftSize);
+        analyserNode.connect(gainNode);
     }
     if (audioCtx.state === 'suspended') audioCtx.resume();
     return audioCtx;
@@ -120,25 +142,42 @@ function ensureAudio() {
 
 // --- fades (v3.9.12) ---------------------------------------------------------
 // Filler music fades in when it starts and fades out when it
-// stops, instead of cutting in and out abruptly. The fade is a
-// ~2 second ramp. Local audio ramps the Web Audio gain (the
-// player's volume slider is the full level; the fade is a
-// multiplier on it). Spotify ramps the Web Playback SDK volume
-// in small steps. One generation counter cancels a fade when a
-// newer one starts, so a quick Stop then Play never leaves the
-// volume stuck halfway.
-const FADE_MS = 2000;
+// stops, instead of cutting in and out abruptly. Local audio
+// ramps the Web Audio gain (the player's volume slider is the
+// full level; the fade is a multiplier on it). Spotify ramps
+// the Web Playback SDK volume in small steps. One generation
+// counter cancels a fade when a newer one starts, so a quick
+// Stop then Play never leaves the volume stuck halfway.
+// Two durations (v3.9.27): FADE_MS is the plain fade for
+// starting filler from silence and stopping it to silence.
+// CROSSFADE_MS is the longer crossfade between consecutive
+// songs: when a track ends and the next song or filler starts,
+// or when filler gives way to the next singer, the transition
+// runs over CROSSFADE_MS. Local audio shares one gain stage
+// and one generation counter, so the crossfade is sequential,
+// not a sample-level overlap: the side that still has audio
+// fades over CROSSFADE_MS, and when the outgoing track has
+// already ended the incoming one fades in over CROSSFADE_MS.
+const FADE_MS = 3000;
+const CROSSFADE_MS = 6000;
 const FADE_STEP_MS = 50;
 let fadeLevel = 1;          // local gain multiplier, 0..1
 let spotifyFadeLevel = 1;   // Spotify volume multiplier, 0..1
 let fadeGen = 0;
 
 function applyGain() {
-    if (gainNode) gainNode.gain.value = state.volume * fadeLevel;
+    // v3.9.28: local filler plays through this gain too, but at
+    // the filler volume, not the karaoke volume: when the current
+    // track is a filler pseudo item, the filler volume multiplies
+    // in. Karaoke tracks keep state.volume unchanged.
+    if (gainNode) gainNode.gain.value = state.volume * fadeLevel * (isFillerCurrent() ? fillerVolumeLevel() : 1);
 }
 
 function applySpotifyVolume() {
-    if (state.spotifyPlayer) state.spotifyPlayer.setVolume(state.volume * spotifyFadeLevel).catch(() => {});
+    // v3.9.28: Spotify is filler-only, but the filler volume
+    // multiplies in only while a Spotify filler track is playing,
+    // so a stray call never ducks anything else.
+    if (state.spotifyPlayer) state.spotifyPlayer.setVolume(state.volume * (state.spotifyFillerPlaying ? fillerVolumeLevel() : 1) * spotifyFadeLevel).catch(() => {});
 }
 
 // Stop any fade in progress and restore full volume. Used when a
@@ -174,6 +213,116 @@ async function fadeLocalTo(target, ms) {
 
 async function fadeSpotifyTo(target, ms) {
     return rampTo(() => spotifyFadeLevel, v => { spotifyFadeLevel = v; applySpotifyVolume(); }, target, ms);
+}
+
+// --- silence / dead-air cutover (v3.9.29) ---------------------------------
+// A karaoke track with a long silent tail (or a quiet intro/outro
+// gap) used to sit in dead air until its duration ran out. When
+// the track has gone quiet with at least SILENCE_MIN_REMAINING_S
+// still to play, end it as if it had finished and let the auto
+// filler music take over instead. The guard is the point: a
+// track with less than 20 s left plays out naturally even if it
+// goes quiet, so a normal ending is never cut short.
+// The level is the real output of the SoundTouch pipeline: the
+// AnalyserNode (created in ensureAudio) sits between the playback
+// node and the gain stage, so it sees the decoded track audio
+// before the volume slider and the fades. Silence is an RMS level
+// below SILENCE_RMS_THRESHOLD sustained for SILENCE_CUTOVER_MS
+// (a single quiet sample, or a brief gap between phrases, does
+// not trigger it). The check runs from tick() while the tab is
+// visible and from a 500 ms interval (started in init) while it
+// is hidden: Chrome pauses requestAnimationFrame for a hidden
+// tab, so a tick()-only check would never fire in the background.
+// The interval is the honest limit here: a tab playing audio is
+// exempt from Chrome's intensive timer throttling, so it stays
+// near 500 ms, but if the browser throttles it to ~1 Hz the
+// cutover fires up to ~1 s after the sustained silence elapses.
+// Only tracks that play through the Web Audio pipeline are
+// covered (audioBuffer tracks: CDG, audio, and video tracks
+// whose audio was decoded). A video track with no decoded audio
+// plays through the video element, past the analyser, so its
+// silent tail is not cut over.
+const SILENCE_MIN_REMAINING_S = 20; // guard: only cut over with this much of the track left
+const SILENCE_CUTOVER_MS = 2500;    // silence must be sustained this long
+const SILENCE_RMS_THRESHOLD = 0.01; // RMS level (0..1, about -40 dBFS) below which audio counts as silent
+const SILENCE_CHECK_MS = 500;       // how often the hidden-tab interval re-checks
+let silenceSinceMs = 0;             // performance.now() when the current silent run began, 0 when not silent
+let silenceCheckTimer = null;       // the hidden-tab interval, started once in init()
+
+// RMS level of the audio currently passing through the analyser
+// (0 for digital silence, ~1 for full scale). Null when the
+// analyser does not exist yet (no audio has been set up).
+function analyserRms() {
+    if (!analyserNode || !analyserBuf) return null;
+    analyserNode.getByteTimeDomainData(analyserBuf);
+    let sum = 0;
+    for (let i = 0; i < analyserBuf.length; i++) {
+        const v = (analyserBuf[i] - 128) / 128;
+        sum += v * v;
+    }
+    return Math.sqrt(sum / analyserBuf.length);
+}
+
+// Does the filler look startable right now, so a cutover has
+// something to take over? Filler mode and auto music must both
+// be on. For Spotify the account must be linked and Premium; for
+// local filler a folder must be attached. Whether an attached
+// folder actually holds playable files is only known when
+// startFillerTrack tries (the file list is enumerated lazily in
+// the background), so this is a looks-startable check, not a
+// guarantee: startFillerTrack's own result is the final arbiter
+// inside onTrackEnded, which falls back to the next singer when
+// the filler cannot start.
+function fillerLooksStartable() {
+    if (!state.filler || !autoMusicOn()) return false;
+    if ((state.settings && state.settings.fillerSource) === 'spotify') {
+        return !!state.spotifyTokens && spotifyPremiumOk();
+    }
+    return !!(fillerFolderAttached && fillerHandle);
+}
+
+// One silence sample. Called from tick() (visible tab) and from
+// the SILENCE_CHECK_MS interval (hidden tab). Resets the silent
+// run whenever anything disqualifies the cutover, so the
+// sustained-silence clock only ever measures one unbroken quiet
+// run on a karaoke track that still has time left and has filler
+// waiting to take over.
+function checkSilenceCutover() {
+    const c = state.current;
+    // Karaoke tracks only, while playing, through the pipeline.
+    // A filler track never cuts over: it is the thing the
+    // cutover starts.
+    if (!c || !c.audioBuffer || !state.playing || isFillerCurrent()) { silenceSinceMs = 0; return; }
+    // The guard: a track about to end naturally is left alone.
+    if (c.audioBuffer.duration - currentPosition() < SILENCE_MIN_REMAINING_S) { silenceSinceMs = 0; return; }
+    // Never end a track early into silence when there is no
+    // filler to take over.
+    if (!fillerLooksStartable()) { silenceSinceMs = 0; return; }
+    const rms = analyserRms();
+    if (rms === null || rms >= SILENCE_RMS_THRESHOLD) { silenceSinceMs = 0; return; }
+    const now = performance.now();
+    if (!silenceSinceMs) { silenceSinceMs = now; return; }
+    if (now - silenceSinceMs >= SILENCE_CUTOVER_MS) {
+        silenceSinceMs = 0;
+        onSilenceCutover();
+    }
+}
+
+// The cutover itself: re-check the guards at the moment of
+// firing, then end the track exactly as if it had finished.
+// onTrackEnded marks it sung, then starts the filler (fading in
+// over CROSSFADE_MS) and falls back to the next singer when the
+// filler cannot start, so the room never gets dead air from a
+// cutover that had nothing to take over. The trackEnding guard
+// dedupes this against tick()'s end check and the pipeline end
+// callback.
+function onSilenceCutover() {
+    const c = state.current;
+    if (!c || !c.audioBuffer || !state.playing || isFillerCurrent()) return;
+    if (c.audioBuffer.duration - currentPosition() < SILENCE_MIN_REMAINING_S) return;
+    if (!fillerLooksStartable()) return;
+    setStatus('Silent tail: ending the track early and starting filler music.');
+    onTrackEnded();
 }
 
 function currentPosition() {
@@ -327,19 +476,26 @@ const DEFAULT_SETTINGS = {
     // background-music folder picked in the filler settings.
     // The folder handle itself lives in the 'handles' store
     // (key 'fillerFolder'); only the name travels in settings.
-    fillerFolderName: ''
+    fillerFolderName: '',
+    // Filler volume (v3.9.28): 0..1, multiplies ONLY the filler
+    // paths (local filler through applyGain, Spotify filler
+    // through applySpotifyVolume). Karaoke tracks keep using
+    // state.volume (the Player volume slider) unchanged.
+    fillerVolume: 0.9
 };
 
 // Per-venue display settings (v3.9.8): the ticker, background
 // image/video, overlays, and logo follow the venue the player is
 // running for, so each venue keeps its own look. The keys are
-// namespaced by venueId (see lib/db.js for the scheme). Two
+// namespaced by venueId (see lib/db.js for the scheme). Three
 // settings stay global: the Spotify client ID, because the
 // Spotify account (tokens in the 'meta' store) is shared across
 // venues, exactly like the library and the folder handle; and
 // the filler folder name, because the filler folder is one Mac
-// folder, not a per-venue choice.
-const GLOBAL_SETTING_KEYS = { spotifyClientId: true, fillerFolderName: true };
+// folder, not a per-venue choice; and the filler volume
+// (v3.9.28), because it is one Mac's output level, like the
+// folder, so the dashboard and the player always share it.
+const GLOBAL_SETTING_KEYS = { spotifyClientId: true, fillerFolderName: true, fillerVolume: true };
 
 function venueSettingKey(name) {
     if (GLOBAL_SETTING_KEYS[name]) return 'settings:' + name;
@@ -424,6 +580,11 @@ function applySettingsToUI() {
     set('spotifyClientIdInput', s.spotifyClientId);
     set('spotifyPlaylistSel', s.spotifyPlaylistId);
     setChecked('autoMusicChk', s.autoMusic);
+    // v3.9.28: filler volume slider (0..100 in the UI, 0..1 in
+    // settings). Set from the setting, like the other filler
+    // controls, so a dashboard change shows up here on the
+    // next settings broadcast.
+    set('fillerVolumeSlider', Math.round(fillerVolumeLevel() * 100));
     updateFillerFolderUI();
 }
 
@@ -948,7 +1109,7 @@ async function pickFillerFolderFile() {
 // pipeline as a library audio track (decode, then finishLoad),
 // fading in from silence. The track is a filler pseudo item, so
 // it is never in the queue and never marked sung.
-async function playFillerFile(file) {
+async function playFillerFile(file, fadeMs) {
     let audioBuf;
     try {
         ensureAudio();
@@ -970,7 +1131,7 @@ async function playFillerFile(file) {
     const ok = finishLoad(current, true);
     if (ok) {
         setFillerStatus('Playing filler: ' + label);
-        await fadeLocalTo(1, FADE_MS);
+        await fadeLocalTo(1, fadeMs || FADE_MS);
     } else {
         fadeLevel = 1;
         applyGain();
@@ -1345,6 +1506,34 @@ function stopNode() {
     soundTouch = null;
 }
 
+// v3.9.26: re-entrancy guard for onTrackEnded. The end of a track
+// can now be reported twice for the same track: tick() sees the
+// position cross the threshold, and the audio pipeline reports
+// its output running dry. Both must not run the advance (a double
+// markSung, a double filler start, or a filler racing the next
+// singer). The flag is set synchronously on entry to
+// onTrackEnded and cleared when a new track loads (finishLoad),
+// so the next track's end is processed normally.
+let trackEnding = false;
+
+// v3.9.26: the SoundTouch pipeline ran dry (extract() returned 0
+// frames, so the last audible sample has been delivered).
+// getWebAudioNode calls filter.onEnd() at that point; this is the
+// callback startAt passes to SimpleFilter. Only act when a track
+// is actually playing and the source is nearly consumed: a
+// spurious empty buffer mid-track, or a stale callback from a
+// node replaced by a seek, must not end the song early. At the
+// true end the source is fully consumed, so the position is at
+// the duration; 2 s of slack covers the pipeline tail (the last
+// ~0.5 s of source frames sit in the Stretch input buffer and
+// are never output).
+function onAudioPipelineEnded() {
+    const c = state.current;
+    if (!c || !c.audioBuffer || !state.playing) return;
+    if (!filter || filter.sourcePosition / c.audioBuffer.sampleRate < c.audioBuffer.duration - 2) return;
+    onTrackEnded();
+}
+
 function startAt(offset) {
     ensureAudio();
     const c = state.current;
@@ -1353,12 +1542,23 @@ function startAt(offset) {
     soundTouch = new SoundTouch();
     soundTouch.pitchSemitones = state.pitch;
     const source = new WebAudioBufferSource(c.audioBuffer);
-    filter = new SimpleFilter(source, soundTouch);
+    // v3.9.26: pass the pipeline's own end signal through. Without
+    // a callback, filter.onEnd() was a noop, so a track ending
+    // while the tab was hidden (requestAnimationFrame paused, tick
+    // not running) was never noticed and the player sat in dead
+    // air. The audio callback keeps firing in a background tab,
+    // unlike tick().
+    filter = new SimpleFilter(source, soundTouch, onAudioPipelineEnded);
     filter.sourcePosition = Math.floor(offset * c.audioBuffer.sampleRate);
     webNode = getWebAudioNode(audioCtx, filter);
-    webNode.connect(gainNode);
+    // v3.9.29: through the analyser (silence measurement) into
+    // the gain stage. The analyser is a pass-through; when it
+    // does not exist (it is created in ensureAudio above) the
+    // gain stage is the fallback, as before.
+    webNode.connect(analyserNode || gainNode);
     state.position = offset;
     state.playing = true;
+    silenceSinceMs = 0; // a (re)start or seek restarts the silence clock
     if (c.kind === 'video') {
         if (videoEl.readyState >= 1) videoEl.currentTime = offset;
         videoEl.play().catch(() => {});
@@ -1421,7 +1621,7 @@ function stopPlayback() {
 // result of loading the next item, or false when the queue is
 // exhausted. `depth` bounds the chain when several bad zips sit
 // in a row.
-async function skipBadZipTrack(item, track, reason, depth) {
+async function skipBadZipTrack(item, track, reason, depth, fadeInMs) {
     track.missing = true;
     track.zipUnverified = false;
     try { await DB.putTrack(sanitiseTrack(track)); } catch (e) {}
@@ -1441,7 +1641,7 @@ async function skipBadZipTrack(item, track, reason, depth) {
     state.queue.play(nextId);
     saveQueueSession();
     refreshQueue();
-    return loadTrack(next, true, (depth || 0) + 1);
+    return loadTrack(next, true, (depth || 0) + 1, fadeInMs);
 }
 
 // Validate a loaded .cdg file (v3.9.14): count its graphics
@@ -1462,15 +1662,19 @@ function checkCdgData(current) {
     return n > 0;
 }
 
-async function loadTrack(item, autoplay, depth) {
+async function loadTrack(item, autoplay, depth, fadeInMs) {
     // A singer track always wins over filler, but it fades the
-    // filler out instead of cutting it off (v3.9.12). A filler
-    // track itself never fades another filler out. After a fade
-    // the gain is back to full, so cancel any fade that is still
-    // running before the new track loads.
+    // filler out over CROSSFADE_MS instead of cutting it off
+    // (v3.9.12, v3.9.27): filler giving way to the next singer
+    // is a song-to-song transition. A filler track itself never
+    // fades another filler out. After a fade the gain is back
+    // to full, so cancel any fade that is still running before
+    // the new track loads. fadeInMs (v3.9.27) fades the incoming
+    // track in over that long when it follows another song; a
+    // host-started load passes none and starts at full volume.
     const isFillerItem = String(item.queueId || '').indexOf('filler-') === 0;
     if (!isFillerItem && (state.spotifyFillerPlaying || isFillerCurrent())) {
-        await fadeOutFiller();
+        await fadeOutFiller(CROSSFADE_MS);
     }
     if (!isFillerItem) cancelFade();
     state.loadingQueueId = item.queueId;
@@ -1505,7 +1709,7 @@ async function loadTrack(item, autoplay, depth) {
                     state.loadingQueueId = null;
                     return await skipBadZipTrack(item, track,
                         'Could not open the zip for ' + label + ': ' +
-                        (e && e.message ? e.message : String(e)), depth);
+                        (e && e.message ? e.message : String(e)), depth, fadeInMs);
                 }
                 let audioEntry = track.audioEntry ? zip.file(track.audioEntry) : null;
                 let cdgEntry = track.graphicsEntry ? zip.file(track.graphicsEntry) : null;
@@ -1549,7 +1753,7 @@ async function loadTrack(item, autoplay, depth) {
                     // entries are gone): the track cannot play.
                     state.loadingQueueId = null;
                     return await skipBadZipTrack(item, track,
-                        'That zip has no mp3+cdg pair inside: ' + label + '.', depth);
+                        'That zip has no mp3+cdg pair inside: ' + label + '.', depth, fadeInMs);
                 }
                 current.audioUrl = trackBlobUrl(await audioEntry.async('blob'));
                 current.cdgUrl = trackBlobUrl(await cdgEntry.async('blob'));
@@ -1613,7 +1817,18 @@ async function loadTrack(item, autoplay, depth) {
     // to show. Say so (and tell the singer display via cdgEmpty)
     // instead of playing the music against a silent black screen.
     if (current.kind === 'cdg' && current.cdgData) checkCdgData(current);
-    return finishLoad(current, autoplay);
+    // v3.9.27: a song that follows another song fades in over
+    // CROSSFADE_MS instead of cutting in at full volume. The
+    // level drops to 0 before playback starts so the ramp is the
+    // fade-in; audio only, because a video track with no decoded
+    // buffer plays through the video element, not the gain stage
+    // the fade drives. Only when autoplay starts the track: a
+    // paused load stays at full level for the host to start.
+    const crossfadeIn = autoplay && fadeInMs && current.audioBuffer;
+    if (crossfadeIn) { fadeLevel = 0; applyGain(); }
+    const ok = finishLoad(current, autoplay);
+    if (ok && crossfadeIn) await fadeLocalTo(1, fadeInMs);
+    return ok;
 }
 
 // Load loose files dropped or picked directly (no library entry).
@@ -1736,6 +1951,8 @@ function finishLoad(current, autoplay) {
         videoEl.load();
     }
     state.current = current;
+    trackEnding = false; // v3.9.26: a new track re-arms the end guard
+    silenceSinceMs = 0; // v3.9.29: a new track restarts the silence clock
     state.position = 0;
     state.playing = false;
     state.duration = current.audioBuffer
@@ -1850,6 +2067,10 @@ function tick() {
                 onTrackEnded();
             }
         }
+        // v3.9.29: silence / dead-air cutover, while the tab is
+        // visible. The interval started in init() covers a hidden
+        // tab, where this loop is paused; see checkSilenceCutover.
+        checkSilenceCutover();
         if (!state.seeking) {
             $('progress').value = pos;
             $('timeLabel').textContent = fmtTime(pos) + ' / ' + fmtTime(state.duration);
@@ -1859,7 +2080,8 @@ function tick() {
 }
 
 async function onTrackEnded() {
-    if (!state.current) return;
+    if (!state.current || trackEnding) return;
+    trackEnding = true;
     const finished = state.current;
     stopPlayback();
     // A filler track ended: it was never in the queue, so it must
@@ -1877,12 +2099,18 @@ async function onTrackEnded() {
         // the stage when the filler track ends, as before; the
         // filler does not start another track on its own.
         if (state.filler && autoMusicOn()) {
-            await startFillerTrack();
-            return;
+            // v3.9.26: only stop here when the filler actually
+            // started. If it could not start (no folder picked, no
+            // files), fall through to the waiting singer below
+            // instead of dead air with singers waiting.
+            // v3.9.27: the filler that follows a finished song
+            // fades in over CROSSFADE_MS, the song-to-song
+            // crossfade, not the plain start fade.
+            if (await startFillerTrack(CROSSFADE_MS)) return;
         }
         const waiting = state.queue.state.queue.some(x => !x.paused);
         if (waiting) {
-            await loadNowPlaying(true);
+            await loadNowPlaying(true, CROSSFADE_MS);
             return;
         }
         return;
@@ -1901,7 +2129,10 @@ async function onTrackEnded() {
         // instead of dead air.
         if (state.filler && autoMusicOn()) {
             state.current = null;
-            const started = await startFillerTrack();
+            // v3.9.27: the filler that follows a finished song
+            // fades in over CROSSFADE_MS, the song-to-song
+            // crossfade, not the plain start fade.
+            const started = await startFillerTrack(CROSSFADE_MS);
             if (started) {
                 broadcastQueue();
                 return;
@@ -1913,8 +2144,9 @@ async function onTrackEnded() {
                 // loadTrack returns false when the next item cannot
                 // be loaded (file missing, corrupt zip): fall through
                 // to the idle state instead of leaving the finished
-                // track as the stale current track.
-                const ok = await loadTrack(next, true);
+                // track as the stale current track. v3.9.27: the
+                // next song fades in over CROSSFADE_MS.
+                const ok = await loadTrack(next, true, 0, CROSSFADE_MS);
                 if (ok) return;
             }
         }
@@ -2241,6 +2473,10 @@ function syncBody() {
         // Spotify link and playlists).
         fillerSource: (state.settings && state.settings.fillerSource) || 'local',
         autoMusic: autoMusicOn(),
+        // v3.9.28: the dashboard filler volume slider reads this
+        // on every poll, so it always shows the player's current
+        // filler level.
+        fillerVolume: fillerVolumeLevel(),
         fillerStatus: state.fillerStatus || '',
         fillerFolderName: (state.settings && state.settings.fillerFolderName) || '',
         spotifyLinked: !!state.spotifyTokens,
@@ -2514,6 +2750,20 @@ async function applyServerCommand(cmd) {
                     await startFillerTrack();
                 }
             }
+        } else if (cmd.type === 'filler-volume') {
+            // Dashboard filler volume slider (v3.9.28). The
+            // volume is 0..1, validated server-side. It is a
+            // global setting, so the player's own slider shows
+            // the same value. Re-apply at once so filler that
+            // is already playing changes volume live; karaoke
+            // volume is untouched.
+            const v = Number(cmd.volume);
+            if (isFinite(v)) {
+                await saveSetting('fillerVolume', Math.max(0, Math.min(1, v)));
+                applySettingsToUI();
+                applyGain();
+                applySpotifyVolume();
+            }
         } else if (cmd.type === 'filler-auto') {
             // Dashboard auto music toggle (v3.9.12). Turning it
             // on while the filler is on and no singer is singing
@@ -2712,8 +2962,19 @@ function autoMusicOn() {
     return state.settings ? !!state.settings.autoMusic : true;
 }
 
+// Filler volume (v3.9.28): the filler level, 0..1, clamped.
+// Defaults to 0.9, the same as the karaoke volume. The setting
+// is global (one Mac, one output), so the dashboard slider and
+// the player slider always read the same value.
+function fillerVolumeLevel() {
+    const v = state.settings ? Number(state.settings.fillerVolume) : NaN;
+    return isFinite(v) ? Math.max(0, Math.min(1, v)) : 0.9;
+}
+
 // Fade out whichever filler is playing (local track or Spotify)
-// and stop it. Returns true when something was playing and was
+// and stop it. The ms argument is the fade length: FADE_MS for
+// a plain stop, CROSSFADE_MS (v3.9.27) when the next song follows
+// the filler. Returns true when something was playing and was
 // faded out. A newer fade supersedes this one: the fade returns
 // false and the caller must not stop anything, because the newer
 // action owns the state now. Concurrent callers share one
@@ -2722,9 +2983,9 @@ function autoMusicOn() {
 // before starting again (otherwise the mode is on but nothing
 // plays when the host toggles off and straight back on).
 let fillerFadeOutPromise = null;
-async function fadeOutFiller() {
+async function fadeOutFiller(ms) {
     if (fillerFadeOutPromise) return fillerFadeOutPromise;
-    fillerFadeOutPromise = fadeOutFillerInner();
+    fillerFadeOutPromise = fadeOutFillerInner(ms);
     try {
         return await fillerFadeOutPromise;
     } finally {
@@ -2732,9 +2993,10 @@ async function fadeOutFiller() {
     }
 }
 
-async function fadeOutFillerInner() {
+async function fadeOutFillerInner(ms) {
+    ms = ms || FADE_MS;
     if (state.spotifyFillerPlaying) {
-        const done = await fadeSpotifyTo(0, FADE_MS);
+        const done = await fadeSpotifyTo(0, ms);
         if (!done) return false;
         pauseSpotifyFiller();
         spotifyFadeLevel = 1;
@@ -2743,7 +3005,7 @@ async function fadeOutFillerInner() {
         return true;
     }
     if (isFillerCurrent()) {
-        const done = await fadeLocalTo(0, FADE_MS);
+        const done = await fadeLocalTo(0, ms);
         if (!done) return false;
         stopPlayback();
         state.current = null;
@@ -2758,11 +3020,14 @@ async function fadeOutFillerInner() {
     return false;
 }
 
-async function startFillerTrack() {
+// fadeMs (v3.9.27) is the fade-in length: FADE_MS for a plain
+// start from silence, CROSSFADE_MS when this filler follows a
+// song that just ended.
+async function startFillerTrack(fadeMs) {
     if (!state.filler || state.current) return false;
     if (state.spotifyFillerPlaying) return false;
     if ((state.settings && state.settings.fillerSource) === 'spotify') {
-        return startSpotifyFiller();
+        return startSpotifyFiller(fadeMs);
     }
     // Local filler: the filler folder only. When no folder is
     // picked (or it holds no audio files), say so instead of
@@ -2773,11 +3038,11 @@ async function startFillerTrack() {
         setFillerStatus('Pick a filler folder in the player settings to use local filler music.');
         return false;
     }
-    return playFillerFile(file);
+    return playFillerFile(file, fadeMs);
 }
 
 // v3.9.12: setFiller is async now, because stopping fades out
-// (about 2 s) instead of cutting off. Starting is a manual host
+// (about 3 s) instead of cutting off. Starting is a manual host
 // action: it starts the filler even when singers are waiting,
 // filling the gap until the host starts the next singer.
 async function setFiller(on) {
@@ -3036,7 +3301,7 @@ function spotifyFillerStatus(text) {
     setFillerStatus(text);
 }
 
-async function startSpotifyFiller() {
+async function startSpotifyFiller(fadeMs) {
     if (!state.spotifyTokens) {
         spotifyFillerStatus('Link your Spotify account to use Spotify filler.');
         return false;
@@ -3083,7 +3348,7 @@ async function startSpotifyFiller() {
         $('nowLine').textContent = 'Filler music (Spotify): ' + label;
         setFillerStatus('Playing filler (Spotify): ' + label);
         broadcastState();
-        await fadeSpotifyTo(1, FADE_MS);
+        await fadeSpotifyTo(1, fadeMs || FADE_MS);
         return true;
     } catch (e) {
         spotifyFadeLevel = 1;
@@ -3124,7 +3389,9 @@ function onSpotifyPlayerState(s) {
         if (!autoMusicOn()) {
             const waiting = state.queue.state.queue.some(x => !x.paused);
             if (waiting) {
-                fadeOutFiller().then(() => loadNowPlaying(true));
+                // v3.9.27: filler giving way to the next singer
+                // is a song-to-song transition (CROSSFADE_MS).
+                fadeOutFiller(CROSSFADE_MS).then(() => loadNowPlaying(true));
             }
         }
         return;
@@ -3137,7 +3404,9 @@ function onSpotifyPlayerState(s) {
         if (!autoMusicOn()) {
             const waiting = state.queue.state.queue.some(x => !x.paused);
             if (waiting) {
-                fadeOutFiller().then(() => loadNowPlaying(true));
+                // v3.9.27: filler giving way to the next singer
+                // is a song-to-song transition (CROSSFADE_MS).
+                fadeOutFiller(CROSSFADE_MS).then(() => loadNowPlaying(true));
                 return;
             }
         }
@@ -3160,9 +3429,11 @@ async function initSpotify() {
 // singer is singing": stop it and start the next singer instead.
 async function resumePlayback() {
     // A singer takes the stage: fade the filler out first, then
-    // load the next singer (v3.9.12).
+    // load the next singer (v3.9.12). v3.9.27: filler giving way
+    // to the next singer is a song-to-song transition, so the
+    // fade-out runs over CROSSFADE_MS.
     if (state.spotifyFillerPlaying || isFillerCurrent()) {
-        await fadeOutFiller();
+        await fadeOutFiller(CROSSFADE_MS);
         await loadNowPlaying(true);
         return;
     }
@@ -3352,7 +3623,7 @@ function updateProgress() {
     $('timeLabel').textContent = fmtTime(pos) + ' / ' + fmtTime(state.duration);
 }
 
-async function loadNowPlaying(autoplay) {
+async function loadNowPlaying(autoplay, fadeInMs) {
     const q = state.queue.state;
     const item = q.queue.find(x => x.queueId === q.nowPlaying && !x.paused)
         || q.queue.find(x => !x.paused);
@@ -3361,7 +3632,7 @@ async function loadNowPlaying(autoplay) {
         state.queue.play(item.queueId);
         saveQueueSession();
     }
-    return loadTrack(item, autoplay);
+    return loadTrack(item, autoplay, 0, fadeInMs);
 }
 
 function setPitchDisplay(n) {
@@ -3500,6 +3771,17 @@ function wireUI() {
         // applyGain / applySpotifyVolume multiply by the current
         // fade level, so moving the slider mid-fade does not
         // cancel the fade or jump the volume.
+        applyGain();
+        applySpotifyVolume();
+    });
+    // v3.9.28: filler volume slider (Settings, Filler music).
+    // A separate setting from the karaoke volume above: it
+    // multiplies only the filler paths, and it persists as a
+    // global setting, so the dashboard slider shares it.
+    // saveSetting updates state.settings at once, so the
+    // re-apply below uses the new value immediately.
+    $('fillerVolumeSlider').addEventListener('input', () => {
+        saveSetting('fillerVolume', Number($('fillerVolumeSlider').value) / 100);
         applyGain();
         applySpotifyVolume();
     });
@@ -3691,6 +3973,14 @@ async function init() {
     updatePlayButton();
     decoder.render(cdgCtx);
     requestAnimationFrame(tick);
+    // v3.9.29: silence / dead-air cutover while the tab is hidden.
+    // Chrome pauses requestAnimationFrame for a hidden tab, so
+    // tick() stops; this 500 ms interval keeps the check running.
+    // A tab playing audio is exempt from Chrome's intensive timer
+    // throttling, so it stays near 500 ms; worst case it is
+    // throttled to ~1 Hz and the cutover fires up to ~1 s after
+    // the sustained silence elapses.
+    if (!silenceCheckTimer) silenceCheckTimer = setInterval(checkSilenceCutover, SILENCE_CHECK_MS);
     // The show link starts in the background (it waits up to 3 s
     // for the dashboard handoff); the player is usable meanwhile.
     initServerLink().catch(() => {});
@@ -3722,6 +4012,9 @@ async function init() {
         resolveVenueId, migrateVenueSettings, updateSingerMirror,
         saveSetting, setFillerStatus, fadeOutFiller, autoMusicOn,
         isFillerCurrent, onTrackEnded,
+        // v3.9.29: silence / dead-air cutover.
+        checkSilenceCutover, onSilenceCutover, fillerLooksStartable,
+        getSilenceConstants: () => ({ minRemainingS: SILENCE_MIN_REMAINING_S, cutoverMs: SILENCE_CUTOVER_MS, rmsThreshold: SILENCE_RMS_THRESHOLD, checkMs: SILENCE_CHECK_MS }),
         setFillerFolderHandleForTest: function (handle, name) {
             attachFillerFolder(handle, name || handle.name || 'test');
             return true;

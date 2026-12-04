@@ -10,6 +10,86 @@ Change record: `2026-12-03 | Buddy | Muse | Muse Spark | Accept-to-queue delay f
 - **The poll interval is 2 s, down from 5 s** (`POLL_MS` in `public/player/lib/serverlink.js`), and the dashboard refresh is 2 s, down from 3 s, so the cross-device fallback (dashboard on the phone, player on the Mac) is typically ~2-3 s instead of ~10 s.
 - **A woken poll no longer queues behind a slow catalog/backup push.** If `pollNow()` fires while a round is running, that round skips the push phase; the dirty/version state is untouched, so the next poll retries the push, and the re-poll happens at once.
 - **How Bruce should test it.** Open the dashboard and the player, have a singer request come in (or use an existing New Request), start a stopwatch when you tap Accept (after picking the track, if the picker opens), and stop it when the song appears in the player queue AND in Tonight's Rotation in the dashboard. Target: under ~2 seconds when the dashboard and player are in the same browser, typically ~2-3 seconds when the dashboard is on your phone and the player is on the Mac. If it is still slow, note which side is late (player queue vs. dashboard Live Queue) and whether the player was in the middle of a library/catalog upload at the time.
+# Karaoke Request System v3.9.29 - Changes (2026-12-03)
+
+Change record: `2026-12-03 | Buddy | Muse | Muse Spark | Silence / dead-air cutover: a karaoke track that goes quiet with at least 20 seconds left ends early and the auto filler music starts.`
+
+## NEW in v3.9.29: a silent tail ends the track early and the filler takes over
+
+- **The guard is 20 seconds left.** A karaoke track is only cut over when it still has at least 20 seconds to play (`SILENCE_MIN_REMAINING_S`). A track with less than 20 seconds left plays out naturally even if it goes quiet, so a normal ending is never cut short.
+- **The trigger is sustained silence, not one quiet moment.** The player measures the real output of the SoundTouch pipeline with an `AnalyserNode` inserted between the playback node and the gain stage (a pass-through, so nothing audible changes, and the volume slider and fades act after it, so they cannot fool the measurement). Silence is an RMS level below 0.01, about -40 dBFS (`SILENCE_RMS_THRESHOLD`), sustained for 2.5 seconds (`SILENCE_CUTOVER_MS`). A brief gap between phrases does not trigger it.
+- **The cutover ends the track as if it had finished.** `onSilenceCutover()` calls the existing `onTrackEnded()`, so the song is marked sung and the filler starts, fading in over `CROSSFADE_MS` (6 s, v3.9.27). The `trackEnding` guard from v3.9.26 dedupes the cutover against the position check and the pipeline end callback.
+- **It only cuts over when the filler can actually take over.** Filler mode and auto music must both be on, and the filler source must look startable: a folder attached for local filler, or a linked Premium account for Spotify (`fillerLooksStartable()`). `startFillerTrack()`'s own result is the final arbiter inside `onTrackEnded()`, which falls back to the next singer when the filler cannot start. A track is never ended early into silence when there is no filler to take over. Karaoke tracks only: a filler track never cuts over.
+- **It works while the player tab is in the background.** The check runs from `tick()` while the tab is visible and from a 500 ms interval (`SILENCE_CHECK_MS`, started in `init()`) while it is hidden, because Chrome pauses `requestAnimationFrame` for a hidden tab. One honest limit: if the browser throttles that interval to ~1 Hz, the cutover fires up to ~1 s after the sustained silence elapses. A tab playing audio is exempt from Chrome's intensive timer throttling, so it normally stays near 500 ms.
+- **Two things it does not cover.** A video track with no decoded audio plays through the video element, past the analyser, so its silent tail is not cut over. And a track that opens with more than ~2.5 s of true digital silence will cut over early, exactly as the rule states (remaining time is what is guarded, not elapsed time); if that ever bites, an intro exemption is a one-constant follow-up.
+- **Nothing else changed.** The fade constants (`FADE_MS`, `CROSSFADE_MS`), the end-detection guard, and the filler-volume setting are untouched. The silence clock resets on every new track, seek, restart, and pause.
+
+## How to test
+
+- Play a karaoke track that has a long silent tail (or a track with a quiet intro/outro) with auto music ON and filler on: once the audio goes silent with at least 20 seconds left, the track should end and the filler music should start instead of dead air.
+- Play a track that goes quiet with less than 20 seconds left: it should play out naturally to the end, no early cutover.
+- With filler off, or auto music off, or no filler folder picked (local) / Spotify unlinked (Spotify): a silent tail should play out naturally, the track is not ended early.
+- While a filler track is playing, silence in it should not end it early: filler tracks never cut over.
+
+# Karaoke Request System v3.9.28 - Changes (2026-12-03)
+
+Change record: `2026-12-03 | Buddy | Muse | Muse Spark | Filler volume slider in the dashboard and the player, synced.`
+
+## NEW in v3.9.28: a volume slider for the filler music
+
+- **The dashboard Filler music section has a Filler volume slider, and so does the player (Settings, Filler music).** Both sliders drive the same setting, so moving one moves the other on the next sync: the dashboard sends a `filler-volume` player command (0..1, validated server-side), the player saves it and reports it back in its sync body, and the dashboard poll writes it back to its slider (only when the host is not dragging it, like the other filler controls).
+- **The filler volume is a separate setting (`fillerVolume`, default 0.9), not the karaoke volume.** It multiplies only the filler paths: local filler through `applyGain` (only while the current track is a filler pseudo item) and Spotify filler through `applySpotifyVolume` (only while a Spotify filler track is playing). Karaoke tracks keep using the Player volume slider (`state.volume`) unchanged. Moving the slider while filler is playing changes the volume live.
+- **It persists as a global setting** (like the filler folder name: one Mac, one output level), so it survives player reloads and stays the same across venues.
+# Karaoke Request System v3.9.27 - Changes (2026-12-03)
+
+Change record: `2026-12-03 | Buddy | Muse | Muse Spark | Crossfade durations split: 6 s between consecutive songs, 3 s for initial start and stop.`
+
+## NEW in v3.9.27: songs crossfade over 6 seconds; starting and stopping filler fades over 3 seconds
+
+- **Two named fade durations replace the single 2 second fade.** `FADE_MS` is now 3000: the plain fade for starting filler from silence and stopping it to silence. `CROSSFADE_MS` is 6000: the crossfade between consecutive songs. Both are named constants at the top of the fade block in `public/player/app.js`, so either is one edit to adjust.
+- **A track ending now crossfades into what follows.** When a song ends, the next singer's track fades in over 6 seconds (`onTrackEnded` passes `CROSSFADE_MS` into `loadTrack`, which drops the gain to 0 before playback starts and ramps it up), and the filler that follows a finished song fades in over 6 seconds the same way, local or Spotify. When a filler track ends and a waiting singer takes the stage, that singer fades in over 6 seconds too.
+- **Filler giving way to the next singer fades out over 6 seconds.** `loadTrack` fades a playing filler out over `CROSSFADE_MS` before the singer's track starts, and the same applies when the host presses Play/resume while filler is playing and when a Spotify filler track ends with a singer waiting. The outgoing fade is the crossfade there, so the incoming singer starts at full volume.
+- **Starting filler from silence and stopping it still use the 3 second fade.** Toggling filler on or off (`setFiller`), and the dashboard filler-source / playlist switches, use the plain `FADE_MS` default. A host-started song (Next button, clicking a queue item) is unchanged and starts at full volume.
+- **The fade mechanism is unchanged.** Same `rampTo` stepping, same generation counter, same gain stages. One honest limit: local audio shares a single gain stage, so the crossfade is sequential, not a sample-level overlap of two tracks at once (the side that still has audio fades over 6 seconds; when the outgoing track has already ended, the incoming one fades in over 6 seconds). A true overlap would need a separate gain per track, which is future work, not this change. Video tracks with no decoded audio buffer play through the video element rather than the gain stage, so the incoming fade-in does not apply to them.
+
+## How to test
+
+- Play a karaoke song and let it end: the next song (or the filler, with auto music on) should swell in over about 6 seconds, not cut in at full volume.
+- While filler is playing, press Play to bring the next singer up: the filler should fade out over about 6 seconds, then the song starts.
+- Start filler from silence (toggle filler on) and stop it (toggle filler off): the fade in and out should each take about 3 seconds.
+
+# Karaoke Request System v3.9.26 - Changes (2026-12-03)
+
+Change record: `2026-12-03 | Buddy | Muse | Muse Spark | Auto play after song end: the player advances when a track ends, even with the tab in the background.`
+
+## NEW in v3.9.26: auto play after a song ends works with the player tab in the background
+
+- **Root cause: the end of a track was only noticed by the `requestAnimationFrame` loop.** `tick()` checks the play position against the track duration, and that was the only end-of-track detection in the player: no `onended` handler, and the SoundTouch pipeline's own end signal (`filter.onEnd()`, called when the audio pipeline runs dry) was left as a noop because `startAt()` built the `SimpleFilter` with no callback. Chrome pauses `requestAnimationFrame` for a hidden tab, so during a show, with the host working in the dashboard tab and the player tab in the background, `tick()` stopped running, the song's end was never noticed, and the player sat in dead air: no filler, no next singer. The position check itself was verified sound (a Node simulation of the vendored SoundTouch pipeline shows `sourcePosition` reaches the full duration and the threshold is crossed); it was the delivery, rAF-only, that failed.
+- **The player now listens to the audio pipeline's own end signal.** `startAt()` passes `onAudioPipelineEnded` as the `SimpleFilter` callback, so when the pipeline's output runs dry the player advances at once. The audio callback keeps firing in a background tab, unlike `tick()`. The callback only acts while a track is actually playing and the source is nearly consumed (within 2 s of the duration), so a spurious empty buffer mid-track, or a stale callback from a node replaced by a seek, cannot end the song early. Verified against the real vendored pipeline in Node: the callback fires when the last audible frame is delivered, the gate passes at the true end, and it blocks a mid-track empty buffer.
+- **A re-entrancy guard stops the advance from running twice.** The end of a track can now be reported twice (tick's position check and the pipeline callback, at nearly the same moment). `onTrackEnded()` sets a `trackEnding` flag synchronously on entry and ignores a second call for the same track; the flag clears when a new track loads (`finishLoad`), so the next track's end is processed normally. Without it, the same song could be marked sung twice and the filler started twice, racing the next singer.
+- **A video track whose audio could not be decoded now ends via the element's own `ended` event.** Such a track has no audio pipeline, so its end was also only seen by tick's video branch. The listener only advances video tracks with no audio buffer; audio-driven tracks are handled by the pipeline callback.
+- **A filler track that cannot restart no longer strands waiting singers.** When a filler track ended and `startFillerTrack()` failed (no filler folder picked, no files), `onTrackEnded()` returned without starting a waiting singer. It now falls through to the waiting singer, matching the queue-item branch, which already did this.
+
+## How to test
+
+- Play a karaoke song with auto music ON and filler on; let it end naturally. The filler music (or the next singer) should start promptly with no dead air. Repeat with the player tab in the background (dashboard tab in front): the advance must still happen.
+- With singers waiting and no filler folder picked, let a filler track end: the next singer should take the stage instead of silence.
+# Karaoke Request System v3.9.25 - Changes (2026-12-03)
+
+Change record: `2026-12-03 | Buddy | Muse | Muse Spark | CDG tester page: load a CDG and watch the decoder paint it, with full stats.`
+
+## NEW in v3.9.25: a CDG tester page, so a black CDG canvas can be diagnosed instead of guessed at
+
+- **`/player/cdg-tester.html` is a standalone diagnostic page.** Bruce is on v3.9.24 and the CDG painter is still black for "December, 1963 (Oh, What a Night)" by The Four Seasons, a Sound Choice file he confirms has CDG graphics, even after v3.9.23 sent the CDG bytes to the singer display. The singer name and title display; only the CDG does not paint. This page narrows it down without touching the singer display's rendering path.
+- **Three ways to load a CDG.** A direct `.cdg` file picker (fastest check: does this file paint at all?), a library track picker that follows the player's real load path (zip mp3+cdg pair via JSZip, or a loose mp3 with its sibling .cdg, resolved through the picked karaoke folder), and a BroadcastChannel listener that mirrors the singer display exactly: it takes the operator's `song` message, uses `msg.cdgData` when present (source `bc-bytes`) and falls back to fetching `msg.cdgUrl` (source `bc-fetch`, same 3-attempt retry as singer.js). If the tester paints but the singer display stays black, the singer window is the problem; if the tester stays black too, the bytes are.
+- **Live stats panel.** CDG bytes, total 24-byte packets, graphics packets (first byte 0x09), non-graphics packets, first-byte counts, per-instruction counts (memory preset, tile block, CLUT low/high, tile XOR, and unknown instructions), first/last graphics packet, duration, playhead, packets processed, canvas display state, non-black pixel count and distinct colors actually on the canvas, non-black palette entries, and an error list. A file whose packet counts look healthy but shows 0 non-black pixels decoded fine and painted nothing, which points at the palette, not the file.
+- **Playback controls.** Play/Pause (300 packets per second against a local clock, like the singer display), Restart, Step +1s, and "Render full file now", which decodes every packet at once: if that paints but Play does not, the clock is the problem, not the bytes.
+- **BroadcastChannel + load log.** Every `song` and `state` message received is logged with its cdgData size, cdgUrl presence, and cdgEmpty flag, so a song the operator plays but the display never hears is visible instead of silent. `window.__cdgTester()` exposes the live stats, like `window.__singer()`.
+- **Linked from the player page.** A small "CDG Tester" link sits next to the Singer display button in the player header.
+
+## How Bruce should test it
+
+Open `/player/cdg-tester.html`, load the December 1963 track (search the library for "December 1963", or pick its `.cdg` file directly), press Play, and read the stats (bytes, packets, graphics packets, source, non-black pixels) and report them back. Or just play the song in the operator tab with the tester open: it listens on the BroadcastChannel and paints the same song message the singer display gets.
 
 # Karaoke Request System v3.9.24 - Changes (2026-12-03)
 
