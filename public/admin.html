@@ -2761,6 +2761,14 @@
         const PLAYER_OFFLINE_MS = 60000;
         let playerPanelInterval = null;
         let playerPanelState = null;
+        // v3.9.35: a filler start is in flight. The button shows
+        // "Starting" from the click until the poll confirms the
+        // filler is on (then "Stop filler"), or a few polls pass
+        // with it still off (then it recovers to "Start filler",
+        // so it never sticks on "Starting" when the filler
+        // failed to start).
+        let playerFillerStarting = false;
+        let playerFillerStartingPolls = 0;
         // v3.9.11: the pending requests the panel last showed, so
         // Accept can send the whole request to the player.
         let playerPendingRequests = [];
@@ -2773,8 +2781,18 @@
             const venueId = currentActiveVenueData.id;
             document.getElementById('playerPanelVenue').innerText = ' - ' + currentActiveVenueData.name;
             let res;
-            try { res = await adminFetch(`/api/admin/venues/${encodeURIComponent(venueId)}/player`); } catch (e) { return; }
-            if (!res.ok) return;
+            try { res = await adminFetch(`/api/admin/venues/${encodeURIComponent(venueId)}/player`); } catch (e) {
+                // v3.9.34: a failed poll used to return silently,
+                // leaving the last good state on screen with no
+                // hint the link was down. Say so in the status
+                // line instead; the next poll retries.
+                document.getElementById('playerPanelStatus').innerText = 'Could not reach the server. Retrying...';
+                return;
+            }
+            if (!res.ok) {
+                document.getElementById('playerPanelStatus').innerText = 'Could not read the player state. Retrying...';
+                return;
+            }
             const data = await res.json();
             playerPanelState = data;
             const statusEl = document.getElementById('playerPanelStatus');
@@ -2807,7 +2825,33 @@
             const pitch = data.pitch || 0;
             document.getElementById('playerPitchLabel').innerText = pitch > 0 ? '+' + pitch : String(pitch);
             const fillerOn = !!data.fillerOn;
-            document.getElementById('playerFillerBtn').innerText = fillerOn ? '⏹️ Stop filler' : '🎵 Start filler';
+            // v3.9.35: the filler button is poll-driven, except
+            // while a start is in flight (playerToggleFiller sets
+            // "Starting" on click). Filler confirmed on: show
+            // "Stop filler", enabled. Still off after a few polls
+            // since the start: the filler did not start, so
+            // recover to "Start filler" instead of sticking.
+            const fillerBtn = document.getElementById('playerFillerBtn');
+            if (fillerOn) {
+                playerFillerStarting = false;
+                playerFillerStartingPolls = 0;
+                fillerBtn.innerText = '⏹️ Stop filler';
+                fillerBtn.disabled = !online;
+            } else if (playerFillerStarting) {
+                playerFillerStartingPolls += 1;
+                if (playerFillerStartingPolls >= 3) {
+                    playerFillerStarting = false;
+                    playerFillerStartingPolls = 0;
+                    fillerBtn.innerText = '🎵 Start filler';
+                    fillerBtn.disabled = !online;
+                } else {
+                    fillerBtn.innerText = '⏳ Starting filler';
+                    fillerBtn.disabled = true;
+                }
+            } else {
+                fillerBtn.innerText = '🎵 Start filler';
+                fillerBtn.disabled = !online;
+            }
             document.getElementById('playerFillerState').innerText = fillerOn ? 'Filler music is on.' : 'Filler music is off.';
             // v3.9.12: filler controls (left half). The source
             // selector, playlist picker, and auto toggle are only
@@ -2931,9 +2975,12 @@
         // Sends one command to the player via the server queue.
         // `extra` carries the command payload (accept-request,
         // filler, pause-singer, ticker, ...). Play is resume:
-        // there is no separate 'play' command type.
+        // there is no separate 'play' command type. Returns
+        // whether the server accepted the command, so a caller
+        // (v3.9.35: the filler toggle) can undo its optimistic
+        // button state at once when the command never went out.
         async function playerCommand(type, semitones, extra) {
-            if (!currentActiveVenueData) return;
+            if (!currentActiveVenueData) return false;
             const body = Object.assign({ type }, extra || {});
             if (semitones !== undefined) body.semitones = semitones;
             const res = await adminFetch(`/api/admin/venues/${encodeURIComponent(currentActiveVenueData.id)}/player-command`, {
@@ -2942,18 +2989,42 @@
             if (res.ok) {
                 loadPlayerPanel();
                 wakePlayer();
+                return true;
             } else {
                 const d = await res.json().catch(() => ({}));
                 alert(d.error || 'Command failed.');
+                return false;
             }
         }
         function playerPitchStep(delta) {
             const current = playerPanelState ? (playerPanelState.pitch || 0) : 0;
             playerCommand('set-pitch', Math.max(-5, Math.min(5, current + delta)));
         }
-        function playerToggleFiller() {
+        // v3.9.35: starting the filler shows the click at once.
+        // The button goes to "Starting" and is disabled before
+        // the command round-trips; the poll (loadPlayerPanel)
+        // flips it to "Stop filler" once the filler is on, or
+        // back to "Start filler" after a few polls if it never
+        // comes on. A command the server rejects restores the
+        // button at once instead of waiting out the polls.
+        async function playerToggleFiller() {
             const on = !(playerPanelState && playerPanelState.fillerOn);
-            playerCommand('filler', undefined, { on });
+            if (!on) {
+                playerCommand('filler', undefined, { on });
+                return;
+            }
+            playerFillerStarting = true;
+            playerFillerStartingPolls = 0;
+            const btn = document.getElementById('playerFillerBtn');
+            btn.innerText = '⏳ Starting filler';
+            btn.disabled = true;
+            const ok = await playerCommand('filler', undefined, { on });
+            if (!ok) {
+                playerFillerStarting = false;
+                playerFillerStartingPolls = 0;
+                btn.innerText = '🎵 Start filler';
+                btn.disabled = false;
+            }
         }
         // v3.9.12: dashboard filler controls. Each sends one
         // command to the player; the player applies it and the

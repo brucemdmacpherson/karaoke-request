@@ -280,7 +280,14 @@
                         });
                     }
                 } else if (inbox.status !== 200) {
+                    // v3.9.34: a failed inbox used to set failed
+                    // without saying anything, so a dropped link
+                    // looked identical to a healthy idle one in the
+                    // player status line. Name it, with the reason
+                    // when the fetch has one; the loop below keeps
+                    // retrying either way.
                     failed = true;
+                    onStatus('Show link: could not reach the server (' + (inbox.error || 'inbox failed') + '). Retrying.');
                 }
                 // The sync body is built here, after the inbox was
                 // applied, so it carries the newly accepted song
