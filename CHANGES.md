@@ -1,3 +1,15 @@
+# Karaoke Request System v3.9.39 - Changes (2026-12-04)
+
+Change record: `2026-12-04 | Buddy | Muse | Muse Spark | Preview clears the lyrics and resumes the background graphic when a song ends.`
+
+## NEW in v3.9.39: the preview goes back to the background when the song ends
+
+- **Root cause.** When a song ended, the operator cleared its own current track but never told the singer display the song was over: `broadcastState()` returned silently with no current track, and the singer display only ever went idle when it had no song at all. So the preview mirror (the embedded singer display in the player dashboard) kept the finished song's kind, its CDG canvas stayed visible with the last frame painted on it, and the Sound Choice logo sat over the background graphic even though nothing was playing. The queue message already carried `idle: true` on every track end, but the singer display never read it.
+- **The operator now broadcasts an explicit idle state.** `broadcastState()` posts `{type: 'state', idle: true, playing: false, position: 0, trackId: null}` when nothing is playing instead of sending nothing, and `onTrackEnded` now calls it on all three end paths (karaoke song, filler track, and no-queue-item), plus the local filler stop path. A reloaded preview learns it is idle from the hello reply too.
+- **The singer display goes idle on either signal.** `applyState` treats an idle state as "show the background": it hides the CDG canvas, clears the singer name and song title, and shows the next singers / waiting line. `applyQueue` does the same when its message carries `idle: true`, which also covers a song removed or marked sung mid-show from the dashboard. `showIdle` now also resets the CDG decoder and repaints the canvas blank, so a reshown canvas can never flash the stale last frame, and it clears the track id so a later state for a new song is not mistaken for the old one.
+- **Nothing changes while a song is playing.** Lyrics still paint the same way mid-song; the idle state is only sent when no track is current, and the filler path is untouched (a filler track still loads through `finishLoad`, which broadcasts its own song and state).
+- **How Bruce should test it.** Open the player dashboard and start a CDG song (any Sound Choice track shows it clearly). While it plays, confirm the preview shows the lyrics. Let the song play to the end (or use the Next/stop path: let it end on its own). As soon as it ends, the preview must clear the lyrics and show the background graphic (logo/background image) again, with the singer name and song title cleared and the next singers (or "Waiting for the next song...") showing. Then start another song and confirm the lyrics paint again. With Auto start filler on, the same check applies after the filler track itself ends: the preview stays on the background, not on a frozen lyrics frame.
+
 # Karaoke Request System v3.9.36 - Changes (2026-12-04)
 
 Change record: `2026-12-04 | Buddy | Muse | Muse Spark | Filler controls in the player playback controls: filler volume slider under the karaoke volume slider, Start/Stop filler button, and auto start checkbox.`
