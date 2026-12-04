@@ -1,7 +1,7 @@
 // Server link for the browser player. Talks to the request
 // server with the host's own admin token (the same token the
 // dashboard uses), so there is no separate player token. Polls
-// every 5 seconds: pushes the queue/now-playing/pitch state,
+// every 2 seconds: pushes the queue/now-playing/pitch state,
 // picks up pending singer requests + host commands, and acks
 // what the player applied. The mirrored catalog and the library
 // backup are too big for one JSON body (the server caps bodies
@@ -22,7 +22,7 @@
 })(typeof self !== 'undefined' ? self : this, function () {
     'use strict';
 
-    var POLL_MS = 5000;
+    var POLL_MS = 2000;
     var CHUNK_RECORDS = 5000;
     var CHUNK_BYTES = 1500000;
     var LINK_CHANNEL = 'karaoke-player-link';
@@ -246,10 +246,19 @@
             return res.data || null;
         }
 
-        // One poll round: sync state, pick up inbox, ack what the
-        // player applied, then push a due catalog/backup. A failed
-        // round is transient (the next poll retries); only a 401
-        // stops the loop, via onUnauthorized. The status line is
+        // One poll round: pick up the inbox first, ack what the
+        // player applied, then sync state (built from the queue
+        // AFTER the inbox was applied), then push a due
+        // catalog/backup. v3.9.30: the inbox used to be fetched
+        // after the sync POST, so an accepted request waited
+        // behind the sync, and the queue the sync pushed was a
+        // round stale: the accepted song only reached the server
+        // mirror (and the dashboard Live Queue) on the NEXT poll,
+        // a whole interval later. Fetching the inbox first and
+        // syncing from the updated queue puts the accepted song
+        // in the mirror in the same round. A failed round is
+        // transient (the next poll retries); only a 401 stops
+        // the loop, via onUnauthorized. The status line is
         // cleared only when the whole round succeeded, so a
         // catalog/backup failure stays visible instead of being
         // wiped by a good sync.
@@ -258,15 +267,6 @@
             polling = true;
             var failed = false;
             try {
-                var body = getSyncBody();
-                if (body) {
-                    var sync = await adminFetch(venuePath('/player-sync'), { method: 'POST', body: JSON.stringify(body) });
-                    if (sync.status === 401) return;
-                    if (sync.status !== 200) {
-                        failed = true;
-                        onStatus('Show link: sync failed (' + (sync.data && sync.data.error ? sync.data.error : 'server error') + '). Retrying.');
-                    }
-                }
                 var inbox = await adminFetch(venuePath('/player-inbox'), { method: 'GET' });
                 if (inbox.status === 401) return;
                 if (inbox.status === 200 && inbox.data) {
@@ -282,15 +282,38 @@
                 } else if (inbox.status !== 200) {
                     failed = true;
                 }
-                var cat = await pushCatalog();
-                if (!cat.ok && cat.error && cat.error !== 'unauthorized') {
-                    failed = true;
-                    onStatus('Show link: catalog upload failed (' + cat.error + '). Retrying.');
+                // The sync body is built here, after the inbox was
+                // applied, so it carries the newly accepted song
+                // to the server mirror in this same round.
+                var body = getSyncBody();
+                if (body) {
+                    var sync = await adminFetch(venuePath('/player-sync'), { method: 'POST', body: JSON.stringify(body) });
+                    if (sync.status === 401) return;
+                    if (sync.status !== 200) {
+                        failed = true;
+                        onStatus('Show link: sync failed (' + (sync.data && sync.data.error ? sync.data.error : 'server error') + '). Retrying.');
+                    }
                 }
-                var bak = await pushBackup();
-                if (!bak.ok && bak.error && bak.error !== 'unauthorized') {
-                    failed = true;
-                    onStatus('Show link: library backup failed (' + bak.error + '). Retrying.');
+                // v3.9.30: a woken poll must not queue behind a
+                // slow catalog/backup push (the full library is
+                // many ~1.5 MB chunks, so a push can run for
+                // minutes). If pollNow() fired while this round
+                // was running, skip the pushes this round: the
+                // dirty/version state is untouched, so the next
+                // poll retries them, and the re-poll the finally
+                // block schedules at once picks the inbox up
+                // again instead of waiting out the push.
+                if (!wakeNow) {
+                    var cat = await pushCatalog();
+                    if (!cat.ok && cat.error && cat.error !== 'unauthorized') {
+                        failed = true;
+                        onStatus('Show link: catalog upload failed (' + cat.error + '). Retrying.');
+                    }
+                    var bak = await pushBackup();
+                    if (!bak.ok && bak.error && bak.error !== 'unauthorized') {
+                        failed = true;
+                        onStatus('Show link: library backup failed (' + bak.error + '). Retrying.');
+                    }
                 }
                 if (!failed) onStatus('');
             } catch (e) {
@@ -305,10 +328,10 @@
         }
 
         // v3.9.20: poll at once instead of waiting for the next
-        // 5 s tick. The dashboard calls this (over the link
+        // 2 s tick. The dashboard calls this (over the link
         // BroadcastChannel) right after it queues a player
         // command, so an accepted request lands in the player
-        // queue immediately instead of up to 5 s later. If a
+        // queue immediately instead of up to 2 s later. If a
         // round is already running, wakeNow makes that round
         // poll again the moment it finishes. The server poll
         // stays the single source of truth; this only makes it
