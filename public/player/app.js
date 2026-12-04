@@ -27,6 +27,8 @@ const Files = window.KaraokeFiles;
 const ResolveLib = window.KaraokeResolve;
 const ServerLink = window.KaraokeServerLink;
 const XmlWrite = window.KaraokeXmlWrite;
+const KeyName = window.KaraokeKeyName;
+const AddTracks = window.KaraokeAddTracks;
 
 // --- state -------------------------------------------------------------
 const state = {
@@ -192,6 +194,22 @@ function applyGain() {
     if (gainNode) gainNode.gain.value = state.volume * fadeLevel * (isFillerCurrent() ? fillerVolumeLevel() : 1);
 }
 
+// v3.9.52: every volume slider gets a percentage readout next
+// to it (the karaoke volume, and both copies of the filler
+// volume), so the host can see the level without guessing from
+// the slider position. Called wherever a slider is (re)applied:
+// applySettingsToUI paints all three, and the karaoke slider's
+// own input handler refreshes its readout as it moves.
+function updateVolumeLabels() {
+    const setPct = (id, level) => {
+        const el = $(id);
+        if (el) el.textContent = Math.round(Math.max(0, Math.min(1, level)) * 100) + '%';
+    };
+    setPct('volumeValue', state.volume);
+    setPct('fillerVolumeValue', fillerVolumeLevel());
+    setPct('fillerVolumeValuePlayback', fillerVolumeLevel());
+}
+
 function applySpotifyVolume() {
     // v3.9.28: Spotify is filler-only, but the filler volume
     // multiplies in only while a Spotify filler track is playing,
@@ -253,9 +271,23 @@ async function fadeSpotifyTo(target, ms) {
 // gap) used to sit in dead air until its duration ran out. When
 // the track has gone quiet with at least SILENCE_MIN_REMAINING_S
 // still to play, end it as if it had finished and let the auto
-// filler music take over instead. The guard is the point: a
-// track with less than 20 s left plays out naturally even if it
-// goes quiet, so a normal ending is never cut short.
+// filler music take over instead.
+// v3.9.52: the Auto start checkbox (auto music) has exactly one
+// job: start the filler. It never starts a karaoke track. Most
+// songs have sound right up to the last ~20 s, so the final
+// SILENCE_MIN_REMAINING_S of a track is now covered too: when the
+// track is inside that end window and the audio has really gone
+// silent (sustained RMS silence, measured on the analyser), the
+// cutover fires there as well, so the filler starts over the
+// silent tail instead of the room sitting in dead air until the
+// duration runs out and the host having to press a button. A
+// normal ending (sound until the track truly ends) is untouched:
+// no sustained silence, no cutover. Both regimes share the same
+// gates: a karaoke track playing through the pipeline, and filler
+// that looks startable (filler mode on AND auto music on), so the
+// cutover can never fire with nothing to take over, and it never
+// advances the queue by itself: onTrackEnded starts the filler
+// first when auto music is on.
 // The level is the real output of the SoundTouch pipeline: the
 // AnalyserNode (created in ensureAudio) sits between the playback
 // node and the gain stage, so it sees the decoded track audio
@@ -318,18 +350,22 @@ function fillerLooksStartable() {
 // the SILENCE_CHECK_MS interval (hidden tab). Resets the silent
 // run whenever anything disqualifies the cutover, so the
 // sustained-silence clock only ever measures one unbroken quiet
-// run on a karaoke track that still has time left and has filler
-// waiting to take over.
+// run on a karaoke track that has filler waiting to take over.
+// v3.9.52: the run is measured in BOTH regimes (mid-track and the
+// final SILENCE_MIN_REMAINING_S end window); which regime the
+// track is in is decided at the moment the cutover fires, from
+// the remaining time then, so a quiet run that straddles the
+// boundary still counts as one unbroken run.
 function checkSilenceCutover() {
     const c = state.current;
     // Karaoke tracks only, while playing, through the pipeline.
     // A filler track never cuts over: it is the thing the
     // cutover starts.
     if (!c || !c.audioBuffer || !state.playing || isFillerCurrent()) { silenceSinceMs = 0; return; }
-    // The guard: a track about to end naturally is left alone.
-    if (c.audioBuffer.duration - currentPosition() < SILENCE_MIN_REMAINING_S) { silenceSinceMs = 0; return; }
     // Never end a track early into silence when there is no
-    // filler to take over.
+    // filler to take over. fillerLooksStartable already requires
+    // auto music (the Auto start checkbox) to be on, so the
+    // cutover can never start anything while it is off.
     if (!fillerLooksStartable()) { silenceSinceMs = 0; return; }
     const rms = analyserRms();
     if (rms === null || rms >= SILENCE_RMS_THRESHOLD) { silenceSinceMs = 0; return; }
@@ -337,7 +373,10 @@ function checkSilenceCutover() {
     if (!silenceSinceMs) { silenceSinceMs = now; return; }
     if (now - silenceSinceMs >= SILENCE_CUTOVER_MS) {
         silenceSinceMs = 0;
-        onSilenceCutover();
+        // In the end window (less than SILENCE_MIN_REMAINING_S
+        // left) the same sustained silence fires the cutover;
+        // onSilenceCutover re-checks the regime itself.
+        onSilenceCutover(c.audioBuffer.duration - currentPosition() < SILENCE_MIN_REMAINING_S);
     }
 }
 
@@ -348,13 +387,20 @@ function checkSilenceCutover() {
 // filler cannot start, so the room never gets dead air from a
 // cutover that had nothing to take over. The trackEnding guard
 // dedupes this against tick()'s end check and the pipeline end
-// callback.
-function onSilenceCutover() {
+// callback. v3.9.52: endWindow says the track is inside its final
+// SILENCE_MIN_REMAINING_S; a mid-track cutover (endWindow false)
+// still keeps the SILENCE_MIN_REMAINING_S guard, while an
+// end-window cutover is by definition inside it and is allowed
+// through: the sustained silence behind it is the track's audio
+// having ended early, which is exactly what Auto start is for.
+function onSilenceCutover(endWindow) {
     const c = state.current;
     if (!c || !c.audioBuffer || !state.playing || isFillerCurrent()) return;
-    if (c.audioBuffer.duration - currentPosition() < SILENCE_MIN_REMAINING_S) return;
+    if (!endWindow && c.audioBuffer.duration - currentPosition() < SILENCE_MIN_REMAINING_S) return;
     if (!fillerLooksStartable()) return;
-    setStatus('Silent tail: ending the track early and starting filler music.');
+    setStatus(endWindow
+        ? 'Silent ending: starting filler music over the quiet tail.'
+        : 'Silent tail: ending the track early and starting filler music.');
     onTrackEnded();
 }
 
@@ -439,6 +485,9 @@ function broadcastState() {
         position: currentPosition(),
         duration: state.duration,
         playing: state.playing,
+        // v3.9.52: Stop (not Pause) ends the song: the singer
+        // display clears its lyrics on a stopped state.
+        stopped: stageStopped,
         pitch: state.pitch,
         singer: c.singer,
         nextSinger: nextSingerName(),
@@ -658,6 +707,8 @@ function applySettingsToUI() {
     // so they are written here too; either copy follows a change
     // made in the other copy, in Settings, or on the dashboard.
     set('fillerVolumeSliderPlayback', Math.round(fillerVolumeLevel() * 100));
+    // v3.9.52: the percentage readouts next to the sliders.
+    updateVolumeLabels();
     setChecked('autoMusicPlaybackChk', s.autoMusic);
     updateFillerToggleBtn();
     updateFillerFolderUI();
@@ -1614,6 +1665,17 @@ function stopNode() {
 // so the next track's end is processed normally.
 let trackEnding = false;
 
+// v3.9.52: Stop is not Pause. Pause keeps the lyrics on the
+// singer display (the song is mid-performance, just held); Stop
+// ends the song and resets it to 0, so the lyrics come down.
+// state.playing cannot tell the two apart (both are "not
+// playing, position kept / reset"), so stopPlayback raises this
+// flag and broadcastState carries it: the singer display wipes
+// its stage on a stopped state and paints again when Play
+// restarts the same song from the top. Cleared by startAt and
+// by finishLoad (a fresh track is cued, never stopped).
+let stageStopped = false;
+
 // v3.9.26: the SoundTouch pipeline ran dry (extract() returned 0
 // frames, so the last audible sample has been delivered).
 // getWebAudioNode calls filter.onEnd() at that point; this is the
@@ -1648,6 +1710,7 @@ function startAt(offset) {
     // unlike tick().
     filter = new SimpleFilter(source, soundTouch, onAudioPipelineEnded);
     filter.sourcePosition = Math.floor(offset * c.audioBuffer.sampleRate);
+    stageStopped = false; // v3.9.52: playing again: no longer stopped
     webNode = getWebAudioNode(audioCtx, filter);
     // v3.9.29: through the analyser (silence measurement) into
     // the gain stage. The analyser is a pass-through; when it
@@ -1701,6 +1764,11 @@ function seekTo(t) {
 function stopPlayback() {
     pausePlayback();
     state.position = 0;
+    // v3.9.52: Stop ends the song (Pause does not): tell the
+    // singer display to clear the lyrics, via the stopped flag
+    // on the state broadcast below. The track stays loaded, so
+    // Play restarts the same singer's song from the beginning.
+    stageStopped = true;
     decoder.reset();
     lastCdgPacket = 0;
     decoder.render(cdgCtx);
@@ -1789,6 +1857,7 @@ async function loadTrack(item, autoplay, depth, fadeInMs, fadeOutMs) {
     const current = {
         item, kind: track.kind, trackId: track.id,
         artist: track.artist, title: track.title,
+        album: track.lyrxAlbum || '', // v3.9.52: for the preview line
         singer: item.singer || '',
         audioBuffer: null, cdgData: null,
         videoUrl: null, audioUrl: null, cdgUrl: null,
@@ -2125,6 +2194,7 @@ function finishLoad(current, autoplay) {
     }
     state.current = current;
     trackEnding = false; // v3.9.26: a new track re-arms the end guard
+    stageStopped = false; // v3.9.52: a fresh track is cued, never stopped
     silenceSinceMs = 0; // v3.9.29: a new track restarts the silence clock
     state.position = 0;
     state.playing = false;
@@ -2157,8 +2227,13 @@ function finishLoad(current, autoplay) {
     singerSpan.className = 'singer';
     singerSpan.textContent = current.singer ? current.singer + ' - ' : '';
     $('nowLine').appendChild(singerSpan);
+    // v3.9.52: the preview's current-singer line also names the
+    // Album, so the host can see which version is playing. This
+    // line lives in the PLAYER window (under the preview); the
+    // singer screen itself does not show it.
     $('nowLine').appendChild(document.createTextNode(
-        (current.artist ? current.artist + ' - ' : '') + current.title));
+        (current.artist ? current.artist + ' - ' : '') + current.title +
+        (current.album ? ' (' + current.album + ')' : '')));
     $('nextLine').textContent = nextSingerName() ? 'Next up: ' + nextSingerName() : '';
     $('nextSingersLine').textContent = nextSingers(3).map(q =>
         (q.singer || 'Next singer') + ' - ' + (q.artist ? q.artist + ' - ' : '') + q.title
@@ -2536,7 +2611,9 @@ function renderQueue() {
         num.textContent = (idx + 1) + '.';
         const singer = document.createElement('span');
         singer.className = 'singer';
-        singer.textContent = item.singer ? item.singer : '';
+        // v3.9.52: initials (edited with the pencil button) ride
+        // along in parens when the host set them.
+        singer.textContent = item.singer ? item.singer + (item.initials ? ' (' + item.initials + ')' : '') : '';
         const title = document.createElement('span');
         title.className = 'title';
         title.textContent = (item.artist ? item.artist + ' - ' : '') + item.title;
@@ -2547,14 +2624,18 @@ function renderQueue() {
         if (item.singer) li.appendChild(singer);
         li.appendChild(title);
         li.appendChild(badge);
-        const mkBtn = (label, fn) => {
+        // v3.9.52: the queue row buttons are symbols, not words
+        // (Bruce item 12); the word lives in the title tooltip.
+        const mkBtn = (label, titleText, fn) => {
             const b = document.createElement('button');
             b.type = 'button';
             b.textContent = label;
+            b.title = titleText;
+            b.setAttribute('aria-label', titleText);
             b.addEventListener('click', fn);
             return b;
         };
-        li.appendChild(mkBtn('Play', async () => {
+        li.appendChild(mkBtn('▶', 'Play', async () => {
             state.queue.play(item.queueId);
             saveQueueSession();
             refreshQueue();
@@ -2562,31 +2643,33 @@ function renderQueue() {
             // the 6 s automatic crossfade.
             await loadTrack(item, true, 0, undefined, PLAY_FADE_MS);
         }));
-        li.appendChild(mkBtn(item.paused ? 'Resume' : 'Pause', () => {
+        li.appendChild(mkBtn(item.paused ? '▶' : '⏸', item.paused ? 'Resume singer' : 'Pause singer', () => {
             state.queue.setPaused(item.queueId);
             saveQueueSession();
             refreshQueue();
         }));
-        // v3.9.17: swap the karaoke file of a queued song (the
-        // wrong version was picked). The track picker lives in the
-        // dashboard now, so this asks the dashboard to open it for
-        // this song; the pick comes back as a queue-change-file
-        // command. The singer, pitch, rotation and position are
-        // kept.
-        li.appendChild(mkBtn('Change file', () => {
-            requestChangeFile(item);
+        // Swap the karaoke file of a queued song (the wrong
+        // version was picked). v3.9.52: the picker opens in THIS
+        // window (openChangeFileDialog); the singer, pitch,
+        // rotation and position are kept.
+        li.appendChild(mkBtn('🎵', 'Change file', () => {
+            openChangeFileDialog(item);
         }));
-        li.appendChild(mkBtn('Up', () => {
+        // v3.9.52: edit the singer's name and initials.
+        li.appendChild(mkBtn('✎', 'Edit singer name and initials', () => {
+            openEditSingerDialog(item);
+        }));
+        li.appendChild(mkBtn('↑', 'Move up', () => {
             state.queue.move(item.queueId, 'up');
             saveQueueSession();
             refreshQueue();
         }));
-        li.appendChild(mkBtn('Down', () => {
+        li.appendChild(mkBtn('↓', 'Move down', () => {
             state.queue.move(item.queueId, 'down');
             saveQueueSession();
             refreshQueue();
         }));
-        li.appendChild(mkBtn('Remove', () => {
+        li.appendChild(mkBtn('✕', 'Remove', () => {
             const wasPlaying = state.queue.state.nowPlaying === item.queueId;
             state.queue.remove(item.queueId);
             saveQueueSession();
@@ -2631,9 +2714,15 @@ async function searchLibrary(q) {
         title.className = 'title';
         title.textContent = (track.artist ? track.artist + ' - ' : '') + track.title +
             (track.missing ? ' (missing from disk)' : '');
+        // v3.9.52: the Album (the LYRX albm field: the disc, e.g.
+        // SC10039) replaces the file-type badge in the library
+        // list. The host tells karaoke creators apart by the
+        // disc, not by whether the file is a zip or a video; the
+        // kind still shows on the queue rows. Blank when the XML
+        // has no album for the track.
         const badge = document.createElement('span');
-        badge.className = 'badge' + (track.kind === 'video' ? ' video' : (track.kind === 'audio' ? ' audio' : ''));
-        badge.textContent = track.kind === 'video' ? 'VIDEO' : (track.kind === 'audio' ? 'AUDIO' : 'CDG');
+        badge.className = 'badge album';
+        badge.textContent = track.lyrxAlbum || '';
         const edit = document.createElement('button');
         edit.type = 'button';
         edit.textContent = 'Edit';
@@ -2679,7 +2768,12 @@ async function saveEdit() {
         setStatus('Could not save the edit.');
         return;
     }
-    setStatus('Saved. Edits survive re-imports; use "Sync changes to LYRX XML" below to write them back to the database.');
+    // v3.9.52: mid-song, the heavy push (catalog rebuild, library
+    // backup upload) waits until the song finishes so playback
+    // does not stutter; the edit itself is already saved above.
+    setStatus(karaokeSongPlaying()
+        ? 'Saved. A song is playing, so the catalog and backup sync after it finishes; use "Sync changes to LYRX XML" below to write edits back to the database.'
+        : 'Saved. Edits survive re-imports; use "Sync changes to LYRX XML" below to write them back to the database.');
     $('editPanel').style.display = 'none';
     editingTrackId = null;
     await searchLibrary($('librarySearch').value.trim());
@@ -2688,6 +2782,252 @@ async function saveEdit() {
     // is marked dirty.
     bumpCatalogVersion();
     markBackupDirty();
+}
+
+// --- Add to Karaoke Track DB (v3.9.52) --------------------------------------
+// The host picks files, or a whole folder, on the karaoke drive;
+// the file names are parsed (lib/addtracks.js: the disc name in
+// the name becomes the Album) and ONE dialog lists every parsed
+// song at once (file name on one row, editable Artist / Title /
+// Album below it) for checking before anything is committed.
+// Committing writes the same store as a library edit: an
+// IndexedDB track record (pushed to state.library, the catalog,
+// and the server backup like any edit), and because the new
+// records have no lyrxId, "Sync changes to LYRX XML" writes them
+// into database.xml as new tracks, the same write-back path
+// edits use. Audio-only files are NOT karaoke tracks and never
+// enter the DB: a separate dialog offers to copy them into the
+// filler music folder instead.
+let addTrackCounter = 0;
+let pendingAddTracks = []; // [{name, rel, artist, title, album, kind}]
+let pendingAddAudio = [];  // [{handle, name}]
+
+async function walkAddFolder(dirHandle, segs, out) {
+    try {
+        for await (const entry of dirHandle.values()) {
+            if (entry.kind === 'file') {
+                out.push({ handle: entry, name: entry.name, rel: segs.concat(entry.name) });
+            } else if (entry.kind === 'directory') {
+                await walkAddFolder(entry, segs.concat(entry.name), out);
+            }
+        }
+    } catch (e) { /* an unreadable subfolder just contributes nothing */ }
+}
+
+// Split picked files into karaoke candidates and audio-only
+// files. A .cdg is never a candidate on its own (it is the
+// graphics half of an mp3+g pair); an .mp3 with a sibling .cdg
+// among the picked files is a karaoke track, an .mp3 without
+// one (and every other audio extension) is audio-only.
+function classifyAddFiles(files) {
+    const cdgStems = new Set();
+    for (const f of files) {
+        if (Files.extOf(f.name) === '.cdg') {
+            const dir = f.rel ? f.rel.slice(0, -1).join('/') : '';
+            cdgStems.add(dir + '/' + f.name.replace(/\.cdg$/i, '').toLowerCase());
+        }
+    }
+    const karaoke = [];
+    const audio = [];
+    for (const f of files) {
+        const ext = Files.extOf(f.name);
+        if (ext === '.cdg') continue;
+        const dir = f.rel ? f.rel.slice(0, -1).join('/') : '';
+        const hasSiblingCdg = ext === '.mp3' && cdgStems.has(dir + '/' + f.name.replace(/\.mp3$/i, '').toLowerCase());
+        const kind = Files.kindFor(f.name, '', hasSiblingCdg);
+        if (kind === 'audio') audio.push(f);
+        else if (ext === '.zip' || Files.isVideoExt(ext) || ext === '.mp3') karaoke.push(Object.assign({}, f, { kind }));
+    }
+    return { karaoke, audio };
+}
+
+async function resolveRelToRoot(handle) {
+    if (!rootHandle || typeof rootHandle.resolve !== 'function') return null;
+    try {
+        const segs = await rootHandle.resolve(handle);
+        return Array.isArray(segs) && segs.length ? segs : null;
+    } catch (e) { return null; }
+}
+
+async function pickAddFiles() {
+    if (typeof window.showOpenFilePicker !== 'function') {
+        setStatus('This browser cannot pick files. Use Chrome.');
+        return;
+    }
+    let handles;
+    try { handles = await window.showOpenFilePicker({ multiple: true }); }
+    catch (e) { return; } // the host cancelled the picker
+    const files = [];
+    for (const h of handles) {
+        files.push({ handle: h, name: h.name, rel: await resolveRelToRoot(h) });
+    }
+    await beginAddTracks(files);
+}
+
+async function pickAddFolder() {
+    if (!folderSupported()) {
+        setStatus('This browser cannot pick folders. Use Chrome.');
+        return;
+    }
+    let handle;
+    try { handle = await window.showDirectoryPicker({ mode: 'read' }); }
+    catch (e) { return; } // the host cancelled the picker
+    const files = [];
+    await walkAddFolder(handle, [], files);
+    // The walk paths are relative to the picked folder; the DB
+    // wants paths the karaoke-folder resolver can find, so
+    // re-resolve each file against the karaoke root when it
+    // lives there.
+    for (const f of files) {
+        const rel = await resolveRelToRoot(f.handle);
+        if (rel) f.rel = rel;
+    }
+    await beginAddTracks(files);
+}
+
+async function beginAddTracks(files) {
+    const { karaoke, audio } = classifyAddFiles(files);
+    pendingAddAudio = audio;
+    if (!karaoke.length) {
+        if (audio.length) { openAddAudioDialog(); return; }
+        setStatus('No karaoke files in that pick. Nothing was added.');
+        return;
+    }
+    const existingPaths = new Set(state.library.map(t => String(t.lyrxPath || '').toLowerCase()));
+    pendingAddTracks = [];
+    let skipped = 0;
+    for (const f of karaoke) {
+        const parsed = AddTracks.parseFileName(f.name);
+        const lyrxPath = f.rel ? '/' + [rootName].concat(f.rel).join('/') : '/' + f.name;
+        if (existingPaths.has(lyrxPath.toLowerCase())) { skipped++; continue; }
+        pendingAddTracks.push({
+            name: f.name, rel: f.rel, kind: f.kind, lyrxPath,
+            artist: parsed.artist, title: parsed.title, album: parsed.album
+        });
+    }
+    if (!pendingAddTracks.length) {
+        setStatus('All ' + skipped + ' picked track(s) are already in the database. Nothing was added.');
+        if (pendingAddAudio.length) openAddAudioDialog();
+        return;
+    }
+    renderAddTracksDialog(skipped);
+    $('addTracksDialog').showModal();
+}
+
+function renderAddTracksDialog(skipped) {
+    const list = $('addTracksList');
+    list.innerHTML = '';
+    pendingAddTracks.forEach((p, i) => {
+        const wrap = document.createElement('div');
+        wrap.className = 'add-track-row';
+        const name = document.createElement('div');
+        name.className = 'add-track-name';
+        name.textContent = p.name;
+        wrap.appendChild(name);
+        const fields = document.createElement('div');
+        fields.className = 'add-track-fields';
+        const mkField = (label, key) => {
+            const lab = document.createElement('label');
+            lab.textContent = label + ' ';
+            const input = document.createElement('input');
+            input.type = 'text';
+            input.value = p[key] || '';
+            input.dataset.addIdx = String(i);
+            input.dataset.addKey = key;
+            lab.appendChild(input);
+            return lab;
+        };
+        fields.appendChild(mkField('Artist', 'artist'));
+        fields.appendChild(mkField('Title', 'title'));
+        fields.appendChild(mkField('Album', 'album'));
+        wrap.appendChild(fields);
+        list.appendChild(wrap);
+    });
+    $('addTracksStatus').textContent = pendingAddTracks.length + ' song(s) parsed from the file names. Check the fields, then Add all.' +
+        (skipped ? ' ' + skipped + ' picked track(s) are already in the database and were skipped.' : '');
+}
+
+async function commitAddTracks() {
+    const inputs = $('addTracksList').querySelectorAll('input[data-add-idx]');
+    inputs.forEach(input => {
+        const p = pendingAddTracks[Number(input.dataset.addIdx)];
+        if (p) p[input.dataset.addKey] = input.value.trim();
+    });
+    let added = 0;
+    for (const p of pendingAddTracks) {
+        if (!p.title) continue; // a row with no title cannot be a track
+        const track = {
+            id: 'local:' + Date.now().toString(36) + '-' + (addTrackCounter++),
+            lyrxId: '',
+            artist: p.artist, title: p.title, genre: '', notes: '',
+            kind: p.kind, origin: 'added',
+            lyrxAlbum: p.album, lyrxTrack: '',
+            lyrxPath: p.lyrxPath,
+            lyrxPitchKey: '', durationMs: -1,
+            explicit: false, ostatus: '', mediatype: '',
+            dir: '', path: '', missing: false, pathResolved: '',
+            source: 'file',
+            audioEntry: '', graphicsEntry: '', audioPath: '', graphicsPath: '',
+            zipUnverified: false, key: null, edited: false, _rel: null
+        };
+        // Resolve against the karaoke folder right away (sets
+        // _rel, the real kind/source, and the missing flag), so
+        // the track can play tonight; a file outside the picked
+        // folder simply lands marked missing until it is in the
+        // folder and the library is re-imported or re-resolved.
+        if (resolver && folderAttached) {
+            try { await resolver.resolveTrackFiles(track); } catch (e) {}
+        } else {
+            track.missing = true;
+        }
+        try { await DB.putTrack(sanitiseTrack(track)); } catch (e) { continue; }
+        state.library.push(track);
+        added++;
+    }
+    pendingAddTracks = [];
+    indexLibrary();
+    bumpCatalogVersion();
+    markBackupDirty();
+    await searchLibrary($('librarySearch').value.trim());
+    setStatus(added
+        ? 'Added ' + added + ' track(s) to the karaoke track DB. Use "Sync changes to LYRX XML" below to write them into database.xml.'
+        : 'Nothing was added (every row needs a title).');
+}
+
+function openAddAudioDialog() {
+    const list = $('addAudioList');
+    list.innerHTML = '';
+    for (const f of pendingAddAudio) {
+        const row = document.createElement('div');
+        row.className = 'add-track-name';
+        row.textContent = f.name;
+        list.appendChild(row);
+    }
+    $('addAudioStatus').textContent = pendingAddAudio.length + ' audio-only file(s): not karaoke tracks, so they are not added to the track DB.' +
+        (fillerHandle ? ' Add them to the filler music folder ("' + fillerFolderName + '") instead?' : ' No filler folder is picked yet: pick one in Settings first, then run this again.');
+    $('addAudioCommitBtn').disabled = !fillerHandle;
+    $('addAudioDialog').showModal();
+}
+
+async function commitAddAudio() {
+    if (!fillerHandle) return;
+    try { await fillerHandle.requestPermission({ mode: 'readwrite' }); } catch (e) {}
+    let copied = 0;
+    for (const f of pendingAddAudio) {
+        try {
+            const dest = await fillerHandle.getFileHandle(f.name, { create: true });
+            const writable = await dest.createWritable();
+            await writable.write(await f.handle.getFile());
+            await writable.close();
+            copied++;
+        } catch (e) { /* one bad file does not stop the rest */ }
+    }
+    pendingAddAudio = [];
+    fillerFiles = await enumerateFillerFiles(fillerHandle, '');
+    updateFillerFolderUI();
+    setStatus(copied
+        ? 'Added ' + copied + ' audio file(s) to the filler music folder.'
+        : 'Could not copy the audio files into the filler folder.');
 }
 
 // --- show link (v3.9): the request server ---------------------------------
@@ -2730,7 +3070,7 @@ function syncBody() {
     return {
         queue: q.queue.map(item => ({
             queueId: item.queueId, trackId: item.trackId, artist: item.artist,
-            title: item.title, singer: item.singer, kind: item.kind,
+            title: item.title, singer: item.singer, initials: item.initials || '', kind: item.kind,
             rotation: item.rotation, paused: !!item.paused,
             pitch: (typeof item.pitch === 'number' && !isNaN(item.pitch)) ? item.pitch : 0
         })),
@@ -2790,11 +3130,30 @@ function updateServerSongbookSet(value) {
         catalogForcePush = true;
     }
 }
+// v3.9.52: is a karaoke song playing right now (as opposed to
+// filler, or nothing)? The heavy library writes below (building
+// and uploading the full-library backup, rebuilding the singer
+// catalog) are deferred while one is: saving a track edit
+// mid-song used to kick off a full-library rebuild + chunked
+// upload on the next sync round and the playing song stuttered.
+// The edit itself is NOT deferred: it lands in memory and in
+// IndexedDB at once (saveEdit), only the heavy push waits for
+// the song to finish. Filler does not block: it is the gap
+// between songs, and its audio does not run through the local
+// decode pipeline the push would starve.
+function karaokeSongPlaying() {
+    return !!(state.current && state.playing && !isFillerCurrent());
+}
+
 function catalogForPush() {
     // v3.9.17: a songbook catalog on the server wins. The player
     // never pushes the library catalog while one is set.
     if (serverSongbookSet) return null;
     if (state.catalogVersion <= state.catalogSyncedVersion) return null;
+    // v3.9.52: defer the rebuild while a karaoke song plays (see
+    // karaokeSongPlaying). The version stays unsynced, so the
+    // first poll after the song ends pushes it.
+    if (karaokeSongPlaying()) return null;
     if (!catalogForcePush && Date.now() - lastCatalogAttemptAt < 60000) return null;
     catalogForcePush = false;
     if (!catalogCache || catalogCacheVersion !== state.catalogVersion) {
@@ -2826,6 +3185,14 @@ function markBackupDirty() {
 }
 function backupForPush() {
     if (!state.backupDirty) return null;
+    // v3.9.52: defer the automatic push while a karaoke song
+    // plays (see karaokeSongPlaying): building the full-library
+    // copy plus the chunked upload is the heavy file work that
+    // stuttered playback after a mid-song edit. The dirty flag
+    // stays set, so the first poll after the song ends pushes
+    // it. A manual "Back up now" (backupForce) is the host's
+    // explicit click and still goes at once.
+    if (!backupForce && karaokeSongPlaying()) return null;
     if (!backupForce && Date.now() - state.lastBackupPushAt < 60000) return null;
     backupForce = false;
     if (!backupCache || backupCacheVersion !== state.backupVersion) {
@@ -3194,39 +3561,116 @@ async function handleAcceptRequest(cmd) {
     setStatus('Added ' + track.title + ' for ' + req.name + '.');
 }
 
-// --- Change file (v3.9.17) ---------------------------------------------------
-// The host taps "Change file" on a queued song in this tab, but
-// the track picker lives in the dashboard, so this tab asks the
-// dashboard to open it for that song. The request rides the
-// server (pendingChangeFile, picked up on the dashboard's next
-// player-state poll) and the link BroadcastChannel (a dashboard
-// open in the same browser opens it at once). The dashboard
-// sends the new pick back as a queue-change-file command, which
-// applyServerCommand handles below.
-async function requestChangeFile(item) {
-    if (!item || !item.queueId) return;
-    const payload = {
-        queueId: String(item.queueId),
-        singer: String(item.singer || ''),
-        artist: String(item.artist || ''),
-        title: String(item.title || ''),
-        currentTrackId: String(item.trackId || '')
-    };
-    if (typeof BroadcastChannel !== 'undefined') {
-        try {
-            const ch = new BroadcastChannel('karaoke-player-link');
-            ch.postMessage(Object.assign({ type: 'change-file-request', venueId: state.venueId || '' }, payload));
-            ch.close();
-        } catch (e) { /* same-browser fast path is best-effort */ }
+// --- Change file -------------------------------------------------------------
+// v3.9.52: the picker lives HERE now. Up to v3.9.51, "Change
+// file" on a queued song asked the DASHBOARD to open its track
+// picker (the requestChangeFile round trip through the server
+// and the link channel); Bruce works in the player, so the
+// dialog opens in this window instead, over the player's own
+// library, and the pick applies at once. The dashboard can
+// still send a queue-change-file command (its own picker, e.g.
+// when the host is working in the dashboard), and
+// applyServerCommand still handles it. The search prefill is
+// the song TITLE ONLY (Bruce had to delete the artist from the
+// old artist + title prefill to see the full list), and the Key
+// column shows note names via lib/keyname.js.
+let changeFileItem = null;
+
+function openChangeFileDialog(item) {
+    if (!item) return;
+    changeFileItem = item;
+    $('changeFileTitle').textContent = 'Change file for ' + (item.singer || 'singer');
+    $('changeFileSearch').value = item.title || '';
+    renderChangeFileList();
+    $('changeFileDialog').showModal();
+    $('changeFileSearch').focus();
+    $('changeFileSearch').select();
+}
+
+function renderChangeFileList() {
+    const query = $('changeFileSearch').value.trim();
+    const visible = state.library.filter(t => t.kind !== 'audio');
+    const results = Search.searchTracks(visible, query, 100);
+    const list = $('changeFileList');
+    list.innerHTML = '';
+    if (!results.length) {
+        $('changeFileStatus').textContent = 'No tracks match. Try different words.';
+        return;
     }
-    if (state.link && state.venueId) {
-        try {
-            await state.link.adminFetch('/api/admin/venues/' + encodeURIComponent(state.venueId) + '/player-change-file-request', {
-                method: 'POST', body: JSON.stringify(payload)
-            });
-        } catch (e) { /* the dashboard poll is the fallback; a failed post just means no picker */ }
+    $('changeFileStatus').textContent = results.length + ' track(s). Click one to use it for this singer.';
+    for (const track of results) {
+        const row = document.createElement('button');
+        row.type = 'button';
+        row.className = 'change-file-row';
+        row.disabled = !!track.missing;
+        const main = document.createElement('span');
+        main.textContent = (track.artist ? track.artist + ' - ' : '') + track.title +
+            (track.missing ? ' (missing from disk)' : '');
+        row.appendChild(main);
+        const meta = document.createElement('span');
+        meta.className = 'change-file-meta';
+        const bits = [];
+        if (track.lyrxAlbum) bits.push(track.lyrxAlbum);
+        const key = KeyName.keyName(track.lyrxPitchKey);
+        if (key) bits.push('Key ' + key);
+        if (track.durationMs > 0) bits.push(fmtTime(track.durationMs / 1000));
+        meta.textContent = bits.join('  ·  ');
+        row.appendChild(meta);
+        row.addEventListener('click', () => applyChangeFile(track));
+        list.appendChild(row);
     }
-    setStatus('Change file: pick the new version in the dashboard.');
+}
+
+function applyChangeFile(track) {
+    const item = changeFileItem;
+    changeFileItem = null;
+    $('changeFileDialog').close();
+    if (!item || !track) return;
+    const wasPlaying = !!(state.queue && state.queue.nowPlaying === item && state.playing);
+    item.trackId = track.id;
+    item.artist = track.artist;
+    item.title = track.title;
+    item.kind = track.kind;
+    renderQueue();
+    syncNow();
+    if (wasPlaying) {
+        // Same rule as the dashboard's queue-change-file
+        // command: restart the singer on the new file.
+        state.playing = false;
+        loadTrack(item, track);
+    }
+    setStatus('Changed the file for ' + (item.singer || 'the singer') + ' to ' + (track.artist ? track.artist + ' - ' : '') + track.title + '.');
+}
+
+// --- Edit singer (v3.9.52) ---------------------------------------------------
+// The pencil button on a queue row: fix a singer's name, or set
+// the initials the rotation uses for them, without removing and
+// re-adding the song. Initials ride along in the server sync
+// (syncBody) so the dashboard mirror shows the same ones;
+// blank initials clear back to the dashboard's name-derived
+// default.
+let editSingerItem = null;
+
+function openEditSingerDialog(item) {
+    if (!item) return;
+    editSingerItem = item;
+    $('editSingerName').value = item.singer || '';
+    $('editSingerInitials').value = item.initials || '';
+    $('editSingerDialog').showModal();
+    $('editSingerName').focus();
+    $('editSingerName').select();
+}
+
+function saveEditSinger() {
+    const item = editSingerItem;
+    editSingerItem = null;
+    $('editSingerDialog').close();
+    if (!item) return;
+    item.singer = $('editSingerName').value.trim();
+    item.initials = $('editSingerInitials').value.trim().toUpperCase();
+    saveQueueSession();
+    refreshQueue();
+    syncNow();
 }
 
 // Filler music: when filler mode is on, play background music
@@ -3996,6 +4440,7 @@ async function resumePlayback() {
     } else if (state.current.kind === 'video') {
         videoEl.play().catch(() => {});
         state.playing = true;
+        stageStopped = false; // v3.9.52: playing again after a Stop
         updatePlayButton();
         broadcastState();
     }
@@ -4237,6 +4682,36 @@ function wireUI() {
     });
     $('forgetFolderBtn').addEventListener('click', forgetFolder);
     $('importXmlBtn').addEventListener('click', importXml);
+    // v3.9.52: Add to Karaoke Track DB (files or a whole folder),
+    // its review dialog, and the audio-only dialog.
+    $('addTracksFilesBtn').addEventListener('click', pickAddFiles);
+    $('addTracksFolderBtn').addEventListener('click', pickAddFolder);
+    $('addTracksCancelBtn').addEventListener('click', () => {
+        $('addTracksDialog').close();
+        pendingAddTracks = [];
+        if (pendingAddAudio.length) openAddAudioDialog();
+    });
+    $('addTracksCommitBtn').addEventListener('click', async () => {
+        $('addTracksCommitBtn').disabled = true;
+        try { await commitAddTracks(); }
+        finally {
+            $('addTracksCommitBtn').disabled = false;
+            $('addTracksDialog').close();
+            if (pendingAddAudio.length) openAddAudioDialog();
+        }
+    });
+    $('addAudioSkipBtn').addEventListener('click', () => {
+        pendingAddAudio = [];
+        $('addAudioDialog').close();
+    });
+    $('addAudioCommitBtn').addEventListener('click', async () => {
+        $('addAudioCommitBtn').disabled = true;
+        try { await commitAddAudio(); }
+        finally {
+            $('addAudioCommitBtn').disabled = false;
+            $('addAudioDialog').close();
+        }
+    });
     $('pickXmlBtn').addEventListener('click', async () => {
         if (!folderAttached) { setStatus('Pick your karaoke folder first.'); return; }
         const h = await pickXmlFile();
@@ -4249,6 +4724,12 @@ function wireUI() {
         clearTimeout(searchTimer);
         searchTimer = setTimeout(() => searchLibrary($('librarySearch').value.trim()), 200);
     });
+    // v3.9.52: the player-local change-file picker.
+    $('changeFileCloseBtn').addEventListener('click', () => {
+        changeFileItem = null;
+        $('changeFileDialog').close();
+    });
+    $('changeFileSearch').addEventListener('input', renderChangeFileList);
     $('singerBtn').addEventListener('click', () => {
         // The singer window reads the venue's background, logo, and
         // overlays from IndexedDB itself (v3.9.8: venue-scoped keys),
@@ -4258,6 +4739,12 @@ function wireUI() {
         singerWindow = window.open(url, 'karaoke-singer', 'width=1280,height=720');
     });
     $('editSaveBtn').addEventListener('click', saveEdit);
+    // v3.9.52: the queue row's pencil button (edit singer).
+    $('editSingerSaveBtn').addEventListener('click', saveEditSinger);
+    $('editSingerCancelBtn').addEventListener('click', () => {
+        editSingerItem = null;
+        $('editSingerDialog').close();
+    });
     $('editCancelBtn').addEventListener('click', () => {
         $('editPanel').style.display = 'none';
         editingTrackId = null;
@@ -4293,22 +4780,13 @@ function wireUI() {
         }
     });
     $('stopBtn').addEventListener('click', stopPlayback);
-    $('prevBtn').addEventListener('click', async () => {
-        state.queue.prev();
-        saveQueueSession();
-        refreshQueue();
-        const item = state.queue.state.queue.find(q => q.queueId === state.queue.state.nowPlaying);
-        // v3.9.43: an explicit host Prev: PLAY_FADE_MS.
-        if (item) await loadTrack(item, true, 0, undefined, PLAY_FADE_MS);
-    });
-    $('nextBtn').addEventListener('click', async () => {
-        state.queue.next();
-        saveQueueSession();
-        refreshQueue();
-        const item = state.queue.state.queue.find(q => q.queueId === state.queue.state.nowPlaying);
-        // v3.9.43: an explicit host Next: PLAY_FADE_MS.
-        if (item) await loadTrack(item, true, 0, undefined, PLAY_FADE_MS);
-    });
+    // v3.9.52: the Prev/Next transport buttons are gone (they do
+    // not fit the host's workflow). Play covers the job: with
+    // nothing playing it starts the next queued song (the
+    // playBtn handler above), and each queue row keeps its own
+    // Play button. The queue.prev()/next() model methods and the
+    // dashboard 'next' command handler stay for compatibility;
+    // nothing in the UI calls them now.
     $('progress').addEventListener('pointerdown', () => { state.seeking = true; });
     $('progress').addEventListener('input', () => {
         $('timeLabel').textContent = fmtTime(Number($('progress').value)) + ' / ' + fmtTime(state.duration);
@@ -4324,6 +4802,7 @@ function wireUI() {
         // cancel the fade or jump the volume.
         applyGain();
         applySpotifyVolume();
+        updateVolumeLabels(); // v3.9.52: the percentage readout
     });
     // v3.9.28: filler volume slider (Settings, Filler music).
     // A separate setting from the karaoke volume above: it
@@ -4737,7 +5216,7 @@ async function init() {
         warmUpPlayer, getWarmupInfo: () => warmupInfo, getWarmCache: () => warmCache,
         resolver: function () { return resolver; },
         initServerLink, applyServerCommands, applyServerRequests,
-        handleAcceptRequest, requestChangeFile,
+        handleAcceptRequest, openChangeFileDialog, applyChangeFile, openEditSingerDialog, saveEditSinger,
         ackPendingRequest,
         setPendingReason,
         singerCapError,
@@ -4747,14 +5226,18 @@ async function init() {
         loadOverlays, saveOverlays, migrateLogoOverlay, broadcastOverlays,
         resolveVenueId, migrateVenueSettings, updateSingerMirror,
         saveSetting, setFillerStatus, fadeOutFiller, autoMusicOn,
-        isFillerCurrent, onTrackEnded,
+        isFillerCurrent, onTrackEnded, karaokeSongPlaying,
         // v3.9.29: silence / dead-air cutover.
         checkSilenceCutover, onSilenceCutover, fillerLooksStartable,
+        // v3.9.52: Stop vs Pause on the singer display.
+        stopPlayback, pausePlayback, isStageStopped: () => stageStopped,
         getSilenceConstants: () => ({ minRemainingS: SILENCE_MIN_REMAINING_S, cutoverMs: SILENCE_CUTOVER_MS, rmsThreshold: SILENCE_RMS_THRESHOLD, checkMs: SILENCE_CHECK_MS }),
         // v3.9.43: the fade lengths, so a test can assert an
         // explicit Play uses the short fade while an automatic
         // transition keeps the crossfade.
         getFadeConstants: () => ({ fadeMs: FADE_MS, crossfadeMs: CROSSFADE_MS, playFadeMs: PLAY_FADE_MS }),
+        // v3.9.52: Add to Karaoke Track DB.
+        addTracks: { classifyAddFiles, beginAddTracks, commitAddTracks, commitAddAudio, getPending: () => ({ tracks: pendingAddTracks, audio: pendingAddAudio }) },
         setFillerFolderHandleForTest: function (handle, name) {
             attachFillerFolder(handle, name || handle.name || 'test');
             return true;
