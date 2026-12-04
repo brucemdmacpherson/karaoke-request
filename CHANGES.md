@@ -1,3 +1,12 @@
+# Karaoke Request System v3.9.23 - Changes (2026-12-03)
+
+Change record: `2026-12-03 | Buddy | Muse | Muse Spark | CDG bytes sent to the singer display, no more blob URL fetch.`
+
+## NEW in v3.9.23: the CDG bytes travel with the song, not a blob URL
+
+- **The operator now sends the CDG bytes themselves in the song message.** The singer display was fetching the .cdg from a blob URL the operator created, but a blob URL is not reliably fetchable from the singer display (a separate window), so the fetch failed and the lyrics never painted even though the file has graphics. The bytes now travel over the BroadcastChannel (structured clone) and work in any window; the blob URL stays as a fallback for an old operator. The singer display prefers the bytes when they arrive and only fetches the blob URL when they did not.
+- **The singer display reports how its CDG arrived.** `window.__singer()` now includes `cdgSource` ('bytes', 'fetch', or 'none'), alongside the existing `hasCdgData`, `cdgBytes`, `cdgGraphicsPackets`, and `canvasDisplay`, so a song with no lyrics can be diagnosed without guessing.
+
 # Karaoke Request System v3.9.22 - Changes (2026-12-03)
 
 Change record: `2026-12-03 | Buddy | Muse | Muse Spark | Songbook upload back in the Database menu, catalog 200k cap removed.`

@@ -70,6 +70,11 @@
     // empty/failed fetch) has none, so the song title stays visible
     // instead of a black canvas.
     var cdgEmpty = false;
+    // v3.9.23: how the CDG bytes arrived ('bytes' = in the song
+    // message, 'fetch' = blob URL fetch, 'none' = not loaded).
+    // Exposed in window.__singer so a no-lyrics song can be
+    // diagnosed without guessing.
+    var cdgSource = 'none';
     function hasVisual() {
         if (kind === 'video') return true;
         if (kind === 'audio') return !!(lyrics && lyrics.length);
@@ -483,6 +488,7 @@
         decoder.reset();
         lastPacket = 0;
         cdgData = null;
+        cdgSource = 'none';
         lyrics = null;
         videoEl.pause();
         $('lyricsBox').style.display = 'none';
@@ -494,7 +500,22 @@
             // (cdgEmpty), the canvas stays hidden and the song
             // title stays up instead of a black screen.
             canvas.style.display = cdgEmpty ? 'none' : 'block';
-            if (msg.cdgUrl && !cdgEmpty) {
+            // v3.9.23: the operator now sends the CDG bytes
+            // themselves in the song message (msg.cdgData). Use
+            // them directly: a blob URL is not reliably fetchable
+            // from this window, and the fetch was failing so the
+            // lyrics never painted. Fall back to fetching the blob
+            // URL when the bytes did not arrive (old operator).
+            if (msg.cdgData && msg.cdgData.length) {
+                cdgData = (msg.cdgData instanceof Uint8Array) ? msg.cdgData : new Uint8Array(msg.cdgData);
+                cdgSource = 'bytes';
+                lastPacket = 0;
+                if (window.CdgDecoder.countGraphicsPackets(cdgData) === 0) {
+                    cdgEmpty = true;
+                    canvas.style.display = 'none';
+                }
+                updatePlayingClass();
+            } else if (msg.cdgUrl && !cdgEmpty) {
                 // v3.9.17: retry the fetch a few times before giving
                 // up. A blob URL the operator just created can fail
                 // transiently (the iframe asked before the operator
@@ -508,6 +529,7 @@
                 (function fetchCdg() {
                     fetch(cdgUrl).then(function (r) { return r.arrayBuffer(); }).then(function (buf) {
                         cdgData = new Uint8Array(buf);
+                        cdgSource = 'fetch';
                         lastPacket = 0;
                         // No graphics in the file: no visual to show,
                         // so the song title stays up instead of a black
@@ -646,6 +668,7 @@
             kind: kind,
             playing: playing,
             cdgEmpty: cdgEmpty,
+            cdgSource: cdgSource,
             currentTrackId: currentTrackId,
             hasCdgData: !!cdgData,
             cdgBytes: cdgData ? cdgData.length : 0,
