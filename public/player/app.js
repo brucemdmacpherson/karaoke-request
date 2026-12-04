@@ -167,8 +167,18 @@ function ensureAudio() {
 // not a sample-level overlap: the side that still has audio
 // fades over CROSSFADE_MS, and when the outgoing track has
 // already ended the incoming one fades in over CROSSFADE_MS.
+// PLAY_FADE_MS (v3.9.43) is the filler fade-out when the host
+// EXPLICITLY starts a singer's song (dashboard Play, Next, the
+// player Play button). The 6 s crossfade is the automatic
+// song-to-song transition; making an explicit Play wait it out
+// before the song even started loading put ~6 s of dead air
+// between the click and the music. A 1 s fade is still a smooth
+// handover, and the song starts about a second after the click.
+// Automatic transitions (a song ending, filler ending) keep
+// CROSSFADE_MS.
 const FADE_MS = 3000;
 const CROSSFADE_MS = 6000;
+const PLAY_FADE_MS = 1000;
 const FADE_STEP_MS = 50;
 let fadeLevel = 1;          // local gain multiplier, 0..1
 let spotifyFadeLevel = 1;   // Spotify volume multiplier, 0..1
@@ -1695,7 +1705,7 @@ function stopPlayback() {
 // result of loading the next item, or false when the queue is
 // exhausted. `depth` bounds the chain when several bad zips sit
 // in a row.
-async function skipBadZipTrack(item, track, reason, depth, fadeInMs) {
+async function skipBadZipTrack(item, track, reason, depth, fadeInMs, fadeOutMs) {
     track.missing = true;
     track.zipUnverified = false;
     try { await DB.putTrack(sanitiseTrack(track)); } catch (e) {}
@@ -1715,7 +1725,7 @@ async function skipBadZipTrack(item, track, reason, depth, fadeInMs) {
     state.queue.play(nextId);
     saveQueueSession();
     refreshQueue();
-    return loadTrack(next, true, (depth || 0) + 1, fadeInMs);
+    return loadTrack(next, true, (depth || 0) + 1, fadeInMs, fadeOutMs);
 }
 
 // Validate a loaded .cdg file (v3.9.14): count its graphics
@@ -1736,19 +1746,22 @@ function checkCdgData(current) {
     return n > 0;
 }
 
-async function loadTrack(item, autoplay, depth, fadeInMs) {
+async function loadTrack(item, autoplay, depth, fadeInMs, fadeOutMs) {
     // A singer track always wins over filler, but it fades the
-    // filler out over CROSSFADE_MS instead of cutting it off
-    // (v3.9.12, v3.9.27): filler giving way to the next singer
-    // is a song-to-song transition. A filler track itself never
-    // fades another filler out. After a fade the gain is back
-    // to full, so cancel any fade that is still running before
-    // the new track loads. fadeInMs (v3.9.27) fades the incoming
-    // track in over that long when it follows another song; a
-    // host-started load passes none and starts at full volume.
+    // filler out instead of cutting it off (v3.9.12, v3.9.27).
+    // fadeOutMs is the fade length: CROSSFADE_MS for an
+    // automatic song-to-song transition, PLAY_FADE_MS (v3.9.43)
+    // when the host explicitly starts the song, so Play does not
+    // wait out the 6 s crossfade before the song even starts
+    // loading. A filler track itself never fades another filler
+    // out. After a fade the gain is back to full, so cancel any
+    // fade that is still running before the new track loads.
+    // fadeInMs (v3.9.27) fades the incoming track in over that
+    // long when it follows another song; a host-started load
+    // passes none and starts at full volume.
     const isFillerItem = String(item.queueId || '').indexOf('filler-') === 0;
     if (!isFillerItem && (state.spotifyFillerPlaying || isFillerCurrent())) {
-        await fadeOutFiller(CROSSFADE_MS);
+        await fadeOutFiller(fadeOutMs || CROSSFADE_MS);
     }
     if (!isFillerItem) cancelFade();
     state.loadingQueueId = item.queueId;
@@ -1783,7 +1796,7 @@ async function loadTrack(item, autoplay, depth, fadeInMs) {
                     state.loadingQueueId = null;
                     return await skipBadZipTrack(item, track,
                         'Could not open the zip for ' + label + ': ' +
-                        (e && e.message ? e.message : String(e)), depth, fadeInMs);
+                        (e && e.message ? e.message : String(e)), depth, fadeInMs, fadeOutMs);
                 }
                 let audioEntry = track.audioEntry ? zip.file(track.audioEntry) : null;
                 let cdgEntry = track.graphicsEntry ? zip.file(track.graphicsEntry) : null;
@@ -1827,12 +1840,19 @@ async function loadTrack(item, autoplay, depth, fadeInMs) {
                     // entries are gone): the track cannot play.
                     state.loadingQueueId = null;
                     return await skipBadZipTrack(item, track,
-                        'That zip has no mp3+cdg pair inside: ' + label + '.', depth, fadeInMs);
+                        'That zip has no mp3+cdg pair inside: ' + label + '.', depth, fadeInMs, fadeOutMs);
                 }
-                current.audioUrl = trackBlobUrl(await audioEntry.async('blob'));
-                current.cdgUrl = trackBlobUrl(await cdgEntry.async('blob'));
+                // v3.9.43: inflate each entry ONCE. JSZip's async()
+                // re-inflates on every call, so the old code inflated
+                // the mp3 and the cdg twice (once for the blob URL,
+                // once for the bytes to decode), doubling the unzip
+                // work on every zipped track. The blob URLs are built
+                // from the same bytes instead; a Blob built from an
+                // ArrayBuffer holds exactly the entry bytes.
                 audioBuf = await audioEntry.async('arraybuffer');
                 cdgBuf = await cdgEntry.async('arraybuffer');
+                current.audioUrl = trackBlobUrl(new Blob([audioBuf]));
+                current.cdgUrl = trackBlobUrl(new Blob([cdgBuf]));
             } else {
                 const file = await fileForTrack(track);
                 if (!file) throw new Error('File is no longer on the drive.');
@@ -1980,10 +2000,14 @@ async function loadManualFiles(fileList) {
         if (local.kind === 'cdg') {
             let audioBuf, cdgBuf;
             if (local._zip) {
+                // v3.9.43: inflate each entry once (see loadTrack):
+                // async() re-inflates on every call, so the blob
+                // URLs are built from the decoded bytes instead of
+                // inflating the entries a second time.
                 audioBuf = await local._zip.file(local._audioEntry).async('arraybuffer');
                 cdgBuf = await local._zip.file(local._graphicsEntry).async('arraybuffer');
-                current.audioUrl = trackBlobUrl(await local._zip.file(local._audioEntry).async('blob'));
-                current.cdgUrl = trackBlobUrl(await local._zip.file(local._graphicsEntry).async('blob'));
+                current.audioUrl = trackBlobUrl(new Blob([audioBuf]));
+                current.cdgUrl = trackBlobUrl(new Blob([cdgBuf]));
             } else {
                 audioBuf = await local._audioFile.arrayBuffer();
                 cdgBuf = await local._cdgFile.arrayBuffer();
@@ -2439,7 +2463,9 @@ function renderQueue() {
             state.queue.play(item.queueId);
             saveQueueSession();
             refreshQueue();
-            await loadTrack(item, true);
+            // v3.9.43: an explicit host Play: PLAY_FADE_MS, not
+            // the 6 s automatic crossfade.
+            await loadTrack(item, true, 0, undefined, PLAY_FADE_MS);
         }));
         li.appendChild(mkBtn(item.paused ? 'Resume' : 'Pause', () => {
             state.queue.setPaused(item.queueId);
@@ -2761,7 +2787,10 @@ async function applyServerCommand(cmd) {
             saveQueueSession();
             refreshQueue();
             const item = state.queue.state.queue.find(q => q.queueId === state.queue.state.nowPlaying);
-            if (item) await loadTrack(item, true);
+            // v3.9.43: an explicit host Next, like Play: the
+            // filler fades out over PLAY_FADE_MS, not the 6 s
+            // crossfade an automatic transition uses.
+            if (item) await loadTrack(item, true, 0, undefined, PLAY_FADE_MS);
         } else if (cmd.type === 'pause') {
             pausePlayback();
         } else if (cmd.type === 'resume') {
@@ -2840,10 +2869,11 @@ async function applyServerCommand(cmd) {
                 if (wasPlaying) {
                     // The song on stage just changed file: restart
                     // it from the new file instead of finishing the
-                    // old one.
+                    // old one. v3.9.43: an explicit host action, so
+                    // the filler (if any) fades over PLAY_FADE_MS.
                     stopPlayback();
                     state.current = null;
-                    await loadTrack(item, true);
+                    await loadTrack(item, true, 0, undefined, PLAY_FADE_MS);
                 }
             }
         } else if (cmd.type === 'queue-move-boundary') {
@@ -3736,16 +3766,18 @@ async function initSpotify() {
 // singer is singing": stop it and start the next singer instead.
 async function resumePlayback() {
     // A singer takes the stage: fade the filler out first, then
-    // load the next singer (v3.9.12). v3.9.27: filler giving way
-    // to the next singer is a song-to-song transition, so the
-    // fade-out runs over CROSSFADE_MS.
+    // load the next singer (v3.9.12). v3.9.43: this is an
+    // explicit host Play, not an automatic transition, so the
+    // fade-out runs over PLAY_FADE_MS (1 s) instead of
+    // CROSSFADE_MS: the 6 s crossfade waited out before the song
+    // even started loading, so Play took ~6 s to produce music.
     if (state.spotifyFillerPlaying || isFillerCurrent()) {
-        await fadeOutFiller(CROSSFADE_MS);
-        await loadNowPlaying(true);
+        await fadeOutFiller(PLAY_FADE_MS);
+        await loadNowPlaying(true, undefined, PLAY_FADE_MS);
         return;
     }
     if (!state.current) {
-        await loadNowPlaying(true);
+        await loadNowPlaying(true, undefined, PLAY_FADE_MS);
         return;
     }
     if (state.playing) return;
@@ -3930,7 +3962,7 @@ function updateProgress() {
     $('timeLabel').textContent = fmtTime(pos) + ' / ' + fmtTime(state.duration);
 }
 
-async function loadNowPlaying(autoplay, fadeInMs) {
+async function loadNowPlaying(autoplay, fadeInMs, fadeOutMs) {
     const q = state.queue.state;
     const item = q.queue.find(x => x.queueId === q.nowPlaying && !x.paused)
         || q.queue.find(x => !x.paused);
@@ -3939,7 +3971,7 @@ async function loadNowPlaying(autoplay, fadeInMs) {
         state.queue.play(item.queueId);
         saveQueueSession();
     }
-    return loadTrack(item, autoplay, 0, fadeInMs);
+    return loadTrack(item, autoplay, 0, fadeInMs, fadeOutMs);
 }
 
 function setPitchDisplay(n) {
@@ -4041,7 +4073,8 @@ function wireUI() {
     });
     $('playBtn').addEventListener('click', async () => {
         if (!state.current) {
-            await loadNowPlaying(true);
+            // v3.9.43: an explicit host Play: PLAY_FADE_MS.
+            await loadNowPlaying(true, undefined, PLAY_FADE_MS);
             return;
         }
         if (state.playing) {
@@ -4056,14 +4089,16 @@ function wireUI() {
         saveQueueSession();
         refreshQueue();
         const item = state.queue.state.queue.find(q => q.queueId === state.queue.state.nowPlaying);
-        if (item) await loadTrack(item, true);
+        // v3.9.43: an explicit host Prev: PLAY_FADE_MS.
+        if (item) await loadTrack(item, true, 0, undefined, PLAY_FADE_MS);
     });
     $('nextBtn').addEventListener('click', async () => {
         state.queue.next();
         saveQueueSession();
         refreshQueue();
         const item = state.queue.state.queue.find(q => q.queueId === state.queue.state.nowPlaying);
-        if (item) await loadTrack(item, true);
+        // v3.9.43: an explicit host Next: PLAY_FADE_MS.
+        if (item) await loadTrack(item, true, 0, undefined, PLAY_FADE_MS);
     });
     $('progress').addEventListener('pointerdown', () => { state.seeking = true; });
     $('progress').addEventListener('input', () => {
@@ -4369,6 +4404,10 @@ async function init() {
         // v3.9.29: silence / dead-air cutover.
         checkSilenceCutover, onSilenceCutover, fillerLooksStartable,
         getSilenceConstants: () => ({ minRemainingS: SILENCE_MIN_REMAINING_S, cutoverMs: SILENCE_CUTOVER_MS, rmsThreshold: SILENCE_RMS_THRESHOLD, checkMs: SILENCE_CHECK_MS }),
+        // v3.9.43: the fade lengths, so a test can assert an
+        // explicit Play uses the short fade while an automatic
+        // transition keeps the crossfade.
+        getFadeConstants: () => ({ fadeMs: FADE_MS, crossfadeMs: CROSSFADE_MS, playFadeMs: PLAY_FADE_MS }),
         setFillerFolderHandleForTest: function (handle, name) {
             attachFillerFolder(handle, name || handle.name || 'test');
             return true;
