@@ -20,6 +20,12 @@
 // there is one; orphans already in the local queue are listed
 // by GET /api/queue and can be sent to the player or removed.
 //
+// v3.9.50 correction: there is NO separate dashboard section
+// for those local-queue entries. fetchQueue() in admin.html
+// merges them into Tonight's Rotation itself (flagged
+// localOrphan, in the current rotation), each row carrying
+// Send to player and Remove controls. One queue display only.
+//
 // These tests boot a throwaway copy of the server (same pattern
 // as the consolidated harness) and drive the exact report:
 // add from history -> visible in the player queue -> singer
@@ -237,10 +243,35 @@ test('add from history with no remembered pick lands visibly in Needs Attention,
     assert.ok(!(r.data.requests || []).some((x) => x.title === 'Waterloo'), 'dismissed from Needs Attention');
 });
 
-test('an orphan already in the local queue is visible via GET /api/queue and can be sent to the player or removed', async () => {
+test('the dashboard has no separate orphan section: local entries merge into Tonight\'s Rotation', async () => {
+    const adminHtml = fs.readFileSync(path.join(ROOT, 'public', 'admin.html'), 'utf8');
+    assert.ok(!adminHtml.includes('Queued on the server, not in the player'),
+        'admin.html must not contain the separate orphan section heading');
+    assert.ok(!adminHtml.includes('orphanQueueHtml'),
+        'admin.html must not render a separate orphan section');
+    // The single-list merge: fetchQueue appends local-queue
+    // entries to the player-mirror queue, flagged localOrphan
+    // and placed in the current rotation.
+    assert.ok(adminHtml.includes('queue = queue.concat(localOrphanQueue.map'),
+        'fetchQueue merges the local queue into the rotation list data');
+    assert.ok(adminHtml.includes('localOrphan: true'),
+        'merged entries are flagged localOrphan');
+    assert.ok(adminHtml.includes('rotation: currentRotation'),
+        'merged entries sit in the current rotation of Tonight\'s Rotation');
+    // The in-rotation row carries both working controls.
+    assert.ok(adminHtml.includes('sendLocalQueueToPlayer(${rowId})'),
+        'merged row has a Send to player control');
+    assert.ok(adminHtml.includes('removeLocalQueueItem(${rowId})'),
+        'merged row has a Remove control');
+    assert.ok(adminHtml.includes('NOT IN PLAYER YET'),
+        'merged rows are visually distinguishable');
+});
+
+test('a pre-existing local-queue entry is part of the single Tonight\'s Rotation list data and can be sent to the player or removed', async () => {
     // Build an orphan the old way: player off, add from history
-    // (local path), player back on. The dashboard's orphan
-    // section reads GET /api/queue for exactly this.
+    // (local path), player back on. fetchQueue reads
+    // GET /api/queue and merges exactly these entries into
+    // Tonight's Rotation (see the static test above).
     let r = await api('POST', venuePath('player-disable'), { token: ownerToken, body: {} });
     assert.equal(r.status, 200);
     r = await api('POST', '/api/queue/add-from-history', {
@@ -255,7 +286,7 @@ test('an orphan already in the local queue is visible via GET /api/queue and can
     assert.ok(!(r.data.queue || []).some((q) => q.title === 'Fernando'), 'player queue does not show the orphan');
     r = await api('GET', '/api/queue', { token: ownerToken });
     const orphan = (r.data || []).find((q) => q.title === 'Fernando');
-    assert.ok(orphan, 'GET /api/queue lists the orphan for the dashboard: ' + JSON.stringify(r.data));
+    assert.ok(orphan, 'GET /api/queue lists the entry fetchQueue merges into Tonight\'s Rotation: ' + JSON.stringify(r.data));
 
     // Send it to the player: it leaves the local queue and
     // joins the pending list with the picked track.
