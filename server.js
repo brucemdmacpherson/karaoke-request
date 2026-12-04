@@ -39,7 +39,7 @@ const Songbook = require('./public/player/lib/songbook.js');
 
 const app = express();
 const port = 12345;
-const VERSION = '3.9.36';
+const VERSION = '3.9.38';
 
 // === CONFIGURATION (.ENV LOADER) ===
 const envPath = path.join(__dirname, '.env');
@@ -1745,7 +1745,12 @@ function cleanPlayerSung(list) {
                 title: String(x.title || '').slice(0, 200),
                 singer: String(x.singer || '').slice(0, 60),
                 filePath: (x.filePath === undefined || x.filePath === null) ? '' : String(x.filePath).slice(0, 500),
-                pitch: !isNaN(pitchNum) ? Math.max(-5, Math.min(5, pitchNum)) : null
+                pitch: !isNaN(pitchNum) ? Math.max(-5, Math.min(5, pitchNum)) : null,
+                // v3.9.38: the time the player marked it sung,
+                // so the dashboard's Sung Tonight list can show
+                // it (and the merge in /api/sung below can sort
+                // it). Without this the stored entry had no time.
+                sungAt: (x.sungAt === undefined || x.sungAt === null) ? null : String(x.sungAt).slice(0, 100)
             };
         }
         return null;
@@ -3344,7 +3349,41 @@ app.post('/api/queue/:id/edit', requireAdmin, (req, res) => {
     res.json({ success: true, item });
 });
 
-app.get('/api/sung', requireAdmin, (req, res) => res.json(req.hostEntry.state.sung));
+// v3.9.38: Sung Tonight covers songs the browser player
+// marked sung, not just ones the host marked in the dashboard.
+// The player sync keeps its own sung list in the venue's
+// player state (and the singer history), but the host's local
+// state.sung never learned about them, so a song the player
+// finished stayed out of Sung Tonight even though the queue
+// mirror had already dropped it. When the browser player is on
+// for the active venue, append its sung entries (normalised to
+// the local shape, flagged fromPlayer) after the local ones.
+// Read-only: Undo still only restores locally-marked songs
+// (see /api/sung/undo), and the dashboard only shows the Undo
+// button when a local entry exists; clearing the list in the
+// dashboard clears the local entries, the player's own list is
+// cleared from the player tab.
+app.get('/api/sung', requireAdmin, (req, res) => {
+    const h = req.hostEntry;
+    const local = Array.isArray(h.state.sung) ? h.state.sung : [];
+    const venue = activeVenueOf(h);
+    if (!venue || !venue.browserPlayer) return res.json(local);
+    const pstate = loadPlayerState(venue);
+    const fromPlayer = (Array.isArray(pstate.sung) ? pstate.sung : [])
+        .filter(x => x && typeof x === 'object' && x.queueId)
+        .map(x => ({
+            name: x.singer || '',
+            initials: deriveInitials(x.singer || ''),
+            artist: x.artist || '',
+            title: x.title || '',
+            pitch: (x.pitch === null || x.pitch === undefined) ? '0' : String(x.pitch),
+            singers: 1,
+            sungAt: x.sungAt || null,
+            queueId: x.queueId,
+            fromPlayer: true
+        }));
+    res.json(local.concat(fromPlayer));
+});
 
 app.post('/api/sung/clear', requireAdmin, (req, res) => {
     const h = req.hostEntry;

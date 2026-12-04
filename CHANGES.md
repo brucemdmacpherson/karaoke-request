@@ -1,3 +1,16 @@
+# Karaoke Request System v3.9.38 - Changes (2026-12-04)
+
+Change record: `2026-12-04 | Buddy | Muse | Muse Spark | Auto-mark "Sung" at 90% of the track and show player-marked songs in the dashboard's Sung Tonight list.`
+
+## NEW in v3.9.38: a song that plays 90% through is marked sung automatically
+
+- **Auto-mark "Sung" at 90%.** When a queued song plays 90% through, the player marks it sung at once: it leaves the queue, lands in the sung list, and the next sync (within a round-trip, pushed at once instead of waiting for the next 2 s poll) carries it to the server, so the dashboard's Sung button for that song disappears without a manual click and the singer's song history records it. The song keeps playing to the end, and when it ends the next singer starts as before.
+- **90% of the track's known duration, never a guess.** Decoded audio (CDG, audio, video-with-audio) uses the audio buffer duration; video played through its own audio uses the video element's duration. A track whose duration is unknown (live audio, metadata not loaded yet) is never marked sung on a guess. Filler music is never marked sung. The check also runs on the 500 ms hidden-tab interval, so a song that crosses 90% while the player tab is in the background is still marked on time.
+- **A skipped or stopped song still counts.** The old behaviour only marked a song sung when it reached its natural end, so a song the host stopped or skipped early (or whose tail never triggered the end) stayed in the queue with its Sung button still showing. Now 90% played is enough, whatever ends the track.
+- **Sung Tonight shows player-marked songs.** The dashboard's Sung Tonight list used to read only the host's local sung list, which the player never wrote to, so songs the player finished never appeared there even though the queue mirror had dropped them. It now also shows the player mirror's sung entries (with the time they were marked), so the list matches the queue. Undo still only restores songs the host marked in the dashboard, and the Undo button only appears when one of those exists; the player's own sung list is cleared from the player tab.
+- **The sung state survives a reload.** The mark is saved to the player session and synced to the server, so reloading the player tab or the dashboard keeps the song sung instead of bringing its Sung button back.
+- **How Bruce should test it.** Open the player and the dashboard for a venue. Start a song and let it play past 90% (for a 3 minute song, about 2:42 in). Without clicking anything, check the dashboard queue no longer shows that song or its Sung button, Sung Tonight lists it with the singer and song, and the singer's history shows it. Let the song play to the end and check the next singer starts as normal. Then start another song, skip it with Next before it ends but after 90%, and check it is also marked sung. As a negative check, skip a song before 90% and confirm it is NOT marked sung (it stays in the queue with its Sung button).
+
 # Karaoke Request System v3.9.36 - Changes (2026-12-04)
 
 Change record: `2026-12-04 | Buddy | Muse | Muse Spark | Filler controls in the player playback controls: filler volume slider under the karaoke volume slider, Start/Stop filler button, and auto start checkbox.`
