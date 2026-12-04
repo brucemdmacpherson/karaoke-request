@@ -2947,6 +2947,7 @@ async function unlinkSpotify() {
     try { await DB.setMeta('spotifyTokens', null); } catch (e) {}
     try { await DB.setMeta('spotifyProfile', null); } catch (e) {}
     spotifyPlaylists = [];
+    state.spotifyPlaylists = [];
     updateSpotifyUI();
     spotifySetStatus('Spotify account unlinked.');
 }
@@ -2958,6 +2959,12 @@ async function refreshSpotifyPlaylists() {
         const client = spotifyClient();
         const data = await client.getPlaylists(50);
         spotifyPlaylists = (data && data.items) || [];
+        // v3.9.20: the dashboard reads the playlists from the
+        // player sync payload (state.spotifyPlaylists), but the
+        // fetch only wrote the module-level list, so the sync
+        // always sent an empty list and the dashboard picker
+        // showed nothing. Keep both in sync.
+        state.spotifyPlaylists = spotifyPlaylists;
         if (sel) {
             const current = state.settings.spotifyPlaylistId || '';
             sel.innerHTML = '';

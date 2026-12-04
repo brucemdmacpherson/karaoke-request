@@ -297,25 +297,6 @@
         </div>
     </div>
 
-    <!-- SINGER SONGBOOK (v3.9.17, owner only): Bruce's curated
-         songbook CSV is what singers search, instead of the full
-         library. The owner uploads it here; the server stores it
-         as the singer catalog. The player no longer uploads a
-         songbook and never overwrites this catalog with the
-         library-derived one while one is set. Clearing it sends
-         singers back to the full library (the player re-pushes
-         its library catalog on the next poll). -->
-    <div id="songbookSection" class="bg-white rounded-xl border border-gray-200 shadow-sm p-5 mt-6 hidden">
-        <h2 class="text-xl font-bold mb-1 text-gray-800">📖 Singer Songbook</h2>
-        <p class="text-sm text-gray-500 mb-3">The songs singers can search and request. Upload your curated songbook CSV (Artist,Title) and singers see only those songs; the player matches each request to a track in the full library. With no songbook, singers search the full library instead.</p>
-        <p id="songbookStatus" class="text-sm text-gray-600 mb-3">No songbook uploaded. Singers search the full library.</p>
-        <div class="flex flex-wrap gap-2">
-            <button id="uploadSongbookBtn" onclick="uploadSongbookCsv()" class="px-3 py-2 bg-green-600 hover:bg-green-700 text-white rounded-lg font-bold text-sm shadow-sm">Upload songbook CSV</button>
-            <button id="clearSongbookBtn" onclick="clearSongbookCsv()" class="px-3 py-2 bg-gray-200 hover:bg-gray-300 text-gray-700 rounded-lg font-bold text-sm hidden">Clear songbook</button>
-        </div>
-        <input type="file" id="songbookFileInput" accept=".csv,text/csv" class="hidden">
-    </div>
-
     <!-- SETTINGS / NEW VENUE MODAL -->
     <div id="settingsModal" class="fixed inset-0 bg-black bg-opacity-50 hidden flex items-center justify-center p-4 z-50">
         <div class="bg-white rounded-xl shadow-lg px-6 pt-6 pb-0 w-full max-w-md max-h-[90vh] overflow-y-auto">
@@ -2871,7 +2852,6 @@
                 });
                 adminFetch(`/api/admin/venues/${encodeURIComponent(venueId)}/player-change-file-clear`, { method: 'POST' }).catch(() => {});
             }
-            refreshSongbookStatus();
         }
         // Sends one command to the player via the server queue.
         // `extra` carries the command payload (accept-request,
@@ -2943,70 +2923,6 @@
             await adminFetch(`/api/admin/venues/${encodeURIComponent(currentActiveVenueData.id)}/player-dismiss-request`, {
                 method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ requestId })
             });
-            loadPlayerPanel();
-        }
-
-        // --- SINGER SONGBOOK (v3.9.17, owner only) ---------------------
-        // The owner uploads the curated CSV here; the server parses
-        // it and stores it as the singer catalog. The file input
-        // reads the CSV as text and POSTs it as JSON (no multipart
-        // upload needed). The status refreshes from the server on
-        // every player-panel poll.
-        async function refreshSongbookStatus() {
-            const section = document.getElementById('songbookSection');
-            const isOwner = typeof isOwnerAccount === 'function' ? isOwnerAccount() : false;
-            if (!section) return;
-            section.classList.toggle('hidden', !isOwner);
-            if (!isOwner || !currentActiveVenueData) return;
-            const res = await adminFetch(`/api/admin/venues/${encodeURIComponent(currentActiveVenueData.id)}/songbook`);
-            if (!res.ok) return;
-            const data = await res.json();
-            const statusEl = document.getElementById('songbookStatus');
-            const clearBtn = document.getElementById('clearSongbookBtn');
-            if (data.songbookSet) {
-                const when = data.updatedAt ? new Date(data.updatedAt).toLocaleString() : '';
-                statusEl.textContent = 'Singers search the songbook: ' + (data.count || 0).toLocaleString() + ' songs' + (when ? ' (uploaded ' + when + ')' : '') + '.';
-                if (clearBtn) clearBtn.classList.remove('hidden');
-            } else {
-                statusEl.textContent = 'No songbook uploaded. Singers search the full library.';
-                if (clearBtn) clearBtn.classList.add('hidden');
-            }
-        }
-        function uploadSongbookCsv() {
-            const input = document.getElementById('songbookFileInput');
-            if (input) input.click();
-        }
-        document.getElementById('songbookFileInput').addEventListener('change', async (ev) => {
-            const file = ev.target.files && ev.target.files[0];
-            ev.target.value = '';
-            if (!file || !currentActiveVenueData) return;
-            const statusEl = document.getElementById('songbookStatus');
-            statusEl.textContent = 'Reading ' + (file.name || 'songbook.csv') + '...';
-            let text;
-            try { text = await file.text(); } catch (e) {
-                statusEl.textContent = 'Could not read ' + (file.name || 'the songbook file') + '.';
-                return;
-            }
-            statusEl.textContent = 'Uploading and parsing the songbook...';
-            const res = await adminFetch(`/api/admin/venues/${encodeURIComponent(currentActiveVenueData.id)}/songbook`, {
-                method: 'POST', headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ csv: text })
-            });
-            if (!res.ok) {
-                const d = await res.json().catch(() => ({}));
-                statusEl.textContent = 'Could not upload the songbook: ' + (d.error || 'server error');
-                return;
-            }
-            const data = await res.json();
-            statusEl.textContent = 'Singer songbook ready: ' + (data.count || 0).toLocaleString() + ' songs. Singers search the songbook now.';
-            refreshSongbookStatus();
-            loadPlayerPanel();
-        });
-        async function clearSongbookCsv() {
-            if (!currentActiveVenueData) return;
-            if (!confirm('Clear the singer songbook? Singers will search the full library again.')) return;
-            await adminFetch(`/api/admin/venues/${encodeURIComponent(currentActiveVenueData.id)}/songbook/clear`, { method: 'POST' });
-            refreshSongbookStatus();
             loadPlayerPanel();
         }
 
