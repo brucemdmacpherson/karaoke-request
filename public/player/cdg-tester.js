@@ -1,4 +1,4 @@
-// CDG tester page (v3.9.25, diagnostic only). Loads a .cdg
+// CDG tester page (v3.9.32, diagnostic only). Loads a .cdg
 // three ways and renders it with the same decoder the singer
 // display uses (window.CdgDecoder), with full stats so a
 // black canvas can be narrowed down instead of guessed at:
@@ -76,7 +76,13 @@
 
     // --- packet stats --------------------------------------------------
     // Instruction names per the CDG spec (low 6 bits of byte 1).
-    var INST_NAMES = ['memory preset', 'border preset', 'tile block', 'scroll preset', 'scroll copy', 'transparent color', 'CLUT low', 'CLUT high', 'tile block XOR'];
+    // Real values: 1 memory preset, 2 border preset, 6 tile
+    // block, 20 scroll preset, 24 scroll copy, 28 transparent
+    // color, 30 CLUT low, 31 CLUT high, 38 tile block XOR
+    // (v3.9.32: the old 0-8 list mislabelled every instruction,
+    // so the stats called tile blocks "CLUT low" and real CLUT
+    // loads "unknown").
+    var INST_NAMES = { 1: 'memory preset', 2: 'border preset', 6: 'tile block', 20: 'scroll preset', 24: 'scroll copy', 28: 'transparent color', 30: 'CLUT low', 31: 'CLUT high', 38: 'tile block XOR' };
     function computePacketStats(data) {
         var total = Math.floor(data.length / 24);
         var graphics = 0;
@@ -93,7 +99,7 @@
             if (firstGfx < 0) firstGfx = i;
             lastGfx = i;
             var n = data[i * 24 + 1] & 0x3F;
-            if (n <= 8) inst[n] = (inst[n] || 0) + 1;
+            if (INST_NAMES[n]) inst[n] = (inst[n] || 0) + 1;
             else unknownInst++;
         }
         return {

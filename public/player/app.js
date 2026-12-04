@@ -3236,6 +3236,17 @@ async function handleSpotifyCallback() {
         cleanUrl();
         spotifySetStatus('Spotify account linked.');
         await refreshSpotifyPlaylists();
+        // v3.9.33: the link started from the Spotify tester page
+        // (the redirect URI is fixed to this page, so Spotify
+        // always lands back here). Send the tab back to the
+        // tester so Bruce sees the linked account there.
+        try {
+            if (sessionStorage.getItem('spotify-tester-return')) {
+                sessionStorage.removeItem('spotify-tester-return');
+                location.href = 'spotify-tester.html';
+                return true;
+            }
+        } catch (e) {}
     } catch (e) {
         cleanUrl();
         spotifySetStatus('Spotify login failed: ' + (e && e.message ? e.message : e));
