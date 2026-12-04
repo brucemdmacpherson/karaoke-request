@@ -96,6 +96,24 @@ test('getPlaylistTrackUris pages a 250-track playlist (100/100/50) and returns e
     );
 });
 
+test('getPlaylistTrackUris keeps paging past 50 and past full pages until a short page ends the list', async () => {
+    // v3.9.52 (Bruce item 16): the 50 Bruce saw was the Spotify
+    // TESTER's display limit (spotify-tester.js asks
+    // getPlaylistTracks for one page of 50). The filler itself
+    // uses getPlaylistTrackUris, which pages the whole playlist
+    // at 100 per page. A playlist whose pages are all exactly
+    // full needs one more request, answered short/empty, to know
+    // it is done: 300 tracks = 3 full pages + the empty page.
+    const { fetchFn, calls } = pagingFetch({
+        0: trackPage(0, 100), 100: trackPage(100, 100), 200: trackPage(200, 100), 300: []
+    });
+    const client = makeClient(fetchFn);
+    const uris = await client.getPlaylistTrackUris('playlist-1');
+    assert.strictEqual(uris.length, 300, 'expected all 300 URIs, got ' + uris.length);
+    assert.strictEqual(uris[299], 'spotify:track:t299');
+    assert.strictEqual(calls.length, 4, 'expected 3 full pages plus the terminating short page, got ' + calls.length + ' calls');
+});
+
 test('getPlaylistTrackUris stops on a short first page and never asks for page two', async () => {
     const { fetchFn, calls } = pagingFetch({ 0: trackPage(0, 7) });
     const client = makeClient(fetchFn);
