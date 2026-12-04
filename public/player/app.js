@@ -79,6 +79,17 @@ const cdgCanvas = $('cdgCanvas');
 const cdgCtx = cdgCanvas.getContext('2d');
 const videoEl = $('videoEl');
 
+// v3.9.26: a video track whose audio could not be decoded has no
+// audio pipeline, so its end was only seen by tick()'s video
+// branch, which never runs while the tab is hidden
+// (requestAnimationFrame is paused). The element's own 'ended'
+// event fires regardless of tab visibility. It only advances such
+// a track; audio-driven tracks are handled by the pipeline
+// callback, and the onTrackEnded guard dedupes any overlap.
+videoEl.addEventListener('ended', () => {
+    if (state.current && state.current.kind === 'video' && !state.current.audioBuffer) onTrackEnded();
+});
+
 let rootHandle = null;      // FileSystemDirectoryHandle (retained)
 let rootName = '';
 let resolver = null;        // FileResolver for the picked folder
@@ -1345,6 +1356,34 @@ function stopNode() {
     soundTouch = null;
 }
 
+// v3.9.26: re-entrancy guard for onTrackEnded. The end of a track
+// can now be reported twice for the same track: tick() sees the
+// position cross the threshold, and the audio pipeline reports
+// its output running dry. Both must not run the advance (a double
+// markSung, a double filler start, or a filler racing the next
+// singer). The flag is set synchronously on entry to
+// onTrackEnded and cleared when a new track loads (finishLoad),
+// so the next track's end is processed normally.
+let trackEnding = false;
+
+// v3.9.26: the SoundTouch pipeline ran dry (extract() returned 0
+// frames, so the last audible sample has been delivered).
+// getWebAudioNode calls filter.onEnd() at that point; this is the
+// callback startAt passes to SimpleFilter. Only act when a track
+// is actually playing and the source is nearly consumed: a
+// spurious empty buffer mid-track, or a stale callback from a
+// node replaced by a seek, must not end the song early. At the
+// true end the source is fully consumed, so the position is at
+// the duration; 2 s of slack covers the pipeline tail (the last
+// ~0.5 s of source frames sit in the Stretch input buffer and
+// are never output).
+function onAudioPipelineEnded() {
+    const c = state.current;
+    if (!c || !c.audioBuffer || !state.playing) return;
+    if (!filter || filter.sourcePosition / c.audioBuffer.sampleRate < c.audioBuffer.duration - 2) return;
+    onTrackEnded();
+}
+
 function startAt(offset) {
     ensureAudio();
     const c = state.current;
@@ -1353,7 +1392,13 @@ function startAt(offset) {
     soundTouch = new SoundTouch();
     soundTouch.pitchSemitones = state.pitch;
     const source = new WebAudioBufferSource(c.audioBuffer);
-    filter = new SimpleFilter(source, soundTouch);
+    // v3.9.26: pass the pipeline's own end signal through. Without
+    // a callback, filter.onEnd() was a noop, so a track ending
+    // while the tab was hidden (requestAnimationFrame paused, tick
+    // not running) was never noticed and the player sat in dead
+    // air. The audio callback keeps firing in a background tab,
+    // unlike tick().
+    filter = new SimpleFilter(source, soundTouch, onAudioPipelineEnded);
     filter.sourcePosition = Math.floor(offset * c.audioBuffer.sampleRate);
     webNode = getWebAudioNode(audioCtx, filter);
     webNode.connect(gainNode);
@@ -1736,6 +1781,7 @@ function finishLoad(current, autoplay) {
         videoEl.load();
     }
     state.current = current;
+    trackEnding = false; // v3.9.26: a new track re-arms the end guard
     state.position = 0;
     state.playing = false;
     state.duration = current.audioBuffer
@@ -1859,7 +1905,8 @@ function tick() {
 }
 
 async function onTrackEnded() {
-    if (!state.current) return;
+    if (!state.current || trackEnding) return;
+    trackEnding = true;
     const finished = state.current;
     stopPlayback();
     // A filler track ended: it was never in the queue, so it must
@@ -1877,8 +1924,11 @@ async function onTrackEnded() {
         // the stage when the filler track ends, as before; the
         // filler does not start another track on its own.
         if (state.filler && autoMusicOn()) {
-            await startFillerTrack();
-            return;
+            // v3.9.26: only stop here when the filler actually
+            // started. If it could not start (no folder picked, no
+            // files), fall through to the waiting singer below
+            // instead of dead air with singers waiting.
+            if (await startFillerTrack()) return;
         }
         const waiting = state.queue.state.queue.some(x => !x.paused);
         if (waiting) {

@@ -1,3 +1,19 @@
+# Karaoke Request System v3.9.26 - Changes (2026-12-03)
+
+Change record: `2026-12-03 | Buddy | Muse | Muse Spark | Auto play after song end: the player advances when a track ends, even with the tab in the background.`
+
+## NEW in v3.9.26: auto play after a song ends works with the player tab in the background
+
+- **Root cause: the end of a track was only noticed by the `requestAnimationFrame` loop.** `tick()` checks the play position against the track duration, and that was the only end-of-track detection in the player: no `onended` handler, and the SoundTouch pipeline's own end signal (`filter.onEnd()`, called when the audio pipeline runs dry) was left as a noop because `startAt()` built the `SimpleFilter` with no callback. Chrome pauses `requestAnimationFrame` for a hidden tab, so during a show, with the host working in the dashboard tab and the player tab in the background, `tick()` stopped running, the song's end was never noticed, and the player sat in dead air: no filler, no next singer. The position check itself was verified sound (a Node simulation of the vendored SoundTouch pipeline shows `sourcePosition` reaches the full duration and the threshold is crossed); it was the delivery, rAF-only, that failed.
+- **The player now listens to the audio pipeline's own end signal.** `startAt()` passes `onAudioPipelineEnded` as the `SimpleFilter` callback, so when the pipeline's output runs dry the player advances at once. The audio callback keeps firing in a background tab, unlike `tick()`. The callback only acts while a track is actually playing and the source is nearly consumed (within 2 s of the duration), so a spurious empty buffer mid-track, or a stale callback from a node replaced by a seek, cannot end the song early. Verified against the real vendored pipeline in Node: the callback fires when the last audible frame is delivered, the gate passes at the true end, and it blocks a mid-track empty buffer.
+- **A re-entrancy guard stops the advance from running twice.** The end of a track can now be reported twice (tick's position check and the pipeline callback, at nearly the same moment). `onTrackEnded()` sets a `trackEnding` flag synchronously on entry and ignores a second call for the same track; the flag clears when a new track loads (`finishLoad`), so the next track's end is processed normally. Without it, the same song could be marked sung twice and the filler started twice, racing the next singer.
+- **A video track whose audio could not be decoded now ends via the element's own `ended` event.** Such a track has no audio pipeline, so its end was also only seen by tick's video branch. The listener only advances video tracks with no audio buffer; audio-driven tracks are handled by the pipeline callback.
+- **A filler track that cannot restart no longer strands waiting singers.** When a filler track ended and `startFillerTrack()` failed (no filler folder picked, no files), `onTrackEnded()` returned without starting a waiting singer. It now falls through to the waiting singer, matching the queue-item branch, which already did this.
+
+## How to test
+
+- Play a karaoke song with auto music ON and filler on; let it end naturally. The filler music (or the next singer) should start promptly with no dead air. Repeat with the player tab in the background (dashboard tab in front): the advance must still happen.
+- With singers waiting and no filler folder picked, let a filler track end: the next singer should take the stage instead of silence.
 # Karaoke Request System v3.9.25 - Changes (2026-12-03)
 
 Change record: `2026-12-03 | Buddy | Muse | Muse Spark | CDG tester page: load a CDG and watch the decoder paint it, with full stats.`
