@@ -65,6 +65,10 @@
     // of its own; the separate singer window keeps it.
     var embed = false;
     try { embed = new URLSearchParams(location.search).get('embed') === '1'; } catch (e) { embed = false; }
+    // v3.9.40: mark the embedded preview on the body so its ticker
+    // keeps the solid bar while the standalone singer window's
+    // ticker is transparent (see #tickerBar in singer.html).
+    if (embed) document.body.classList.add('embedded');
     // Whether the current song has a visual to show (v3.9.14).
     // A CDG with no graphics (cdgEmpty, from the operator, or an
     // empty/failed fetch) has none, so the song title stays visible

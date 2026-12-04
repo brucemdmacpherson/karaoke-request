@@ -1,3 +1,14 @@
+# Karaoke Request System v3.9.40 - Changes (2026-12-04)
+
+Change record: `2026-12-04 | Buddy | Muse | Muse Spark | Singer display ticker has a transparent background so the lyrics show through behind it.`
+
+## NEW in v3.9.40: the singer display ticker no longer sits on a black bar
+
+- **The ticker background on the standalone singer display is transparent.** The `#tickerBar` in `public/player/singer.html` was painted solid dark (`#111`), so the scrolling ticker text sat on a black bar across the bottom of the singer window and covered the lyrics behind it. The bar is now transparent, so the lyrics (CDG, video, or LRC) show through behind the scrolling ticker text.
+- **Ticker text, speed, and position are unchanged.** Only the bar's background changed. The text, the 30 s scroll animation, the 48 px height, and the bottom position are exactly as before, and the gold top border stays.
+- **The dashboard preview ticker is untouched.** The operator tab's preview is the same page embedded as `singer.html?embed=1`, so a plain rule change would have changed the preview too. `singer.js` now marks the embedded preview with an `embedded` class on the body (next to the existing v3.9.14 embed detection), and the stylesheet restores the solid `#111` background for `body.embedded #tickerBar`, so the preview keeps its black bar.
+- **How Bruce should test it.** Open the singer display in its own window (not the dashboard preview) and start a song with the ticker enabled. Confirm the ticker text scrolls along the bottom with no black bar behind it and the lyrics are visible through the ticker area behind the text. Then open the dashboard and confirm the singer preview in the operator tab still shows the ticker on its solid dark bar.
+
 # Karaoke Request System v3.9.36 - Changes (2026-12-04)
 
 Change record: `2026-12-04 | Buddy | Muse | Muse Spark | Filler controls in the player playback controls: filler volume slider under the karaoke volume slider, Start/Stop filler button, and auto start checkbox.`
