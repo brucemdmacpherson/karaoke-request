@@ -23,7 +23,11 @@
     #nextSingersList li .num { color: #ffd23f; font-weight: bold; margin-right: 12px; }
     #nextSingersList li .song { color: #ccc; }
     #messageBar { position: relative; z-index: 2; background: rgba(20,20,20,0.85); color: #ffd23f; font-size: min(3.2vh, 26px); padding: 1vh 10px; display: none; }
-    #tickerBar { position: fixed; left: 0; right: 0; bottom: 0; height: 48px; z-index: 3; background: transparent; border-top: none; overflow: hidden; display: none; }
+    /* v3.9.52: the ticker bar hugs the bottom of the screen with
+       no top margin, and its sides are inset 10 px so the graphic
+       overlay never touches the left/right screen edges. Height,
+       transparency, and the missing top border are unchanged. */
+    #tickerBar { position: fixed; left: 10px; right: 10px; bottom: 0; margin-top: 0; height: 48px; z-index: 3; background: transparent; border-top: none; overflow: hidden; display: none; }
     /* v3.9.40: the ticker background is transparent on BOTH the
        standalone singer window and the embedded dashboard preview
        (same page, singer.html?embed=1), so the lyrics and the
