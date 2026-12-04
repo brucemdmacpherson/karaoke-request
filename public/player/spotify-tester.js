@@ -9,6 +9,25 @@
 // response body). If Spotify is playing on a different device than
 // the SDK device, the banner at the top says so plainly.
 //
+// Routing instrumentation: the tester also lists every device
+// Spotify knows about (GET /me/player/devices), marks which one
+// is this tab's SDK device and which one is active, and shows the
+// SDK player's own volume and whether its position is actually
+// advancing. That is the gap Bruce hit: Spotify reported playing
+// on the SDK device ("Karaoke Filler Player") and the tab was not
+// muted and the Mac was on the speakers (karaoke audio plays fine
+// in this same tab), yet nothing came out. The SDK device IS the
+// right target, it plays through the browser out of the Mac's
+// default output, so when it reports playing but renders nothing
+// the fault is inside the Spotify SDK path, and the verdict box
+// in section 2 says exactly that instead of leaving it hidden.
+//
+// Delay instrumentation: every API call is timed (send to
+// response) in the call log, and a Test Play run is timestamped
+// step by step (command sent, Spotify answered, SDK first
+// reported playing, state read back) in the timeline in
+// section 6, so the slow hop is visible instead of guessed.
+//
 // It reuses the player's own helpers (window.KaraokeSpotify and
 // window.KaraokeDB): same IndexedDB tokens/profile/client ID, same
 // PKCE link flow, same API client and SDK wrapper. It does not
@@ -46,9 +65,76 @@
     var sdkDeviceId = null;
     var sdkReady = false;
     var sdkLastState = null;
+    var sdkVolume = null;   // 0..1 from the SDK's own getVolume(), null = not read yet
+    var sdkPositionMs = null;
+    var sdkDurationMs = null;
+    var sdkStateEvents = 0; // player_state_changed events seen
+    var sdkPositionAdvanced = false; // a later position sample was bigger while playing: the SDK is rendering
+    var sdkPositionSamples = 0;      // getCurrentState() samples taken while playing
+    var sdkLastPositionMs = null;
+    var sdkPollTimer = null; // interval polling getCurrentState() during a Test Play run
+    var sdkPollSamplesLeft = 0;
+    var lastDevices = null; // GET /me/player/devices result
+    var probeCtx = null;    // probe AudioContext (NOT the SDK's own context): shows whether this tab may make sound
+    var probeState = 'not created yet';
     var selectedUri = '';
     var selectedLabel = '';
     var lastPlaybackState = null; // last GET /me/player result (null = 204/none)
+
+    // --- Test Play timeline -----------------------------------------
+    // performance.now() timestamps for one Test Play run, so the
+    // slow hop is visible: command sent, Spotify answered, SDK
+    // first reported playing, state read back. The call log times
+    // each individual API round-trip; the timeline times the run.
+    var runStart = null;    // performance.now() at Test Play click
+    var timeline = [];      // {label, at (ms since run start), wall}
+    var runFirstPlayingLogged = false;
+    var runTransferMs = null;
+    var runPlayMs = null;
+
+    function nowMs() {
+        return (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
+    }
+
+    function timelineStep(label) {
+        if (runStart === null) return;
+        timeline.push({ label: label, at: nowMs() - runStart, wall: new Date() });
+        renderTimeline();
+    }
+
+    function fmtMs(ms) {
+        if (ms === null || ms === undefined || isNaN(ms)) return '-';
+        if (ms < 1000) return Math.round(ms) + ' ms';
+        return (ms / 1000).toFixed(1) + ' s';
+    }
+
+    function renderTimeline() {
+        var list = $('timelineList');
+        list.innerHTML = '';
+        if (!timeline.length) {
+            list.appendChild(el('li', 'No Test Play run yet.'));
+            return;
+        }
+        timeline.forEach(function (step, i) {
+            var li = document.createElement('li');
+            li.appendChild(el('span', step.wall.toLocaleTimeString(), 't'));
+            li.appendChild(el('span', step.label + '  '));
+            li.appendChild(el('span', '+' + fmtMs(step.at) + ' since Test Play clicked' +
+                (i > 0 ? ' (+' + fmtMs(step.at - timeline[i - 1].at) + ' since previous step)' : ''), 'ms'));
+            list.appendChild(li);
+        });
+        var summary = $('timelineSummary');
+        if (timeline.length) {
+            var total = timeline[timeline.length - 1].at;
+            var bits = ['Run total so far: ' + fmtMs(total) + '.'];
+            if (runTransferMs !== null) bits.push('Transfer round-trip: ' + fmtMs(runTransferMs) + '.');
+            if (runPlayMs !== null) bits.push('Play round-trip: ' + fmtMs(runPlayMs) + '.');
+            var firstPlaying = null;
+            timeline.forEach(function (s) { if (firstPlaying === null && s.label.indexOf('SDK first reported playing') === 0) firstPlaying = s.at; });
+            if (firstPlaying !== null) bits.push('Click to SDK first playing: ' + fmtMs(firstPlaying) + '.');
+            summary.textContent = bits.join(' ');
+        }
+    }
 
     // --- call log ---------------------------------------------------
     // Every Spotify request goes through loggingFetch, which clones
@@ -94,8 +180,9 @@
                 }
                 var status = el('div', '', e.error ? 'err' : 'ok');
                 status.textContent = e.error
-                    ? 'ERROR: ' + e.error
-                    : 'status ' + e.status + (e.statusText ? ' ' + e.statusText : '');
+                    ? 'ERROR: ' + e.error + (e.ms !== null && e.ms !== undefined ? ' (after ' + fmtMs(e.ms) + ')' : '')
+                    : 'status ' + e.status + (e.statusText ? ' ' + e.statusText : '') +
+                        (e.ms !== null && e.ms !== undefined ? ' - ' + fmtMs(e.ms) + ' round-trip' : '');
                 li.appendChild(status);
                 if (e.rawBody !== undefined && e.rawBody !== null && e.rawBody !== '') {
                     li.appendChild(el('div', 'raw response body: ' + e.rawBody, 'resp'));
@@ -115,18 +202,19 @@
         opts = opts || {};
         var method = opts.method || 'GET';
         var label = String(url).replace('https://api.spotify.com/v1', '').replace('https://accounts.spotify.com', 'accounts.spotify.com');
+        var t0 = nowMs();
         var res;
         try {
             res = await fetch(url, opts);
         } catch (err) {
-            addLog({ kind: 'api', method: method, url: label, body: redact(opts.body || ''), error: err && err.message ? err.message : String(err) });
+            addLog({ kind: 'api', method: method, url: label, body: redact(opts.body || ''), ms: Math.round(nowMs() - t0), error: err && err.message ? err.message : String(err) });
             throw err;
         }
         // Clone before anyone reads the body, so api() can still
         // read the original (res.text() / res.json()).
         var raw = '';
         try { raw = await res.clone().text(); } catch (err) { raw = '(could not read body: ' + (err && err.message ? err.message : err) + ')'; }
-        addLog({ kind: 'api', method: method, url: label, body: redact(opts.body || ''), status: res.status, statusText: res.statusText || '', rawBody: redact(raw).slice(0, 4000) });
+        addLog({ kind: 'api', method: method, url: label, body: redact(opts.body || ''), ms: Math.round(nowMs() - t0), status: res.status, statusText: res.statusText || '', rawBody: redact(raw).slice(0, 4000) });
         return res;
     }
 
@@ -183,6 +271,8 @@
         await saveTokens(null);
         await saveProfile(null);
         lastPlaybackState = null;
+        lastDevices = null;
+        updateDevicesUI();
         updatePlaybackUI();
         updateAudioBanner();
         setLinkStatus('Spotify account unlinked.');
@@ -219,13 +309,37 @@
                 logSdkEvent('ready', 'device_id ' + deviceId);
                 updateSdkUI();
                 updateAudioBanner();
+                updateRoutingVerdict();
+                refreshSdkVolume();
+                refreshDevices();
             },
             onStateChange: function (s) {
                 sdkLastState = s;
+                sdkStateEvents++;
                 var track = s && s.track_window && s.track_window.current_track;
+                // Position is the only in-browser proof the SDK is
+                // rendering audio: a playing SDK whose position
+                // never moves is silent even though Spotify says
+                // "playing". Events alone do not prove it, the SDK
+                // only fires them on state changes, so the
+                // getCurrentState() poll during a Test Play run
+                // (see pollSdkState) takes the samples that
+                // settle it; events feed the same check here.
+                if (s && typeof s.position === 'number') {
+                    sdkPositionMs = s.position;
+                    if (typeof s.duration === 'number') sdkDurationMs = s.duration;
+                    if (sdkLastPositionMs !== null && s.position > sdkLastPositionMs && !s.paused) sdkPositionAdvanced = true;
+                    sdkLastPositionMs = s.position;
+                }
+                if (s && !s.paused && runStart !== null && !runFirstPlayingLogged) {
+                    runFirstPlayingLogged = true;
+                    timelineStep('SDK first reported playing (position ' + fmtClock(sdkPositionMs) + ')');
+                }
                 logSdkEvent('player_state_changed', (s ? (s.paused ? 'paused' : 'playing') : 'no state') +
-                    (track ? ' - ' + ((track.artists || []).map(function (a) { return a.name; }).join(', ') + ' - ' + track.name) : ''));
+                    (track ? ' - ' + ((track.artists || []).map(function (a) { return a.name; }).join(', ') + ' - ' + track.name) : '') +
+                    (typeof sdkPositionMs === 'number' ? ' (position ' + fmtClock(sdkPositionMs) + ')' : ''));
                 updateSdkUI();
+                updateRoutingVerdict();
             },
             onError: function (msg) {
                 logSdkEvent('error', msg);
@@ -249,6 +363,7 @@
     }
 
     async function disconnectSdk() {
+        stopSdkPoll();
         if (sdkPlayer) {
             try { await sdkPlayer.disconnect(); } catch (e) {}
             sdkPlayer = null;
@@ -256,9 +371,165 @@
         sdkDeviceId = null;
         sdkReady = false;
         sdkLastState = null;
+        sdkVolume = null;
+        sdkPositionMs = null;
+        sdkDurationMs = null;
+        sdkStateEvents = 0;
+        sdkPositionAdvanced = false;
+        sdkPositionSamples = 0;
+        sdkLastPositionMs = null;
         logSdkEvent('disconnect', 'SDK device disconnected.');
         updateSdkUI();
         updateAudioBanner();
+        updateRoutingVerdict();
+        updateDevicesUI();
+    }
+
+    // --- device list (GET /me/player/devices) ------------------------
+    // Shows every device Spotify knows about, so the routing
+    // question is answered from Spotify's own list instead of a
+    // guess: which one is this tab's SDK device, which one is
+    // active, and what volume Spotify reports for each.
+    async function refreshDevices() {
+        if (!tokens) return;
+        try {
+            var data = await spotifyClient().api('/me/player/devices');
+            lastDevices = (data && data.devices) || [];
+        } catch (e) {
+            lastDevices = null;
+            setLinkStatus('Could not list Spotify devices: ' + (e && e.message ? e.message : e));
+        }
+        updateDevicesUI();
+    }
+
+    function updateDevicesUI() {
+        var list = $('deviceList');
+        list.innerHTML = '';
+        if (!lastDevices) {
+            list.appendChild(el('li', 'No device list fetched yet. Hit "Refresh device list".'));
+            return;
+        }
+        if (!lastDevices.length) {
+            list.appendChild(el('li', 'Spotify reports no devices at all.'));
+            return;
+        }
+        lastDevices.forEach(function (d) {
+            var li = document.createElement('li');
+            var text = (d.name || '(unnamed device)') + ' - ' + (d.type || '?') +
+                (d.volume_percent !== undefined && d.volume_percent !== null ? ' - volume ' + d.volume_percent + '%' : '') +
+                (d.id ? ' - ' + String(d.id).slice(0, 8) + '...' : '');
+            li.appendChild(el('span', text));
+            if (d.id && d.id === sdkDeviceId) li.appendChild(el('span', '  [THIS TAB\'S SDK DEVICE]', 'tag'));
+            if (d.is_active) li.appendChild(el('span', '  [ACTIVE - Spotify is playing here]', 'tag'));
+            list.appendChild(li);
+        });
+    }
+
+    // --- SDK volume / state probes ------------------------------------
+    async function refreshSdkVolume() {
+        if (!sdkPlayer) { sdkVolume = null; updateSdkUI(); return; }
+        try {
+            var v = await sdkPlayer.getVolume();
+            sdkVolume = (typeof v === 'number') ? v : null;
+        } catch (e) { sdkVolume = null; }
+        updateSdkUI();
+    }
+
+    // One live read of the SDK's own state (position, paused).
+    // Used by "Refresh SDK state" and by the poll during a run.
+    async function readSdkState() {
+        if (!sdkPlayer) return null;
+        var s = null;
+        try { s = await sdkPlayer.getCurrentState(); } catch (e) { s = null; }
+        if (!s) return null;
+        sdkLastState = s;
+        sdkStateEvents++;
+        if (typeof s.position === 'number') {
+            sdkPositionMs = s.position;
+            if (typeof s.duration === 'number') sdkDurationMs = s.duration;
+            if (sdkLastPositionMs !== null && s.position > sdkLastPositionMs && !s.paused) sdkPositionAdvanced = true;
+            sdkLastPositionMs = s.position;
+        }
+        return s;
+    }
+
+    async function refreshSdkState() {
+        if (!sdkPlayer) { setTestPlayStatus('Connect the SDK device first.'); return; }
+        ensureProbeCtx();
+        await refreshSdkVolume();
+        var s = await readSdkState();
+        if (s) {
+            logSdkEvent('state read', (s.paused ? 'paused' : 'playing') + ' (position ' + fmtClock(sdkPositionMs) + ')');
+        } else {
+            logSdkEvent('state read', 'SDK returned no state.');
+        }
+        updateSdkUI();
+        updateRoutingVerdict();
+    }
+
+    // During a Test Play run the SDK only fires
+    // player_state_changed on state changes, not on every
+    // position tick, so a playing SDK can sit silent with no
+    // further events. Poll getCurrentState() once a second for
+    // up to 15 s: if the position moves while playing, the SDK
+    // is rendering; if it never moves, the SDK is stuck.
+    function startSdkPoll() {
+        stopSdkPoll();
+        sdkPositionSamples = 0;
+        sdkPollSamplesLeft = 15;
+        sdkPollTimer = setInterval(async function () {
+            if (sdkPollSamplesLeft <= 0) { stopSdkPoll(); return; }
+            sdkPollSamplesLeft--;
+            var s = await readSdkState();
+            if (s && !s.paused) sdkPositionSamples++;
+            updateSdkUI();
+            updateRoutingVerdict();
+            if (sdkPositionAdvanced) {
+                logSdkEvent('position poll', 'SDK position is advancing (' + fmtClock(sdkPositionMs) + '): the SDK is rendering audio.');
+                stopSdkPoll();
+            } else if (sdkPollSamplesLeft <= 0) {
+                logSdkEvent('position poll', 'SDK position never advanced after 15 s of polling while Spotify says playing: the SDK is not rendering audio.');
+            }
+        }, 1000);
+    }
+
+    function stopSdkPoll() {
+        if (sdkPollTimer) { clearInterval(sdkPollTimer); sdkPollTimer = null; }
+    }
+
+    // --- tab audio probe ----------------------------------------------
+    // A throwaway AudioContext in this tab: it is NOT the SDK's
+    // own audio path, it only shows whether the browser lets
+    // this tab make sound at all. Created on a user gesture, so
+    // a 'suspended' state here means the browser is blocking
+    // audio in this tab. Karaoke/CDG audio already plays in
+    // this tab, so expect 'running'; a suspended probe would
+    // be surprising and worth reporting.
+    function ensureProbeCtx() {
+        if (probeCtx) { probeState = probeCtx.state; updateSdkUI(); return; }
+        try {
+            var AC = window.AudioContext || window.webkitAudioContext;
+            if (!AC) { probeState = 'not available in this browser'; updateSdkUI(); return; }
+            probeCtx = new AC();
+            probeState = probeCtx.state;
+            probeCtx.addEventListener('statechange', function () {
+                probeState = probeCtx.state;
+                updateSdkUI();
+            });
+        } catch (e) {
+            probeState = 'could not create: ' + (e && e.message ? e.message : e);
+        }
+        updateSdkUI();
+    }
+
+    async function resumeProbeCtx() {
+        ensureProbeCtx();
+        if (probeCtx) {
+            try { await probeCtx.resume(); } catch (e) {}
+            probeState = probeCtx.state;
+            logSdkEvent('audio probe resumed', 'Tab AudioContext state is now ' + probeCtx.state + '.');
+            updateSdkUI();
+        }
     }
 
     // --- playback state ---------------------------------------------
@@ -272,6 +543,8 @@
             lastPlaybackState = state; // null = 204, no active playback
             updatePlaybackUI();
             updateAudioBanner();
+            updateRoutingVerdict();
+            await refreshDevices();
             return state;
         } catch (e) {
             setLinkStatus('Could not read playback state: ' + (e && e.message ? e.message : e));
@@ -294,7 +567,14 @@
     // Test Play: transfer playback to THIS tab's SDK device, then
     // play the chosen track on it, then read back /me/player so the
     // banner shows where the audio actually went. Every step lands
-    // in the call log with its raw response.
+    // in the call log with its raw response, and every step is
+    // timestamped in the section 6 timeline, so a super-delayed
+    // start shows which hop was slow: the transfer round-trip,
+    // the play round-trip, the SDK taking seconds to report
+    // playing, or the state read-back. The position poll runs
+    // while the track plays: if the SDK's position never moves,
+    // the SDK is rendering nothing even though Spotify says
+    // "playing", and the verdict in section 2 says so.
     async function testPlay() {
         var uri = ($('trackUriInput').value || '').trim() || selectedUri;
         if (!uri) {
@@ -308,30 +588,62 @@
         if (profile && profile.product && profile.product !== 'premium') {
             setTestPlayStatus('Note: this account is "' + profile.product + '", not Premium, so the SDK may refuse to play. Trying anyway; the call log will show what Spotify says.');
         }
+        // Fresh run: reset the timeline, the SDK render tracking
+        // (a new track starts at position 0), and the probe.
+        runStart = nowMs();
+        timeline = [];
+        runFirstPlayingLogged = false;
+        runTransferMs = null;
+        runPlayMs = null;
+        sdkPositionAdvanced = false;
+        sdkPositionSamples = 0;
+        sdkLastPositionMs = null;
+        sdkPositionMs = null;
+        timelineStep('Test Play clicked');
+        ensureProbeCtx();
+        renderTimeline();
         setTestPlayStatus('Connecting the SDK device in this tab...');
         var deviceId = await connectSdk();
         if (!deviceId) {
+            timelineStep('SDK connect failed');
             setTestPlayStatus('Could not connect the SDK device. See the call log.');
             return;
         }
+        timelineStep('SDK device ready');
         setTestPlayStatus('Transferring playback to this tab\'s SDK device (' + deviceId.slice(0, 8) + '...)...');
+        var t0 = nowMs();
         try {
             await spotifyClient().transferPlayback(deviceId, false);
         } catch (e) {
+            runTransferMs = Math.round(nowMs() - t0);
+            timelineStep('Transfer FAILED after ' + fmtMs(runTransferMs));
             setTestPlayStatus('Transfer failed: ' + (e && e.message ? e.message : e) + ' See the call log.');
             return;
         }
+        runTransferMs = Math.round(nowMs() - t0);
+        timelineStep('Transfer response received (' + fmtMs(runTransferMs) + ' round-trip)');
         setTestPlayStatus('Playing the track on the SDK device...');
+        t0 = nowMs();
         try {
             await spotifyClient().playOn(deviceId, { uris: [uri] });
         } catch (e) {
+            runPlayMs = Math.round(nowMs() - t0);
+            timelineStep('Play FAILED after ' + fmtMs(runPlayMs));
             setTestPlayStatus('Play failed: ' + (e && e.message ? e.message : e) + ' See the call log.');
             return;
         }
+        runPlayMs = Math.round(nowMs() - t0);
+        timelineStep('Play response received (' + fmtMs(runPlayMs) + ' round-trip)');
+        startSdkPoll();
         setTestPlayStatus('Play command sent. Reading back /me/player to see where the audio went...');
+        timelineStep('Waiting 1.5 s before reading state back (deliberate pause, not delay)');
         await sleep(1500);
+        timelineStep('State refresh sent');
         await refreshState();
-        setTestPlayStatus('Done. Check the banner above: it says plainly which device Spotify is playing on.');
+        timelineStep('State refresh received');
+        await refreshSdkVolume();
+        updateRoutingVerdict();
+        setTestPlayStatus('Done. Check the banner above, the routing verdict in section 2, and the timeline in section 6: they say plainly which device Spotify is playing on, whether the SDK is rendering audio, and which hop was slow.');
     }
 
     // --- track picker -------------------------------------------------
@@ -443,8 +755,93 @@
                 (sdkLastState.track_window && sdkLastState.track_window.current_track
                     ? ' - ' + trackLabel(sdkLastState.track_window.current_track) : '')
             : '-';
+        var vol = $('statSdkVolume');
+        if (sdkVolume === null || sdkVolume === undefined) {
+            vol.textContent = sdkPlayer ? 'not read yet (hit "Refresh SDK state")' : '-';
+            vol.className = '';
+        } else {
+            vol.textContent = Math.round(sdkVolume * 100) + '%' + (sdkVolume === 0 ? ' - MUTED AT THE SDK: this alone explains silence' : '');
+            vol.className = sdkVolume === 0 ? 'bad' : 'good';
+        }
+        var pos = $('statSdkPosition');
+        if (sdkPositionMs === null || sdkPositionMs === undefined) {
+            pos.textContent = '-';
+            pos.className = '';
+        } else {
+            pos.textContent = fmtClock(sdkPositionMs) + ' / ' + fmtClock(sdkDurationMs) +
+                ' (' + sdkPositionSamples + ' position sample' + (sdkPositionSamples === 1 ? '' : 's') + ' while playing)';
+            pos.className = '';
+        }
+        var rend = $('statSdkRendering');
+        if (!sdkPlayer) { rend.textContent = '-'; rend.className = ''; }
+        else if (!sdkLastState || sdkLastState.paused) {
+            rend.textContent = sdkPositionAdvanced ? 'YES, earlier (position advanced while playing)' : 'not playing right now';
+            rend.className = '';
+        } else if (sdkPositionAdvanced) {
+            rend.textContent = 'YES - position is advancing (' + fmtClock(sdkPositionMs) + '), the SDK is rendering audio';
+            rend.className = 'good';
+        } else if (sdkPositionSamples >= 3 || sdkStateEvents >= 2) {
+            rend.textContent = 'NO - SDK says playing but its position has not advanced (' + fmtClock(sdkPositionMs) + ' after ' + sdkPositionSamples + ' samples): the SDK is rendering nothing';
+            rend.className = 'bad';
+        } else {
+            rend.textContent = 'unknown yet - waiting for position samples (polling for up to 15 s after Test Play)';
+            rend.className = '';
+        }
+        var probe = $('statAudioProbe');
+        probe.textContent = probeState + (probeCtx ? ' (a probe AudioContext in this tab, not the SDK\'s own audio path)' : '');
+        probe.className = probeState === 'running' ? 'good' : (probeState === 'suspended' ? 'bad' : '');
         $('connectSdkBtn').disabled = sdkReady;
         $('disconnectSdkBtn').disabled = !sdkPlayer;
+    }
+
+    // The routing verdict: the one box that answers Bruce's
+    // question. The SDK device IS the right target, it is this
+    // Chrome tab and Chrome plays out of the Mac's default
+    // output (the speakers), so "playing on Karaoke Filler
+    // Player" is not the wrong device. When Spotify says
+    // playing on the SDK device and the SDK's position never
+    // advances, the fault is inside the Spotify SDK path: the
+    // tab is not muted and karaoke audio plays fine in this
+    // same tab, so the SDK is rendering nothing while claiming
+    // to play. That gap, not the device choice, is the bug.
+    function updateRoutingVerdict() {
+        var box = $('routingVerdict');
+        var s = lastPlaybackState;
+        if (!s) {
+            box.className = 'idle';
+            box.textContent = 'No playback state yet. Hit "Refresh State" or "Test Play".';
+            return;
+        }
+        var activeId = s.device && s.device.id;
+        var activeName = (s.device && s.device.name) || '(unknown device)';
+        var isSdk = !!(sdkDeviceId && activeId === sdkDeviceId);
+        if (!s.is_playing) {
+            box.className = 'idle';
+            box.textContent = 'Spotify is PAUSED on "' + activeName + '". Nothing is playing right now, so there is no routing problem to diagnose.';
+            return;
+        }
+        if (!isSdk) {
+            box.className = 'bad';
+            box.textContent = 'WRONG DEVICE: Spotify is playing on "' + activeName + '", not on this tab\'s SDK device. The correct target for a show is this tab\'s SDK device ("Karaoke Player Filler" in Spotify\'s device list): it is this Chrome tab, and Chrome plays out of the Mac\'s default output. Hit "Test Play" to move playback here.';
+            return;
+        }
+        if (sdkVolume === 0) {
+            box.className = 'bad';
+            box.textContent = 'RIGHT DEVICE, MUTED AT THE SDK: Spotify is playing on this tab\'s SDK device, which is the correct target (this Chrome tab, out of the Mac\'s default output), but the SDK volume is 0%. Turn the SDK volume up.';
+            return;
+        }
+        if (sdkLastState && !sdkLastState.paused && !sdkPositionAdvanced && (sdkPositionSamples >= 3 || sdkStateEvents >= 2)) {
+            box.className = 'bad';
+            box.textContent = 'RIGHT DEVICE, SDK IS NOT RENDERING: Spotify is playing on this tab\'s SDK device, which is the correct target (this Chrome tab, out of the Mac\'s default output), and the SDK agrees it is playing, but its position has not advanced (stuck at ' + fmtClock(sdkPositionMs) + '). The SDK is rendering no audio. This tab is not muted and karaoke audio plays fine in this same tab, so the fault is inside the Spotify SDK path, not the Mac, the speakers, or the tab.';
+            return;
+        }
+        if (sdkPositionAdvanced) {
+            box.className = 'good';
+            box.textContent = 'AUDIO PATH CHECKS OUT: Spotify is playing on this tab\'s SDK device, which is the correct target (this Chrome tab, out of the Mac\'s default output), and the SDK position is advancing, so the SDK is rendering audio. If you still hear nothing, check the SDK volume above and the Mac speaker volume.';
+            return;
+        }
+        box.className = 'idle';
+        box.textContent = 'Spotify is playing on this tab\'s SDK device, which is the correct target (this Chrome tab, out of the Mac\'s default output). The SDK has not reported enough position samples yet to confirm it is rendering: hit "Refresh SDK state" or run "Test Play" and watch the "SDK rendering audio?" row.';
     }
 
     function updatePlaybackUI() {
@@ -488,6 +885,7 @@
         if (!s) {
             banner.className = 'idle';
             banner.textContent = 'Spotify reports no active playback. Nothing is playing anywhere.';
+            updateRoutingVerdict();
             return;
         }
         var activeId = s.device && s.device.id;
@@ -495,20 +893,23 @@
         if (!s.is_playing) {
             banner.className = 'idle';
             banner.textContent = 'Spotify is PAUSED on "' + activeName + '". Nothing is playing right now.';
+            updateRoutingVerdict();
             return;
         }
         if (!sdkDeviceId) {
             banner.className = 'bad';
             banner.textContent = 'Spotify is PLAYING on "' + activeName + '", but this tab has no SDK device connected yet, so no audio can come out of this tab. Hit "Connect SDK device" or "Test Play".';
+            updateRoutingVerdict();
             return;
         }
         if (activeId !== sdkDeviceId) {
             banner.className = 'bad';
             banner.textContent = 'AUDIO IS ELSEWHERE: Spotify is playing on "' + activeName + '", NOT on this tab\'s SDK device. That is why the player thinks it is playing but you hear nothing here. Hit "Test Play" to transfer playback to this tab\'s SDK device.';
+            updateRoutingVerdict();
             return;
         }
         banner.className = 'good';
-        banner.textContent = 'Playing on THIS tab\'s SDK device ("' + activeName + '"). If you still hear nothing, the problem is volume, the speaker, or the browser, not which device Spotify picked.';
+        banner.textContent = 'Playing on THIS tab\'s SDK device ("' + activeName + '"). This is the correct target: the SDK device is this Chrome tab, and Chrome plays out of the Mac\'s default output. If you still hear nothing, check the SDK volume and the "SDK rendering audio?" row in section 2: the SDK can report playing while rendering nothing.';
     }
 
     // --- init ---------------------------------------------------------
@@ -516,7 +917,10 @@
         updateLinkUI();
         updateSdkUI();
         updatePlaybackUI();
+        updateRoutingVerdict();
+        updateDevicesUI();
         renderLog();
+        renderTimeline();
         try { tokens = await DB.getMeta('spotifyTokens'); } catch (e) { tokens = null; }
         try { profile = await DB.getMeta('spotifyProfile'); } catch (e) { profile = null; }
         try { clientId = (await DB.getSetting('settings:spotifyClientId', '')) || ''; } catch (e) { clientId = ''; }
@@ -529,6 +933,7 @@
             // is live on arrival; it only registers a device, it
             // does not move playback or start anything.
             await connectSdk();
+            await refreshSdkVolume();
         }
         // Refresh the token countdown once a minute.
         setInterval(updateLinkUI, 60000);
@@ -537,8 +942,11 @@
     $('linkBtn').addEventListener('click', linkSpotify);
     $('unlinkBtn').addEventListener('click', unlinkSpotify);
     $('refreshProfileBtn').addEventListener('click', refreshProfile);
-    $('connectSdkBtn').addEventListener('click', connectSdk);
+    $('connectSdkBtn').addEventListener('click', function () { ensureProbeCtx(); connectSdk(); });
     $('disconnectSdkBtn').addEventListener('click', disconnectSdk);
+    $('refreshSdkBtn').addEventListener('click', refreshSdkState);
+    $('refreshDevicesBtn').addEventListener('click', refreshDevices);
+    $('resumeAudioBtn').addEventListener('click', resumeProbeCtx);
     $('refreshStateBtn').addEventListener('click', refreshState);
     $('transferBtn').addEventListener('click', async function () {
         setTestPlayStatus('Transferring playback to this tab\'s SDK device...');
@@ -560,8 +968,12 @@
         refreshState: refreshState,
         testPlay: testPlay,
         connectSdk: connectSdk,
+        refreshDevices: refreshDevices,
+        refreshSdkState: refreshSdkState,
         getSdkDeviceId: function () { return sdkDeviceId; },
-        getCallLog: function () { return callLog; }
+        getCallLog: function () { return callLog; },
+        getTimeline: function () { return timeline; },
+        getSdkRendering: function () { return { positionMs: sdkPositionMs, advanced: sdkPositionAdvanced, samples: sdkPositionSamples, volume: sdkVolume }; }
     };
 
     init();

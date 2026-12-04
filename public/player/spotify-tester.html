@@ -29,6 +29,17 @@
     #audioBanner.bad { background: #451a1a; border-color: #ef4444; color: #fecaca; }
     #audioBanner.good { background: #14532d; border-color: #22c55e; color: #bbf7d0; }
     #audioBanner.idle { background: #1c1c1c; border-color: #666; color: #ccc; }
+    #routingVerdict { font-size: 14px; padding: 10px 12px; border-radius: 8px; margin: 8px 0; border: 1px solid #666; background: #1c1c1c; }
+    #routingVerdict.bad { background: #451a1a; border-color: #ef4444; color: #fecaca; }
+    #routingVerdict.good { background: #14532d; border-color: #22c55e; color: #bbf7d0; }
+    #routingVerdict.idle { background: #1c1c1c; border-color: #666; color: #ccc; }
+    #deviceList { list-style: none; margin: 8px 0 0; padding: 0; font-size: 13px; }
+    #deviceList li { padding: 5px 8px; border-bottom: 1px solid #333; }
+    #deviceList li .tag { font-weight: bold; }
+    #timelineList { list-style: none; margin: 0; padding: 0; max-height: 320px; overflow-y: auto; font-size: 13px; }
+    #timelineList li { padding: 6px 0; border-bottom: 1px solid #2a2a2a; }
+    #timelineList li .t { color: #888; margin-right: 6px; font-family: ui-monospace, monospace; }
+    #timelineList li .ms { color: #a7f3d0; font-family: ui-monospace, monospace; }
     #trackResults { list-style: none; margin: 8px 0 0; padding: 0; max-height: 220px; overflow-y: auto; }
     #trackResults li { padding: 6px 8px; border-bottom: 1px solid #333; cursor: pointer; font-size: 14px; }
     #trackResults li:hover { background: #2a2a2a; }
@@ -84,12 +95,23 @@
         <dt>Device ID</dt><dd id="statSdkDeviceId">-</dd>
         <dt>Device name</dt><dd id="statSdkDeviceName">Karaoke Player Filler</dd>
         <dt>SDK last state</dt><dd id="statSdkState">-</dd>
+        <dt>SDK volume</dt><dd id="statSdkVolume">-</dd>
+        <dt>SDK position</dt><dd id="statSdkPosition">-</dd>
+        <dt>SDK rendering audio?</dt><dd id="statSdkRendering">-</dd>
+        <dt>Tab audio probe</dt><dd id="statAudioProbe">-</dd>
     </dl>
     <p>
         <button id="connectSdkBtn" type="button">Connect SDK device</button>
         <button id="disconnectSdkBtn" type="button">Disconnect SDK device</button>
+        <button id="refreshSdkBtn" type="button">Refresh SDK state</button>
+        <button id="refreshDevicesBtn" type="button">Refresh device list</button>
+        <button id="resumeAudioBtn" type="button">Resume tab audio</button>
     </p>
+    <div id="routingVerdict" class="idle">No playback state yet. Hit "Refresh State" or "Test Play".</div>
     <p class="hint">The Web Playback SDK device is what actually makes sound in this tab. "Test Play" connects it if needed, transfers playback to it, then plays the chosen track on it.</p>
+    <p class="hint">This tab's audio path is proven: karaoke/CDG audio plays fine in this same tab, so the tab is not muted and the Mac output (speakers) works. If the SDK below says it is playing but its position never advances, the Spotify SDK itself is rendering nothing, and that is a Spotify SDK problem, not a Mac, speaker, or tab problem.</p>
+    <p class="hint">All Spotify devices (from GET /me/player/devices). The SDK device is this tab; the active one is where Spotify is actually playing.</p>
+    <ul id="deviceList"><li>No device list fetched yet.</li></ul>
 </section>
 
 <section>
@@ -138,6 +160,13 @@
     </p>
     <ul id="callLog"><li>No calls yet.</li></ul>
     <p class="hint">Access and refresh tokens are redacted in this log. Everything else is shown raw, including plain-text (non-JSON) bodies, so a 200 that is not really a success is visible.</p>
+</section>
+
+<section>
+    <h2>6. Test Play timeline (where the delay is)</h2>
+    <p class="hint">Every step of a Test Play run is timestamped: when the command was sent, when Spotify answered, when the SDK first reported playing, and when the state was read back. The gap between two steps is the delay in that hop. If the play command answers fast but the SDK takes seconds to report playing, the delay is in the SDK / buffering, not the command round-trip. The 1.5 s wait before reading state back is deliberate (it gives Spotify a moment to settle) and is labelled as such, so it is not mistaken for delay.</p>
+    <p id="timelineSummary" class="hint">No Test Play run yet.</p>
+    <ul id="timelineList"><li>No Test Play run yet.</li></ul>
 </section>
 
 <script src="lib/db.js"></script>
