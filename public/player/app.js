@@ -467,6 +467,9 @@ function broadcastState() {
         position: currentPosition(),
         duration: state.duration,
         playing: state.playing,
+        // v3.9.52: Stop (not Pause) ends the song: the singer
+        // display clears its lyrics on a stopped state.
+        stopped: stageStopped,
         pitch: state.pitch,
         singer: c.singer,
         nextSinger: nextSingerName(),
@@ -1642,6 +1645,17 @@ function stopNode() {
 // so the next track's end is processed normally.
 let trackEnding = false;
 
+// v3.9.52: Stop is not Pause. Pause keeps the lyrics on the
+// singer display (the song is mid-performance, just held); Stop
+// ends the song and resets it to 0, so the lyrics come down.
+// state.playing cannot tell the two apart (both are "not
+// playing, position kept / reset"), so stopPlayback raises this
+// flag and broadcastState carries it: the singer display wipes
+// its stage on a stopped state and paints again when Play
+// restarts the same song from the top. Cleared by startAt and
+// by finishLoad (a fresh track is cued, never stopped).
+let stageStopped = false;
+
 // v3.9.26: the SoundTouch pipeline ran dry (extract() returned 0
 // frames, so the last audible sample has been delivered).
 // getWebAudioNode calls filter.onEnd() at that point; this is the
@@ -1676,6 +1690,7 @@ function startAt(offset) {
     // unlike tick().
     filter = new SimpleFilter(source, soundTouch, onAudioPipelineEnded);
     filter.sourcePosition = Math.floor(offset * c.audioBuffer.sampleRate);
+    stageStopped = false; // v3.9.52: playing again: no longer stopped
     webNode = getWebAudioNode(audioCtx, filter);
     // v3.9.29: through the analyser (silence measurement) into
     // the gain stage. The analyser is a pass-through; when it
@@ -1729,6 +1744,11 @@ function seekTo(t) {
 function stopPlayback() {
     pausePlayback();
     state.position = 0;
+    // v3.9.52: Stop ends the song (Pause does not): tell the
+    // singer display to clear the lyrics, via the stopped flag
+    // on the state broadcast below. The track stays loaded, so
+    // Play restarts the same singer's song from the beginning.
+    stageStopped = true;
     decoder.reset();
     lastCdgPacket = 0;
     decoder.render(cdgCtx);
@@ -2128,6 +2148,7 @@ function finishLoad(current, autoplay) {
     }
     state.current = current;
     trackEnding = false; // v3.9.26: a new track re-arms the end guard
+    stageStopped = false; // v3.9.52: a fresh track is cued, never stopped
     silenceSinceMs = 0; // v3.9.29: a new track restarts the silence clock
     state.position = 0;
     state.playing = false;
@@ -3999,6 +4020,7 @@ async function resumePlayback() {
     } else if (state.current.kind === 'video') {
         videoEl.play().catch(() => {});
         state.playing = true;
+        stageStopped = false; // v3.9.52: playing again after a Stop
         updatePlayButton();
         broadcastState();
     }
@@ -4615,6 +4637,8 @@ async function init() {
         isFillerCurrent, onTrackEnded,
         // v3.9.29: silence / dead-air cutover.
         checkSilenceCutover, onSilenceCutover, fillerLooksStartable,
+        // v3.9.52: Stop vs Pause on the singer display.
+        stopPlayback, pausePlayback, isStageStopped: () => stageStopped,
         getSilenceConstants: () => ({ minRemainingS: SILENCE_MIN_REMAINING_S, cutoverMs: SILENCE_CUTOVER_MS, rmsThreshold: SILENCE_RMS_THRESHOLD, checkMs: SILENCE_CHECK_MS }),
         // v3.9.43: the fade lengths, so a test can assert an
         // explicit Play uses the short fade while an automatic
