@@ -1,3 +1,14 @@
+# Karaoke Request System v3.9.35 - Changes (2026-12-04)
+
+Change record: `2026-12-04 | Buddy | Muse | Muse Spark | Start Filler button shows "Starting" on click and recovers if the filler does not start.`
+
+## NEW in v3.9.35: the Start Filler button shows the click at once
+
+- **Clicking Start Filler immediately shows "Starting" and disables the button**, before the command round-trips to the player. Previously the button only changed when the dashboard poll read the filler state back, so a click looked like nothing happened.
+- **Once the poll confirms the filler is on, the button becomes "Stop filler" and is clickable again.** The poll state still drives the button, so stopping the filler (or the filler stopping elsewhere) is reflected the same way as before.
+- **If the filler does not start, the button recovers instead of sticking on "Starting".** If the poll still shows the filler off three polls after the start was attempted (about 20-30 seconds), the button goes back to "Start filler", enabled. A command the server rejects restores the button at once. This is dashboard UX only; it does not change whether the filler itself starts.
+- **How to test:** on the dashboard, click Start Filler and watch it change to "Starting" and grey out immediately, then to "Stop filler" once the filler is playing. If the filler fails to start, the button returns to "Start filler" within about half a minute instead of sticking.
+
 # Karaoke Request System v3.9.31 - Changes (2026-12-03)
 
 Change record: `2026-12-03 | Buddy | Muse | Muse Spark | Restore the server-side filler volume code lost in the v3.9.29 rebase.`
