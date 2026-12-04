@@ -1,3 +1,13 @@
+# Karaoke Request System v3.9.18 - Changes (2026-12-03)
+
+Change record: `2026-12-03 | Buddy | Muse | Muse Spark | Spotify OAuth scopes gain user-read-private so /me returns the product field and a Premium account is recognised.`
+
+## NEW in v3.9.18: Spotify Premium is recognised
+
+- **Spotify Premium accounts are recognised.** The player's Spotify login was not asking for the `user-read-private` scope, and Spotify's `/me` endpoint only returns the `product` field (premium/free) when that scope is granted. Without it the player could never see that an account is Premium and always reported "free account", even for a Premium account. The scope is now requested. After updating, Unlink and re-Link Spotify once in the player (the existing login was granted without the scope), and the filler status should read Premium.
+
+---
+
 # Karaoke Request System v3.9.17 - Changes (2026-12-03)
 
 Change record: `2026-12-03 | Buddy | Muse | Muse Spark | Track picking moves to the admin dashboard (picker with Artist/Title/Album/Key/Time, server library search, full-library backup), player two-column layout (Preview+Library left, controls+Queue right), songbook moves to the dashboard (owner-only), Tonight's Rotation and the player Queue are linked mirrors, Change file in both places.`
