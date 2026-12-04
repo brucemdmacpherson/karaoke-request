@@ -2655,9 +2655,15 @@ async function searchLibrary(q) {
         title.className = 'title';
         title.textContent = (track.artist ? track.artist + ' - ' : '') + track.title +
             (track.missing ? ' (missing from disk)' : '');
+        // v3.9.52: the Album (the LYRX albm field: the disc, e.g.
+        // SC10039) replaces the file-type badge in the library
+        // list. The host tells karaoke creators apart by the
+        // disc, not by whether the file is a zip or a video; the
+        // kind still shows on the queue rows. Blank when the XML
+        // has no album for the track.
         const badge = document.createElement('span');
-        badge.className = 'badge' + (track.kind === 'video' ? ' video' : (track.kind === 'audio' ? ' audio' : ''));
-        badge.textContent = track.kind === 'video' ? 'VIDEO' : (track.kind === 'audio' ? 'AUDIO' : 'CDG');
+        badge.className = 'badge album';
+        badge.textContent = track.lyrxAlbum || '';
         const edit = document.createElement('button');
         edit.type = 'button';
         edit.textContent = 'Edit';
