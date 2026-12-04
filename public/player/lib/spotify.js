@@ -246,6 +246,15 @@
                 }
                 return uris;
             },
+            // v3.9.34: current playback state: is_playing, the
+            // active device, the track, progress, volume,
+            // shuffle/repeat. Returns null when Spotify reports
+            // 204 (no active playback at all). The filler
+            // verifies after a start that Spotify really is
+            // playing on this tab's SDK device.
+            getPlaybackState: function () {
+                return api('/me/player');
+            },
             transferPlayback: function (deviceId, play) {
                 return api('/me/player', {
                     method: 'PUT',

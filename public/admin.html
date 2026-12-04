@@ -2773,8 +2773,18 @@
             const venueId = currentActiveVenueData.id;
             document.getElementById('playerPanelVenue').innerText = ' - ' + currentActiveVenueData.name;
             let res;
-            try { res = await adminFetch(`/api/admin/venues/${encodeURIComponent(venueId)}/player`); } catch (e) { return; }
-            if (!res.ok) return;
+            try { res = await adminFetch(`/api/admin/venues/${encodeURIComponent(venueId)}/player`); } catch (e) {
+                // v3.9.34: a failed poll used to return silently,
+                // leaving the last good state on screen with no
+                // hint the link was down. Say so in the status
+                // line instead; the next poll retries.
+                document.getElementById('playerPanelStatus').innerText = 'Could not reach the server. Retrying...';
+                return;
+            }
+            if (!res.ok) {
+                document.getElementById('playerPanelStatus').innerText = 'Could not read the player state. Retrying...';
+                return;
+            }
             const data = await res.json();
             playerPanelState = data;
             const statusEl = document.getElementById('playerPanelStatus');

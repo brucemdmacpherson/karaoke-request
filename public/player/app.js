@@ -192,14 +192,28 @@ function cancelFade() {
 
 // Ramp a level toward target over ms, in FADE_STEP_MS steps.
 // Resolves true when done, false when a newer fade superseded
-// this one (the generation counter moved on).
+// this one (the generation counter moved on). v3.9.34: the
+// progress is measured from the wall clock (elapsed time), not
+// from the step count. The player tab usually sits in the
+// background behind the dashboard, and Chrome throttles a
+// background tab's timers (a 50 ms step can take a second or
+// more), so a step-counted ramp crawled: a 3 s fade took a
+// minute, the filler sat at ~0 volume while Spotify reported
+// playing, and every caller awaiting the fade (the poll round
+// included) waited the whole stretched minute. A throttled
+// tick now jumps straight to the level its elapsed time calls
+// for, so the fade lands within one throttle interval of its
+// nominal length instead of stretching step by step.
 async function rampTo(get, set, target, ms) {
     const gen = ++fadeGen;
     const from = get();
-    const steps = Math.max(1, Math.round(ms / FADE_STEP_MS));
-    for (let i = 1; i <= steps; i++) {
+    const dur = Math.max(1, ms || 0);
+    const startedAt = Date.now();
+    for (;;) {
         if (gen !== fadeGen) return false;
-        set(from + (target - from) * (i / steps));
+        const p = Math.min(1, (Date.now() - startedAt) / dur);
+        set(from + (target - from) * p);
+        if (p >= 1) break;
         await new Promise(r => setTimeout(r, FADE_STEP_MS));
     }
     if (gen !== fadeGen) return false;
@@ -1131,7 +1145,16 @@ async function playFillerFile(file, fadeMs) {
     const ok = finishLoad(current, true);
     if (ok) {
         setFillerStatus('Playing filler: ' + label);
-        await fadeLocalTo(1, fadeMs || FADE_MS);
+        // v3.9.34: the fade-in runs in the background, it is not
+        // awaited here. playFillerFile is awaited by the poll
+        // round (a dashboard filler command), so awaiting a
+        // 3 s fade held the whole round, and the sync that tells
+        // the dashboard the filler is on, behind the fade; in a
+        // background tab the throttled fade stretched that to a
+        // minute, so the dashboard button never flipped. The
+        // track is already playing at fadeLevel 0; the fade
+        // raises it from there without holding anyone up.
+        fadeLocalTo(1, fadeMs || FADE_MS).catch(() => {});
     } else {
         fadeLevel = 1;
         applyGain();
@@ -3054,9 +3077,25 @@ async function setFiller(on) {
         if (fillerFadeOutPromise) await fillerFadeOutPromise;
         if (!state.current && !state.spotifyFillerPlaying) {
             await startFillerTrack();
+        } else if (state.current && !isFillerCurrent()) {
+            // v3.9.34: a song is loaded (playing or paused), so
+            // the filler cannot start over it. The mode is on
+            // and the button flips, but nothing audible used to
+            // follow and nothing said why: say so, in the status
+            // the dashboard shows, so the host knows to finish
+            // or clear the song first.
+            setFillerStatus('Filler is on, but a song is loaded. Finish or clear the song to hear filler music.');
         }
     } else {
-        await fadeOutFiller();
+        // v3.9.34: the fade-out runs in the background, it is
+        // not awaited here. setFiller is awaited by the poll
+        // round (a dashboard filler command), so awaiting a 3 s
+        // fade held the whole round, and the sync that tells
+        // the dashboard the filler is off, behind the fade; in
+        // a background tab the throttled fade stretched that to
+        // a minute. The mode is off now; the fade-out finishes
+        // the stop on its own.
+        fadeOutFiller().catch(() => {});
         setFillerStatus('Filler music is off.');
     }
 }
@@ -3348,13 +3387,60 @@ async function startSpotifyFiller(fadeMs) {
         $('nowLine').textContent = 'Filler music (Spotify): ' + label;
         setFillerStatus('Playing filler (Spotify): ' + label);
         broadcastState();
-        await fadeSpotifyTo(1, fadeMs || FADE_MS);
+        // v3.9.34: the fade-in runs in the background, it is not
+        // awaited here. startSpotifyFiller is awaited by the poll
+        // round (a dashboard filler command), so awaiting a 3 s
+        // fade held the whole round, and the sync that tells the
+        // dashboard the filler is on, behind the fade; in a
+        // background tab the throttled fade stretched that to a
+        // minute, the SDK sat at ~0 volume while Spotify reported
+        // playing, and the filler looked silent and delayed.
+        // Playback is already going; the fade raises it from 0.
+        fadeSpotifyTo(1, fadeMs || FADE_MS).catch(() => {});
+        // v3.9.34: check in the background that Spotify really is
+        // playing on this tab's SDK device (see below); a mismatch
+        // is reported in the filler status instead of silence.
+        verifySpotifyFillerPlaying(deviceId);
         return true;
     } catch (e) {
         spotifyFadeLevel = 1;
         applySpotifyVolume();
         spotifyFillerStatus('Spotify filler could not start: ' + (e && e.message ? e.message : e));
         return false;
+    }
+}
+
+// v3.9.34: after a Spotify filler start, ask Spotify (in the
+// background, never blocking the poll round) what it is actually
+// playing on. Spotify can report playing while the sound goes
+// nowhere the room hears: the wrong device, or a paused queue.
+// When the check finds that, the filler status says so plainly
+// (and the dashboard shows it) instead of the filler sitting
+// silent with the mode on. When the check itself fails (network,
+// token), it stays quiet: the filler is already playing and a
+// failed check must not report a problem that is not there.
+async function verifySpotifyFillerPlaying(deviceId) {
+    await new Promise(r => setTimeout(r, 2000));
+    if (!state.filler || !state.spotifyFillerPlaying) return;
+    let playback = null;
+    try { playback = await spotifyClient().getPlaybackState(); } catch (e) { return; }
+    if (!playback) return; // 204: Spotify reports no active playback at all; the SDK state change is still coming
+    if (!state.filler || !state.spotifyFillerPlaying) return;
+    if (!playback.is_playing) {
+        // Spotify's state can lag the SDK by a couple of seconds
+        // just after a start: check once more before reporting a
+        // pause that is not there.
+        await new Promise(r => setTimeout(r, 3000));
+        if (!state.filler || !state.spotifyFillerPlaying) return;
+        try { playback = await spotifyClient().getPlaybackState(); } catch (e) { return; }
+        if (!playback || !playback.is_playing) {
+            if (playback) spotifyFillerStatus('Spotify filler is paused on Spotify. Press play in Spotify or restart the filler.');
+            return;
+        }
+    }
+    const activeId = playback.device && playback.device.id;
+    if (activeId && deviceId && activeId !== deviceId) {
+        spotifyFillerStatus('Spotify is playing on ' + (playback.device.name || 'another device') + ', not on this player tab. Transfer playback to Karaoke Player Filler in Spotify.');
     }
 }
 
