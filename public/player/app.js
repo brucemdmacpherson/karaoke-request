@@ -3649,7 +3649,41 @@ async function startSpotifyFiller(fadeMs) {
         spotifyFadeLevel = 0;
         applySpotifyVolume();
         if (playlistId) {
-            await client.playOn(deviceId, { context_uri: 'spotify:playlist:' + playlistId });
+            // v3.9.47: the filler used to play a playlist by its
+            // context_uri, and Spotify replayed the same fixed
+            // shuffled order from the top on every restart. The
+            // v3.9.41 skip-past-the-stopped-track guard then
+            // bounced the filler between the first two tracks of
+            // that order: a restart lands on track 1, skips to
+            // track 2 only when track 1 is the one it stopped on,
+            // and otherwise stays on track 1, so over successive
+            // singer gaps the filler heard A, B, A, B, ... and
+            // never reached track 3 (measured in a simulation of
+            // the v3.9.41 rule: 12 gaps, 2 of 6 tracks heard).
+            // The playlist path now works like the Liked Songs
+            // path below: fetch the playlist's track URIs and
+            // shuffle them client-side on every start, so each
+            // restart plays a fresh order and the filler cycles
+            // through the whole playlist instead of alternating
+            // two songs. The v3.9.41 stale-track guard still runs
+            // below and still covers the reshuffle landing on the
+            // same track again. When the track list cannot be
+            // fetched at all, fall back to the old context play
+            // so the filler still starts; when the playlist is
+            // empty there is nothing to play, so say so instead
+            // of starting a context that cannot play.
+            let playlistUris = null;
+            try { playlistUris = await client.getPlaylistTrackUris(playlistId); } catch (e) { playlistUris = null; }
+            if (playlistUris && playlistUris.length) {
+                await client.playOn(deviceId, { uris: window.KaraokeSpotify.shuffleUris(playlistUris) });
+            } else if (playlistUris) {
+                spotifyFadeLevel = 1;
+                applySpotifyVolume();
+                spotifyFillerStatus('No tracks found in that Spotify playlist.');
+                return false;
+            } else {
+                await client.playOn(deviceId, { context_uri: 'spotify:playlist:' + playlistId });
+            }
             label = spotifyPlaylistName(playlistId) || 'Spotify playlist';
         } else {
             const uris = await client.getLikedTrackUris(50);
@@ -3700,26 +3734,28 @@ async function startSpotifyFiller(fadeMs) {
 
 // v3.9.41: a manual Start Filler after a Stop replayed the track
 // that was playing when the filler stopped, from the top, instead
-// of playing a new song. Why: startSpotifyFiller plays the same
+// of playing a new song. Why: startSpotifyFiller played the same
 // playlist context again with no offset, and Spotify starts a
 // context from the top of its current (shuffled) order, which
 // does not reshuffle on a plain play; a paused context likewise
-// resumes its current track from 0:00. The Liked Songs path
-// reshuffles its own URI list on every start, so it usually
-// escapes this, but the same guard covers it when the reshuffle
-// lands on the same track again. (Local filler never had this:
-// pickFillerFolderFile already excludes the last file played.)
-// After a start, check what Spotify is actually playing and,
-// when it is still the track the filler stopped on, skip once to
-// the next track in the shuffled context. The skip only fires
-// while Spotify reports is_playing on that track: just after a
-// start its state can lag a couple of seconds, and skipping on a
-// stale paused report could move the queue under a play that had
-// not taken effect yet, so a not-yet-playing state is retried, not
-// acted on. When a different track is already playing, or the
-// state cannot be read, playback is left alone. One skip only; a
-// one-track playlist wraps to the same track under repeat, and
-// there is nothing else to play.
+// resumes its current track from 0:00. (Local filler never had
+// this: pickFillerFolderFile already excludes the last file
+// played.) v3.9.47: the playlist path now reshuffles its own URI
+// list on every start, like the Liked Songs path always did, so
+// the guard below is now the backstop for a reshuffle landing on
+// the same track again, and for the context-play fallback when
+// the track list cannot be fetched. After a start, check what
+// Spotify is actually playing and, when it is still the track the
+// filler stopped on, skip once to the next track in the shuffled
+// context. The skip only fires while Spotify reports is_playing
+// on that track: just after a start its state can lag a couple of
+// seconds, and skipping on a stale paused report could move the
+// queue under a play that had not taken effect yet, so a
+// not-yet-playing state is retried, not acted on. When a
+// different track is already playing, or the state cannot be
+// read, playback is left alone. One skip only; a one-track
+// playlist wraps to the same track under repeat, and there is
+// nothing else to play.
 async function advanceSpotifyFillerIfStale(deviceId, prevUri) {
     if (!prevUri) return; // fresh start: no track to move past
     for (let attempt = 0; attempt < 3; attempt++) {

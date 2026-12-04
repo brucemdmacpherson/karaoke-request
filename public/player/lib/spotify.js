@@ -144,6 +144,23 @@
         };
     }
 
+    // v3.9.47: fresh order of track URIs for one filler start.
+    // Same Fisher-Yates as shuffleArray in app.js, kept here so
+    // the filler-cycle test can drive it in Node: a fresh shuffle
+    // of the full list on every start is what keeps a playlist
+    // restart from replaying the top of one fixed server-side
+    // order. Returns a new array; the input is untouched. `rand`
+    // is Math.random unless a test injects its own.
+    function shuffleUris(uris, rand) {
+        var copy = uris.slice();
+        var r = rand || Math.random;
+        for (var i = copy.length - 1; i > 0; i--) {
+            var j = Math.floor(r() * (i + 1));
+            var tmp = copy[i]; copy[i] = copy[j]; copy[j] = tmp;
+        }
+        return copy;
+    }
+
     function tokensFromExchange(ex, refreshToken) {
         return {
             accessToken: ex.accessToken,
@@ -254,8 +271,41 @@
             getLikedTracks: function (limit) {
                 return api('/me/tracks?limit=' + (limit || 50));
             },
-            getPlaylistTracks: function (playlistId, limit) {
-                return api('/playlists/' + encodeURIComponent(playlistId) + '/tracks?limit=' + (limit || 50));
+            getPlaylistTracks: function (playlistId, limit, offset) {
+                var q = '/playlists/' + encodeURIComponent(playlistId) + '/tracks?limit=' + (limit || 50);
+                if (offset) q += '&offset=' + offset;
+                return api(q);
+            },
+            // v3.9.47: every track URI in a playlist, in playlist
+            // order, across as many pages as it takes (100 per
+            // page). The filler used to play a playlist by handing
+            // Spotify its context_uri, and Spotify replayed the
+            // same fixed shuffled order from the top on every
+            // restart, so the filler alternated between the first
+            // two tracks (see startSpotifyFiller in app.js). The
+            // playlist path now fetches the URIs and shuffles them
+            // client-side on every start, exactly like the Liked
+            // Songs path already does, so a restart can land
+            // anywhere in the playlist instead of on the same two
+            // tracks. Items with no playable track (unavailable
+            // or local-file entries) are skipped, as
+            // getLikedTrackUris already does. Stops on the first
+            // short page; a defensive page cap keeps a weird API
+            // reply from paging forever.
+            getPlaylistTrackUris: async function (playlistId) {
+                var uris = [];
+                var offset = 0;
+                var limit = 100;
+                for (var page = 0; page < 20; page++) {
+                    var data = await api('/playlists/' + encodeURIComponent(playlistId) + '/tracks?limit=' + limit + '&offset=' + offset);
+                    var items = (data && data.items) || [];
+                    for (var i = 0; i < items.length; i++) {
+                        if (items[i].track && items[i].track.uri) uris.push(items[i].track.uri);
+                    }
+                    if (items.length < limit) break;
+                    offset += limit;
+                }
+                return uris;
             },
             // Current playback state: is_playing, the active
             // device, the track, progress, volume, shuffle/repeat.
@@ -397,6 +447,7 @@
         exchangeCode: exchangeCode,
         refreshTokens: refreshTokens,
         tokensFromExchange: tokensFromExchange,
+        shuffleUris: shuffleUris,
         createClient: createClient,
         createSdkPlayer: createSdkPlayer
     };
