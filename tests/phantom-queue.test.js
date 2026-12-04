@@ -41,7 +41,7 @@ const os = require('node:os');
 const path = require('node:path');
 
 const ROOT = path.join(__dirname, '..');
-const BASE = 'http://127.0.0.1:12345';
+let base;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 let LIVE = null;
@@ -55,7 +55,7 @@ async function api(method, p, opts = {}) {
     if (opts.token) headers.Authorization = 'Bearer ' + opts.token;
     let res;
     try {
-        res = await fetch(BASE + p, { method, headers, body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined });
+        res = await fetch(base + p, { method, headers, body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined });
     } catch (e) { return { status: 0, data: null, error: e.message }; }
     const text = await res.text();
     let data = null;
@@ -64,37 +64,26 @@ async function api(method, p, opts = {}) {
 }
 
 test.before(async () => {
-    // The server listens on a fixed port (12345), so another
-    // copy already running would answer our setup calls and
-    // confuse every assertion. Fail fast with a clear message.
-    const probe = await api('GET', '/');
-    assert.equal(probe.status, 0, 'port 12345 is already in use by another server; stop it and re-run');
     LIVE = await fsp.mkdtemp(path.join(os.tmpdir(), 'phantom-queue-live-'));
-    await fsp.cp(ROOT, LIVE, {
-        recursive: true,
-        filter: (src) => {
-            const rel = path.relative(ROOT, src);
-            return rel === '' || (!rel.startsWith('.git') && rel !== 'node_modules');
-        },
+    await Promise.all(['server.js', 'package.json', 'public'].map((name) =>
+        fsp.cp(path.join(ROOT, name), path.join(LIVE, name), { recursive: true })
+    ));
+    await fsp.symlink(fs.realpathSync(path.join(ROOT, 'node_modules')), path.join(LIVE, 'node_modules'));
+    serverProc = spawn(process.execPath, ['server.js'], {
+        cwd: LIVE,
+        env: { KARAOKE_PORT: '0', BIND_HOST: '127.0.0.1' },
+        stdio: ['ignore', 'pipe', 'pipe']
     });
-    for (const f of ['accounts.json', 'setup.json', 'songs.json', 'server-email.json']) {
-        await fsp.rm(path.join(LIVE, f), { force: true }).catch(() => {});
-    }
-    for (const d of ['hosts', 'players', 'backups', 'data']) {
-        await fsp.rm(path.join(LIVE, d), { recursive: true, force: true }).catch(() => {});
-    }
-    // The worktree may not carry node_modules; point the copy at
-    // the repo's own (resolving any symlink chain).
-    const nm = fs.realpathSync(path.join(ROOT, 'node_modules'));
-    await fsp.symlink(nm, path.join(LIVE, 'node_modules'));
-    serverProc = spawn('node', ['server.js'], { cwd: LIVE, stdio: ['ignore', 'pipe', 'pipe'] });
     let out = '';
     serverProc.stdout.on('data', (d) => { out += d.toString(); });
     serverProc.stderr.on('data', (d) => { out += d.toString(); });
     for (let i = 0; i < 50; i++) {
-        const up = await api('GET', '/');
-        if (up.status !== 0) break;
-        if (i === 49) assert.fail('live server did not start:\n' + out.slice(-2000));
+        const listening = out.match(/running on 127\.0\.0\.1:(\d+)/);
+        if (listening) {
+            base = 'http://127.0.0.1:' + listening[1];
+            break;
+        }
+        if (serverProc.exitCode !== null || i === 49) assert.fail('live server did not start:\n' + out.slice(-2000));
         await sleep(200);
     }
     let r = await api('POST', '/api/setup/owner', { body: { username: 'owner', displayName: 'Owner', password: 'eight888' } });
@@ -322,4 +311,35 @@ test('a pre-existing local-queue entry is part of the single Tonight\'s Rotation
     // And the sent-to-player orphan can be dismissed too.
     r = await api('POST', venuePath('player-dismiss-request'), { token: ownerToken, body: { requestId: req.id } });
     assert.equal(r.status, 200);
+});
+
+test('player status notices new songbooks and library backups after earlier polls', async () => {
+    const token = ownerToken;
+    const before = await api('GET', playerPath(), { token });
+    assert.equal(before.data.songbookSet, false);
+    assert.equal(before.data.backupCount, 0);
+
+    const songbook = venuePath('songbook');
+    const csv = 'Artist,Title\n' + Array.from({ length: 105 }, (_, i) => 'Céline,Song ' + i).join('\n');
+    const uploaded = await api('POST', songbook, { token, body: { csv } });
+    assert.equal(uploaded.status, 200);
+    const inbox = await api('GET', inboxPath(), { token });
+    assert.equal(inbox.data.songbookCount, 105);
+    const search = await api('GET', '/api/songs?code=' + encodeURIComponent(venueCode) + '&q=celine%20song');
+    assert.equal(search.data.source, 'player');
+    assert.equal(search.data.total, 105);
+    assert.equal(search.data.items.length, 100);
+    assert.equal(search.data.items[0].title, 'Song 0');
+
+    for (const count of [1, 2]) {
+        const backup = await api('POST', venuePath('player-backup'), {
+            token, body: { chunk: 0, totalChunks: 1, libraryVersion: count, library: Array.from({ length: count }, (_, id) => ({ id, title: 'Test' })) }
+        });
+        assert.equal(backup.status, 200);
+        const panel = await api('GET', playerPath(), { token });
+        assert.equal(panel.data.backupCount, count);
+        assert.equal(panel.data.songbookSet, true);
+    }
+    assert.equal((await api('POST', songbook + '/clear', { token, body: {} })).status, 200);
+    assert.equal((await api('GET', inboxPath(), { token })).data.songbookSet, false);
 });

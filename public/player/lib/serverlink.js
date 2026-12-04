@@ -92,6 +92,19 @@
         // flight, so the round that is running polls again at once
         // when it finishes instead of waiting the full interval.
         var wakeNow = false;
+        var uploading = false;
+        var pollStatus = '';
+        var uploadStatus = '';
+
+        function reportStatus() {
+            onStatus(pollStatus || uploadStatus);
+        }
+
+        function catalogProgress(done, total) {
+            uploadStatus = done < total ? 'Uploading catalog... chunk ' + done + ' of ' + total + '.' : '';
+            reportStatus();
+            onCatalogProgress(done, total);
+        }
         // v3.9.16: one chunked push of a kind at a time. The poll
         // and the "Back up now" button both call pushCatalog /
         // pushBackup, and a slow push (the full 373k-record library
@@ -199,6 +212,7 @@
             var versionField = kind === 'catalog' ? 'catalogVersion' : 'libraryVersion';
             if (typeof onProgress === 'function') { try { onProgress(0, chunks.length); } catch (e) {} }
             for (var i = 0; i < chunks.length; i++) {
+                if (stopped) return { ok: false, error: 'link stopped' };
                 var body = { chunk: i, totalChunks: chunks.length };
                 body[field] = chunks[i];
                 body[versionField] = version;
@@ -218,7 +232,7 @@
             if (!c) return { ok: true, skipped: true };
             catalogInFlight = true;
             try {
-                var res = await pushChunked('catalog', c.catalog || [], c.version || 0, onCatalogProgress);
+                var res = await pushChunked('catalog', c.catalog || [], c.version || 0, catalogProgress);
                 if (res.ok) onCatalogPushed(c.version || 0);
                 return res;
             } finally {
@@ -269,22 +283,32 @@
             return { ok: true, updated: !!data.updated, durationMs: data.durationMs };
         }
 
-        // One poll round: pick up the inbox first, ack what the
-        // player applied, then sync state (built from the queue
-        // AFTER the inbox was applied), then push a due
-        // catalog/backup. v3.9.30: the inbox used to be fetched
-        // after the sync POST, so an accepted request waited
-        // behind the sync, and the queue the sync pushed was a
-        // round stale: the accepted song only reached the server
-        // mirror (and the dashboard Live Queue) on the NEXT poll,
-        // a whole interval later. Fetching the inbox first and
-        // syncing from the updated queue puts the accepted song
-        // in the mirror in the same round. A failed round is
-        // transient (the next poll retries); only a 401 stops
-        // the loop, via onUnauthorized. The status line is
-        // cleared only when the whole round succeeded, so a
-        // catalog/backup failure stays visible instead of being
-        // wiped by a good sync.
+        // Bulk transfers run in the background so show commands can
+        // still wake the poll while a catalog or backup chunk is pending.
+        async function pushPendingUploads() {
+            if (!running || stopped || uploading || catalogInFlight || backupInFlight) return;
+            uploading = true;
+            try {
+                var cat = await pushCatalog();
+                if (stopped) return;
+                var bak = await pushBackup();
+                if (stopped) return;
+                if (!cat.ok) uploadStatus = 'Show link: catalog upload failed (' + cat.error + '). Retrying.';
+                else if (!bak.ok) uploadStatus = 'Show link: library backup failed (' + bak.error + '). Retrying.';
+                else if (!cat.skipped || !bak.skipped) uploadStatus = '';
+                reportStatus();
+            } catch (e) {
+                if (!stopped) {
+                    uploadStatus = 'Show link: upload failed (' + e.message + '). Retrying.';
+                    reportStatus();
+                }
+            } finally {
+                uploading = false;
+            }
+        }
+
+        // Apply and acknowledge the inbox before building the state
+        // mirror so accepted songs appear in this same round.
         async function poll() {
             if (stopped || polling) return;
             polling = true;
@@ -303,14 +327,8 @@
                         });
                     }
                 } else if (inbox.status !== 200) {
-                    // v3.9.34: a failed inbox used to set failed
-                    // without saying anything, so a dropped link
-                    // looked identical to a healthy idle one in the
-                    // player status line. Name it, with the reason
-                    // when the fetch has one; the loop below keeps
-                    // retrying either way.
                     failed = true;
-                    onStatus('Show link: could not reach the server (' + (inbox.error || 'inbox failed') + '). Retrying.');
+                    pollStatus = 'Show link: could not reach the server (' + (inbox.error || 'inbox failed') + '). Retrying.';
                 }
                 // The sync body is built here, after the inbox was
                 // applied, so it carries the newly accepted song
@@ -321,33 +339,15 @@
                     if (sync.status === 401) return;
                     if (sync.status !== 200) {
                         failed = true;
-                        onStatus('Show link: sync failed (' + (sync.data && sync.data.error ? sync.data.error : 'server error') + '). Retrying.');
+                        pollStatus = 'Show link: sync failed (' + (sync.data && sync.data.error ? sync.data.error : 'server error') + '). Retrying.';
                     }
                 }
-                // v3.9.30: a woken poll must not queue behind a
-                // slow catalog/backup push (the full library is
-                // many ~1.5 MB chunks, so a push can run for
-                // minutes). If pollNow() fired while this round
-                // was running, skip the pushes this round: the
-                // dirty/version state is untouched, so the next
-                // poll retries them, and the re-poll the finally
-                // block schedules at once picks the inbox up
-                // again instead of waiting out the push.
-                if (!wakeNow) {
-                    var cat = await pushCatalog();
-                    if (!cat.ok && cat.error && cat.error !== 'unauthorized') {
-                        failed = true;
-                        onStatus('Show link: catalog upload failed (' + cat.error + '). Retrying.');
-                    }
-                    var bak = await pushBackup();
-                    if (!bak.ok && bak.error && bak.error !== 'unauthorized') {
-                        failed = true;
-                        onStatus('Show link: library backup failed (' + bak.error + '). Retrying.');
-                    }
-                }
-                if (!failed) onStatus('');
+                if (!failed) pollStatus = '';
+                reportStatus();
+                if (!failed && !wakeNow) void pushPendingUploads();
             } catch (e) {
-                onStatus('Show link: ' + (e && e.message ? e.message : 'error') + '. Retrying.');
+                pollStatus = 'Show link: ' + (e && e.message ? e.message : 'error') + '. Retrying.';
+                reportStatus();
             } finally {
                 polling = false;
                 if (running && !stopped) {

@@ -50,7 +50,7 @@ const state = {
     linkAuthed: false,      // an admin token is available
     catalogVersion: 0,      // bumped on import/edit; pushed when ahead of catalogSyncedVersion
     catalogSyncedVersion: 0,
-    backupVersion: 0,       // bumped on each backup push
+    backupVersion: 0,       // revision of the backup snapshot
     backupDirty: false,     // library changed since the last backup push
     lastBackupPushAt: 0,
     filler: false,          // filler-music mode (random audio tracks when nothing is queued)
@@ -1498,7 +1498,7 @@ async function importXml() {
     // The library changed: the singer catalog and the server
     // backup are due for a push.
     bumpCatalogVersion();
-    state.backupDirty = true;
+    markBackupDirty();
     await searchLibrary('');
     // Background fallback pass: walk the whole folder once and
     // revive tracks whose files moved (basename match). Runs after
@@ -1724,7 +1724,7 @@ async function skipBadZipTrack(item, track, reason, depth, fadeInMs, fadeOutMs) 
     track.zipUnverified = false;
     try { await DB.putTrack(sanitiseTrack(track)); } catch (e) {}
     bumpCatalogVersion();
-    state.backupDirty = true;
+    markBackupDirty();
     setStatus(reason + ' Marked missing.');
     const nextId = state.queue.nextPlayableId(item.queueId);
     if (!nextId || (depth || 0) >= 50) {
@@ -2662,7 +2662,7 @@ async function saveEdit() {
     // to the server on the next sync round, and the library backup
     // is marked dirty.
     bumpCatalogVersion();
-    state.backupDirty = true;
+    markBackupDirty();
 }
 
 // --- show link (v3.9): the request server ---------------------------------
@@ -2795,6 +2795,10 @@ function catalogForPush() {
 let backupCache = null;
 let backupCacheVersion = -1;
 let backupForce = false;
+function markBackupDirty() {
+    state.backupVersion = Math.max(Date.now(), state.backupVersion + 1);
+    state.backupDirty = true;
+}
 function backupForPush() {
     if (!state.backupDirty) return null;
     if (!backupForce && Date.now() - state.lastBackupPushAt < 60000) return null;
@@ -2814,11 +2818,10 @@ function backupForPush() {
 async function backupNow() {
     if (!state.link) { setStatus('Link the player to the show first.'); return; }
     backupForce = true;
-    state.backupDirty = true;
+    markBackupDirty();
     setBackupStatus('Backing up the library to the server...');
     const res = await state.link.pushBackupNow();
-    if (res.ok && !res.skipped) setBackupStatus('Library backup saved to the server.');
-    else if (res.ok && res.skipped && res.inFlight) setBackupStatus('A backup is already running.');
+    if (res.ok && res.skipped && res.inFlight) setBackupStatus('A backup is already running. Another will follow.');
     else if (!res.ok) setBackupStatus('Backup failed: ' + (res.error || 'server error'));
 }
 
@@ -4008,7 +4011,7 @@ async function writeBackXml() {
             }
         }
         bumpCatalogVersion();
-        state.backupDirty = true;
+        markBackupDirty();
         setStatus('Wrote ' + res.updated + ' edits and ' + res.added + ' new tracks to database.xml (backup: ' + res.backupName + ').' +
             (res.missing.length ? ' ' + res.missing.length + ' edited track(s) were not found in the XML.' : '') +
             (res.added ? ' Re-import to pick up the new track ids.' : ''));
@@ -4083,16 +4086,12 @@ async function initServerLink() {
         },
         getCatalog: catalogForPush,
         onCatalogPushed: (version) => { state.catalogSyncedVersion = version; DB.setMeta('catalogSyncedVersion', version).catch(() => {}); },
-        onCatalogProgress: (done, total) => {
-            if (done < total) setLinkStatus('Uploading catalog... chunk ' + done + ' of ' + total + '.');
-        },
         getBackup: backupForPush,
         onBackupProgress: (done, total) => { setBackupProgress(done, total); },
         onBackupPushed: (version) => {
-            state.backupDirty = false;
-            state.backupVersion = version;
+            if (version === state.backupVersion) state.backupDirty = false;
             DB.setMeta('backupPushedAt', new Date().toISOString()).catch(() => {});
-            setBackupStatus('Library backup saved to the server.');
+            setBackupStatus(state.backupDirty ? 'Backup saved. Newer library changes are waiting to back up.' : 'Library backup saved to the server.');
         }
     });
     state.link = link;
@@ -4512,7 +4511,7 @@ async function init() {
             await DB.setMeta('catalogAudioFiltered', true);
         }
         const backedUp = await DB.getMeta('backupPushedAt');
-        if (count && !backedUp) { state.backupDirty = true; state.backupVersion = 1; }
+        if (count && !backedUp) markBackupDirty();
     } catch (e) {}
     const attached = await restoreFolder();
     // Filler folder (v3.9.12): re-attach it the same way, so the

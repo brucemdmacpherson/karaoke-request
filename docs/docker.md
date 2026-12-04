@@ -59,11 +59,10 @@ It requests `/` every 30 seconds, so `docker ps` shows healthy or unhealthy.
 
 ## Verified (2026-12-03)
 
-Built and run on Ken's machine (Docker Compose v5.8.1). The log showed `Owner account "admin" created`, `Karaoke server v3.9.7 running on 0.0.0.0:12345`, and `curl localhost:12345/` returned 302 to the setup wizard. Not yet tested: restart persistence of uploads, SMTP from inside the container, and running behind a reverse proxy.
+Built and run on Ken's machine (Docker Compose v5.8.1). The log showed `Owner account "admin" created`, `Karaoke server v3.9.7 running on 0.0.0.0:12345`, and `curl localhost:12345/` returned 302 to the setup wizard. The December 4 review rehearsed an upgrade and rollback with an isolated bind mount. The owner account, venue, queue item, and uploaded file survived. The automated suite also delivered test messages to a local SMTP server from Docker. Production SMTP and reverse-proxy behavior still need a deployment check.
 
 ## Known limits and next steps
 
-- **No `package-lock.json`.** The build runs `npm install`, so dependency versions can drift between builds. Commit a lockfile and switch the Dockerfile to `npm ci`.
 - **Single instance.** The app holds state in memory and in JSON files. Do not run two containers on the same `./data`.
 - **Data in the repo folder.** `./data` sits beside the code. Move it by changing the mount path in `docker-compose.yaml` (for example `/srv/karaoke:/app`).
 - **Runs the image's Node 22.** `install.sh` installs its own Node version. If a Node-version difference shows up, change the `FROM` line.
@@ -74,3 +73,4 @@ Built and run on Ken's machine (Docker Compose v5.8.1). The log showed `Owner ac
 | Date | Person | Harness | Model | Change |
 |---|---|---|---|---|
 | 2026-12-03 | Ken | Claude Code | Claude Sonnet 5.5 | First version: Dockerfile, compose file, start script, and this document. |
+| 2026-12-04 | unattended | Codex | GPT-6 | Recorded Docker upgrade and rollback checks and switched image builds to `npm ci` with a committed lockfile. |

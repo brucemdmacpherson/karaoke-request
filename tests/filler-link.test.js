@@ -27,8 +27,8 @@ function makeLink(fetchImpl, hooks) {
         onUnauthorized: hooks.onUnauthorized || (() => {}),
         getSyncBody: () => ({ queue: [] }),
         onInbox: hooks.onInbox || (async () => ({ requestIds: [], commandIds: [] })),
-        getCatalog: () => null,
-        getBackup: () => null
+        getCatalog: hooks.getCatalog,
+        getBackup: hooks.getBackup
     });
     return { link, statuses };
 }
@@ -152,4 +152,47 @@ test('stop() ends the loop: no more polls after it', async (t) => {
     await sleep(ServerLink.POLL_MS + 500);
     assert.strictEqual(link.isRunning(), false);
     assert.strictEqual(inboxCalls, atStop, 'expected no polls after stop(), got ' + (inboxCalls - atStop) + ' more');
+});
+
+test('a dashboard wake syncs a command while a backup chunk is still uploading', { timeout: 1500 }, async () => {
+    let allowUpload;
+    let uploadStarted;
+    let commandSynced;
+    let uploadCalls = 0;
+    let commandPending = false;
+    const upload = new Promise(resolve => { allowUpload = resolve; });
+    const uploading = new Promise(resolve => { uploadStarted = resolve; });
+    const synced = new Promise(resolve => { commandSynced = resolve; });
+    const originalFetch = global.fetch;
+    global.fetch = async (path) => {
+        if (path.endsWith('/player-backup')) {
+            uploadCalls++;
+            uploadStarted();
+            await upload;
+        }
+        if (path.endsWith('/player-inbox') && commandPending) return okResponse({ commands: [{ id: 'play' }] });
+        if (path.endsWith('/player-sync') && commandPending) commandSynced();
+        return okResponse({});
+    };
+    const { link } = makeLink(global.fetch, {
+        getBackup: () => ({ version: 1, library: [{ id: 'track' }] })
+    });
+    try {
+        link.start();
+        await uploading;
+        commandPending = true;
+        link.pollNow();
+        let timer;
+        const timedOut = new Promise((resolve, reject) => {
+            timer = setTimeout(() => reject(new Error('queue sync waited for the backup')), 1000);
+        });
+        try { await Promise.race([synced, timedOut]); }
+        finally { clearTimeout(timer); }
+        assert.deepEqual(await link.pushBackupNow(), { ok: true, skipped: true, inFlight: true });
+        assert.equal(uploadCalls, 1);
+    } finally {
+        link.stop();
+        allowUpload();
+        global.fetch = originalFetch;
+    }
 });
