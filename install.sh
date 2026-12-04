@@ -13,9 +13,9 @@
 #                                         (needs a domain name)
 #
 # What it does:
-#   - Installs Node.js 20 LTS if missing or older than 18
+#   - Installs Node.js 20 LTS if missing or older than 20
 #     (via NodeSource on Ubuntu/Debian; otherwise it tells you
-#     to install Node 18+ from https://nodejs.org)
+#     to install Node 20+ from https://nodejs.org)
 #   - Copies the v3.9.16 files into /opt/karaoke-system
 #   - NEVER touches your data: songs.json, accounts.json, and
 #     hosts/ (venues, queues, history, settings) are left alone
@@ -68,16 +68,16 @@ ensure_node() {
     if command -v node >/dev/null 2>&1; then
         local major
         major="$(node_major)"
-        if [ "$major" -ge 18 ] 2>/dev/null; then
+        if [ "$major" -ge 20 ] 2>/dev/null; then
             echo "✅ Node $(node --version) already installed."
             return
         fi
-        echo "⚠️  Node $major is too old (need 18+). Upgrading to Node 20 LTS..."
+        echo "⚠️  Node $major is too old (need 20+). Upgrading to Node 20 LTS..."
     else
         echo "📥 Node.js not found. Installing Node 20 LTS..."
     fi
     if ! command -v apt-get >/dev/null 2>&1; then
-        die "Cannot install Node automatically (no apt). Install Node 18+ from https://nodejs.org, then re-run this script."
+        die "Cannot install Node automatically (no apt). Install Node 20+ from https://nodejs.org, then re-run this script."
     fi
     apt-get update -qq
     apt-get install -y -qq curl ca-certificates gnupg >/dev/null

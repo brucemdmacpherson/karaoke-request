@@ -21,7 +21,7 @@ changed in this review.
 ## Requirements
 
 - Ubuntu 20.04+ (or another Debian-based distro)
-- Node.js 18+ (install.sh installs Node 20 LTS automatically if needed)
+- Node.js 20+ (install.sh installs Node 20 automatically if needed)
 - Port 12345 for the app, plus 80/443 if you use nginx + HTTPS
 
 ## Install
