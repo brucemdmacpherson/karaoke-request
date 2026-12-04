@@ -1,0 +1,137 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CDG Tester - Karaoke Browser Player</title>
+<style>
+    * { box-sizing: border-box; }
+    body { font-family: system-ui, sans-serif; background: #111; color: #eee; margin: 0; padding: 16px; }
+    a { color: #8cf; }
+    header { display: flex; align-items: baseline; gap: 16px; flex-wrap: wrap; margin-bottom: 12px; }
+    header h1 { font-size: 20px; margin: 0; }
+    header p { margin: 0; color: #aaa; font-size: 13px; }
+    section { background: #1c1c1c; border: 1px solid #444; border-radius: 8px; padding: 12px 14px; margin-bottom: 12px; }
+    section h2 { font-size: 15px; margin: 0 0 8px; }
+    section p { margin: 6px 0; font-size: 13px; color: #ccc; }
+    button { background: #333; color: #eee; border: 1px solid #666; border-radius: 6px; padding: 7px 12px; font-size: 14px; cursor: pointer; margin-right: 6px; }
+    button:disabled { opacity: 0.4; cursor: default; }
+    button.primary { background: #14532d; border-color: #22c55e; }
+    input[type="text"] { background: #111; color: #eee; border: 1px solid #555; border-radius: 6px; padding: 8px 10px; font-size: 14px; width: 320px; max-width: 100%; }
+    input[type="file"] { font-size: 14px; }
+    .row { display: flex; gap: 16px; flex-wrap: wrap; align-items: flex-start; }
+    .row > div { flex: 1; min-width: 280px; }
+    #cdgCanvas { width: 600px; max-width: 100%; height: auto; background: #000; border: 1px solid #555; image-rendering: pixelated; display: block; }
+    .controls { margin-top: 8px; }
+    dl.stats { display: grid; grid-template-columns: 190px 1fr; gap: 3px 12px; margin: 0; font-size: 14px; }
+    dl.stats dt { color: #aaa; }
+    dl.stats dd { margin: 0; font-variant-numeric: tabular-nums; word-break: break-word; }
+    dl.stats dd.bad { color: #f87171; font-weight: bold; }
+    dl.stats dd.good { color: #4ade80; font-weight: bold; }
+    #trackResults { list-style: none; margin: 8px 0 0; padding: 0; max-height: 220px; overflow-y: auto; }
+    #trackResults li { padding: 6px 8px; border-bottom: 1px solid #333; cursor: pointer; font-size: 14px; }
+    #trackResults li:hover { background: #2a2a2a; }
+    #trackResults li .kind { color: #aaa; font-size: 12px; }
+    #logList, #errorList { list-style: none; margin: 0; padding: 0; max-height: 260px; overflow-y: auto; font-size: 13px; font-family: ui-monospace, monospace; }
+    #logList li, #errorList li { padding: 3px 0; border-bottom: 1px solid #2a2a2a; word-break: break-word; }
+    #logList li .t, #errorList li .t { color: #888; margin-right: 6px; }
+    #errorList li { color: #fca5a5; }
+    .bc-song { color: #93c5fd; }
+    .bc-state { color: #a7f3d0; }
+    .load-ok { color: #4ade80; }
+    .load-bad { color: #f87171; }
+</style>
+</head>
+<body>
+<header>
+    <h1>CDG Tester</h1>
+    <p>Diagnostic page: load a .cdg and watch the decoder paint it, with full stats. No audio plays here; this page only tests the CDG bytes and the painter.</p>
+    <a href="index.html">Back to player</a>
+</header>
+
+<section>
+    <h2>1. Load a CDG</h2>
+    <div class="row">
+        <div>
+            <p><strong>Direct .cdg file</strong> (fastest check: does this file paint at all?)</p>
+            <input type="file" id="cdgFileInput" accept=".cdg">
+            <p id="fileStatus"></p>
+        </div>
+        <div>
+            <p><strong>From the library</strong> (same load path as the player: zip pair or loose mp3 + sibling .cdg, resolved through the picked karaoke folder)</p>
+            <p id="folderStatus">Folder: checking...</p>
+            <button id="reconnectFolderBtn" type="button" style="display:none">Reconnect folder</button>
+            <input type="text" id="trackSearch" placeholder="Search artist or title, e.g. December 1963" autocomplete="off">
+            <button id="trackSearchBtn" type="button">Search</button>
+            <ul id="trackResults"></ul>
+        </div>
+    </div>
+    <p><strong>Or play a song in the operator tab:</strong> this page also listens on the BroadcastChannel
+    (<code>karaoke-browser-player</code>) exactly like the singer display does. When the operator starts a CDG song,
+    the tester takes the song message, uses <code>msg.cdgData</code> when present (source <em>bc-bytes</em>) and
+    falls back to fetching <code>msg.cdgUrl</code> (source <em>bc-fetch</em>), and paints it here. If the tester
+    paints but the singer display stays black, the singer window itself is the problem; if the tester stays black
+    too, the bytes are the problem. <span id="bcStatus">BroadcastChannel: listening.</span></p>
+</section>
+
+<section>
+    <h2>2. Watch it paint</h2>
+    <div class="row">
+        <div>
+            <canvas id="cdgCanvas" width="300" height="216"></canvas>
+            <div class="controls">
+                <button id="playBtn" type="button" class="primary">Play</button>
+                <button id="pauseBtn" type="button">Pause</button>
+                <button id="restartBtn" type="button">Restart</button>
+                <button id="stepBtn" type="button">Step +1s</button>
+                <button id="renderFullBtn" type="button">Render full file now</button>
+            </div>
+            <p>Play advances packets at 300 per second against a local clock, like the singer display.
+            "Render full file now" decodes every packet at once: if that paints but Play does not, the clock is the problem, not the bytes.</p>
+        </div>
+        <div>
+            <h2 style="margin-top:0">Stats (live)</h2>
+            <dl class="stats" id="statsPanel">
+                <dt>Track</dt><dd id="statTrack">none loaded</dd>
+                <dt>CDG source</dt><dd id="statSource">none</dd>
+                <dt>CDG bytes</dt><dd id="statBytes">0</dd>
+                <dt>Total 24-byte packets</dt><dd id="statPackets">0</dd>
+                <dt>Graphics packets (0x09)</dt><dd id="statGraphics">0</dd>
+                <dt>Non-graphics packets</dt><dd id="statNonGraphics">0</dd>
+                <dt>First-byte counts</dt><dd id="statFirstBytes">-</dd>
+                <dt>Instruction counts</dt><dd id="statInstructions">-</dd>
+                <dt>First / last graphics packet</dt><dd id="statFirstGfx">-</dd>
+                <dt>Duration (packets / 300)</dt><dd id="statDuration">0s</dd>
+                <dt>Playhead</dt><dd id="statPosition">0.00s</dd>
+                <dt>Packets processed</dt><dd id="statLastPacket">0</dd>
+                <dt>Playing</dt><dd id="statPlaying">no</dd>
+                <dt>Canvas display</dt><dd id="statCanvasDisplay">block</dd>
+                <dt>Non-black pixels on canvas</dt><dd id="statNonBlackPixels">0</dd>
+                <dt>Distinct canvas colors</dt><dd id="statDistinctColors">0</dd>
+                <dt>Non-black palette entries</dt><dd id="statPalette">0</dd>
+                <dt>Canvas renders</dt><dd id="statRenders">0</dd>
+                <dt>Errors</dt><dd id="statErrors">0</dd>
+            </dl>
+        </div>
+    </div>
+</section>
+
+<section>
+    <h2>3. BroadcastChannel + load log</h2>
+    <ul id="logList"></ul>
+</section>
+
+<section>
+    <h2>Errors</h2>
+    <ul id="errorList"><li>No errors yet.</li></ul>
+</section>
+
+<script src="vendor/jszip.min.js"></script>
+<script src="lib/cdg.js"></script>
+<script src="lib/files.js"></script>
+<script src="lib/resolve.js"></script>
+<script src="lib/search.js"></script>
+<script src="lib/db.js"></script>
+<script src="cdg-tester.js"></script>
+</body>
+</html>
