@@ -1891,24 +1891,18 @@ app.get('/api/admin/venues/:id/remembered-pick', requireAdmin, (req, res) => {
     const artist = String(req.query.artist || '').trim();
     const title = String(req.query.title || '').trim();
     if (!name || !artist || !title) return res.json({ found: false });
-    const hist = found.h.history || [];
-    for (let i = hist.length - 1; i >= 0; i--) {
-        const x = hist[i];
-        if (!x || !x.trackId) continue;
-        if (String(x.name || '').trim().toLowerCase() !== name) continue;
-        if (initials && x.initials && String(x.initials).toUpperCase() !== initials) continue;
-        if (foldText(x.artist) !== foldText(artist)) continue;
-        if (!sameSongTitle(x.title, title)) continue;
-        return res.json({
-            found: true,
-            trackId: String(x.trackId),
-            filePath: x.filePath || '',
-            pitch: x.pitch || '0',
-            singers: x.singers || 1,
-            sungAt: x.sungAt || null
-        });
-    }
-    res.json({ found: false });
+    // v3.9.42: the lookup lives in rememberedPickFor (shared with
+    // the add-from-history / send-to-player routes).
+    const pick = rememberedPickFor(found.h, name, initials, artist, title);
+    if (!pick) return res.json({ found: false });
+    return res.json({
+        found: true,
+        trackId: String(pick.trackId),
+        filePath: pick.filePath || '',
+        pitch: pick.pitch || '0',
+        singers: pick.singers || 1,
+        sungAt: pick.sungAt || null
+    });
 });
 
 // The browser player confirms it received requests/commands;
@@ -2295,6 +2289,60 @@ function acceptRequestCommandFor(item, requestId) {
     const trackId = String(item.trackId || '').trim().slice(0, 100);
     if (trackId) command.trackId = trackId;
     return command;
+}
+
+// v3.9.42: the most recent history entry with a trackId for one
+// singer+song (the v3.9.11 remembered pick). The /remembered-pick
+// endpoint and the add-from-history / send-to-player routes share
+// it, so a history add the dashboard did not attach a track to
+// still reuses the exact file the singer sang last time.
+// Returns the history entry, or null when no entry carries a track.
+function rememberedPickFor(h, name, initials, artist, title) {
+    const nameLower = String(name || '').trim().toLowerCase();
+    const initialsUpper = String(initials || '').trim().toUpperCase();
+    const hist = h.history || [];
+    for (let i = hist.length - 1; i >= 0; i--) {
+        const x = hist[i];
+        if (!x || !x.trackId) continue;
+        if (String(x.name || '').trim().toLowerCase() !== nameLower) continue;
+        if (initialsUpper && x.initials && String(x.initials).toUpperCase() !== initialsUpper) continue;
+        if (foldText(x.artist) !== foldText(artist)) continue;
+        if (!sameSongTitle(x.title, title)) continue;
+        return x;
+    }
+    return null;
+}
+
+// v3.9.42: route one queue item to the browser player. The item
+// joins the venue's pending list (Needs Attention) and an
+// accept-request command carrying it (with the picked trackId
+// when known) is queued for the player, exactly as a dashboard
+// Accept does. The player adds it to its own queue and acks it
+// out of the pending list; a request it cannot add stays there
+// with a reason, so it is always visible and dismissible. This
+// is the ONLY way a song reaches the player queue: the player
+// never reads the host's local st.queue, so pushing there while
+// the player is on made phantom entries (in the queue for the
+// duplicate guard, invisible everywhere else). Returns the
+// pending request id, or null when the command queue is full.
+function queueToPlayer(h, venue, item) {
+    const ps = loadPlayerState(venue);
+    if (ps.pendingCommands.length >= 500) return null;
+    const requestId = 'pr-' + Date.now().toString(36) + crypto.randomBytes(4).toString('hex');
+    ps.pendingRequests.push({
+        id: requestId,
+        name: item.name,
+        initials: item.initials,
+        singers: item.singers,
+        pitch: item.pitch,
+        artist: item.artist, title: item.title,
+        timestamp: new Date().toISOString(),
+        ...(item.trackId ? { trackId: item.trackId } : {})
+    });
+    ps.pendingCommands.push(acceptRequestCommandFor(item, requestId));
+    ps.updatedAt = new Date().toISOString();
+    savePlayerState(ps);
+    return requestId;
 }
 
 // Queue a command for the player to pick up on its next inbox poll.
@@ -3213,7 +3261,7 @@ app.get('/api/queue', requireAdmin, (req, res) => res.json(req.hostEntry.state.q
 app.post('/api/queue/add-from-history', requireAdmin, (req, res) => {
     const h = req.hostEntry;
     const st = h.state;
-    const { name, initials, artist, title, pitch, singers } = req.body || {};
+    const { name, initials, artist, title, pitch, singers, trackId } = req.body || {};
     if (!name || !initials || !artist || !title) {
         return res.status(400).json({ error: 'Name, initials, artist, and title are all required.' });
     }
@@ -3224,17 +3272,71 @@ app.post('/api/queue/add-from-history', requireAdmin, (req, res) => {
     const cleanTitle = String(title).trim().slice(0, 120);
     const cleanPitch = Math.max(-4, Math.min(4, parseInt(pitch) || 0));
     const cleanSingers = Math.max(1, Math.min(4, parseInt(singers) || 1));
+    const cleanTrackId = (trackId === undefined || trackId === null || String(trackId) === '')
+        ? null : String(trackId).slice(0, 100);
 
-    // Same 5-song cap and duplicate guard as web requests.
+    // Same 5-song cap and duplicate guard as web requests, and
+    // counting the same lists: the inbox, the local queue, and,
+    // for a venue with the browser player on, the player's queue
+    // and pending list. The singer duplicate check in /api/request
+    // reads exactly these lists, so the two can no longer
+    // disagree about what "in the queue" means.
     const mine = [...st.inbox, ...st.queue].filter(q =>
         q.name.toLowerCase() === cleanName.toLowerCase() &&
         q.initials.toLowerCase() === cleanInitials.toLowerCase()
     );
-    if (mine.length >= 5) {
+    // v3.9.13: the player's queue and pending list count too.
+    // The player queue carries a singer name, not initials, so
+    // it matches on name only; the pending list carries both.
+    let playerMine = [];
+    const venue = activeVenueOf(h);
+    if (venue && venue.browserPlayer) {
+        const ps = loadPlayerState(venue);
+        playerMine = [
+            ...ps.pendingRequests.map(r => ({ name: r.name, initials: r.initials, artist: r.artist, title: r.title, fromQueue: false })),
+            ...ps.queue.map(q => ({ name: q.singer || '', initials: '', artist: q.artist, title: q.title, fromQueue: true }))
+        ].filter(q => q.name.toLowerCase() === cleanName.toLowerCase() &&
+            (q.fromQueue || q.initials.toLowerCase() === cleanInitials.toLowerCase()));
+    }
+    if (mine.length + playerMine.length >= 5) {
         return res.status(400).json({ error: 'Song cap reached! This singer already has 5 songs in the queue.' });
     }
-    if (mine.some(q => foldText(q.artist) === foldText(cleanArtist) && foldText(q.title) === foldText(cleanTitle))) {
+    const isDup = q => foldText(q.artist) === foldText(cleanArtist) && foldText(q.title) === foldText(cleanTitle);
+    if (mine.some(isDup) || playerMine.some(isDup)) {
         return res.status(400).json({ error: 'This singer already has that song in the queue.' });
+    }
+
+    const pitchStr = cleanPitch > 0 ? `+${cleanPitch}` : `${cleanPitch}`;
+    if (venue && venue.browserPlayer) {
+        // v3.9.42: with the browser player on, the song must go
+        // to the PLAYER, not the local queue. The player never
+        // reads st.queue (it only pulls pending requests), and
+        // the dashboard renders the player mirror, so pushing
+        // here made a phantom entry: counted by the singer
+        // duplicate guard, visible nowhere, removable nowhere.
+        // Route it exactly like a dashboard Accept instead.
+        // The dashboard usually attaches the picked trackId; when
+        // it did not, reuse the file the singer sang last time.
+        let resolvedTrackId = cleanTrackId;
+        if (!resolvedTrackId) {
+            const pick = rememberedPickFor(h, cleanName, cleanInitials, cleanArtist, cleanTitle);
+            if (pick) resolvedTrackId = String(pick.trackId);
+        }
+        const item = {
+            name: cleanName, initials: cleanInitials,
+            singers: cleanSingers, pitch: pitchStr,
+            artist: cleanArtist, title: cleanTitle,
+            ...(resolvedTrackId ? { trackId: resolvedTrackId } : {})
+        };
+        const requestId = queueToPlayer(h, venue, item);
+        if (!requestId) {
+            return res.status(400).json({ error: 'Too many un-acked player commands are queued. Wait for the player to pick them up.' });
+        }
+        // needsPick: no version was attached, so the player will
+        // leave the request in Needs Attention with the reason
+        // and the host picks a version there. Either way the song
+        // is visible and dismissible from the dashboard.
+        return res.json({ success: true, via: 'player', requestId, needsPick: !resolvedTrackId });
     }
 
     st.queue.push({
@@ -3242,14 +3344,69 @@ app.post('/api/queue/add-from-history', requireAdmin, (req, res) => {
         name: cleanName,
         initials: cleanInitials,
         singers: cleanSingers,
-        pitch: cleanPitch > 0 ? `+${cleanPitch}` : `${cleanPitch}`,
+        pitch: pitchStr,
         artist: cleanArtist, title: cleanTitle,
         rotation: assignRotation(h, cleanName, cleanInitials),
         timestamp: new Date()
     });
     sortQueueByRotation(h);
     saveHost(h.accountId);
-    res.json({ success: true, position: st.queue.length });
+    res.json({ success: true, via: 'local', position: st.queue.length });
+});
+
+// v3.9.42: rescue a song stuck in the local queue while the
+// browser player is on (a phantom entry from before the
+// add-from-history fix, or an Undo Sung restore). Moves it to
+// the player the same way add-from-history does, and drops it
+// from the local queue, so the dashboard's "not in the player"
+// section can send it on instead of only deleting it. The
+// dashboard usually attaches the picked trackId; when it did
+// not, the remembered pick is reused.
+app.post('/api/queue/:id/send-to-player', requireAdmin, (req, res) => {
+    const h = req.hostEntry;
+    const st = h.state;
+    const id = parseInt(req.params.id);
+    const idx = st.queue.findIndex(q => q.id === id);
+    if (idx === -1) return res.status(404).json({ error: 'Not found' });
+    const venue = activeVenueOf(h);
+    if (!venue || !venue.browserPlayer) {
+        return res.status(400).json({ error: 'The browser player is not on for this venue.' });
+    }
+    const item = st.queue[idx];
+    // Duplicate guard against the player's own lists, so a song
+    // already in the player queue is not sent twice; the player
+    // enforces the cap itself at pick time.
+    const ps = loadPlayerState(venue);
+    const isDup = q => foldText(q.artist) === foldText(item.artist) && foldText(q.title) === foldText(item.title);
+    const inPlayerQueue = ps.queue.some(q =>
+        String(q.singer || '').toLowerCase() === String(item.name || '').toLowerCase() && isDup(q));
+    const inPending = ps.pendingRequests.some(r =>
+        String(r.name || '').toLowerCase() === String(item.name || '').toLowerCase() &&
+        String(r.initials || '').toLowerCase() === String(item.initials || '').toLowerCase() && isDup(r));
+    if (inPlayerQueue || inPending) {
+        return res.status(400).json({ error: 'This song is already in the player queue.' });
+    }
+    const body = req.body || {};
+    let resolvedTrackId = (body.trackId === undefined || body.trackId === null || String(body.trackId) === '')
+        ? null : String(body.trackId).slice(0, 100);
+    if (!resolvedTrackId) {
+        const pick = rememberedPickFor(h, item.name, item.initials, item.artist, item.title);
+        if (pick) resolvedTrackId = String(pick.trackId);
+    }
+    const cmdItem = {
+        name: item.name, initials: item.initials,
+        singers: Math.max(1, Math.min(4, parseInt(item.singers) || 1)),
+        pitch: String(item.pitch || '0'),
+        artist: item.artist, title: item.title,
+        ...(resolvedTrackId ? { trackId: resolvedTrackId } : {})
+    };
+    const requestId = queueToPlayer(h, venue, cmdItem);
+    if (!requestId) {
+        return res.status(400).json({ error: 'Too many un-acked player commands are queued. Wait for the player to pick them up.' });
+    }
+    st.queue.splice(idx, 1);
+    saveHost(h.accountId);
+    res.json({ success: true, requestId, needsPick: !resolvedTrackId });
 });
 
 app.post('/api/queue/:id/done', requireAdmin, (req, res) => {

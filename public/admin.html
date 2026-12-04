@@ -1495,25 +1495,78 @@
 
         function closeSingerDetailModal() { document.getElementById('singerDetailModal').classList.add('hidden'); }
 
-        async function addHistorySongToQueue(name, initials, artist, title, pitch, singers) {
-            // Add a song from history directly to the rotation queue.
-            // Uses the singer's name/initials and the pitch/singers they
-            // used last time for this song. The host can adjust in the queue if needed.
+        // v3.9.42: add one song from a singer's history (or a
+        // singer-mode search pick) to the queue. When the browser
+        // player is on, the song must reach the PLAYER queue, not
+        // the server's local queue: the player never reads the
+        // local queue and the dashboard renders the player mirror,
+        // so a direct local add made a phantom entry (the singer
+        // page said "already in the queue", the dashboard and the
+        // player showed nothing, and nothing could clear it).
+        // With the player on, reuse the file the singer sang last
+        // time when there is one (one click, no picker, like an
+        // inbox Accept with a remembered pick); otherwise open
+        // the track picker so the host picks the version first.
+        // With the player off, the local queue IS the queue, so
+        // the direct add stays. opts.closeFn runs after a
+        // successful add (e.g. close the modal the tap came from).
+        async function addHistorySong(name, initials, artist, title, pitch, singers, opts) {
+            opts = opts || {};
+            const playerOn = !!(playerPanelState && playerPanelState.browserPlayer) && !!currentActiveVenueData;
+            if (playerOn) {
+                try {
+                    const q = new URLSearchParams({ name: name || '', initials: initials || '', artist: artist || '', title: title || '' });
+                    const r = await adminFetch(`/api/admin/venues/${encodeURIComponent(currentActiveVenueData.id)}/remembered-pick?` + q.toString());
+                    const d = r.ok ? await r.json() : null;
+                    if (d && d.found && d.trackId) {
+                        await postHistorySong(name, initials, artist, title, pitch, singers, d.trackId, opts.closeFn);
+                        return;
+                    }
+                } catch (e) { /* a failed lookup just opens the picker */ }
+                openTrackPicker({
+                    mode: 'history', closeFn: opts.closeFn || null,
+                    name, initials, artist, title,
+                    pitch: pitch || '0', singers: singers || 1,
+                    trackId: ''
+                });
+                return;
+            }
+            await postHistorySong(name, initials, artist, title, pitch, singers, null, opts.closeFn);
+        }
+        async function postHistorySong(name, initials, artist, title, pitch, singers, trackId, closeFn) {
             const res = await adminFetch('/api/queue/add-from-history', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ name, initials, artist, title, pitch: pitch || '0', singers: singers || 1 })
+                body: JSON.stringify({ name, initials, artist, title, pitch: pitch || '0', singers: singers || 1, ...(trackId ? { trackId } : {}) })
             });
             if (res.ok) {
                 const data = await res.json();
-                alert(`Added "${title}" by ${artist} for ${name} to the rotation (position #${data.position}).`);
-                closeSingerDetailModal();
-                closeHistoryModal();
+                if (data.via === 'player') {
+                    // v3.9.30: wake the player and re-read the
+                    // mirror shortly after, so the new song shows
+                    // about a second after the click.
+                    afterAccept();
+                    alert(data.needsPick
+                        ? `"${title}" by ${artist} for ${name} is in Needs Attention: pick a version there and the player will add it.`
+                        : `Added "${title}" by ${artist} for ${name} to the player queue.`);
+                } else {
+                    alert(`Added "${title}" by ${artist} for ${name} to the rotation (position #${data.position}).`);
+                }
+                if (closeFn) closeFn();
                 refreshDashboard();
             } else {
                 const err = await res.json();
                 alert(`Failed to add song: ${err.error || 'Unknown error'}`);
             }
+        }
+
+        async function addHistorySongToQueue(name, initials, artist, title, pitch, singers) {
+            // Add a song from history directly to the rotation queue.
+            // Uses the singer's name/initials and the pitch/singers they
+            // used last time for this song. The host can adjust in the queue if needed.
+            await addHistorySong(name, initials, artist, title, pitch, singers, {
+                closeFn: () => { closeSingerDetailModal(); closeHistoryModal(); }
+            });
         }
 
         // --- SINGER MODE (v2.4) ---
@@ -1582,28 +1635,20 @@
             const initials = document.getElementById('smInitials').value.trim();
             if (!name || !initials) return alert('Enter the singer\'s name and initials first.');
             if (!smSelectedSong) return alert('Search for a song and select one first.');
-            const res = await adminFetch('/api/queue/add-from-history', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({
-                    name, initials,
-                    artist: smSelectedSong.artist, title: smSelectedSong.title,
-                    pitch: document.getElementById('smPitch').value,
-                    singers: parseInt(document.getElementById('smSingers').value) || 1
-                })
+            // v3.9.42: route through the shared history add so a
+            // song reaches the player queue when the player is on.
+            await addHistorySong(name, initials, smSelectedSong.artist, smSelectedSong.title,
+                document.getElementById('smPitch').value,
+                parseInt(document.getElementById('smSingers').value) || 1, {
+                closeFn: () => {
+                    // v3.5: the song is in. Close the dialog, like the
+                    // singer flow does after submitting a request.
+                    closeSingerModeModal();
+                    document.getElementById('smSearch').value = '';
+                    document.getElementById('smSongResults').innerHTML = '';
+                    document.getElementById('smSelected').classList.add('hidden');
+                }
             });
-            if (res.ok) {
-                // v3.5: the song is in. Close the dialog, like the
-                // singer flow does after submitting a request.
-                closeSingerModeModal();
-                document.getElementById('smSearch').value = '';
-                document.getElementById('smSongResults').innerHTML = '';
-                document.getElementById('smSelected').classList.add('hidden');
-                refreshDashboard();
-            } else {
-                const err = await res.json();
-                alert(`Failed to add song: ${err.error || 'Unknown error'}`);
-            }
         }
 
         async function loadSingerModeHistory() {
@@ -1642,19 +1687,10 @@
         }
 
         async function smAddHistorySong(name, initials, artist, title, pitch, singers) {
-            const res = await adminFetch('/api/queue/add-from-history', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ name, initials, artist, title, pitch: pitch || '0', singers: singers || 1 })
-            });
-            if (res.ok) {
-                const data = await res.json();
-                alert(`Added "${title}" by ${artist} for ${name} to the rotation (position #${data.position}).`);
-                refreshDashboard();
-            } else {
-                const err = await res.json();
-                alert(`Failed to add song: ${err.error || 'Unknown error'}`);
-            }
+            // v3.9.42: route through the shared history add so a
+            // song reaches the player queue when the player is on.
+            // The modal stays open so the host can add more songs.
+            await addHistorySong(name, initials, artist, title, pitch, singers);
         }
 
         // --- SETTINGS PANEL (v3.0) ---
@@ -3166,7 +3202,10 @@
             renderTrackPickerList(data.items || []);
             const empty = !(data.items || []).length;
             const naBtn = document.getElementById('trackPickerNeedsAttentionBtn');
-            if (naBtn) naBtn.classList.toggle('hidden', !empty || ctx.mode === 'change-file' || !ctx.inboxId);
+            // v3.9.42: history and local-queue picks can go to
+            // Needs Attention too (no version in the library);
+            // a retry from Needs Attention is already there.
+            if (naBtn) naBtn.classList.toggle('hidden', !empty || ctx.mode === 'change-file' || !(ctx.inboxId || ctx.mode === 'history' || ctx.mode === 'local-queue'));
             if (empty) {
                 document.getElementById('trackPickerStatus').textContent = 'No version of this song is in the library. Try the search, or send it to Needs Attention.';
             } else {
@@ -3241,6 +3280,34 @@
                 refreshDashboard();
                 return;
             }
+            if (ctx.mode === 'history') {
+                // v3.9.42: add from history with the picked track.
+                // The server routes it to the player with the
+                // track attached, so it lands in the player queue.
+                await postHistorySong(ctx.name, ctx.initials, ctx.artist, ctx.title, ctx.pitch, ctx.singers, track.trackId, ctx.closeFn || null);
+                closeTrackPicker();
+                refreshDashboard();
+                return;
+            }
+            if (ctx.mode === 'local-queue') {
+                // v3.9.42: send a local-queue orphan to the player
+                // with the picked track. The server drops it from
+                // the local queue and routes it like an Accept.
+                const res = await adminFetch(`/api/queue/${encodeURIComponent(ctx.localId)}/send-to-player`, {
+                    method: 'POST', headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ trackId: track.trackId })
+                });
+                if (res.ok) {
+                    afterAccept();
+                    alert(`Sent "${ctx.title}" by ${ctx.artist} for ${ctx.name} to the player.`);
+                } else {
+                    const err = await res.json().catch(() => ({}));
+                    alert(err.error || 'Failed to send to the player.');
+                }
+                closeTrackPicker();
+                refreshDashboard();
+                return;
+            }
             if (ctx.pendingRequestId) {
                 // Retry from Needs Attention: the request is already
                 // in the player's pending list, so send the pick as
@@ -3283,7 +3350,44 @@
         // Dismiss and Accept (retry the pick).
         async function sendTrackPickerToNeedsAttention() {
             const ctx = trackPickerCtx;
-            if (!ctx || ctx.mode === 'change-file' || !ctx.inboxId || !currentActiveVenueData) return;
+            if (!ctx || ctx.mode === 'change-file' || !currentActiveVenueData) return;
+            // v3.9.42: a history add with no version in the
+            // library still goes to the player, just without a
+            // track: the player leaves it in Needs Attention with
+            // the reason, and the host retries the pick there.
+            if (ctx.mode === 'history') {
+                const res = await adminFetch('/api/queue/add-from-history', {
+                    method: 'POST', headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ name: ctx.name, initials: ctx.initials, artist: ctx.artist, title: ctx.title, pitch: ctx.pitch || '0', singers: ctx.singers || 1 })
+                });
+                if (res.ok) {
+                    afterAccept();
+                    if (ctx.closeFn) ctx.closeFn();
+                } else {
+                    const err = await res.json().catch(() => ({}));
+                    alert(err.error || 'Failed to add song.');
+                }
+                closeTrackPicker();
+                refreshDashboard();
+                return;
+            }
+            // v3.9.42: same for a local-queue orphan with no
+            // version in the library.
+            if (ctx.mode === 'local-queue') {
+                const res = await adminFetch(`/api/queue/${encodeURIComponent(ctx.localId)}/send-to-player`, {
+                    method: 'POST', headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({})
+                });
+                if (res.ok) afterAccept();
+                else {
+                    const err = await res.json().catch(() => ({}));
+                    alert(err.error || 'Failed to send to the player.');
+                }
+                closeTrackPicker();
+                refreshDashboard();
+                return;
+            }
+            if (!ctx.inboxId) return;
             const res = await adminFetch(`/api/admin/venues/${encodeURIComponent(currentActiveVenueData.id)}/inbox/${encodeURIComponent(ctx.inboxId)}/accept`, { method: 'POST' });
             if (res.ok) {
                 const data = await res.json().catch(() => ({}));
@@ -3387,6 +3491,13 @@
         // mirroring, local endpoints when not.
         let queueIsPlayerMirror = false;
         let currentQueueItems = [];
+        // v3.9.42: songs stuck in the server's local queue while
+        // the browser player is on (phantom entries from before
+        // the add-from-history fix, or an Undo Sung restore).
+        // The dashboard renders the player mirror, so these never
+        // showed anywhere and nothing could remove them. They are
+        // listed below the mirror with Send to player / Remove.
+        let localOrphanQueue = [];
         function deriveInitials(name) {
             const parts = String(name || '').trim().split(/\s+/).filter(Boolean);
             if (!parts.length) return '';
@@ -3413,7 +3524,17 @@
                         rotation: q.rotation || 1, paused: !!q.paused
                     }));
                 }
+                // v3.9.42: also read the local queue. With the
+                // player on it should normally be empty; anything
+                // in it is an orphan the mirror never shows, so
+                // it is rendered below with a way to clear it.
+                try {
+                    const localRes = await adminFetch('/api/queue');
+                    localOrphanQueue = localRes.ok ? await localRes.json() : [];
+                    if (!Array.isArray(localOrphanQueue)) localOrphanQueue = [];
+                } catch (e) { localOrphanQueue = []; }
             } else {
+                localOrphanQueue = [];
                 queue = await (await adminFetch('/api/queue')).json();
                 const statusRes = await adminFetch('/api/rotation/status');
                 const status = statusRes.ok ? await statusRes.json() : { currentRotation: 1, rotations: {} };
@@ -3423,8 +3544,14 @@
 
             document.getElementById('queueCount').innerText = queue.length ? `(${queue.length} in line)` : '';
 
-            if (queue.length === 0) {
+            if (queue.length === 0 && localOrphanQueue.length === 0) {
                 document.getElementById('queueList').innerHTML = '<div class="p-8 bg-white rounded-xl text-center text-gray-500 border border-dashed border-gray-300">No singers in queue yet.</div>';
+                return;
+            }
+            if (queue.length === 0) {
+                // Player queue is empty but orphans exist: show
+                // the empty state plus the orphan section below.
+                document.getElementById('queueList').innerHTML = '<div class="p-8 bg-white rounded-xl text-center text-gray-500 border border-dashed border-gray-300">No singers in queue yet.</div>' + orphanQueueHtml();
                 return;
             }
 
@@ -3529,7 +3656,76 @@
                 }
             }
 
+            // v3.9.42: songs in the local queue that the player
+            // mirror never showed. Every one of them is listed
+            // here with a way to send it to the player or remove
+            // it, so a queued song can always be cleared.
+            html += orphanQueueHtml();
+
             document.getElementById('queueList').innerHTML = html;
+        }
+
+        // v3.9.42: render for the local-queue orphans (see
+        // fetchQueue). Empty string when there are none.
+        function orphanQueueHtml() {
+            if (!localOrphanQueue.length) return '';
+            const rows = localOrphanQueue.map(q => `
+                <div class="p-3 bg-amber-50 border border-amber-200 rounded-xl flex justify-between items-center gap-2">
+                    <div class="flex-1 min-w-0">
+                        <div class="font-bold text-gray-800 truncate">${escapeHTML(q.name)} <span class="text-gray-400 font-normal">(${escapeHTML(q.initials || '')})</span></div>
+                        <div class="text-sm text-gray-700 truncate">${escapeHTML(q.title)} - ${escapeHTML(q.artist)}</div>
+                        <div class="text-xs text-gray-500">Singers: ${escapeHTML(String(q.singers || 1))} &bull; Pitch: ${escapeHTML(String(q.pitch || '0'))}</div>
+                    </div>
+                    <span class="flex gap-2 shrink-0">
+                        <button onclick="sendLocalQueueToPlayer(${q.id})" class="px-3 py-1.5 bg-indigo-600 hover:bg-indigo-500 text-white rounded text-sm font-bold">Send to player</button>
+                        <button onclick="removeLocalQueueItem(${q.id})" title="Remove from the server queue" class="px-3 py-1.5 bg-red-100 hover:bg-red-200 text-red-700 rounded text-sm font-bold">✕</button>
+                    </span>
+                </div>`).join('');
+            return `
+                <div class="mt-8 mb-3">
+                    <h3 class="font-bold text-amber-700">⚠️ Queued on the server, not in the player <span class="text-sm font-semibold text-amber-600">(${localOrphanQueue.length})</span></h3>
+                    <p class="text-sm text-gray-500">These songs are in the queue but the player never picked them up, so they do not show in the rotation above or on the player. Send one to the player to play it, or remove it.</p>
+                </div>
+                <div class="space-y-2">${rows}</div>`;
+        }
+
+        // v3.9.42: remove one local-queue orphan (it is not in the
+        // player queue, so the mirror's queue-remove command
+        // cannot reach it; the local remove endpoint can).
+        async function removeLocalQueueItem(id) {
+            if (!confirm('Remove this singer from the server queue? (It is not in the player queue.)')) return;
+            await adminFetch(`/api/queue/${encodeURIComponent(id)}/remove`, { method: 'POST' });
+            fetchQueue();
+        }
+
+        // v3.9.42: send one local-queue orphan to the player.
+        // Remembered pick first (one click, no picker, like an
+        // inbox Accept); otherwise the track picker, like Accept.
+        async function sendLocalQueueToPlayer(id) {
+            const item = (localOrphanQueue || []).find(q => q.id === id);
+            if (!item || !currentActiveVenueData) return;
+            try {
+                const q = new URLSearchParams({ name: item.name || '', initials: item.initials || '', artist: item.artist || '', title: item.title || '' });
+                const r = await adminFetch(`/api/admin/venues/${encodeURIComponent(currentActiveVenueData.id)}/remembered-pick?` + q.toString());
+                const d = r.ok ? await r.json() : null;
+                if (d && d.found && d.trackId) {
+                    const res = await adminFetch(`/api/queue/${encodeURIComponent(item.id)}/send-to-player`, {
+                        method: 'POST', headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ trackId: d.trackId })
+                    });
+                    if (res.ok) { afterAccept(); refreshDashboard(); return; }
+                    const err = await res.json().catch(() => ({}));
+                    alert(err.error || 'Failed to send to the player.');
+                    return;
+                }
+            } catch (e) { /* a failed lookup just opens the picker */ }
+            openTrackPicker({
+                mode: 'local-queue', localId: item.id,
+                name: item.name, initials: item.initials,
+                artist: item.artist, title: item.title,
+                pitch: item.pitch || '0', singers: item.singers || 1,
+                trackId: ''
+            });
         }
 
         async function startNextRotation() {
