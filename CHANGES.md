@@ -19,6 +19,15 @@ Change record: `2026-12-03 | Buddy | Muse | Muse Spark | Silence / dead-air cuto
 - With filler off, or auto music off, or no filler folder picked (local) / Spotify unlinked (Spotify): a silent tail should play out naturally, the track is not ended early.
 - While a filler track is playing, silence in it should not end it early: filler tracks never cut over.
 
+# Karaoke Request System v3.9.28 - Changes (2026-12-03)
+
+Change record: `2026-12-03 | Buddy | Muse | Muse Spark | Filler volume slider in the dashboard and the player, synced.`
+
+## NEW in v3.9.28: a volume slider for the filler music
+
+- **The dashboard Filler music section has a Filler volume slider, and so does the player (Settings, Filler music).** Both sliders drive the same setting, so moving one moves the other on the next sync: the dashboard sends a `filler-volume` player command (0..1, validated server-side), the player saves it and reports it back in its sync body, and the dashboard poll writes it back to its slider (only when the host is not dragging it, like the other filler controls).
+- **The filler volume is a separate setting (`fillerVolume`, default 0.9), not the karaoke volume.** It multiplies only the filler paths: local filler through `applyGain` (only while the current track is a filler pseudo item) and Spotify filler through `applySpotifyVolume` (only while a Spotify filler track is playing). Karaoke tracks keep using the Player volume slider (`state.volume`) unchanged. Moving the slider while filler is playing changes the volume live.
+- **It persists as a global setting** (like the filler folder name: one Mac, one output level), so it survives player reloads and stays the same across venues.
 # Karaoke Request System v3.9.27 - Changes (2026-12-03)
 
 Change record: `2026-12-03 | Buddy | Muse | Muse Spark | Crossfade durations split: 6 s between consecutive songs, 3 s for initial start and stop.`
@@ -53,6 +62,22 @@ Change record: `2026-12-03 | Buddy | Muse | Muse Spark | Auto play after song en
 
 - Play a karaoke song with auto music ON and filler on; let it end naturally. The filler music (or the next singer) should start promptly with no dead air. Repeat with the player tab in the background (dashboard tab in front): the advance must still happen.
 - With singers waiting and no filler folder picked, let a filler track end: the next singer should take the stage instead of silence.
+# Karaoke Request System v3.9.25 - Changes (2026-12-03)
+
+Change record: `2026-12-03 | Buddy | Muse | Muse Spark | CDG tester page: load a CDG and watch the decoder paint it, with full stats.`
+
+## NEW in v3.9.25: a CDG tester page, so a black CDG canvas can be diagnosed instead of guessed at
+
+- **`/player/cdg-tester.html` is a standalone diagnostic page.** Bruce is on v3.9.24 and the CDG painter is still black for "December, 1963 (Oh, What a Night)" by The Four Seasons, a Sound Choice file he confirms has CDG graphics, even after v3.9.23 sent the CDG bytes to the singer display. The singer name and title display; only the CDG does not paint. This page narrows it down without touching the singer display's rendering path.
+- **Three ways to load a CDG.** A direct `.cdg` file picker (fastest check: does this file paint at all?), a library track picker that follows the player's real load path (zip mp3+cdg pair via JSZip, or a loose mp3 with its sibling .cdg, resolved through the picked karaoke folder), and a BroadcastChannel listener that mirrors the singer display exactly: it takes the operator's `song` message, uses `msg.cdgData` when present (source `bc-bytes`) and falls back to fetching `msg.cdgUrl` (source `bc-fetch`, same 3-attempt retry as singer.js). If the tester paints but the singer display stays black, the singer window is the problem; if the tester stays black too, the bytes are.
+- **Live stats panel.** CDG bytes, total 24-byte packets, graphics packets (first byte 0x09), non-graphics packets, first-byte counts, per-instruction counts (memory preset, tile block, CLUT low/high, tile XOR, and unknown instructions), first/last graphics packet, duration, playhead, packets processed, canvas display state, non-black pixel count and distinct colors actually on the canvas, non-black palette entries, and an error list. A file whose packet counts look healthy but shows 0 non-black pixels decoded fine and painted nothing, which points at the palette, not the file.
+- **Playback controls.** Play/Pause (300 packets per second against a local clock, like the singer display), Restart, Step +1s, and "Render full file now", which decodes every packet at once: if that paints but Play does not, the clock is the problem, not the bytes.
+- **BroadcastChannel + load log.** Every `song` and `state` message received is logged with its cdgData size, cdgUrl presence, and cdgEmpty flag, so a song the operator plays but the display never hears is visible instead of silent. `window.__cdgTester()` exposes the live stats, like `window.__singer()`.
+- **Linked from the player page.** A small "CDG Tester" link sits next to the Singer display button in the player header.
+
+## How Bruce should test it
+
+Open `/player/cdg-tester.html`, load the December 1963 track (search the library for "December 1963", or pick its `.cdg` file directly), press Play, and read the stats (bytes, packets, graphics packets, source, non-black pixels) and report them back. Or just play the song in the operator tab with the tester open: it listens on the BroadcastChannel and paints the same song message the singer display gets.
 
 # Karaoke Request System v3.9.24 - Changes (2026-12-03)
 

@@ -166,11 +166,18 @@ let spotifyFadeLevel = 1;   // Spotify volume multiplier, 0..1
 let fadeGen = 0;
 
 function applyGain() {
-    if (gainNode) gainNode.gain.value = state.volume * fadeLevel;
+    // v3.9.28: local filler plays through this gain too, but at
+    // the filler volume, not the karaoke volume: when the current
+    // track is a filler pseudo item, the filler volume multiplies
+    // in. Karaoke tracks keep state.volume unchanged.
+    if (gainNode) gainNode.gain.value = state.volume * fadeLevel * (isFillerCurrent() ? fillerVolumeLevel() : 1);
 }
 
 function applySpotifyVolume() {
-    if (state.spotifyPlayer) state.spotifyPlayer.setVolume(state.volume * spotifyFadeLevel).catch(() => {});
+    // v3.9.28: Spotify is filler-only, but the filler volume
+    // multiplies in only while a Spotify filler track is playing,
+    // so a stray call never ducks anything else.
+    if (state.spotifyPlayer) state.spotifyPlayer.setVolume(state.volume * (state.spotifyFillerPlaying ? fillerVolumeLevel() : 1) * spotifyFadeLevel).catch(() => {});
 }
 
 // Stop any fade in progress and restore full volume. Used when a
@@ -469,19 +476,26 @@ const DEFAULT_SETTINGS = {
     // background-music folder picked in the filler settings.
     // The folder handle itself lives in the 'handles' store
     // (key 'fillerFolder'); only the name travels in settings.
-    fillerFolderName: ''
+    fillerFolderName: '',
+    // Filler volume (v3.9.28): 0..1, multiplies ONLY the filler
+    // paths (local filler through applyGain, Spotify filler
+    // through applySpotifyVolume). Karaoke tracks keep using
+    // state.volume (the Player volume slider) unchanged.
+    fillerVolume: 0.9
 };
 
 // Per-venue display settings (v3.9.8): the ticker, background
 // image/video, overlays, and logo follow the venue the player is
 // running for, so each venue keeps its own look. The keys are
-// namespaced by venueId (see lib/db.js for the scheme). Two
+// namespaced by venueId (see lib/db.js for the scheme). Three
 // settings stay global: the Spotify client ID, because the
 // Spotify account (tokens in the 'meta' store) is shared across
 // venues, exactly like the library and the folder handle; and
 // the filler folder name, because the filler folder is one Mac
-// folder, not a per-venue choice.
-const GLOBAL_SETTING_KEYS = { spotifyClientId: true, fillerFolderName: true };
+// folder, not a per-venue choice; and the filler volume
+// (v3.9.28), because it is one Mac's output level, like the
+// folder, so the dashboard and the player always share it.
+const GLOBAL_SETTING_KEYS = { spotifyClientId: true, fillerFolderName: true, fillerVolume: true };
 
 function venueSettingKey(name) {
     if (GLOBAL_SETTING_KEYS[name]) return 'settings:' + name;
@@ -566,6 +580,11 @@ function applySettingsToUI() {
     set('spotifyClientIdInput', s.spotifyClientId);
     set('spotifyPlaylistSel', s.spotifyPlaylistId);
     setChecked('autoMusicChk', s.autoMusic);
+    // v3.9.28: filler volume slider (0..100 in the UI, 0..1 in
+    // settings). Set from the setting, like the other filler
+    // controls, so a dashboard change shows up here on the
+    // next settings broadcast.
+    set('fillerVolumeSlider', Math.round(fillerVolumeLevel() * 100));
     updateFillerFolderUI();
 }
 
@@ -2454,6 +2473,10 @@ function syncBody() {
         // Spotify link and playlists).
         fillerSource: (state.settings && state.settings.fillerSource) || 'local',
         autoMusic: autoMusicOn(),
+        // v3.9.28: the dashboard filler volume slider reads this
+        // on every poll, so it always shows the player's current
+        // filler level.
+        fillerVolume: fillerVolumeLevel(),
         fillerStatus: state.fillerStatus || '',
         fillerFolderName: (state.settings && state.settings.fillerFolderName) || '',
         spotifyLinked: !!state.spotifyTokens,
@@ -2727,6 +2750,20 @@ async function applyServerCommand(cmd) {
                     await startFillerTrack();
                 }
             }
+        } else if (cmd.type === 'filler-volume') {
+            // Dashboard filler volume slider (v3.9.28). The
+            // volume is 0..1, validated server-side. It is a
+            // global setting, so the player's own slider shows
+            // the same value. Re-apply at once so filler that
+            // is already playing changes volume live; karaoke
+            // volume is untouched.
+            const v = Number(cmd.volume);
+            if (isFinite(v)) {
+                await saveSetting('fillerVolume', Math.max(0, Math.min(1, v)));
+                applySettingsToUI();
+                applyGain();
+                applySpotifyVolume();
+            }
         } else if (cmd.type === 'filler-auto') {
             // Dashboard auto music toggle (v3.9.12). Turning it
             // on while the filler is on and no singer is singing
@@ -2923,6 +2960,15 @@ function isFillerCurrent() {
 // Defaults on; the setting is per venue, like the filler source.
 function autoMusicOn() {
     return state.settings ? !!state.settings.autoMusic : true;
+}
+
+// Filler volume (v3.9.28): the filler level, 0..1, clamped.
+// Defaults to 0.9, the same as the karaoke volume. The setting
+// is global (one Mac, one output), so the dashboard slider and
+// the player slider always read the same value.
+function fillerVolumeLevel() {
+    const v = state.settings ? Number(state.settings.fillerVolume) : NaN;
+    return isFinite(v) ? Math.max(0, Math.min(1, v)) : 0.9;
 }
 
 // Fade out whichever filler is playing (local track or Spotify)
@@ -3725,6 +3771,17 @@ function wireUI() {
         // applyGain / applySpotifyVolume multiply by the current
         // fade level, so moving the slider mid-fade does not
         // cancel the fade or jump the volume.
+        applyGain();
+        applySpotifyVolume();
+    });
+    // v3.9.28: filler volume slider (Settings, Filler music).
+    // A separate setting from the karaoke volume above: it
+    // multiplies only the filler paths, and it persists as a
+    // global setting, so the dashboard slider shares it.
+    // saveSetting updates state.settings at once, so the
+    // re-apply below uses the new value immediately.
+    $('fillerVolumeSlider').addEventListener('input', () => {
+        saveSetting('fillerVolume', Number($('fillerVolumeSlider').value) / 100);
         applyGain();
         applySpotifyVolume();
     });

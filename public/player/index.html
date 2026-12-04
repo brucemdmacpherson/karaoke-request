@@ -79,6 +79,7 @@
     <span class="status" id="statusLine">Loading...</span>
     <span class="spacer"></span>
     <button id="singerBtn" type="button">Singer display</button>
+    <a href="cdg-tester.html" target="_blank" rel="noopener" title="Diagnostic page: load a CDG and watch the decoder paint it with full stats">CDG Tester</a>
 </header>
 <main>
     <div class="columns">
@@ -215,6 +216,7 @@
                         <option value="spotify">Spotify</option>
                     </select></label></div>
                 <div class="field"><label><input type="checkbox" id="autoMusicChk"> Auto music</label></div>
+                <div class="field"><label>Filler volume <input type="range" id="fillerVolumeSlider" min="0" max="100" value="90"></label></div>
                 <p class="hint">Auto music on: when a karaoke song ends, filler music starts and fills the gap until the host starts the next singer, even when singers are waiting. Off: filler only plays when started by hand with Start filler.</p>
                 <div class="field">
                     <p class="hint" id="fillerFolderName">No filler folder picked. Pick one to use local filler music.</p>
