@@ -39,7 +39,7 @@ const Songbook = require('./public/player/lib/songbook.js');
 
 const app = express();
 const port = 12345;
-const VERSION = '3.9.23';
+const VERSION = '3.9.24';
 
 // === CONFIGURATION (.ENV LOADER) ===
 const envPath = path.join(__dirname, '.env');
@@ -846,7 +846,13 @@ const publicLimiter = rateLimit({ windowMs: 60 * 1000, max: 60, message: 'Too ma
 
 // 2 MB body cap: the default 100 KB rejects a big import-confirm
 // payload (~10k decisions is ~800 KB), and 2 MB still bounds abuse.
-app.use(express.json({ limit: '2mb' }));
+// v3.9.24: 25 MB, not 2 MB. The songbook CSV upload sends the
+// whole file as JSON ({ csv: "..." }); the v6 file is 3.3 MB,
+// which the old 2 MB limit rejected with 413 "entity too large"
+// before the endpoint's own 20 MB check ever ran. The chunked
+// catalog/backup uploads stay ~1.5 MB per chunk, so they are
+// unaffected; the songbook endpoint still enforces its own 20 MB.
+app.use(express.json({ limit: '25mb' }));
 
 // --- FIRST-RUN SETUP: send browsers to the wizard until setup is done ---
 // Only HTML pages redirect; API calls never do. The wizard itself,

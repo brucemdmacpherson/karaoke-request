@@ -1,3 +1,11 @@
+# Karaoke Request System v3.9.24 - Changes (2026-12-03)
+
+Change record: `2026-12-03 | Buddy | Muse | Muse Spark | JSON body limit raised so the songbook CSV upload fits.`
+
+## NEW in v3.9.24: the songbook CSV upload no longer fails with "entity too large"
+
+- **The JSON body limit is 25 MB, up from 2 MB.** The songbook upload sends the whole CSV as JSON; the v6 file is 3.3 MB, so the old 2 MB limit rejected it with 413 "entity too large" before the endpoint's own 20 MB check ever ran. The chunked catalog/backup uploads stay ~1.5 MB per chunk and are unaffected; the songbook endpoint still enforces its own 20 MB.
+
 # Karaoke Request System v3.9.23 - Changes (2026-12-03)
 
 Change record: `2026-12-03 | Buddy | Muse | Muse Spark | CDG bytes sent to the singer display, no more blob URL fetch.`
