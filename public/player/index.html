@@ -64,6 +64,27 @@
     /* The Spotify redirect URI is one long unbreakable string; let
        it wrap so the operator page has no horizontal overflow. */
     .hint code { overflow-wrap: anywhere; }
+    /* Edit-singer dialog (v3.9.52): same look as the overlays
+       dialog. */
+    #editSingerDialog {
+        background: #1a1a1a; color: #eee; border: 1px solid #555;
+        border-radius: 10px; padding: 0; width: min(420px, 96vw);
+    }
+    #editSingerDialog::backdrop { background: rgba(0, 0, 0, 0.6); }
+    #editSingerDialog header {
+        display: flex; align-items: center; gap: 12px;
+        padding: 12px 16px; background: #222; border-bottom: 1px solid #444;
+    }
+    #editSingerDialog header h1 { font-size: 18px; margin: 0; color: #ffd23f; flex: 1; }
+    #editSingerDialog main { padding: 14px 16px; }
+    #editSingerDialog button {
+        background: #2a2a2a; color: #eee; border: 1px solid #555; border-radius: 6px;
+        padding: 8px 14px; font-size: 15px; cursor: pointer;
+    }
+    #editSingerDialog button.primary { background: #ffd23f; color: #111; border-color: #ffd23f; font-weight: bold; }
+    #editSingerDialog input {
+        width: 100%; background: #111; color: #eee; border: 1px solid #555;
+        border-radius: 6px; padding: 8px 10px; font-size: 16px; margin-top: 4px;
     /* Change-file picker dialog (v3.9.52): same look as the
        overlays dialog; results are full-width rows. */
     #changeFileDialog {
@@ -375,6 +396,19 @@
 </main>
 <!-- v3.9.17: the running server version, from /api/config -->
 <footer class="hint" style="text-align:center; padding: 4px 0 16px;">Karaoke Request Server <span id="serverVersionLabel">v…</span></footer>
+<!-- v3.9.52: edit a queued singer's name and initials (the
+     pencil button on the queue row). -->
+<dialog id="editSingerDialog">
+    <header><h1>Edit singer</h1></header>
+    <main style="display:block">
+        <div class="field"><label>Name <input type="text" id="editSingerName" autocomplete="off"></label></div>
+        <div class="field"><label>Initials <input type="text" id="editSingerInitials" autocomplete="off" maxlength="6"></label></div>
+        <div class="btn-row" style="margin-top:12px">
+            <button id="editSingerSaveBtn" type="button" class="primary">Save</button>
+            <button id="editSingerCancelBtn" type="button">Cancel</button>
+        </div>
+    </main>
+</dialog>
 <!-- v3.9.52: the change-file picker lives in the player now.
      Search is prefilled with the song title only; rows show the
      album and the key as a note name. -->
