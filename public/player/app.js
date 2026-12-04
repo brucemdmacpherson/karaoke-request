@@ -506,6 +506,16 @@ const DEFAULT_SETTINGS = {
     // singer. When off, the filler only plays when the host
     // starts it by hand.
     autoMusic: true,
+    // Filler mode (v3.9.37): whether filler music is on at all.
+    // It used to live only in memory (state.filler, default
+    // false), so a tab reload silently turned the filler off
+    // while autoMusic still read ON: a song then ended into
+    // dead air, and the silence cutover never fired, because
+    // every automatic-filler gate (onTrackEnded, and
+    // fillerLooksStartable for the cutover) requires the mode.
+    // Persisted per venue like autoMusic, so a reload restores
+    // the mode exactly as the host left it.
+    filler: false,
     // Filler folder name (v3.9.12): the display name of the
     // background-music folder picked in the filler settings.
     // The folder handle itself lives in the 'handles' store
@@ -585,6 +595,11 @@ async function loadSettings() {
             if (v !== undefined) state.settings[key] = v;
         }
     } catch (e) { /* settings stay default */ }
+    // v3.9.37: restore the filler mode with the settings, so a
+    // tab reload keeps it exactly as the host left it. It must
+    // land before applySettingsToUI, which paints the filler
+    // toggle button from state.filler.
+    state.filler = !!state.settings.filler;
     applySettingsToUI();
 }
 
@@ -2093,6 +2108,67 @@ function updateLyricsDisplay() {
     if (at.next) box.appendChild(mk(at.next.text, 'lrc-next'));
 }
 
+// --- auto-mark sung at 90% (v3.9.38) ---------------------------------------
+// A song that plays 90% through counts as sung, even when the
+// host stops or skips it before the natural end, so the
+// dashboard stops offering its Sung button and the singer's
+// history records it. The rule is 90% of the track's known
+// duration: decoded audio (CDG/audio/video-with-audio) uses
+// the audio buffer, video played through its own audio uses
+// the video element, and a track whose duration is unknown
+// (live audio, metadata not loaded yet) is never marked on a
+// guess. Runs once per track (autoSung on the current track
+// object, which finishLoad replaces per track). The song keeps
+// playing to the end: markSung only moves it from the queue
+// to the sung list and advances nowPlaying, and onTrackEnded
+// then finds it already sung and loads the next singer (see
+// the res===null fallback there). The mark reaches the server
+// on the next 2 s poll, and at once via pollNow, so the
+// dashboard reflects it without a manual click; the session
+// save keeps it across a player reload.
+const AUTO_SUNG_FRACTION = 0.9;
+
+// The track's known duration in seconds, 0 when unknown.
+function knownTrackDuration() {
+    const c = state.current;
+    if (!c) return 0;
+    if (c.audioBuffer && isFinite(c.audioBuffer.duration) && c.audioBuffer.duration > 0) return c.audioBuffer.duration;
+    if (c.kind === 'video' && isFinite(videoEl.duration) && videoEl.duration > 0) return videoEl.duration;
+    if (isFinite(state.duration) && state.duration > 0) return state.duration;
+    return 0;
+}
+
+// The live playback position in seconds, from the clock that
+// actually advances for this track kind. Video played through
+// its own audio has no pipeline position (state.position only
+// moves on seek/pause), so read the element's own clock.
+function trackPositionSeconds() {
+    const c = state.current;
+    if (!c) return 0;
+    if (!c.audioBuffer && c.kind === 'video' && isFinite(videoEl.currentTime)) return videoEl.currentTime || 0;
+    return currentPosition();
+}
+
+function autoMarkSungAt90() {
+    const c = state.current;
+    if (!c || !state.playing || isFillerCurrent()) return;
+    if (!c.item || !c.item.queueId || c.autoSung) return;
+    const duration = knownTrackDuration();
+    if (!duration) return;
+    if (trackPositionSeconds() < duration * AUTO_SUNG_FRACTION) return;
+    c.autoSung = true;
+    const res = state.queue.markSung(c.item.queueId);
+    if (!res) return; // already sung (the dashboard beat us to it)
+    saveQueueSession();
+    refreshQueue();
+    // Push the mark to the server at once instead of waiting
+    // for the next 2 s poll, so the dashboard drops the Sung
+    // button within a round-trip.
+    if (state.link && typeof state.link.pollNow === 'function') {
+        try { state.link.pollNow(); } catch (e) {}
+    }
+}
+
 function tick() {
     const c = state.current;
     if (c) {
@@ -2111,6 +2187,11 @@ function tick() {
                 if (Math.abs(videoEl.currentTime - pos) > 0.3) videoEl.currentTime = pos;
             }
             if (c.kind === 'audio' && c.lyrics) updateLyricsDisplay();
+            // v3.9.38: auto-mark sung at 90% (see
+            // autoMarkSungAt90): a song that played 90% through
+            // counts as sung even when it is stopped or skipped
+            // before the natural end.
+            autoMarkSungAt90();
             if (c.audioBuffer && pos >= c.audioBuffer.duration - 0.15) {
                 onTrackEnded();
             } else if (!c.audioBuffer && c.kind === 'video' && videoEl.duration && videoEl.currentTime >= videoEl.duration - 0.15) {
@@ -2193,8 +2274,16 @@ async function onTrackEnded() {
                 return;
             }
         }
-        if (res && res.nowPlaying) {
-            const next = state.queue.state.queue.find(q => q.queueId === res.nowPlaying);
+        // v3.9.38: res is null when the song was already marked
+        // sung at 90% (or by the dashboard while it played):
+        // markSung already advanced nowPlaying to the next
+        // singer then, so load that one instead of idling. A
+        // next singer paused since the 90% mark is skipped, the
+        // same way markSung picks a playable song.
+        const nextId = (res && res.nowPlaying) || state.queue.state.nowPlaying;
+        if (nextId) {
+            const next = state.queue.state.queue.find(q => q.queueId === nextId && !q.paused)
+                || state.queue.state.queue.find(q => !q.paused);
             if (next) {
                 // loadTrack returns false when the next item cannot
                 // be loaded (file missing, corrupt zip): fall through
@@ -3120,6 +3209,11 @@ function updateFillerToggleBtn() {
 // filling the gap until the host starts the next singer.
 async function setFiller(on) {
     state.filler = !!on;
+    // v3.9.37: persist the mode, so a tab reload restores it
+    // (see the filler setting). Every path that changes the
+    // mode goes through here, so the stored value always
+    // matches the button.
+    await saveSetting('filler', state.filler);
     updateFillerToggleBtn();
     if (state.filler) {
         // If a filler track is fading out (a recent Stop), wait
@@ -4151,6 +4245,17 @@ async function init() {
     await searchLibrary('');
     refreshQueue();
     updatePlayButton();
+    // v3.9.37: a reloaded tab whose filler mode was on resumes
+    // filling the gap at once, instead of sitting silent until
+    // the next song ends. Same rule as turning auto music on
+    // while the filler is on and nothing is singing (the
+    // filler-auto command): mode on, auto music on, nothing
+    // playing. When the filler folder has not re-attached yet
+    // (permission lapsed), startFillerTrack just reports that
+    // and nothing plays; the host Reconnects the folder.
+    if (state.filler && autoMusicOn() && !state.current && !state.spotifyFillerPlaying) {
+        startFillerTrack().catch(() => {});
+    }
     decoder.render(cdgCtx);
     requestAnimationFrame(tick);
     // v3.9.29: silence / dead-air cutover while the tab is hidden.
@@ -4160,7 +4265,11 @@ async function init() {
     // throttling, so it stays near 500 ms; worst case it is
     // throttled to ~1 Hz and the cutover fires up to ~1 s after
     // the sustained silence elapses.
-    if (!silenceCheckTimer) silenceCheckTimer = setInterval(checkSilenceCutover, SILENCE_CHECK_MS);
+    // v3.9.38: the 90% auto-sung check rides the same interval,
+    // so a song that crosses 90% in a hidden tab is still
+    // marked sung on time instead of waiting for the tab to
+    // become visible again.
+    if (!silenceCheckTimer) silenceCheckTimer = setInterval(() => { checkSilenceCutover(); autoMarkSungAt90(); }, SILENCE_CHECK_MS);
     // The show link starts in the background (it waits up to 3 s
     // for the dashboard handoff); the player is usable meanwhile.
     initServerLink().catch(() => {});
