@@ -1,0 +1,108 @@
+// Ticker order, idle lines, and overlay stacking (v3.9.54,
+// Bruce live on v3.9.52):
+//
+// 1. The ticker dropped the head of the queue: with Will first
+//    and DJ Bruce second and nothing playing, it read "1) DJ
+//    Bruce". Cause: nextSingers() started after the queue's
+//    nowPlaying pointer, and queue.add() points nowPlaying at
+//    the first item the moment it is added, before anything
+//    plays. The list must start after the singer whose song has
+//    actually STARTED (state.current); a singer leaves the list
+//    when their song starts, not before.
+// 2. The idle screen still showed "Next up: ..." and the
+//    queued-songs strip under the preview: several paths that
+//    set "Nothing playing" never cleared those lines. While
+//    idle (or on filler), queued singers appear ONLY in the
+//    ticker; tick() now enforces the clearing every frame and
+//    finishLoad no longer fills the lines for a filler track.
+// 3. A bottom-anchored graphic overlay floated 60px above the
+//    bottom of the singer display so it would clear the ticker.
+//    Bruce wants it at the very bottom, ON TOP OF the ticker:
+//    styleFor now anchors bottom positions at 0px and the
+//    overlay layer paints above the ticker bar.
+// Run with: npm test
+'use strict';
+const test = require('node:test');
+const assert = require('node:assert');
+const fs = require('node:fs');
+const path = require('node:path');
+const vm = require('node:vm');
+
+const PLAYER = path.join(__dirname, '..', 'public', 'player');
+const APP_JS = fs.readFileSync(path.join(PLAYER, 'app.js'), 'utf8');
+const Overlays = require(path.join(PLAYER, 'lib', 'overlays.js'));
+
+function makeNextSingers(current) {
+    const m = APP_JS.match(/function nextSingers\(count\) \{[\s\S]*?\n\}/);
+    assert.ok(m, 'expected to find nextSingers in app.js');
+    const will = { queueId: 'q1', singer: 'Will', artist: 'Lightfoot, Gordon', title: 'Sundown', paused: false };
+    const bruce = { queueId: 'q2', singer: 'DJ Bruce', artist: 'Four Seasons', title: 'December 1963', paused: false };
+    const sandbox = {
+        console,
+        state: {
+            current,
+            queue: { state: { queue: [will, bruce], nowPlaying: 'q1', currentRotation: 1 } }
+        }
+    };
+    sandbox.window = sandbox;
+    vm.createContext(sandbox);
+    vm.runInContext(m[0] + '\nthis.__next = nextSingers;', sandbox);
+    return (count) => Array.from(
+        vm.runInContext('__next(' + (count || 10) + ')', sandbox),
+        q => q.singer);
+}
+
+test('nothing playing: the ticker list starts at the head of the queue', () => {
+    const next = makeNextSingers(null);
+    assert.deepStrictEqual(next(), ['Will', 'DJ Bruce'],
+        'Will stays 1) until his song actually starts');
+});
+
+test('filler on stage: the ticker list still starts at the head of the queue', () => {
+    const next = makeNextSingers({ item: { queueId: 'filler-1' }, kind: 'audio' });
+    assert.deepStrictEqual(next(), ['Will', 'DJ Bruce']);
+});
+
+test('a singer leaves the ticker list when their song starts, not before', () => {
+    const next = makeNextSingers({ item: { queueId: 'q1' }, kind: 'cdg' });
+    assert.deepStrictEqual(next(), ['DJ Bruce'],
+        'once Will is on stage, DJ Bruce is next');
+});
+
+test('bottom-anchored overlays sit at the very bottom of the screen', () => {
+    for (const position of ['bottom-left', 'bottom-center', 'bottom-right']) {
+        const s = Overlays.styleFor({ type: 'image', position, size: 20, rotation: 0, opacity: 100 });
+        assert.strictEqual(s.bottom, '0px', position + ' must anchor at bottom: 0, got ' + s.bottom);
+    }
+    const top = Overlays.styleFor({ type: 'image', position: 'top-right', size: 20, rotation: 0, opacity: 100 });
+    assert.strictEqual(top.top, '12px', 'top anchors are unchanged');
+});
+
+test('the overlay layer paints above the ticker, and the ticker keeps its v3.9.52 geometry', () => {
+    const html = fs.readFileSync(path.join(PLAYER, 'singer.html'), 'utf8');
+    const layer = html.match(/#overlayLayer \{[^}]*z-index: (\d+)/);
+    const ticker = html.match(/#tickerBar \{[^}]*z-index: (\d+)/);
+    assert.ok(layer && ticker, 'both layers declare a z-index');
+    assert.ok(Number(layer[1]) > Number(ticker[1]),
+        'overlay layer (' + layer[1] + ') must paint above the ticker bar (' + ticker[1] + ')');
+    const tickerRule = html.match(/#tickerBar \{[^}]*\}/)[0];
+    assert.ok(tickerRule.includes('left: 10px') && tickerRule.includes('right: 10px'),
+        'the ticker keeps its 10px side insets');
+    assert.ok(tickerRule.includes('bottom: 0') && tickerRule.includes('margin-top: 0'),
+        'the ticker keeps bottom: 0 and zero top margin');
+});
+
+test('idle lines: tick enforces the clearing and finishLoad keeps filler off the Next up lines', () => {
+    const tick = APP_JS.match(/function tick\(\) \{[\s\S]*?\n\}/);
+    assert.ok(tick, 'expected to find tick in app.js');
+    assert.ok(tick[0].includes('if (!c || isFillerCurrent())'),
+        'tick must clear the next lines whenever nothing (or only filler) is playing');
+    assert.ok(tick[0].includes("$('nextSingersLine').textContent = '';"),
+        'tick must clear the queued-songs strip while idle');
+    assert.ok(APP_JS.includes("indexOf('filler-') === 0"),
+        'finishLoad must recognise a filler track');
+    const finish = APP_JS.match(/function finishLoad\(current, autoplay\) \{[\s\S]*?\n\}/);
+    assert.ok(finish, 'expected to find finishLoad in app.js');
+    assert.ok(finish[0].includes("$('nextLine').textContent = '';"),
+        'finishLoad must clear the Next up line for a filler track');
+});
