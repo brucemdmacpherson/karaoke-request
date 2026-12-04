@@ -4356,22 +4356,13 @@ function wireUI() {
         }
     });
     $('stopBtn').addEventListener('click', stopPlayback);
-    $('prevBtn').addEventListener('click', async () => {
-        state.queue.prev();
-        saveQueueSession();
-        refreshQueue();
-        const item = state.queue.state.queue.find(q => q.queueId === state.queue.state.nowPlaying);
-        // v3.9.43: an explicit host Prev: PLAY_FADE_MS.
-        if (item) await loadTrack(item, true, 0, undefined, PLAY_FADE_MS);
-    });
-    $('nextBtn').addEventListener('click', async () => {
-        state.queue.next();
-        saveQueueSession();
-        refreshQueue();
-        const item = state.queue.state.queue.find(q => q.queueId === state.queue.state.nowPlaying);
-        // v3.9.43: an explicit host Next: PLAY_FADE_MS.
-        if (item) await loadTrack(item, true, 0, undefined, PLAY_FADE_MS);
-    });
+    // v3.9.52: the Prev/Next transport buttons are gone (they do
+    // not fit the host's workflow). Play covers the job: with
+    // nothing playing it starts the next queued song (the
+    // playBtn handler above), and each queue row keeps its own
+    // Play button. The queue.prev()/next() model methods and the
+    // dashboard 'next' command handler stay for compatibility;
+    // nothing in the UI calls them now.
     $('progress').addEventListener('pointerdown', () => { state.seeking = true; });
     $('progress').addEventListener('input', () => {
         $('timeLabel').textContent = fmtTime(Number($('progress').value)) + ' / ' + fmtTime(state.duration);

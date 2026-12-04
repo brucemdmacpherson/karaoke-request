@@ -136,10 +136,14 @@
             <input type="range" id="progress" min="0" max="0" step="0.1" value="0">
             <div id="timeLabel">0:00 / 0:00</div>
             <div class="controls">
-                <button id="prevBtn" type="button" title="Previous song">&#9198; Prev</button>
+                <!-- v3.9.52: no Prev/Next buttons. They do not fit
+                     the host's workflow: Play starts the next
+                     queued song when nothing is playing (and
+                     resumes or restarts the loaded one otherwise),
+                     and a specific song is started from its Play
+                     button in the queue. -->
                 <button id="playBtn" type="button" class="primary" title="Play or pause">&#9654; Play</button>
                 <button id="stopBtn" type="button" title="Stop and restart song">&#9632; Stop</button>
-                <button id="nextBtn" type="button" title="Next song">Next &#9197;</button>
                 <label>Volume <input type="range" id="volumeSlider" min="0" max="100" value="90"></label>
             </div>
             <!-- v3.9.36: filler controls in the playback controls,
