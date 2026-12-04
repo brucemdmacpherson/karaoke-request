@@ -1,0 +1,50 @@
+// Tests for the singer-display ticker bar having no top border
+// (v3.9.45): Bruce's screenshot showed a gold horizontal line
+// above the ticker text, which was the 2 px gold top border on
+// #tickerBar in public/player/singer.html. The border is removed;
+// the ticker text, size, position, transparency, and scrolling
+// from v3.9.40 are unchanged. The dashboard preview embeds the
+// same page (singer.html?embed=1), so one rule covers both.
+// Run with: npm test
+'use strict';
+const test = require('node:test');
+const assert = require('node:assert');
+const fs = require('node:fs');
+const path = require('node:path');
+
+const singerHtml = fs.readFileSync(
+    path.join(__dirname, '..', 'public', 'player', 'singer.html'), 'utf8');
+
+function tickerBarRule() {
+    const m = singerHtml.match(/#tickerBar \{[^}]*\}/);
+    assert.ok(m, 'expected a #tickerBar style rule in singer.html');
+    return m[0];
+}
+
+test('the ticker bar has no top border', () => {
+    const rule = tickerBarRule();
+    assert.ok(!rule.includes('border-top: 2px solid #ffd23f'),
+        'gold top border is still on #tickerBar: ' + rule);
+    assert.ok(!/#ffd23f/.test(rule),
+        'no gold colour should remain on the ticker bar rule: ' + rule);
+    assert.ok(rule.includes('border-top: none'),
+        'expected an explicit border-top: none on #tickerBar: ' + rule);
+});
+
+test('only the border changed: text, size, position, and transparency are intact', () => {
+    const rule = tickerBarRule();
+    assert.ok(rule.includes('height: 48px'), 'ticker bar is still 48 px tall');
+    assert.ok(rule.includes('position: fixed'), 'ticker bar is still fixed');
+    assert.ok(rule.includes('bottom: 0'), 'ticker bar is still at the bottom');
+    assert.ok(rule.includes('background: transparent'),
+        'ticker background is still transparent (v3.9.40)');
+    assert.ok(singerHtml.includes('#tickerText {') &&
+        singerHtml.includes('font-size: 24px') &&
+        singerHtml.includes('color: #fff'),
+        'ticker text is still white 24 px');
+    assert.ok(singerHtml.includes('@keyframes ticker-scroll') &&
+        singerHtml.includes('transform: translateX(-50%)'),
+        'ticker scroll animation is still the v3.9.40 seamless loop');
+    assert.ok(!singerHtml.includes('background: #111'),
+        'no solid #111 ticker background crept back in');
+});

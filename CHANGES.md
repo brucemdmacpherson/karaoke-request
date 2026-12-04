@@ -1,3 +1,14 @@
+# Karaoke Request System v3.9.45 - Changes (2026-12-04)
+
+Change record: `2026-12-04 | Buddy | Muse | Muse Spark | Singer display ticker bar has no top border: the gold line above the ticker text is gone on both the singer display and the preview.`
+
+## FIXED in v3.9.45: the gold line above the ticker text is gone
+
+- **What Bruce reported.** A screenshot of the singer display showed a yellowish/gold horizontal line above the ticker text at the bottom of the screen.
+- **The cause.** The `#tickerBar` rule in `public/player/singer.html` still carried `border-top: 2px solid #ffd23f`, left over from before the v3.9.40 ticker rework made the bar transparent.
+- **The fix.** The top border is removed (`border-top: none`). Nothing else about the ticker changes: the text is still white 24 px on the 48 px bar at the bottom, the background is still transparent, and the seamless scrolling loop and "Singing Now is..." content from v3.9.40 are untouched. The dashboard preview embeds the same page (`singer.html?embed=1`), so the line is gone there too.
+- **Tests.** New `tests/ticker-border.test.js` (2 tests: the `#tickerBar` rule has no top border and no gold colour, and the text, size, position, transparency, and scroll animation are unchanged). The consolidated Node harness gains a v3.9.45 static section (no top border on the ticker bar, v3.9.40 ticker behaviour intact).
+- **How Bruce should test it.** Open the singer display in its own window and the dashboard preview, start a song with the ticker enabled, and confirm there is no gold/yellow line above the ticker text in either place. The ticker text should scroll along the bottom exactly as before, with the lyrics visible through the ticker area behind it.
 # Karaoke Request System v3.9.44 - Changes (2026-12-04)
 
 Change record: `2026-12-04 | Buddy | Muse | Muse Spark | Track durations are filled in from the measured length when a track loads: the player records the decoded audio (or video) duration to the library record and the server backup, so the dashboard Time column fills in without a full re-import.`
