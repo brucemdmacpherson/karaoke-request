@@ -2448,14 +2448,20 @@ async function onTrackEnded() {
         // the stage when the filler track ends, as before; the
         // filler does not start another track on its own.
         if (state.filler && autoMusicOn()) {
-            // v3.9.26: only stop here when the filler actually
-            // started. If it could not start (no folder picked, no
-            // files), fall through to the waiting singer below
-            // instead of dead air with singers waiting.
             // v3.9.27: the filler that follows a finished song
             // fades in over CROSSFADE_MS, the song-to-song
             // crossfade, not the plain start fade.
             if (await startFillerTrack(CROSSFADE_MS)) return;
+            // v3.9.53: filler is configured, so a failed restart
+            // gets one retry and then dead air with the reason in
+            // the filler status; Auto start must never hand the
+            // stage to a waiting singer. The fall-through to the
+            // waiting singer below survives only when no filler
+            // is configured at all (v3.9.26).
+            if (fillerConfigured()) {
+                if (await startFillerTrack(CROSSFADE_MS)) return;
+                return;
+            }
         }
         const waiting = state.queue.state.queue.some(x => !x.paused);
         if (waiting) {
@@ -2473,9 +2479,11 @@ async function onTrackEnded() {
         // singers are waiting. The next singer starts when the
         // host starts it. When auto music is off, or filler mode
         // is off, the next singer takes the stage at once, as
-        // before. If the filler cannot start (no folder picked,
-        // Spotify not linked), the next singer takes the stage
-        // instead of dead air.
+        // before. v3.9.53: when filler is CONFIGURED (Spotify
+        // linked, or a filler folder stored) a failed start no
+        // longer hands the stage to the next singer; only when no
+        // filler is configured at all does the next singer take
+        // the stage instead of dead air.
         // v3.9.46: remember that the filler was wanted but could
         // not start, so the idle state below can say why instead
         // of a bare "Nothing playing" when no singer follows.
@@ -2483,17 +2491,30 @@ async function onTrackEnded() {
         // status (and the dashboard shows it); the main line is
         // what the host is looking at when the room goes quiet.
         let fillerFailedAtSongEnd = false;
+        // v3.9.53: when filler is configured, a failed start
+        // blocks the queue advance below entirely (see
+        // fillerConfigured): Auto start's only job is the filler,
+        // so the next karaoke track never autoplays. The advance
+        // survives only when no filler is configured at all.
+        let fillerBlocksAdvance = false;
         if (state.filler && autoMusicOn()) {
             state.current = null;
             // v3.9.27: the filler that follows a finished song
             // fades in over CROSSFADE_MS, the song-to-song
             // crossfade, not the plain start fade.
-            const started = await startFillerTrack(CROSSFADE_MS);
+            let started = await startFillerTrack(CROSSFADE_MS);
+            if (!started && fillerConfigured()) {
+                // One retry: a transient start failure (a Spotify
+                // device not ready yet, a folder restore racing
+                // the song end) must not cost the gap its filler.
+                started = await startFillerTrack(CROSSFADE_MS);
+            }
             if (started) {
                 broadcastQueue();
                 return;
             }
             fillerFailedAtSongEnd = true;
+            fillerBlocksAdvance = fillerConfigured();
         }
         // v3.9.38: res is null when the song was already marked
         // sung at 90% (or by the dashboard while it played):
@@ -2502,7 +2523,7 @@ async function onTrackEnded() {
         // next singer paused since the 90% mark is skipped, the
         // same way markSung picks a playable song.
         const nextId = (res && res.nowPlaying) || state.queue.state.nowPlaying;
-        if (nextId) {
+        if (nextId && !fillerBlocksAdvance) {
             const next = state.queue.state.queue.find(q => q.queueId === nextId && !q.paused)
                 || state.queue.state.queue.find(q => !q.paused);
             if (next) {
@@ -3717,6 +3738,23 @@ function autoMusicOn() {
     return state.settings ? !!state.settings.autoMusic : true;
 }
 
+// Filler configured (v3.9.53): the selected filler source can
+// actually be attempted. Spotify counts as configured when the
+// account is linked (tokens stored); local counts as configured
+// when a filler folder handle is stored (attached or not: the
+// start retries the restore). Bruce's rule for Auto start: its
+// only job is to auto-start filler. When filler is configured, a
+// track end must NEVER hand the stage to the next queued karaoke
+// track, even when a filler start fails; the queue-advance
+// fallback survives only for the no-filler-configured case.
+function fillerConfigured() {
+    if (!state.filler) return false;
+    if ((state.settings && state.settings.fillerSource) === 'spotify') {
+        return !!state.spotifyTokens;
+    }
+    return !!fillerHandle;
+}
+
 // Filler volume (v3.9.28): the filler level, 0..1, clamped.
 // Defaults to 0.9, the same as the karaoke volume. The setting
 // is global (one Mac, one output), so the dashboard slider and
@@ -4805,7 +4843,20 @@ function wireUI() {
             await resumePlayback();
         }
     });
-    $('stopBtn').addEventListener('click', stopPlayback);
+    $('stopBtn').addEventListener('click', async () => {
+        // v3.9.53: Stop is a track ending too. With Auto start
+        // on and filler configured, the song ends (marked sung,
+        // like a natural end) and the filler takes the gap; the
+        // queue never autoplays the next karaoke track. In every
+        // other case Stop keeps its plain v3.9.52 meaning: halt
+        // the loaded track so Play can restart it.
+        if (state.current && !isFillerCurrent() && state.filler &&
+            autoMusicOn() && fillerConfigured()) {
+            await onTrackEnded();
+            return;
+        }
+        stopPlayback();
+    });
     // v3.9.52: the Prev/Next transport buttons are gone (they do
     // not fit the host's workflow). Play covers the job: with
     // nothing playing it starts the next queued song (the
