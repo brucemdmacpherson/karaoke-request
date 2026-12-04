@@ -23,7 +23,12 @@
     #nextSingersList li .num { color: #ffd23f; font-weight: bold; margin-right: 12px; }
     #nextSingersList li .song { color: #ccc; }
     #messageBar { position: relative; z-index: 2; background: rgba(20,20,20,0.85); color: #ffd23f; font-size: min(3.2vh, 26px); padding: 1vh 10px; display: none; }
-    #tickerBar { position: fixed; left: 0; right: 0; bottom: 0; height: 48px; z-index: 3; background: #111; border-top: 2px solid #ffd23f; overflow: hidden; display: none; }
+    #tickerBar { position: fixed; left: 0; right: 0; bottom: 0; height: 48px; z-index: 3; background: transparent; border-top: 2px solid #ffd23f; overflow: hidden; display: none; }
+    /* v3.9.40: the ticker background is transparent on BOTH the
+       standalone singer window and the embedded dashboard preview
+       (same page, singer.html?embed=1), so the lyrics and the
+       background graphic show through behind the scrolling text
+       in either place instead of sitting on a black bar. */
     #tickerText { display: inline-block; white-space: nowrap; line-height: 48px; font-size: 24px; color: #fff; padding-left: 0; animation: ticker-scroll 30s linear infinite; will-change: transform; }
     @keyframes ticker-scroll { from { transform: translateX(0); } to { transform: translateX(-50%); } }
     /* Singer-display background + logo (v3.9.3): the background sits

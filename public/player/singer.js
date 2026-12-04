@@ -27,6 +27,10 @@
     var playing = false;
     var settings = null;
     var nextSingers = [];
+    // The singer on stage now (v3.9.40): the ticker's "Singing Now
+    // is ..." segment reads this, set from the song/state messages
+    // next to the #singerName text and cleared when idle.
+    var currentSinger = '';
     var lyrics = null;
     // Per-venue display settings (v3.9.8): the ticker, background,
     // logo, and overlays follow the venue. The operator opens this
@@ -364,9 +368,18 @@
     // --- next singers + ticker --------------------------------------------
     function showIdle() {
         kind = null;
+        currentTrackId = null;
         playing = false;
         songStartedAt = 0;
         cdgEmpty = false;
+        currentSinger = '';
+        // v3.9.39: wipe the CDG decoder as well as hiding the
+        // canvas. The canvas keeps its last painted frame (the
+        // Sound Choice logo at the end of a song) until it is
+        // repainted, so a hidden-then-reshown canvas would flash
+        // the stale lyrics; reset + render leaves it blank.
+        decoder.reset();
+        decoder.render(ctx);
         updatePlayingClass();
         $('waiting').style.display = 'none';
         $('nextSingersWrap').style.display = 'block';
@@ -404,21 +417,47 @@
         updateTicker();
     }
 
+    // The last ticker loop unit shown (v3.9.40): the animation is
+    // only restarted when the unit actually changes, so a queue or
+    // settings broadcast that leaves the ticker text alone does not
+    // snap the scroll back to the start mid-song. That restart on
+    // every broadcast is what made the old ticker jump back to the
+    // beginning instead of flowing through.
+    var lastTickerUnit = null;
     function updateTicker() {
         var bar = $('tickerBar');
         var span = $('tickerText');
-        var text = window.Ticker ? window.Ticker.buildText(settings || {}, nextSingers) : '';
-        if (!text) {
+        // One full loop: custom text, spaces, the "Singing Now is
+        // X. The next singers are: 1) A, 2) B, 3) C" segment, big
+        // gap, then it repeats (see lib/ticker.js buildText).
+        var unit = window.Ticker ? window.Ticker.buildText(settings || {}, nextSingers, currentSinger) : '';
+        if (!unit) {
             bar.style.display = 'none';
             span.textContent = '';
+            lastTickerUnit = null;
             return;
         }
         bar.style.display = 'block';
-        // Duplicate the text so the scroll loops seamlessly.
-        span.textContent = text + '   \u2022   ' + text + '   \u2022   ';
+        if (unit === lastTickerUnit) return;
+        lastTickerUnit = unit;
+        // Seamless loop: fill the span with an even number of
+        // identical copies of the unit, wide enough that two copies
+        // cover the bar. The ticker-scroll keyframes move the span
+        // -50% (exactly half its width, a whole number of units),
+        // so at the loop point the next copy sits exactly where the
+        // last one was and the scroll flows on with no jump. A
+        // short unit on a wide screen would otherwise leave a
+        // blank stretch of bar in every loop.
+        var copies = 2;
+        span.textContent = unit + unit;
+        var barWidth = bar.clientWidth || window.innerWidth || 0;
+        while (span.scrollWidth < barWidth * 2 && copies < 12) {
+            copies += 2;
+            span.textContent += unit + unit;
+        }
         // Speed scales with length: about 40 characters per second.
         var seconds = Math.max(15, Math.round(span.textContent.length / 40));
-        // Restart the animation so a content change takes effect.
+        // Restart the animation so the new content takes effect.
         // The shorthand reset wipes every animation longhand,
         // including the duration, so set the duration AFTER the
         // reset: doing it before leaves the animation at 0s and
@@ -431,7 +470,12 @@
 
     function applyQueue(msg) {
         nextSingers = msg.nextSingers || [];
-        if (!kind) showIdle();
+        // v3.9.39: the operator's queue message carries idle:true
+        // when nothing is playing (it always did; nobody read it).
+        // Going idle here covers every path that clears the track
+        // and broadcasts the queue, including a song removed or
+        // marked sung mid-show, not just a natural track end.
+        if (msg.idle || !kind) showIdle();
         else updateTicker();
     }
 
@@ -482,7 +526,8 @@
         cdgEmpty = !!msg.cdgEmpty;
         $('waiting').style.display = 'none';
         $('nextSingersWrap').style.display = 'none';
-        $('singerName').textContent = msg.singer ? msg.singer : '';
+        currentSinger = msg.singer ? msg.singer : '';
+        $('singerName').textContent = currentSinger;
         $('songTitle').textContent = (msg.artist ? msg.artist + ' - ' : '') + msg.title;
         $('nextLine').textContent = msg.nextSinger ? 'Next up: ' + msg.nextSinger : '';
         decoder.reset();
@@ -567,6 +612,17 @@
     }
 
     function applyState(msg) {
+        // v3.9.39: the operator broadcasts an explicit idle state
+        // when the track ends (state.current cleared). Go back to
+        // the background graphic: hide the CDG canvas, clear the
+        // singer/song, show the next singers. This must come
+        // before the re-ask below: an idle display has no song,
+        // and asking for one would restart the hello timer for a
+        // song that does not exist.
+        if (msg.idle) {
+            showIdle();
+            return;
+        }
         // v3.9.17: the operator's heartbeat carries the current
         // track id. If this display has no song, or is showing a
         // different track than the operator is playing, it missed
@@ -586,7 +642,8 @@
         songPausedAt = playing ? null : Date.now();
         updatePlayingClass();
         if (msg.singer !== undefined) {
-            $('singerName').textContent = msg.singer ? msg.singer : '';
+            currentSinger = msg.singer ? msg.singer : '';
+            $('singerName').textContent = currentSinger;
         }
         if (msg.nextSinger !== undefined) {
             $('nextLine').textContent = msg.nextSinger ? 'Next up: ' + msg.nextSinger : '';
@@ -666,6 +723,7 @@
     window.__singer = function () {
         return {
             kind: kind,
+            idle: !kind,
             playing: playing,
             cdgEmpty: cdgEmpty,
             cdgSource: cdgSource,
