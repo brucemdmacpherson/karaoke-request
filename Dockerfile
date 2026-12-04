@@ -5,9 +5,11 @@
 # bind-mounted /app. The image holds the code + dependencies in /opt/dist;
 # docker-entrypoint.sh copies the code into /app on every start (data is
 # never touched), so rebuilding the image updates the app and keeps data.
+# The entrypoint requires a writable mount at /app.
 FROM node:22-alpine
 
-ENV NODE_ENV=production
+ENV NODE_ENV=production \
+    NODE_PATH=/opt/dist/node_modules
 WORKDIR /opt/dist
 
 COPY package.json package-lock.json ./

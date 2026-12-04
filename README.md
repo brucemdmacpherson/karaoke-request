@@ -18,7 +18,18 @@ start with [docs/technical-review.md](docs/technical-review.md) and
 [docs/cleanup-plan.md](docs/cleanup-plan.md). No application code was
 changed in this review.
 
-## Requirements
+## Run in Docker
+
+With Docker and Compose running, copy `.env.example` to `.env` on the
+first install, configure the owner password, and run `./start-docker.sh`
+from the project directory. Open <http://localhost:12345/>. Compose
+saves server data in the host's `data/` folder. The same folder is reused
+after shutdown, container removal, and image rebuilds. Back up `data/`
+and `.env` together. [Docker setup and restore guide](docs/docker.md)
+
+2026-12-04 | unattended | Codex | GPT-6 | Added the Docker quick start and clarified setup, song imports, and browser storage.
+
+## Native installation requirements
 
 - Ubuntu 20.04+ (or another Debian-based distro)
 - Node.js 20+ (install.sh installs Node 20 automatically if needed)
@@ -55,8 +66,9 @@ through, in order:
    v2 upgrade are shown and kept). A fresh install starts with one
    placeholder venue called "Default Venue"; this step renames it
    to the name you type, so you end up with one venue, not two.
-3. **Songs** (paste `Artist - Title` lines, or skip and import a CSV
-   later from the dashboard)
+3. **Songs** (paste `Artist - Title` lines and click **Add these songs**.
+   The app keeps existing entries and skips duplicates. After setup, add
+   more songs or import a CSV from the owner's **Songs** menu.)
 4. **Singer access** (venue code, singer link, and QR code, with
    copy-link and print-poster buttons)
 5. **Email notifications** (optional: server SMTP settings, plus your
@@ -64,8 +76,9 @@ through, in order:
    Settings > Server Email and Settings > Message Notifications)
 6. **Done** (opens the admin dashboard)
 
-You can skip any step. Setup only runs once; the dashboard has
-everything afterwards.
+You can skip any step. The wizard stops appearing once you finish or
+choose **Skip setup, I'll do it in the dashboard**. Either action saves
+`setup.json`. [Docker setup and branch changes](docs/docker.md#switch-branches-and-update-the-checkout)
 
 ## Public web access: nginx + firewall + HTTPS
 
@@ -230,11 +243,10 @@ again (at most a one-click permission prompt).
 **How it works.** The player reads the LYRX `database.xml`
 from the picked folder and plays the song files straight from
 the drive in the tab: CDG (mp3+g zips and loose pairs) and
-video, pitch -5 to +5. The library lives in the browser
-(IndexedDB) while the tab is open; closing the tab ends the
-session. The server never holds song files: it only mirrors
-catalog metadata (artist/title/key/genre/trackId) for the
-singer songbook.
+video, pitch -5 to +5. IndexedDB keeps the library across tab
+closures in the same Chrome profile and at the same site URL.
+Song files stay on the drive. The server mirrors catalog
+metadata (artist/title/key/genre/trackId) for the singer songbook.
 
 **Library backup.** The player pushes its library (metadata
 only, never files) to the server automatically when it

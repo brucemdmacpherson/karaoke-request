@@ -1,72 +1,206 @@
 # Running in Docker
 
-2026-12-03. First version of a Docker setup, so the karaoke server can run without installing anything on the host except Docker. It is a template for Buddy to adopt, adjust or throw away.
+## Start with Docker Compose
 
-## Why
+Install and start Docker Engine with the Compose plugin, or use Docker
+Desktop in Linux container mode. Run `docker compose version` to check
+that Compose is available and `docker info` to check that Docker is running.
+Run the commands below from the directory containing `docker-compose.yaml`
+on the Docker host. With Docker Desktop, keep the project in a folder
+Docker can share.
 
-Buddy does not want the app running natively on his machine, and neither does Ken. `install.sh` is the bare-metal path (Node, nginx, systemd, ufw, certbot). That is right for a public server. For local use it installs far more than needed. Docker keeps the app, its dependencies and its data in one place that can be started, stopped and deleted cleanly.
+On Linux or macOS, for a fresh install:
 
-## Quick start
-
+```sh
+cp .env.example .env
 ```
-cp .env.example .env      # then set OWNER_PASSWORD (start-docker.sh does the copy if .env is missing)
-./start-docker.sh         # build and start in the background
+
+Set a strong `OWNER_PASSWORD` in `.env` before the first start, or remove
+both `OWNER_*` settings to create the owner in the setup wizard. Keep an
+existing `.env` when updating. Then run:
+
+```sh
+./start-docker.sh
 ```
 
-Open http://localhost:12345/. Other commands: `./start-docker.sh logs`, `stop`, `down` (removes the container, keeps `./data`).
+The script creates `data/`, runs Compose as your user ID and group ID,
+and builds and starts the server. Open <http://localhost:12345/> and finish
+the setup wizard. Use `./start-docker.sh logs` to follow startup logs.
 
-## The files
+To run Compose directly, create the host data directory before starting.
+On Linux or macOS use:
 
-| File | Purpose |
+```sh
+mkdir -p data
+export HOST_UID="$(id -u)" HOST_GID="$(id -g)"
+docker compose up -d --build
+```
+
+In Windows PowerShell, use the following on a fresh install. Edit the
+owner settings before running the last command. Keep the existing
+`.env` on subsequent runs.
+
+```powershell
+Copy-Item .env.example .env
+New-Item -ItemType Directory -Force data
+docker compose up -d --build
+```
+
+Direct Compose defaults to UID/GID `1000:1000`. The container user needs
+write access to `data/` and its existing contents. Check the logs and host
+folder permissions if startup fails.
+
+| Action | Compose command |
 |---|---|
-| `Dockerfile` | node:22-alpine image holding the code and production dependencies in `/opt/dist`. |
-| `docker-entrypoint.sh` | On every start, copies the code from `/opt/dist` into `/app`, then runs `node server.js`. |
-| `docker-compose.yaml` | One service. Loads `.env`, forces `BIND_HOST=0.0.0.0`, maps the port, mounts `./data` at `/app`. |
-| `start-docker.sh` | Wrapper: creates `.env` if missing, sets the host uid/gid, builds and starts. |
-| `.dockerignore` | Keeps `.env`, data, docs and the bare-metal files out of the image. |
+| Check status | `docker compose ps` |
+| Follow logs | `docker compose logs -f karaoke` |
+| Stop | `docker compose stop` |
+| Stop and remove the container | `docker compose down` |
+| Build and start, including after updating the checkout | `docker compose up -d --build` |
 
-`data/` was added to `.gitignore`. `.env` was already ignored.
+Use the same project directory and `data/` for updates. If port 12345 is
+busy, set `HOST_PORT` in `.env` and open that port in the browser. The
+default Docker port is reachable only on the Docker host. Set
+`HOST_BIND=0.0.0.0` in `.env` to let singers on the LAN connect using the
+host's IP and published port. The player uses Chrome's local file access,
+which requires localhost or HTTPS. For public access, use a TLS reverse
+proxy. [Example proxy configuration](../karaoke.nginx)
 
-## Decisions, and what each one means
+## Where data is saved
 
-**1. The whole `/app` is a bind mount (`./data:/app`), and the entrypoint copies the code in.**
-The app does not have a data directory. It writes `accounts.json`, `setup.json`, `songs.json`, `hosts/`, `players/`, `backups/` and `public/uploads/` next to `server.js` (paths are built from `__dirname`). Saves write a temp file and rename it over the original (`server.js:171-174`), which fails on a single-file bind mount, and a symlink would be replaced by the rename. So the data cannot be mounted file by file. Mounting the whole directory works with no code change.
-- Impact: rebuilding the image updates the code (the entrypoint refreshes `server.js` and `public/` on start) and never touches accounts, hosts, uploads or backups. `public/uploads/` (venue logos) is preserved when `public/` is refreshed.
-- Impact: `./data` also contains a copy of the code and a `node_modules` symlink. Do not edit those copies; they are overwritten on start. Only the data is yours.
-- Cleaner alternative: if the app gets a `DATA_DIR` setting, mount just that directory and drop the entrypoint copy step. That is an application change, so it needs Buddy's agreement (docs README, rule 7).
+Compose maps the host's **`./data` to `/app`** inside the container. All
+server files below are written directly to that host folder. They survive a
+stop, reboot, `docker compose down`, and image rebuild or container
+replacement. Use one server per data directory.
 
-**2. A bind mount (`./data`), not a named Docker volume.**
-Buddy can see, back up and delete the data with ordinary file tools. The app's own `backups/` folder is visible too. The cost is host file ownership, handled in decision 3.
+| On the Docker host | Contents |
+|---|---|
+| `data/accounts.json`, `data/setup.json` | Accounts and first-run setup |
+| `data/songs.json` | Shared song list |
+| `data/server-email.json`, `data/server-settings.json` | Server settings saved in the dashboard |
+| `data/hosts/<account-id>/` | Venues, queues, history, polls, host settings and feedback |
+| `data/players/<venue-id>/` | Synced player state, songbook, catalog and library metadata backups |
+| `data/public/uploads/` | Uploaded venue logos |
+| `data/backups/` | Automatic rotating copies of server JSON files |
+| `.env` | Deployment settings and credentials, stored beside `data/` on the host |
 
-**3. The container runs as the host user (`HOST_UID`/`HOST_GID`).**
-`start-docker.sh` exports them. Files in `./data` are then owned by the person running it, not by root. If you run `docker compose` directly instead of the script, they default to 1000:1000.
+The app keeps its data beside `server.js` and saves JSON using temporary
+files and renames, so the mapping covers the directory. At startup the
+entrypoint refreshes the shipped code and static files under `/app` and
+preserves `public/uploads/`. Older data directories may also contain a
+`node_modules` symlink from the previous entrypoint.
 
-**4. `.env` is passed with `env_file`, and `BIND_HOST` is overridden to `0.0.0.0` in the compose file.**
-Inside a container the app must listen on all interfaces or the port mapping cannot reach it. The server's default is `127.0.0.1`, which is correct on bare metal but would make the container unreachable. Who can reach the app from outside is decided by the port mapping instead.
-- Impact: the secrets in `.env` are not baked into the image (`.dockerignore` excludes it). They exist only as environment variables at run time.
+The Chrome player keeps its library metadata, folder permissions and
+browser-only assets in the browser's profile. Keep using the same profile
+and site URL, including the same port. The original karaoke and filler
+media and LYRX `database.xml` live on the player's drive. Back that drive
+up separately. In the Player panel, **Back up library now** copies player
+library metadata to the server. A server restart can require signing in
+again.
 
-**5. The port is published on `127.0.0.1` only.**
-`"${HOST_BIND:-127.0.0.1}:${HOST_PORT:-12345}:12345"`. Same safe-by-default stance as `BIND_HOST` in the app: a bare start is not on the network. Set `HOST_BIND=0.0.0.0` for LAN access (for example phones on the same wifi for the queue page). Set `HOST_PORT` if 12345 is taken.
+## Switch branches and update the checkout
 
-**6. One Dockerfile, one compose file, no base/override split.**
-Ken asked whether compose should inherit a base Dockerfile. Compose does not inherit Dockerfiles. The usual split is `docker-compose.yaml` plus an optional `docker-compose.override.yaml` for dev tweaks. That is not needed with one service and one environment, so it is left out. Add an override file later if dev and production settings diverge.
+`data/` and `.env` are ignored by Git and stay on disk when you switch
+branches, pull, or merge in the same checkout. Docker reads the same
+host directory every time Compose mounts `./data` at `/app`. No stash is
+needed for the data. A regular `git stash` saves tracked changes and
+doesn't include ignored files. Avoid `git clean -fdx` in this checkout
+because it can delete both the data and `.env`.
 
-**7. `install.sh`, nginx and systemd files are not used.**
-They are the bare-metal path and are excluded from the image. For a public deployment, put a reverse proxy with TLS in front of the published port (the existing `karaoke.nginx` shows the proxy settings the app expects: `X-Forwarded-*` headers, 60m upload limit, long timeouts).
+The December 4 review used a separate Git worktree and rehearsed the
+Docker upgrade and rollback against a separate data directory. Switching
+the original checkout from `fixes-phase1` to `main` and merging the
+review brought in the tracked code. The running container continued to
+use the original checkout's `data/` throughout. A Git branch switch or
+merge takes effect in Docker when you rebuild and recreate the container
+with `./start-docker.sh`.
 
-**8. A healthcheck is included.**
-It requests `/` every 30 seconds, so `docker ps` shows healthy or unhealthy.
+A new clone or separate Git worktree has its own `./data` and `.env`
+paths. Keep running Compose from the original checkout to reuse its
+files, or back up and restore them as described below. Confirm the host
+path mounted at `/app` if you see a different library or venue list.
 
-## Verified (2026-12-03)
+### If the setup wizard opens after an update
 
-Built and run on Ken's machine (Docker Compose v5.8.1). The log showed `Owner account "admin" created`, `Karaoke server v3.9.7 running on 0.0.0.0:12345`, and `curl localhost:12345/` returned 302 to the setup wizard. The December 4 review rehearsed an upgrade and rollback with an isolated bind mount. The owner account, venue, queue item, and uploaded file survived. The automated suite also delivered test messages to a local SMTP server from Docker. Production SMTP and reverse-proxy behavior still need a deployment check.
+The wizard opens when `data/setup.json` is missing or setup is incomplete.
+If the wizard recognizes your owner account and shows your venues and
+songs, sign in as the existing owner and choose **Skip setup, I'll do it
+in the dashboard**. That writes the completion record using the same
+data directory.
 
-## Known limits and next steps
+If your existing venues or songs are missing, check which host folder
+is mounted before continuing through the wizard:
 
-- **Single instance.** The app holds state in memory and in JSON files. Do not run two containers on the same `./data`.
-- **Data in the repo folder.** `./data` sits beside the code. Move it by changing the mount path in `docker-compose.yaml` (for example `/srv/karaoke:/app`).
-- **Runs the image's Node 22.** `install.sh` installs its own Node version. If a Node-version difference shows up, change the `FROM` line.
-- **Backups.** The app's rotating `backups/` live in the same folder as the live data, so they do not protect against losing the folder. Copy `./data` elsewhere.
+```sh
+docker inspect karaoke-request --format '{{range .Mounts}}{{println .Source "->" .Destination}}{{end}}'
+```
+
+Find the entry ending in `/app`. If the container is using a new folder,
+restart from the original project directory or restore the original
+data using the steps below.
+
+### What the Add songs step saves
+
+The count under **Add songs** is the number already saved in the shared
+library, `data/songs.json`. The two gray examples in the text box are
+formatting hints. Creating a venue saves the venue separately. To save
+pasted songs, enter one `Artist - Title` line per song and click **Add
+these songs**. The wizard reports how many it added and how many
+duplicates it skipped. **Skip for now** leaves the library as it was,
+including any songs saved on earlier visits. Restarting loads that same
+library from disk.
+
+After finishing setup, use **Songs** in the owner dashboard to add more
+songs or import a CSV. For individual entries, use **+ Add Song**.
+
+## Back up and restore
+
+To protect against disk loss or accidental deletion, back up **both
+`data/` and `.env`** to another disk or a secure backup destination.
+The rotating copies in `data/backups/` are on the same disk as the live
+files. Treat the backup as private because it contains account records
+and can contain SMTP credentials.
+
+Stop the server before copying, so the backup captures a consistent set
+of files. For example, on Linux or macOS, replace `/path/to/backup-drive`
+with a directory on your backup disk:
+
+```sh
+./start-docker.sh stop
+backup_file="/path/to/backup-drive/karaoke-$(date +%F-%H%M%S).tar.gz"
+(umask 077; tar -czf "$backup_file" data .env) && tar -tzf "$backup_file" >/dev/null
+docker compose start
+```
+
+Check that the archive command succeeded before relying on the backup.
+On Windows, use `docker compose stop` and copy the same two items to
+your secure backup destination. To restore, stop the server, move the
+current `data/` and `.env` aside, then restore the archived copies to the
+project directory.
+Ensure the container user can write the restored data, then start it and
+check the dashboard. A fresh checkout starts with an empty data directory
+unless you bring the backup with you.
+
+## Run the image without Compose
+
+If using `docker run`, supply the same writable bind mount. The image
+refuses to start without a writable mount at `/app`. This example is for
+a Linux or macOS shell and assumes you already prepared `.env`:
+
+```sh
+mkdir -p data
+docker build -t karaoke-request:local .
+docker run -d --name karaoke-request --init --restart unless-stopped \
+  --user "$(id -u):$(id -g)" --env-file .env \
+  -e BIND_HOST=0.0.0.0 -e KARAOKE_PORT=12345 \
+  -p 127.0.0.1:12345:12345 \
+  --mount "type=bind,source=$(pwd -P)/data,target=/app" \
+  karaoke-request:local
+```
+
+For later runs, reuse that same host directory in the mount. To use an
+existing copy in another host directory, supply its absolute path as
+the mount source.
 
 ## Change log
 
@@ -74,3 +208,5 @@ Built and run on Ken's machine (Docker Compose v5.8.1). The log showed `Owner ac
 |---|---|---|---|---|
 | 2026-12-03 | Ken | Claude Code | Claude Sonnet 5.5 | First version: Dockerfile, compose file, start script, and this document. |
 | 2026-12-04 | unattended | Codex | GPT-6 | Recorded Docker upgrade and rollback checks and switched image builds to `npm ci` with a committed lockfile. |
+| 2026-12-04 | unattended | Codex | GPT-6 | Documented the required host mount, standalone startup, backups and browser storage. |
+| 2026-12-04 | unattended | Codex | GPT-6 | Explained how branch changes and the review worktree affect live Docker data, and how the setup wizard appends songs. |
