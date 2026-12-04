@@ -283,7 +283,6 @@
                             </div>
                             <div class="flex flex-wrap items-center gap-2 mb-4">
                                 <button data-pc onclick="playerCommand('rotation-next')" class="px-3 py-2 bg-purple-600 hover:bg-purple-500 text-white rounded-lg font-bold text-sm shadow-sm disabled:opacity-40">▶️ Start Next Rotation</button>
-                                <button data-pc onclick="playerCommand('rotation-add')" class="px-3 py-2 bg-purple-100 hover:bg-purple-200 text-purple-800 rounded-lg font-bold text-sm disabled:opacity-40">＋ Add Rotation</button>
                             </div>
                             <div id="playerNowPlaying" class="mb-4"></div>
                         </div>
@@ -2864,8 +2863,21 @@
             const res = await adminFetch(`/api/admin/venues/${encodeURIComponent(currentActiveVenueData.id)}/player-command`, {
                 method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body)
             });
-            if (res.ok) loadPlayerPanel();
-            else {
+            if (res.ok) {
+                loadPlayerPanel();
+                // v3.9.20: wake the player tab at once (same browser)
+                // so it polls now instead of waiting for its next
+                // 5 s tick. An accepted request lands in the player
+                // queue immediately; the server poll is the fallback
+                // when the player is in another browser.
+                if (typeof BroadcastChannel !== 'undefined') {
+                    try {
+                        const ch = new BroadcastChannel('karaoke-player-link');
+                        ch.postMessage({ type: 'player-poll-now', venueId: String(currentActiveVenueData.id) });
+                        ch.close();
+                    } catch (e) { /* same-browser fast path is best-effort */ }
+                }
+            } else {
                 const d = await res.json().catch(() => ({}));
                 alert(d.error || 'Command failed.');
             }

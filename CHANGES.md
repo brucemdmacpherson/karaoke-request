@@ -1,3 +1,35 @@
+# Karaoke Request System v3.9.21 - Changes (2026-12-03)
+
+Change record: `2026-12-03 | Buddy | Muse | Muse Spark | Add Rotation only in the live queue, accepted requests land in the player at once, player settings tidy-up, Spotify shuffle 200 tolerated.`
+
+## NEW in v3.9.21: Add Rotation lives only in the live queue area
+
+- **The "Add Rotation" button is removed from the dashboard Player section.** The live queue (Tonight's Rotation) area already has its own Add Rotation button, so the Player section's copy was a duplicate. "Start Next Rotation" stays in the Player section.
+
+## NEW in v3.9.21: accepted requests land in the player at once
+
+- **Accepting a request adds it to the player queue immediately.** The player used to pick up dashboard commands only on its 5 s poll, so an accepted request could take up to 5 s to appear. The dashboard now wakes the player tab over the link BroadcastChannel the moment a command is queued, and the player polls at once (a `pollNow` that also re-polls at once if a round is already running). The server poll stays the single source of truth and the fallback when the player is in another browser, so a command is never applied twice.
+
+## NEW in v3.9.21: player settings tidy-up
+
+- **The "New singer placement" box is gone from the player Settings.** The dashboard is the main queue determination, so the player's placement setting was redundant. The player now always places new singers at the bottom of the rotation (the previous default); the dashboard's accept and queue controls decide placement.
+- **Filler and Spotify are separate settings columns.** The Spotify settings (Client ID, Link/Unlink, playlist) were stacked under Filler music in one tall column; they now have their own column, so Singer display, Ticker, Filler music, and Spotify are about the same height and the Settings section takes up less vertical space.
+
+## NEW in v3.9.21: Spotify filler tolerates a 200 from the shuffle endpoint
+
+- **The filler no longer fails when Spotify's shuffle endpoint returns 200 with a plain-text body.** The shuffle endpoint returns 204 normally, but for the Web Playback SDK device it returns 200 with a short plain-text body (e.g. "tXD06esFMWTLltDK7zXoLA-gbAE"), which the API client treated as an error and stopped the filler. A command (PUT/POST/DELETE) that returns 2xx is now treated as a success even when the body is not JSON; only a data read (GET) still throws on a non-JSON body.
+
+## NEW in v3.9.21: Edit track has Artist, Title, and Album only
+
+- **The Edit track dialog now edits Artist, Title, and Album.** Genre and Notes / keywords are gone from the dialog; Album is new, and it writes back to the LYRX XML (`albm`) with "Sync changes to LYRX XML" like the other fields. The library search now covers the album too (and its placeholder says so).
+
+## NEW in v3.9.21: the songbook survives an install
+
+- **The player can no longer wipe the songbook with the library catalog.** After an install the player reloads and bumps its catalog version, so it tried to push the library catalog before it had learned (from the inbox) that a songbook is set, and that push overwrote the songbook, forcing a re-upload of the CSV. The server now refuses a library-catalog push while a songbook catalog is set (it reports success so the player marks the version synced and stops retrying).
+- **The uploaded songbook CSV is kept on the server.** When the owner uploads the CSV, the raw file is saved next to the parsed catalog (`players/<venueId>/songbook.csv`), so the songbook source is retained across installs like the karaoke database. Clearing the songbook removes the CSV too.
+
+---
+
 # Karaoke Request System v3.9.20 - Changes (2026-12-03)
 
 Change record: `2026-12-03 | Buddy | Muse | Muse Spark | Spotify playlists reach the dashboard (the player sync now carries them).`
