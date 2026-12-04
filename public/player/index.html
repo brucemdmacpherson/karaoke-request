@@ -140,7 +140,7 @@
                 <button id="playBtn" type="button" class="primary" title="Play or pause">&#9654; Play</button>
                 <button id="stopBtn" type="button" title="Stop and restart song">&#9632; Stop</button>
                 <button id="nextBtn" type="button" title="Next song">Next &#9197;</button>
-                <label>Volume <input type="range" id="volumeSlider" min="0" max="100" value="90"></label>
+                <label>Volume <input type="range" id="volumeSlider" min="0" max="100" value="90"> <span id="volumeValue" class="value">90%</span></label>
             </div>
             <!-- v3.9.36: filler controls in the playback controls,
                  right under the karaoke volume slider, so the
@@ -149,7 +149,7 @@
                  Settings copies (fillerVolume, autoMusic) and the
                  dashboard controls; the Settings copies stay. -->
             <div class="filler-controls">
-                <label>Filler volume <input type="range" id="fillerVolumeSliderPlayback" min="0" max="100" value="90"></label>
+                <label>Filler volume <input type="range" id="fillerVolumeSliderPlayback" min="0" max="100" value="90"> <span id="fillerVolumeValuePlayback" class="value">90%</span></label>
                 <button id="fillerToggleBtn" type="button" title="Start or stop filler music">&#9654; Start filler</button>
                 <label title="Auto music: when on, filler starts automatically after a karaoke song ends"><input type="checkbox" id="autoMusicPlaybackChk"> Auto start</label>
             </div>
@@ -228,7 +228,7 @@
                         <option value="spotify">Spotify</option>
                     </select></label></div>
                 <div class="field"><label><input type="checkbox" id="autoMusicChk"> Auto music</label></div>
-                <div class="field"><label>Filler volume <input type="range" id="fillerVolumeSlider" min="0" max="100" value="90"></label></div>
+                <div class="field"><label>Filler volume <input type="range" id="fillerVolumeSlider" min="0" max="100" value="90"> <span id="fillerVolumeValue" class="value">90%</span></label></div>
                 <p class="hint">Auto music on: when a karaoke song ends, filler music starts and fills the gap until the host starts the next singer, even when singers are waiting. Off: filler only plays when started by hand with Start filler.</p>
                 <div class="field">
                     <p class="hint" id="fillerFolderName">No filler folder picked. Pick one to use local filler music.</p>

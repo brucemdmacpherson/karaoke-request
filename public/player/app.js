@@ -192,6 +192,22 @@ function applyGain() {
     if (gainNode) gainNode.gain.value = state.volume * fadeLevel * (isFillerCurrent() ? fillerVolumeLevel() : 1);
 }
 
+// v3.9.52: every volume slider gets a percentage readout next
+// to it (the karaoke volume, and both copies of the filler
+// volume), so the host can see the level without guessing from
+// the slider position. Called wherever a slider is (re)applied:
+// applySettingsToUI paints all three, and the karaoke slider's
+// own input handler refreshes its readout as it moves.
+function updateVolumeLabels() {
+    const setPct = (id, level) => {
+        const el = $(id);
+        if (el) el.textContent = Math.round(Math.max(0, Math.min(1, level)) * 100) + '%';
+    };
+    setPct('volumeValue', state.volume);
+    setPct('fillerVolumeValue', fillerVolumeLevel());
+    setPct('fillerVolumeValuePlayback', fillerVolumeLevel());
+}
+
 function applySpotifyVolume() {
     // v3.9.28: Spotify is filler-only, but the filler volume
     // multiplies in only while a Spotify filler track is playing,
@@ -658,6 +674,8 @@ function applySettingsToUI() {
     // so they are written here too; either copy follows a change
     // made in the other copy, in Settings, or on the dashboard.
     set('fillerVolumeSliderPlayback', Math.round(fillerVolumeLevel() * 100));
+    // v3.9.52: the percentage readouts next to the sliders.
+    updateVolumeLabels();
     setChecked('autoMusicPlaybackChk', s.autoMusic);
     updateFillerToggleBtn();
     updateFillerFolderUI();
@@ -4299,6 +4317,7 @@ function wireUI() {
         // cancel the fade or jump the volume.
         applyGain();
         applySpotifyVolume();
+        updateVolumeLabels(); // v3.9.52: the percentage readout
     });
     // v3.9.28: filler volume slider (Settings, Filler music).
     // A separate setting from the karaoke volume above: it
