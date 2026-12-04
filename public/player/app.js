@@ -2947,6 +2947,7 @@ async function unlinkSpotify() {
     try { await DB.setMeta('spotifyTokens', null); } catch (e) {}
     try { await DB.setMeta('spotifyProfile', null); } catch (e) {}
     spotifyPlaylists = [];
+    state.spotifyPlaylists = [];
     updateSpotifyUI();
     spotifySetStatus('Spotify account unlinked.');
 }
@@ -2958,6 +2959,12 @@ async function refreshSpotifyPlaylists() {
         const client = spotifyClient();
         const data = await client.getPlaylists(50);
         spotifyPlaylists = (data && data.items) || [];
+        // v3.9.20: the dashboard reads the playlists from the
+        // player sync payload (state.spotifyPlaylists), but the
+        // fetch only wrote the module-level list, so the sync
+        // always sent an empty list and the dashboard picker
+        // showed nothing. Keep both in sync.
+        state.spotifyPlaylists = spotifyPlaylists;
         if (sel) {
             const current = state.settings.spotifyPlaylistId || '';
             sel.innerHTML = '';
@@ -3292,6 +3299,23 @@ async function initServerLink() {
         }
     });
     state.link = link;
+    // v3.9.20: the dashboard posts a 'player-poll-now' message
+    // on the link channel right after it queues a player command
+    // (an accepted request, a filler change, ...), so the player
+    // polls at once instead of waiting for the next 5 s tick.
+    // The server poll stays the single source of truth; this
+    // only makes it happen sooner.
+    if (typeof BroadcastChannel !== 'undefined') {
+        try {
+            const wakeCh = new BroadcastChannel('karaoke-player-link');
+            wakeCh.onmessage = function (ev) {
+                const msg = ev.data || {};
+                if (msg.type === 'player-poll-now' && String(msg.venueId || '') === String(state.venueId || '') && link && typeof link.pollNow === 'function') {
+                    link.pollNow();
+                }
+            };
+        } catch (e) { /* same-browser fast path is best-effort */ }
+    }
     let token = null;
     try { token = sessionStorage.getItem('adminToken'); } catch (e) {}
     if (!token) {

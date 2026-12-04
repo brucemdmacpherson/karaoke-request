@@ -1,3 +1,25 @@
+# Karaoke Request System v3.9.20 - Changes (2026-12-03)
+
+Change record: `2026-12-03 | Buddy | Muse | Muse Spark | Spotify playlists reach the dashboard, Singer Songbook section removed, Add Rotation removed from the Player section, accepted requests land in the player at once.`
+
+## NEW in v3.9.20: the dashboard playlist picker shows your playlists
+
+- **The dashboard Spotify playlist picker shows your playlists.** The player fetched the playlists into its own list (which filled the player's picker) but never wrote them to the player state that syncs to the server, so the dashboard's picker always saw an empty list. The fetch now keeps both in sync, and unlinking clears both. The dashboard picker shows the playlists once the player has synced after linking.
+
+## NEW in v3.9.20: the Singer Songbook section is removed from the dashboard
+
+- **The bottom-of-page songbook upload section is gone.** The Database button at the top handles the song list. The server-side songbook endpoints are kept, so a songbook already set keeps working.
+
+## NEW in v3.9.20: Add Rotation lives only in the live queue area
+
+- **The "Add Rotation" button is removed from the dashboard Player section.** The live queue (Tonight's Rotation) area already has its own Add Rotation button, so the Player section's copy was a duplicate. "Start Next Rotation" stays in the Player section.
+
+## NEW in v3.9.20: accepted requests land in the player at once
+
+- **Accepting a request adds it to the player queue immediately.** The player used to pick up dashboard commands only on its 5 s poll, so an accepted request could take up to 5 s to appear. The dashboard now wakes the player tab over the link BroadcastChannel the moment a command is queued, and the player polls at once (a `pollNow` that also re-polls at once if a round is already running). The server poll stays the single source of truth and the fallback when the player is in another browser, so a command is never applied twice.
+
+---
+
 # Karaoke Request System v3.9.19 - Changes (2026-12-03)
 
 Change record: `2026-12-03 | Buddy | Muse | Muse Spark | Spotify api() reports a non-JSON response body instead of a bare JSON parse error.`
