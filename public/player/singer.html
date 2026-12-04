@@ -41,11 +41,14 @@
     #bgImage { background-size: cover; background-position: center; background-repeat: no-repeat; }
     #logoImg { position: fixed; top: 12px; left: 12px; z-index: 2; max-height: 20vh; max-width: 30vw; display: none; }
     /* Video overlays layer (v3.9.5): LYRX-style overlays sit above
-       the background (z-index 0) and the stage content (z-index 1,
-       same level but later in the DOM so they paint above it), and
-       below the message bar (2), ticker (3), and full screen
-       button (4). Disabled overlays are not rendered at all. */
-    #overlayLayer { position: fixed; inset: 0; z-index: 1; pointer-events: none; overflow: hidden; }
+       the background (z-index 0) and the stage content (z-index 1).
+       v3.9.54: the layer now also paints ABOVE the ticker bar
+       (z-index 3), at z-index 4, so a bottom-anchored graphic
+       reaches the bottom of the screen and overlaps the ticker
+       instead of ending above it; the full screen button and its
+       status move up to z-index 5 so they stay on top. Disabled
+       overlays are not rendered at all. */
+    #overlayLayer { position: fixed; inset: 0; z-index: 4; pointer-events: none; overflow: hidden; }
     #overlayLayer .overlay-el { position: absolute; margin: 0; }
     #overlayLayer img.overlay-el, #overlayLayer video.overlay-el { height: auto; display: block; }
     #overlayLayer div.overlay-el { white-space: nowrap; line-height: 1.1; text-shadow: 2px 2px 4px rgba(0,0,0,0.8); }
@@ -68,9 +71,9 @@
     body.playing-visual #logoImg,
     body.playing-visual #singerName,
     body.playing-visual #songTitle { display: none !important; }
-    #fsBtn { position: fixed; top: 12px; right: 12px; z-index: 4; background: rgba(20,20,20,0.85); color: #fff; border: 1px solid #666; border-radius: 6px; padding: 8px 14px; font-size: 15px; cursor: pointer; }
+    #fsBtn { position: fixed; top: 12px; right: 12px; z-index: 5; background: rgba(20,20,20,0.85); color: #fff; border: 1px solid #666; border-radius: 6px; padding: 8px 14px; font-size: 15px; cursor: pointer; }
     #fsBtn:hover { border-color: #ffd23f; }
-    #fsStatus { position: fixed; left: 50%; bottom: 64px; transform: translateX(-50%); z-index: 4; background: rgba(20,20,20,0.9); color: #ffd23f; border: 1px solid #666; border-radius: 6px; padding: 8px 16px; font-size: 16px; display: none; }
+    #fsStatus { position: fixed; left: 50%; bottom: 64px; transform: translateX(-50%); z-index: 5; background: rgba(20,20,20,0.9); color: #ffd23f; border: 1px solid #666; border-radius: 6px; padding: 8px 16px; font-size: 16px; display: none; }
 </style>
 </head>
 <body>

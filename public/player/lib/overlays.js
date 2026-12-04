@@ -110,9 +110,12 @@
     // CSS for one overlay element. The layer is a fixed full-window
     // box; the anchor picks the corner/edge and the centering
     // translate (where the anchor is centered) is combined with the
-    // rotation into one transform. Bottom anchors sit 60px up so
-    // they clear the 48px ticker bar. Size is width in vw for
-    // image/video and font size in px for text.
+    // rotation into one transform. Bottom anchors sit at the very
+    // bottom of the screen (bottom: 0), overlapping the ticker bar:
+    // the overlay layer paints above the ticker on the singer
+    // display (v3.9.54; the old 60px lift kept bottom graphics
+    // floating above the ticker, which Bruce does not want). Size
+    // is width in vw for image/video and font size in px for text.
     function styleFor(ov) {
         var o = normalizeOverlay(ov);
         var s = { opacity: String(o.opacity / 100) };
@@ -120,7 +123,7 @@
         var pos = o.position;
         if (pos.indexOf('top') === 0) s.top = '12px';
         else if (pos.indexOf('middle') === 0) { s.top = '50%'; ty = 'translateY(-50%)'; }
-        else { s.bottom = '60px'; }
+        else { s.bottom = '0px'; }
         if (pos.indexOf('left') >= 0) s.left = '12px';
         else if (pos.indexOf('center') >= 0) { s.left = '50%'; tx = 'translateX(-50%)'; }
         else s.right = '12px';
