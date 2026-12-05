@@ -260,9 +260,18 @@ function makeWarmEngine(opts) {
         // clampSyncMs; extract it too, with SyncLib absent so
         // its inline fallback clamp is what runs here.
         'const SyncLib = window.KaraokeSync || null;',
+        // The trailing-silence onset work: buildWarmCache now
+        // ends with noteAudioEnd (the prefetch computes the
+        // audio end into the cache). Extract it too, with
+        // AudioEndLib absent so it is the no-op it is in any
+        // environment without the lib; the fake decoded buffer
+        // here carries no channel data in any case.
+        'const AudioEndLib = window.KaraokeAudioEnd || null;',
+        'const AUDIO_END_MIN_TAIL_S = 1.0;',
         extractFn(APP_JS, 'clampSyncMs', false),
         extractFn(APP_JS, 'sanitiseTrack', false),
         extractFn(APP_JS, 'markTrackCorrupted', true),
+        extractFn(APP_JS, 'noteAudioEnd', false),
         extractFn(APP_JS, 'buildWarmCache', true),
         'this.__warm = buildWarmCache; this.__san = sanitiseTrack;'
     ].join('\n');
