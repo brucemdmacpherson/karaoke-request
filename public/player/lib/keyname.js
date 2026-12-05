@@ -32,5 +32,26 @@
         return NAMES[n] || '';
     }
 
-    return { keyName: keyName, NAMES: NAMES };
+    // The host's typed key (the TIME / BPM / KEY row edit) ->
+    // the stored value: a number 1-12, or a note name in
+    // flats or sharps ('Bb', 'f#', 'G' ...). Null when the
+    // text is not a key, so a typo never writes to the record.
+    var PARSE = {
+        a: 1, 'a#': 2, bb: 2, b: 3, c: 4, 'c#': 5, db: 5,
+        d: 6, 'd#': 7, eb: 7, e: 8, f: 9, 'f#': 10, gb: 10,
+        g: 11, 'g#': 12, ab: 12
+    };
+
+    function parseKeyInput(text) {
+        if (text === null || text === undefined) return null;
+        var s = String(text).trim().toLowerCase();
+        if (!s) return null;
+        if (/^\d+$/.test(s)) {
+            var n = parseInt(s, 10);
+            return (n >= 1 && n <= 12) ? n : null;
+        }
+        return PARSE[s] || null;
+    }
+
+    return { keyName: keyName, parseKeyInput: parseKeyInput, NAMES: NAMES };
 });

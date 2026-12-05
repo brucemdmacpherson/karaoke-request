@@ -241,6 +241,11 @@ function makeWarmEngine(opts) {
         DB: { putTrack: async (t) => { putTracks.push(t); } },
         fileForTrack: async () => { fileCalls++; return o.fileNull ? null : o.file; },
         siblingFile: async () => null,
+        // buildWarmCache now schedules the tempo/key analysis
+        // pass (maybeAnalyseTrack) after a decode; the pass is
+        // irrelevant to the corruption determinations here and
+        // is stubbed out like the other environment pieces.
+        maybeAnalyseTrack: () => {},
         ensureAudio: () => {},
         audioCtx: { decodeAudioData: async () => ({ duration: 1, sampleRate: 44100, numberOfChannels: 2 }) },
         bumpCatalogVersion: () => {},

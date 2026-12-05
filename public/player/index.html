@@ -267,14 +267,17 @@
                  progress bar: there is one progress display,
                  not two. The row under it is the LYRX header
                  row: TIME (position / duration, tenths), BPM
-                 (only when the track record carries one: no
-                 library record does today, so it shows a dash)
-                 and KEY (the stored pitch_key, flat mapping). -->
+                 (the value the track record carries: none from
+                 the LYRX import, so a dash until the player's
+                 own detector in lib/analysis.js saves one, or
+                 the host clicks the value and types one) and
+                 KEY (the stored pitch_key, flat mapping, also
+                 click-to-edit). -->
             <canvas id="waveform" height="72"></canvas>
             <div class="wave-meta">
                 <span class="wave-meta-item">TIME <span id="timeLabel">00:00.0 / 00:00.0</span></span>
-                <span class="wave-meta-item">BPM <span id="bpmLabel">-</span></span>
-                <span class="wave-meta-item">KEY <span id="keyLabel">-</span></span>
+                <span class="wave-meta-item">BPM <span id="bpmLabel" title="Click to set the BPM for this track">-</span><input id="bpmEdit" class="wave-meta-edit" type="text" inputmode="decimal" size="6" style="display:none" aria-label="BPM for this track"></span>
+                <span class="wave-meta-item">KEY <span id="keyLabel" title="Click to set the key for this track">-</span><input id="keyEdit" class="wave-meta-edit" type="text" size="4" style="display:none" aria-label="Key for this track"></span>
             </div>
             <div class="controls">
                 <!-- v3.9.52: no Prev/Next buttons. They do not fit
@@ -580,6 +583,7 @@
 <script src="lib/sync.js"></script>
 <script src="lib/keyname.js"></script>
 <script src="lib/waveform.js"></script>
+<script src="lib/analysis.js"></script>
 <script src="lib/addtracks.js"></script>
 <script src="lib/lrc.js"></script>
 <script src="lib/ticker.js"></script>
