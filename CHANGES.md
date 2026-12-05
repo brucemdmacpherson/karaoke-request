@@ -1,3 +1,14 @@
+# Karaoke Request System v3.9.55 - Changes (2026-12-04)
+
+Change record: `2026-12-04 | Buddy | Muse | Muse Spark | Delete a singer's whole song history from the dashboard: a confirmed "Delete history" button on the singer detail view, backed by a scoped server delete.`
+
+## NEW in v3.9.55: Delete one singer's song history
+
+- **What Bruce asked for.** The ability to delete a person's song history with a button.
+- **Where the button lives.** The dashboard's History modal: open a singer (their detail view, the one listing every song they have sung) and there is now a red **🗑️ Delete history** button under the hide/show privacy button. Clicking it asks for confirmation first, naming the singer and how many entries will go ("Delete ALL song history for Name (IN)? This removes N entries for this singer only. This cannot be undone."), the same confirmed-destructive pattern as Clear All History for polls. Cancelling changes nothing.
+- **What it deletes, and what it does not.** The new `POST /api/history/delete-singer` (admin only) removes every entry for that singer (name + initials, the key the history views group by) from the host's history store (`history.json`), and saves, so the deletion persists across reloads and devices. Other singers' history, the queue, Tonight's Rotation, and tonight's sung list are untouched: the per-person history and the global history are the same store, and the delete is scoped strictly to the one singer's entries in it. The singer's hidden-from-public flag is cleared too, so if they sing again they start clean. After deletion the singer disappears from the History list, their public "My Song History" lookup returns nothing, and add-from-history / the remembered pick no longer offer their old songs.
+- **Tests.** `tests/delete-singer-history.test.js` boots a throwaway server, seeds two singers' history through the player-sync sung flow, and covers: deleting one singer removes only their entries (the other singer's history, tonight's sung list, and the queue are unchanged), the deletion is on disk in `history.json` and survives a server restart on the same data folder, the remembered pick and the public history lookup no longer offer the deleted singer's songs, a delete with missing name/initials is refused and changes nothing, and the dashboard wiring (button present in the singer detail view, confirmation naming the singer before the request is sent).
+
 # Karaoke Request System v3.9.54 - Changes (2026-12-04)
 
 Change record: `2026-12-04 | Buddy | Muse | Muse Spark | Load diagnostics page with a timestamped load log, warm-up bar that reports real boot progress, and first-load fixes: the prefetch warms the track Play will actually load and Play waits for an in-flight prefetch.`

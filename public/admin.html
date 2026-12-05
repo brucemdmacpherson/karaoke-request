@@ -459,6 +459,12 @@
                 <button id="hideSingerBtn" onclick="toggleHideSinger()" class="px-3 py-2 rounded-lg text-sm font-bold shadow-sm"></button>
                 <span id="hideSingerNote" class="text-xs text-gray-400 ml-2"></span>
             </div>
+
+            <!-- DELETE HISTORY (v3.9.55): wipe this singer's whole song history -->
+            <div class="mb-4">
+                <button onclick="deleteSingerHistory()" class="px-3 py-2 rounded-lg text-sm font-bold shadow-sm bg-red-600 hover:bg-red-700 text-white">🗑️ Delete history</button>
+                <span class="text-xs text-gray-400 ml-2">Removes every song in this singer's history. Other singers are not affected.</span>
+            </div>
             
             <div id="singerDetailList" class="space-y-3 mb-6"></div>
 
@@ -1457,6 +1463,33 @@
             }
             renderHideSingerBtn();
             renderHistorySingers(historyData);
+        }
+
+        // v3.9.55: delete this singer's ENTIRE song history. Confirmed
+        // first, naming the singer and the entry count, like Clear
+        // All History does for polls. The server removes only this
+        // singer's entries from the host's history store, so the
+        // deletion persists; the local list drops the singer and the
+        // detail modal closes, leaving their (now empty) history
+        // view gone from the singers list.
+        async function deleteSingerHistory() {
+            if (!selectedSinger) return;
+            const { name, initials, totalSings } = selectedSinger;
+            if (!confirm(`Delete ALL song history for ${name} (${initials})? This removes ${totalSings} ${totalSings === 1 ? 'entry' : 'entries'} for this singer only. This cannot be undone.`)) return;
+            const res = await adminFetch('/api/history/delete-singer', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ name, initials })
+            });
+            if (!res.ok) {
+                const err = await res.json().catch(() => ({}));
+                return alert(err.error || 'Failed to delete history.');
+            }
+            historyData = historyData.filter(s => !(s.name === name && s.initials === initials));
+            historySettings.hiddenSingers = historySettings.hiddenSingers.filter(k => k !== singerKeyOf(name, initials));
+            selectedSinger = null;
+            closeSingerDetailModal();
+            filterHistorySingers();
         }
 
         function openSingerDetail(name, initials) {
