@@ -39,7 +39,7 @@ const Songbook = require('./public/player/lib/songbook.js');
 
 const app = express();
 const port = Number(process.env.KARAOKE_PORT || 12345);
-const VERSION = '3.9.57';
+const VERSION = '3.9.58';
 
 // === CONFIGURATION (.ENV LOADER) ===
 const envPath = path.join(__dirname, '.env');
