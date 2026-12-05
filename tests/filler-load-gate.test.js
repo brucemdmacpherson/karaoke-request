@@ -411,6 +411,11 @@ function makeEndEngine(opts) {
         // the filler diagnostics log (PR #89); the log sink and
         // the kind helper are stubbed here, the source/reason
         // globals are declared in the extracted source below.
+        // Dec 5, 2026: onTrackEnded also clears the small line
+        // under the now line when a filler track ends; that DOM
+        // helper is stubbed here (its display behavior is
+        // covered by tests/spotify-now-playing.test.js).
+        setNowSubLine: () => {},
         fillerLog: () => {},
         fillerKindForLog: () => 'local file',
         fillerSourceForLog: () => 'auto-start'

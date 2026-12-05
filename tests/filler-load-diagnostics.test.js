@@ -309,6 +309,7 @@ function makeFadeHarness(o) {
         extractFunction(APP_JS, 'isFillerCurrent', false),
         extractFunction(APP_JS, 'fillerPlayingKindForLog', false),
         extractFunction(APP_JS, 'fillerLog', false, 'event, detail'),
+        extractFunction(APP_JS, 'setNowSubLine', false, 'text'),
         extractFunction(APP_JS, 'fadeOutFillerInner', true, 'ms'),
         'this.__fade = fadeOutFillerInner;',
         'this.__setReason = (r) => { fillerStopReason = r; };'
@@ -402,6 +403,7 @@ function makeEndHarness(o) {
         extractFunction(APP_JS, 'fillerConfigured', false),
         extractFunction(APP_JS, 'updateFillerToggleBtn', false),
         extractFunction(APP_JS, 'armFillerMode', true),
+        extractFunction(APP_JS, 'setNowSubLine', false, 'text'),
         extractFunction(APP_JS, 'onTrackEnded', true),
         'this.__end = onTrackEnded;'
     ].join('\n');

@@ -78,6 +78,11 @@ function makeEngine(opts) {
         // sink is a no-op here (the log shapes are pinned by
         // tests/filler-load-diagnostics.test.js).
         fillerLog: () => {},
+        // Dec 5, 2026: onTrackEnded also clears the small line
+        // under the now line when a filler track ends; that DOM
+        // helper is stubbed here (its display behavior is
+        // covered by tests/spotify-now-playing.test.js).
+        setNowSubLine: () => {},
         fillerKindForLog: () => 'spotify',
         fillerSourceForLog: () => 'test',
         stopPlayback: () => {},
