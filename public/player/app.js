@@ -28,6 +28,7 @@ const ResolveLib = window.KaraokeResolve;
 const ServerLink = window.KaraokeServerLink;
 const XmlWrite = window.KaraokeXmlWrite;
 const KeyName = window.KaraokeKeyName;
+const Picker = window.KaraokePicker;
 const Waveform = window.KaraokeWaveform;
 const AudioEndLib = window.KaraokeAudioEnd || null;
 const AddTracks = window.KaraokeAddTracks;
@@ -4806,16 +4807,20 @@ async function handleAcceptRequest(cmd) {
 // old artist + title prefill to see the full list), and the Key
 // column shows note names via lib/keyname.js.
 let changeFileItem = null;
+let changeFileSearchTimer = null;
 
 function openChangeFileDialog(item) {
     if (!item) return;
     changeFileItem = item;
     $('changeFileTitle').textContent = 'Change file for ' + (item.singer || 'singer');
+    // The dashboard picker's subtitle line, in its change-file
+    // form: the song this dialog is about ("artist - title").
+    // (The request-mode subtitle also carries pitch and singer
+    // count; a queued song's file swap has neither to show.)
+    $('changeFileSub').textContent = (item.artist ? item.artist + ' - ' : '') + (item.title || '');
     $('changeFileSearch').value = item.title || '';
     renderChangeFileList();
     $('changeFileDialog').showModal();
-    $('changeFileSearch').focus();
-    $('changeFileSearch').select();
 }
 
 // Dec 5, 2026: the results render as a TABLE in the admin
@@ -4825,23 +4830,55 @@ function openChangeFileDialog(item) {
 // theme (index.html), not the dashboard's colors. A corrupt
 // zip carries the dashboard's red Corrupted badge (in the
 // dark palette) instead of the old "(corrupted zip)" suffix,
-// and stays clickable (v3.9.57: marked, not blocked). A
-// missing file is dimmed with a Missing badge and cannot be
-// picked, as before.
+// and stays clickable (v3.9.57: marked, not blocked).
+//
+// Dec 5, 2026 (parity pass): Bruce live-checked the dialog
+// against the dashboard picker and it still was not the same,
+// so the SEARCH now runs the dashboard's own rules too, via
+// lib/picker.js (the server library-search semantics): folded
+// terms matched against the folded artist + title only, the
+// exact versions of the song (current track pinned first)
+// when the field is cleared, only playable tracks (no
+// missing files, no KCP streaming, no audio-only), capped at
+// 50 rows, and the time cell rounds like the dashboard's
+// fmtPickerTime. The empty state is the dashboard's in-table
+// row, and there is no result-count line, as in the
+// dashboard. The dialog searches the player's own live
+// library rather than the server's backup of it: the player
+// is where the library lives, and the backup is made from
+// it, so the rows are the same set, fresher.
 function renderChangeFileList() {
+    const item = changeFileItem;
     const query = $('changeFileSearch').value.trim();
-    const visible = state.library.filter(t => t.kind !== 'audio');
-    const results = Search.searchTracks(visible, query, 100);
+    const versionsView = !query;
+    const results = versionsView
+        ? (item ? Picker.versions(state.library, item.artist || '', item.title || '', item.trackId || '') : [])
+        : Picker.search(state.library, query);
     const list = $('changeFileList');
     list.innerHTML = '';
     if (!results.length) {
-        $('changeFileStatus').textContent = 'No tracks match. Try different words.';
+        const row = document.createElement('tr');
+        const cell = document.createElement('td');
+        cell.colSpan = 5;
+        cell.className = 'change-file-empty';
+        cell.textContent = 'No tracks match. Try different words, or dismiss the request.';
+        row.appendChild(cell);
+        list.appendChild(row);
+        // The dashboard's versions-empty status, minus its
+        // "send it to Needs Attention" clause: that button
+        // acts on an admin inbox request, and this dialog
+        // works on a song already in the queue, so there is
+        // nothing to send. The search view leaves the status
+        // blank, as the dashboard's search does.
+        $('changeFileStatus').textContent = versionsView
+            ? 'No version of this song is in the library. Try the search.'
+            : '';
         return;
     }
-    $('changeFileStatus').textContent = results.length + ' track(s). Click one to use it for this singer.';
+    $('changeFileStatus').textContent = '';
     for (const track of results) {
         const row = document.createElement('tr');
-        row.className = 'change-file-row' + (track.missing ? ' missing' : '');
+        row.className = 'change-file-row';
         const artistCell = document.createElement('td');
         artistCell.textContent = track.artist || '';
         row.appendChild(artistCell);
@@ -4855,13 +4892,6 @@ function renderChangeFileList() {
             titleCell.appendChild(document.createTextNode(' '));
             titleCell.appendChild(badge);
         }
-        if (track.missing) {
-            const badge = document.createElement('span');
-            badge.className = 'missing-badge';
-            badge.textContent = 'Missing';
-            titleCell.appendChild(document.createTextNode(' '));
-            titleCell.appendChild(badge);
-        }
         row.appendChild(titleCell);
         const albumCell = document.createElement('td');
         albumCell.textContent = track.lyrxAlbum || '';
@@ -4870,9 +4900,9 @@ function renderChangeFileList() {
         keyCell.textContent = KeyName.keyName(track.lyrxPitchKey) || '';
         row.appendChild(keyCell);
         const timeCell = document.createElement('td');
-        timeCell.textContent = track.durationMs > 0 ? fmtTime(track.durationMs / 1000) : '';
+        timeCell.textContent = Picker.fmtTimeMs(track.durationMs);
         row.appendChild(timeCell);
-        if (!track.missing) row.addEventListener('click', () => applyChangeFile(track));
+        row.addEventListener('click', () => applyChangeFile(track));
         list.appendChild(row);
     }
 }
@@ -6398,7 +6428,13 @@ function wireUI() {
         changeFileItem = null;
         $('changeFileDialog').close();
     });
-    $('changeFileSearch').addEventListener('input', renderChangeFileList);
+    // The dashboard picker debounces its manual search by
+    // 200 ms; the player dialog does the same (and matches the
+    // player's own library search debounce above).
+    $('changeFileSearch').addEventListener('input', () => {
+        clearTimeout(changeFileSearchTimer);
+        changeFileSearchTimer = setTimeout(renderChangeFileList, 200);
+    });
     $('singerBtn').addEventListener('click', () => {
         // The singer window reads the venue's background, logo, and
         // overlays from IndexedDB itself (v3.9.8: venue-scoped keys),
