@@ -73,6 +73,13 @@ function makeEngine(opts) {
             }
         },
         $: el,
+        // Filler load-diagnostics logging (Workstream C): the
+        // extracted functions log their filler decisions; the log
+        // sink is a no-op here (the log shapes are pinned by
+        // tests/filler-load-diagnostics.test.js).
+        fillerLog: () => {},
+        fillerKindForLog: () => 'spotify',
+        fillerSourceForLog: () => 'test',
         stopPlayback: () => {},
         saveSetting: async () => {},
         saveQueueSession: () => {},
