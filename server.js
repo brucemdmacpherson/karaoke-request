@@ -2380,7 +2380,14 @@ app.get('/api/admin/venues/:id/library-search', requireAdmin, (req, res) => {
         key: String(t.lyrxPitchKey || ''),
         timeMs: (t.durationMs === undefined || t.durationMs === null) ? -1 : (isNaN(parseInt(t.durationMs)) ? -1 : parseInt(t.durationMs)),
         kind: String(t.kind || ''),
-        fileName: String(t.lyrxPath || '').split('/').filter(Boolean).pop() || ''
+        fileName: String(t.lyrxPath || '').split('/').filter(Boolean).pop() || '',
+        // v3.9.57: the corrupted-zip mark from the library
+        // record (set by the player when a load or prefetch
+        // found the zip unopenable/unreadable); the picker
+        // shows it as a badge. Marking only: the row stays
+        // pickable.
+        corrupted: !!t.corrupted,
+        corruptedReason: t.corrupted ? String(t.corrupted.reason || '') : ''
     });
     if (String(req.query.mode || 'search') === 'versions') {
         const artist = String(req.query.artist || '');
