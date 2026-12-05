@@ -3183,8 +3183,12 @@
         // in the player. The picker searches the server's library
         // database (the full library, via /library-search) and shows
         // Artist, Title, Album, Key, and Time. The search is
-        // pre-filled with the requested title and artist and is
-        // editable. One click attaches the track and sends it to
+        // pre-filled with the requested title only (v3.9.52) and is
+        // editable, and it RUNS on open with that prefilled query
+        // (Dec 5, 2026: it used to load only the exact versions,
+        // which came up empty on any artist/title mismatch, and
+        // the songs appeared only after the host edited the
+        // field). One click attaches the track and sends it to
         // the player. Two modes: 'request' (Accept a singer
         // request) and 'change-file' (swap the track of a queued
         // song, from Tonight's Rotation or from the player).
@@ -3284,7 +3288,21 @@
             document.getElementById('trackPickerDismissBtn').style.display = isChange ? 'none' : '';
             document.getElementById('trackPickerStatus').textContent = '';
             document.getElementById('trackPickerModal').classList.remove('hidden');
-            loadTrackPickerVersions();
+            // Dec 5, 2026: run the SEARCH with the prefilled
+            // query on open, not just the exact-versions load.
+            // The versions load alone came up empty whenever
+            // the request's artist/title differed at all from
+            // the library's (a dotted "Mr. Mister" against the
+            // library's "Mr Mister", a missing artist), and
+            // then nothing else ran until the host edited the
+            // search field: Bruce had to click in and delete a
+            // character before any songs appeared. The search
+            // is what an edit runs, so run it now; clearing
+            // the field still routes back to the exact
+            // versions (searchTrackPicker's empty-query path),
+            // which is also where the Needs Attention button
+            // is decided.
+            searchTrackPicker(document.getElementById('trackPickerSearch').value);
         }
         function closeTrackPicker() {
             trackPickerCtx = null;
