@@ -2,13 +2,22 @@
 // Pure logic, no DOM: works in the browser (window.KaraokeSync)
 // and in Node (require), like lib/cdg.js and lib/lrc.js.
 //
-// Two offsets combine:
+// Three offsets combine:
 //   track offset  - per library track, saved on the track record
 //                   as syncOffsetMs (persisted through the library
 //                   serialize / IndexedDB / server-backup path).
 //   system offset - one player-level setting (systemSyncOffsetMs),
 //                   persisted with the other player settings.
-// Effective offset = system + track. Each slider is -300..+300 ms.
+//   base offset   - a fixed +200 ms correction baked into the
+//                   render (BASE_OFFSET_MS below), measured on
+//                   Bruce's live setup: with both sliders at 0 the
+//                   lyrics still ran 200 ms ahead of the audio on
+//                   every track, so the correction is global and
+//                   is NOT a slider and never shows on one. The
+//                   System sync slider still starts at / displays
+//                   0; the base sits underneath it.
+// Effective offset = base + system + track. Each slider is
+// -300..+300 ms; the base is outside those clamps.
 //
 // Sign convention: a POSITIVE offset means the graphics are
 // rendered LATER relative to the audio. The graphics clock is
@@ -30,6 +39,12 @@
     var MIN_MS = -300;
     var MAX_MS = 300;
 
+    // The baked-in global lyrics correction (see the header):
+    // +200 ms on every track, measured live by Bruce
+    // (Dec 5, 2026). Positive, so graphics render 200 ms later
+    // than the sliders alone would put them.
+    var BASE_OFFSET_MS = 200;
+
     function clampOffsetMs(value) {
         var n = Number(value);
         if (!isFinite(n)) return 0;
@@ -48,6 +63,13 @@
         // deliberately NOT clamped, so +300 track and +300 system
         // really do shift by 600 ms.
         return clampOffsetMs(trackValue) + clampOffsetMs(systemValue);
+    }
+
+    // The offset the renderer actually uses: the baked-in base
+    // correction plus the two slider offsets. The base is NOT
+    // clamped to the slider range (it is not a slider value).
+    function effectiveWithBaseMs(trackValue, systemValue) {
+        return BASE_OFFSET_MS + effectiveOffsetMs(trackValue, systemValue);
     }
 
     // The position the graphics renderer should use for a given
@@ -72,9 +94,11 @@
     return {
         MIN_MS: MIN_MS,
         MAX_MS: MAX_MS,
+        BASE_OFFSET_MS: BASE_OFFSET_MS,
         clampOffsetMs: clampOffsetMs,
         trackOffsetMs: trackOffsetMs,
         effectiveOffsetMs: effectiveOffsetMs,
+        effectiveWithBaseMs: effectiveWithBaseMs,
         graphicsPositionSeconds: graphicsPositionSeconds,
         sliderValueForTrack: sliderValueForTrack
     };

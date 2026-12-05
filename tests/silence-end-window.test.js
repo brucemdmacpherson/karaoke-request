@@ -212,6 +212,9 @@ async function seedPlayingSong(engine) {
     const item = { queueId: 'q1', trackId: 't1', singer: 'Bruce', artist: 'Test Artist', title: 'Test Title', kind: 'cdg', rotation: 1, paused: false };
     engine.state.queue.state.queue.push(item);
     engine.state.queue.state.nowPlaying = 'q1';
+    // Auto start now loads unchecked (the host enables it for
+    // the session): these scenarios run with it on.
+    await engine.saveSetting('autoMusic', true);
     await engine.setFiller(true);
     await engine.loadTrack(item, true);
     assert.ok(engine.state.current, 'track loaded');
