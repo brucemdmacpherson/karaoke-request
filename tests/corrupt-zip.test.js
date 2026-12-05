@@ -250,6 +250,12 @@ function makeWarmEngine(opts) {
     sandbox.window = sandbox;
     vm.createContext(sandbox);
     const src = [
+        // v3.9.57 merge: sanitiseTrack now also carries the
+        // per-track sync offset (PR #87), which runs through
+        // clampSyncMs; extract it too, with SyncLib absent so
+        // its inline fallback clamp is what runs here.
+        'const SyncLib = window.KaraokeSync || null;',
+        extractFn(APP_JS, 'clampSyncMs', false),
         extractFn(APP_JS, 'sanitiseTrack', false),
         extractFn(APP_JS, 'markTrackCorrupted', true),
         extractFn(APP_JS, 'buildWarmCache', true),
