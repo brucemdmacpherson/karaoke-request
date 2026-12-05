@@ -425,7 +425,10 @@ function onSilenceCutover(endWindow) {
     if (c !== silenceCurrentTrack || !silenceAudioHeard) return;
     const remaining = silenceRemainingSeconds(c);
     if (remaining === null || remaining > SILENCE_MIN_REMAINING_S) return;
-    if (!fillerLooksStartable()) return;
+    if (!fillerLooksStartable()) {
+        fillerLog('start skipped', 'reason=silence cutover gate: filler does not look startable (auto music off, or the configured source is not ready); source=auto-start (silence cutover); filler=' + fillerKindForLog());
+        return;
+    }
     setStatus('Silent ending: starting filler music over the quiet tail.');
     onTrackEnded();
 }
@@ -1295,6 +1298,7 @@ async function playFillerFile(file, fadeMs) {
         ensureAudio();
         audioBuf = await audioCtx.decodeAudioData(await file.arrayBuffer());
     } catch (e) {
+        fillerLog('error', 'filler=local file; file=' + file.name + '; error=' + (e && e.message ? e.message : e));
         setFillerStatus('Could not play filler file ' + file.name + ': ' + (e && e.message ? e.message : e));
         return false;
     }
@@ -1310,6 +1314,7 @@ async function playFillerFile(file, fadeMs) {
     applyGain();
     const ok = finishLoad(current, true);
     if (ok) {
+        fillerLog('started', 'source=' + fillerSourceForLog() + '; filler=local file; identity=' + label + '; file=' + file.name);
         setFillerStatus('Playing filler: ' + label);
         // v3.9.34: the fade-in runs in the background, it is not
         // awaited here. playFillerFile is awaited by the poll
@@ -1322,6 +1327,7 @@ async function playFillerFile(file, fadeMs) {
         // raises it from there without holding anyone up.
         fadeLocalTo(1, fadeMs || FADE_MS).catch(() => {});
     } else {
+        fillerLog('error', 'filler=local file; file=' + file.name + '; error=the player refused to load the filler track (finishLoad returned false)');
         fadeLevel = 1;
         applyGain();
     }
@@ -1908,6 +1914,67 @@ function loadLog(event, detail) {
     } catch (e) {}
 }
 
+// Filler diagnostics (2026-12-05): Bruce asked for the load log
+// to capture what the filler music is doing, so a silent gap can
+// be diagnosed from the same copied log as a slow load. Every
+// filler entry is an ordinary loadLog entry whose event starts
+// with "filler ", so load-diagnostics.html shows them with no
+// page changes. LOGGING ONLY: nothing here changes any filler
+// decision, gate, or timing.
+//
+// Event shapes (detail is "; "-joined key=value pairs):
+//   filler start requested  source=<who asked>; filler=<kind>;
+//                           mode=<on|off>; configured=<yes|no>
+//   filler started          source=<who asked>; filler=spotify,
+//                           identity=<playlist label or Liked
+//                           Songs> [; playlist=<id>], or
+//                           filler=local file, identity=<label>
+//                           [; file=<file name>]
+//   filler start skipped    reason=<why>; source=<who asked>;
+//                           filler=<kind>
+//   filler start retry      reason=<why>; source=...; filler=...
+//   filler mode armed       source=<who asked>; filler=<kind>
+//   filler stop requested   reason=<why>; filler=<kind playing>
+//   filler stopped          reason=<why>; filler=<kind stopped>
+//   filler stop skipped     reason=fade-out superseded by a
+//                           newer action; filler=<kind>
+//   filler track changed    filler=spotify; track=<label>;
+//                           uri=<spotify uri> (a local start is
+//                           itself a new track, so local filler
+//                           logs each file as "filler started")
+//   filler error            filler=<kind>; error=<what went wrong>
+//
+// Sources: auto-start (song ended / filler track ended / boot
+// resume / silence cutover), manual (the player's Start/Stop
+// filler button and the player settings), dashboard command
+// (commands from the admin dashboard), direct call (anything
+// else, e.g. the test API).
+//
+// Gate note: on main there is no stop latch and no karaokeBusy()
+// predicate; those arrive with PR #85 (open, unmerged). The busy
+// gate on main is startFillerTrack's state.current check (and
+// setFiller's loaded-song check), logged below as
+// reason=karaoke track loaded. A manual stop is logged as
+// "filler stop requested" / "filler stopped" with
+// reason=manual stop; when the #85 latch lands, its set and
+// reset belong in this log too (reason=stop latch).
+let fillerStartSource = '';
+let fillerStopReason = '';
+function fillerKindForLog() {
+    return (state.settings && state.settings.fillerSource) === 'spotify' ? 'spotify' : 'local file';
+}
+function fillerPlayingKindForLog() {
+    if (state.spotifyFillerPlaying) return 'spotify';
+    if (isFillerCurrent()) return 'local file';
+    return fillerKindForLog();
+}
+function fillerSourceForLog() {
+    return (typeof fillerStartSource !== 'undefined' && fillerStartSource) || 'direct call';
+}
+function fillerLog(event, detail) {
+    loadLog('filler ' + event, detail || '');
+}
+
 async function loadTrack(item, autoplay, depth, fadeInMs, fadeOutMs) {
     // A singer track always wins over filler, but it fades the
     // filler out instead of cutting it off (v3.9.12, v3.9.27).
@@ -1923,6 +1990,8 @@ async function loadTrack(item, autoplay, depth, fadeInMs, fadeOutMs) {
     // passes none and starts at full volume.
     const isFillerItem = String(item.queueId || '').indexOf('filler-') === 0;
     if (!isFillerItem && (state.spotifyFillerPlaying || isFillerCurrent())) {
+        fillerStopReason = 'track load (a singer track is loading)';
+        fillerLog('stop requested', 'reason=track load (a singer track is loading); filler=' + fillerPlayingKindForLog());
         await fadeOutFiller(fadeOutMs || CROSSFADE_MS);
     }
     if (!isFillerItem) cancelFade();
@@ -2580,11 +2649,12 @@ async function onTrackEnded() {
         // the mode is armed and the filler restarts anyway, so
         // Auto start alone keeps the gap filled.
         if (autoMusicOn() && (state.filler || fillerConfigured())) {
+            fillerStartSource = 'auto-start (filler track ended)';
             await armFillerMode();
             // v3.9.27: the filler that follows a finished song
             // fades in over CROSSFADE_MS, the song-to-song
             // crossfade, not the plain start fade.
-            if (await startFillerTrack(CROSSFADE_MS)) return;
+            if (await startFillerTrack(CROSSFADE_MS)) { fillerStartSource = ''; return; }
             // v3.9.53: filler is configured, so a failed restart
             // gets one retry and then dead air with the reason in
             // the filler status; Auto start must never hand the
@@ -2592,9 +2662,15 @@ async function onTrackEnded() {
             // waiting singer below survives only when no filler
             // is configured at all (v3.9.26).
             if (fillerConfigured()) {
-                if (await startFillerTrack(CROSSFADE_MS)) return;
+                fillerLog('start retry', 'reason=the restart failed once; source=auto-start (filler track ended); filler=' + fillerKindForLog());
+                if (await startFillerTrack(CROSSFADE_MS)) { fillerStartSource = ''; return; }
+                fillerLog('start skipped', 'reason=retry failed, leaving dead air rather than starting the waiting singer; source=auto-start (filler track ended); filler=' + fillerKindForLog());
+                fillerStartSource = '';
                 return;
             }
+            fillerStartSource = '';
+        } else {
+            fillerLog('start skipped', 'reason=' + (!autoMusicOn() ? 'auto music (Auto start) is off' : 'filler is not configured and the mode is off') + '; source=auto-start (filler track ended); filler=' + fillerKindForLog());
         }
         const waiting = state.queue.state.queue.some(x => !x.paused);
         if (waiting) {
@@ -2637,6 +2713,7 @@ async function onTrackEnded() {
         // filler, so Auto start no longer needs a first manual
         // Start Filler push before it does anything.
         if (autoMusicOn() && (state.filler || fillerConfigured())) {
+            fillerStartSource = 'auto-start (song ended)';
             await armFillerMode();
             state.current = null;
             // v3.9.27: the filler that follows a finished song
@@ -2647,14 +2724,21 @@ async function onTrackEnded() {
                 // One retry: a transient start failure (a Spotify
                 // device not ready yet, a folder restore racing
                 // the song end) must not cost the gap its filler.
+                fillerLog('start retry', 'reason=the first start attempt failed at song end; source=auto-start (song ended); filler=' + fillerKindForLog());
                 started = await startFillerTrack(CROSSFADE_MS);
+                if (!started) {
+                    fillerLog('start skipped', 'reason=retry failed, leaving dead air rather than advancing the queue while filler is configured; source=auto-start (song ended); filler=' + fillerKindForLog());
+                }
             }
+            fillerStartSource = '';
             if (started) {
                 broadcastQueue();
                 return;
             }
             fillerFailedAtSongEnd = true;
             fillerBlocksAdvance = fillerConfigured();
+        } else {
+            fillerLog('start skipped', 'reason=' + (!autoMusicOn() ? 'auto music (Auto start) is off' : 'filler is not configured and the mode is off') + '; source=auto-start (song ended); filler=' + fillerKindForLog());
         }
         // v3.9.38: res is null when the song was already marked
         // sung at 90% (or by the dashboard while it played):
@@ -3589,6 +3673,7 @@ async function applyServerCommand(cmd) {
             if (cmd.format !== undefined) await saveSetting('tickerFormat', cmd.format);
             applySettingsToUI();
         } else if (cmd.type === 'filler') {
+            fillerStartSource = 'dashboard command';
             await setFiller(!!cmd.on);
         } else if (cmd.type === 'filler-source') {
             // Dashboard filler source selector (v3.9.12). The
@@ -3600,8 +3685,11 @@ async function applyServerCommand(cmd) {
                 await saveSetting('fillerSource', cmd.source);
                 applySettingsToUI();
                 if (state.filler) {
+                    fillerStopReason = 'dashboard command (filler source change)';
                     await fadeOutFiller();
+                    fillerStartSource = 'dashboard command (filler source change)';
                     await startFillerTrack();
+                    fillerStartSource = '';
                 }
             }
         } else if (cmd.type === 'filler-volume') {
@@ -3628,8 +3716,12 @@ async function applyServerCommand(cmd) {
             await saveSetting('autoMusic', !!cmd.on);
             applySettingsToUI();
             if (cmd.on && fillerConfigured() && !state.current && !state.spotifyFillerPlaying) {
+                fillerStartSource = 'dashboard command (filler-auto on)';
                 await armFillerMode();
                 await startFillerTrack();
+                fillerStartSource = '';
+            } else if (cmd.on) {
+                fillerLog('start skipped', 'reason=' + (!fillerConfigured() ? 'filler is not configured' : (state.current ? 'karaoke track loaded' : 'Spotify filler already playing')) + '; source=dashboard command (filler-auto on); filler=' + fillerKindForLog());
             }
         } else if (cmd.type === 'spotify-playlist') {
             // Dashboard Spotify playlist picker (v3.9.12). If the
@@ -3638,8 +3730,11 @@ async function applyServerCommand(cmd) {
             await saveSetting('spotifyPlaylistId', cmd.playlistId || '');
             applySettingsToUI();
             if (state.filler && state.settings && state.settings.fillerSource === 'spotify') {
+                fillerStopReason = 'dashboard command (Spotify playlist change)';
                 await fadeOutFiller();
+                fillerStartSource = 'dashboard command (Spotify playlist change)';
                 await startFillerTrack();
+                fillerStartSource = '';
             }
         }
     } catch (e) {
@@ -3999,18 +4094,28 @@ async function fadeOutFiller(ms) {
 
 async function fadeOutFillerInner(ms) {
     ms = ms || FADE_MS;
+    const stopReason = fillerStopReason || 'filler stop requested';
+    fillerStopReason = '';
+    const playingKind = fillerPlayingKindForLog();
     if (state.spotifyFillerPlaying) {
         const done = await fadeSpotifyTo(0, ms);
-        if (!done) return false;
+        if (!done) {
+            fillerLog('stop skipped', 'reason=fade-out superseded by a newer action; filler=' + playingKind);
+            return false;
+        }
         pauseSpotifyFiller();
         spotifyFadeLevel = 1;
         applySpotifyVolume();
         setFillerStatus('Filler music stopped.');
+        fillerLog('stopped', 'reason=' + stopReason + '; filler=spotify');
         return true;
     }
     if (isFillerCurrent()) {
         const done = await fadeLocalTo(0, ms);
-        if (!done) return false;
+        if (!done) {
+            fillerLog('stop skipped', 'reason=fade-out superseded by a newer action; filler=' + playingKind);
+            return false;
+        }
         stopPlayback();
         state.current = null;
         $('nowLine').textContent = 'Nothing playing';
@@ -4022,6 +4127,7 @@ async function fadeOutFillerInner(ms) {
         fadeLevel = 1;
         applyGain();
         setFillerStatus('Filler music stopped.');
+        fillerLog('stopped', 'reason=' + stopReason + '; filler=local file');
         return true;
     }
     return false;
@@ -4031,8 +4137,22 @@ async function fadeOutFillerInner(ms) {
 // start from silence, CROSSFADE_MS when this filler follows a
 // song that just ended.
 async function startFillerTrack(fadeMs) {
-    if (!state.filler || state.current) return false;
-    if (state.spotifyFillerPlaying) return false;
+    fillerLog('start requested', 'source=' + fillerSourceForLog() +
+        '; filler=' + fillerKindForLog() +
+        '; mode=' + (state.filler ? 'on' : 'off') +
+        '; configured=' + (fillerConfigured() ? 'yes' : 'no'));
+    if (!state.filler) {
+        fillerLog('start skipped', 'reason=filler mode is off; source=' + fillerSourceForLog() + '; filler=' + fillerKindForLog());
+        return false;
+    }
+    if (state.current) {
+        fillerLog('start skipped', 'reason=karaoke track loaded (' + ((state.current.item && state.current.item.title) || state.current.title || 'unknown title') + '); source=' + fillerSourceForLog() + '; filler=' + fillerKindForLog());
+        return false;
+    }
+    if (state.spotifyFillerPlaying) {
+        fillerLog('start skipped', 'reason=Spotify filler already playing; source=' + fillerSourceForLog() + '; filler=' + fillerKindForLog());
+        return false;
+    }
     if ((state.settings && state.settings.fillerSource) === 'spotify') {
         return startSpotifyFiller(fadeMs);
     }
@@ -4052,6 +4172,12 @@ async function startFillerTrack(fadeMs) {
     // filler music any more.
     const file = await pickFillerFolderFile();
     if (!file) {
+        fillerLog('start skipped', 'reason=' + (!fillerHandle
+            ? 'not configured (no filler folder picked)'
+            : (!fillerFolderAttached
+                ? 'filler folder not attached (permission needed, use Reconnect)'
+                : 'no playable audio files in the filler folder')) +
+            '; source=' + fillerSourceForLog() + '; filler=local file');
         setFillerStatus('Pick a filler folder in the player settings to use local filler music.');
         return false;
     }
@@ -4086,6 +4212,7 @@ async function armFillerMode() {
     state.filler = true;
     await saveSetting('filler', true);
     updateFillerToggleBtn();
+    fillerLog('mode armed', 'source=' + fillerSourceForLog() + '; filler=' + fillerKindForLog());
 }
 
 // v3.9.12: setFiller is async now, because stopping fades out
@@ -4093,6 +4220,8 @@ async function armFillerMode() {
 // action: it starts the filler even when singers are waiting,
 // filling the gap until the host starts the next singer.
 async function setFiller(on) {
+    const requestSource = fillerStartSource || 'manual';
+    fillerStartSource = requestSource;
     state.filler = !!on;
     // v3.9.37: persist the mode, so a tab reload restores it
     // (see the filler setting). Every path that changes the
@@ -4107,6 +4236,10 @@ async function setFiller(on) {
         if (fillerFadeOutPromise) await fillerFadeOutPromise;
         if (!state.current && !state.spotifyFillerPlaying) {
             await startFillerTrack();
+        } else if (state.spotifyFillerPlaying) {
+            fillerLog('start skipped', 'reason=Spotify filler already playing; source=' + requestSource + '; filler=spotify');
+        } else if (isFillerCurrent()) {
+            fillerLog('start skipped', 'reason=local filler already playing; source=' + requestSource + '; filler=local file');
         } else if (state.current && !isFillerCurrent()) {
             // v3.9.34: a song is loaded (playing or paused), so
             // the filler cannot start over it. The mode is on
@@ -4115,8 +4248,11 @@ async function setFiller(on) {
             // the dashboard shows, so the host knows to finish
             // or clear the song first.
             setFillerStatus('Filler is on, but a song is loaded. Finish or clear the song to hear filler music.');
+            fillerLog('start skipped', 'reason=karaoke track loaded; source=' + requestSource + '; filler=' + fillerKindForLog());
         }
     } else {
+        fillerStopReason = requestSource === 'manual' ? 'manual stop' : requestSource + ' (filler off)';
+        fillerLog('stop requested', 'reason=' + fillerStopReason + '; filler=' + fillerPlayingKindForLog());
         // v3.9.34: the fade-out runs in the background, it is
         // not awaited here. setFiller is awaited by the poll
         // round (a dashboard filler command), so awaiting a 3 s
@@ -4128,6 +4264,7 @@ async function setFiller(on) {
         fadeOutFiller().catch(() => {});
         setFillerStatus('Filler music is off.');
     }
+    fillerStartSource = '';
 }
 
 // --- Spotify filler (v3.9.6) -------------------------------------------------
@@ -4383,6 +4520,7 @@ function spotifyFillerStatus(text) {
 
 async function startSpotifyFiller(fadeMs) {
     if (!state.spotifyTokens) {
+        fillerLog('start skipped', 'reason=not configured (Spotify account not linked); source=' + fillerSourceForLog() + '; filler=spotify');
         spotifyFillerStatus('Link your Spotify account to use Spotify filler.');
         return false;
     }
@@ -4395,6 +4533,7 @@ async function startSpotifyFiller(fadeMs) {
     // stale load-time failure.
     if (!state.spotifyProfile) await refreshSpotifyProfile();
     if (!spotifyPremiumOk()) {
+        fillerLog('start skipped', 'reason=Spotify account is not Premium (or the profile could not be read); source=' + fillerSourceForLog() + '; filler=spotify');
         spotifyFillerStatus('Spotify playback needs a Premium account.');
         return false;
     }
@@ -4406,11 +4545,15 @@ async function startSpotifyFiller(fadeMs) {
     // start has taken effect.
     const prevUri = lastSpotifyFillerTrackUri;
     // A local filler track gives way to the Spotify filler.
-    if (isFillerCurrent()) await fadeOutFiller();
+    if (isFillerCurrent()) {
+        fillerStopReason = 'source switch (local filler gives way to Spotify filler)';
+        await fadeOutFiller();
+    }
     const client = spotifyClient();
     try {
         const deviceId = await ensureSpotifyPlayer();
         if (!deviceId) {
+            fillerLog('start skipped', 'reason=Spotify player is not ready yet; source=' + fillerSourceForLog() + '; filler=spotify');
             spotifyFillerStatus('Spotify player is not ready yet.');
             return false;
         }
@@ -4453,6 +4596,7 @@ async function startSpotifyFiller(fadeMs) {
             } else if (playlistUris) {
                 spotifyFadeLevel = 1;
                 applySpotifyVolume();
+                fillerLog('start skipped', 'reason=the selected Spotify playlist has no tracks; source=' + fillerSourceForLog() + '; filler=spotify; playlist=' + playlistId);
                 spotifyFillerStatus('No tracks found in that Spotify playlist.');
                 return false;
             } else {
@@ -4464,6 +4608,7 @@ async function startSpotifyFiller(fadeMs) {
             if (!uris.length) {
                 spotifyFadeLevel = 1;
                 applySpotifyVolume();
+                fillerLog('start skipped', 'reason=no Liked Songs found on this Spotify account; source=' + fillerSourceForLog() + '; filler=spotify');
                 spotifyFillerStatus('No Liked Songs found on this Spotify account.');
                 return false;
             }
@@ -4474,6 +4619,7 @@ async function startSpotifyFiller(fadeMs) {
         state.spotifyFillerPlaying = true;
         state.spotifyPauseIntentional = false;
         state.spotifyLastTrackUri = '';
+        fillerLog('started', 'source=' + fillerSourceForLog() + '; filler=spotify; identity=' + label + (playlistId ? '; playlist=' + playlistId : ''));
         $('nowLine').textContent = 'Filler music (Spotify): ' + label;
         setFillerStatus('Playing filler (Spotify): ' + label);
         broadcastState();
@@ -4501,6 +4647,7 @@ async function startSpotifyFiller(fadeMs) {
     } catch (e) {
         spotifyFadeLevel = 1;
         applySpotifyVolume();
+        fillerLog('error', 'filler=spotify; error=' + (e && e.message ? e.message : e));
         spotifyFillerStatus('Spotify filler could not start: ' + (e && e.message ? e.message : e));
         return false;
     }
@@ -4540,7 +4687,10 @@ async function advanceSpotifyFillerIfStale(deviceId, prevUri) {
         if (!playback || !playback.item || !playback.item.uri) continue; // state lagging: try again
         if (!playback.is_playing) continue; // play has not taken effect yet: try again
         if (playback.item.uri !== prevUri) return; // already a new song: nothing to skip
-        try { await spotifyClient().next(deviceId); } catch (e) { /* leave playback alone */ }
+        try {
+            await spotifyClient().next(deviceId);
+            fillerLog('track changed', 'filler=spotify; reason=skipped past the track the filler stopped on; uri=' + prevUri);
+        } catch (e) { /* leave playback alone */ }
         return;
     }
 }
@@ -4569,12 +4719,16 @@ async function verifySpotifyFillerPlaying(deviceId) {
         if (!state.filler || !state.spotifyFillerPlaying) return;
         try { playback = await spotifyClient().getPlaybackState(); } catch (e) { return; }
         if (!playback || !playback.is_playing) {
-            if (playback) spotifyFillerStatus('Spotify filler is paused on Spotify. Press play in Spotify or restart the filler.');
+            if (playback) {
+                fillerLog('error', 'filler=spotify; error=Spotify filler is paused on Spotify after starting (not playing on this player)');
+                spotifyFillerStatus('Spotify filler is paused on Spotify. Press play in Spotify or restart the filler.');
+            }
             return;
         }
     }
     const activeId = playback.device && playback.device.id;
     if (activeId && deviceId && activeId !== deviceId) {
+        fillerLog('error', 'filler=spotify; error=Spotify is playing on ' + (playback.device.name || 'another device') + ', not on this player tab');
         spotifyFillerStatus('Spotify is playing on ' + (playback.device.name || 'another device') + ', not on this player tab. Transfer playback to Karaoke Player Filler in Spotify.');
     }
 }
@@ -4607,6 +4761,7 @@ function onSpotifyPlayerState(s) {
     if (uri) lastSpotifyFillerTrackUri = uri;
     if (uri && state.spotifyLastTrackUri && uri !== state.spotifyLastTrackUri) {
         state.spotifyLastTrackUri = uri;
+        fillerLog('track changed', 'filler=spotify; track=' + (track ? spotifyTrackLabel(track) : '') + '; uri=' + uri);
         if (track) $('nowLine').textContent = 'Filler music (Spotify): ' + spotifyTrackLabel(track);
         // Auto music (v3.9.12): a new filler track is just the
         // next song in the gap; the waiting singer starts when
@@ -4720,6 +4875,8 @@ async function resumePlayback() {
     // CROSSFADE_MS: the 6 s crossfade waited out before the song
     // even started loading, so Play took ~6 s to produce music.
     if (state.spotifyFillerPlaying || isFillerCurrent()) {
+        fillerStopReason = 'Play pressed (a singer takes the stage)';
+        fillerLog('stop requested', 'reason=Play pressed (a singer takes the stage); filler=' + fillerPlayingKindForLog());
         await fadeOutFiller(PLAY_FADE_MS);
         await loadNowPlaying(true, undefined, PLAY_FADE_MS);
         return;
@@ -5202,7 +5359,11 @@ function wireUI() {
     const fillerSourceSel = $('fillerSourceSel');
     if (fillerSourceSel) fillerSourceSel.addEventListener('change', () => {
         if (state.filler) {
-            fadeOutFiller().then(() => startFillerTrack());
+            fillerStopReason = 'manual (filler source change in player settings)';
+            fadeOutFiller().then(() => {
+                fillerStartSource = 'manual (filler source change in player settings)';
+                return startFillerTrack();
+            }).then(() => { fillerStartSource = ''; });
         }
     });
     // Singer-display media (v3.9.3): file inputs store the blob in
@@ -5642,7 +5803,12 @@ async function init() {
     // the way; a tab that never had Start Filler pushed no
     // longer boots into silence.
     if (autoMusicOn() && fillerConfigured() && !state.current && !state.spotifyFillerPlaying) {
-        armFillerMode().then(() => startFillerTrack()).catch(() => {});
+        fillerStartSource = 'auto-start (boot resume)';
+        armFillerMode().then(() => startFillerTrack()).then(() => { fillerStartSource = ''; }).catch(() => { fillerStartSource = ''; });
+    } else if (autoMusicOn() && fillerConfigured()) {
+        fillerLog('start skipped', 'reason=karaoke track loaded or filler already playing at boot; source=auto-start (boot resume); filler=' + fillerKindForLog());
+    } else if (autoMusicOn() && state.filler) {
+        fillerLog('start skipped', 'reason=not configured (no Spotify link, no filler folder stored); source=auto-start (boot resume); filler=' + fillerKindForLog());
     }
     decoder.render(cdgCtx);
     requestAnimationFrame(tick);

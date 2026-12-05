@@ -3,7 +3,10 @@
 // dependencies; also loads in Node for tests (module.exports
 // when available).
 //
-// app.js appends one entry per track-load and warm-up stage:
+// app.js appends one entry per track-load and warm-up stage,
+// and one per filler-music event (event names starting with
+// "filler ": start requested / started / start skipped /
+// stopped / track changed / error, each with its reason):
 // { t: wall-clock ISO time, ms: elapsed since this page
 // session's first entry, event, detail }. Entries persist in
 // localStorage as a ring buffer (newest last, capped), so the
