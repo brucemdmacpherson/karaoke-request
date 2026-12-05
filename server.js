@@ -39,7 +39,7 @@ const Songbook = require('./public/player/lib/songbook.js');
 
 const app = express();
 const port = Number(process.env.KARAOKE_PORT || 12345);
-const VERSION = '3.9.54';
+const VERSION = '3.9.55';
 
 // === CONFIGURATION (.ENV LOADER) ===
 const envPath = path.join(__dirname, '.env');
@@ -3791,6 +3791,28 @@ app.post('/api/history/hide', requireAdmin, (req, res) => {
     }
     saveHost(h.accountId);
     res.json({ success: true, hidden: !!hidden });
+});
+
+// Delete ALL history entries for one singer (admin only, v3.9.55).
+// Scoped strictly to that singer (name + initials, the same key the
+// history views group by): only their entries leave the host's
+// history store (history.json, via saveHost), so the deletion
+// persists across reloads and devices. Other singers' history, the
+// queue, Tonight's Rotation, and tonight's sung list are untouched.
+// The singer's hidden-from-public flag goes too, so if they sing
+// again later they start from a clean slate.
+app.post('/api/history/delete-singer', requireAdmin, (req, res) => {
+    const h = req.hostEntry;
+    const { name, initials } = req.body || {};
+    if (!name || !initials) return res.status(400).json({ error: 'Name and initials are required.' });
+    const key = singerKey(name, initials);
+    const before = h.history.length;
+    h.history = h.history.filter(x => singerKey(x.name, x.initials) !== key);
+    const removed = before - h.history.length;
+    const hiddenBefore = h.state.hiddenSingers.length;
+    h.state.hiddenSingers = h.state.hiddenSingers.filter(k => k !== key);
+    if (removed > 0 || h.state.hiddenSingers.length !== hiddenBefore) saveHost(h.accountId);
+    res.json({ success: true, removed });
 });
 
 // Current privacy settings, for the admin History modal.
