@@ -20,9 +20,13 @@
 //    test below now pins their absence instead of the clearing.
 // 3. A bottom-anchored graphic overlay floated 60px above the
 //    bottom of the singer display so it would clear the ticker.
-//    Bruce wants it at the very bottom, ON TOP OF the ticker:
-//    styleFor now anchors bottom positions at 0px and the
-//    overlay layer paints above the ticker bar.
+//    Bruce wanted it at the very bottom, ON TOP OF the ticker:
+//    styleFor anchored bottom positions at 0px and the
+//    overlay layer paints above the ticker bar. Dec 5, 2026
+//    supersedes the flush edge: overlays now keep a 5px
+//    minimum inset from every screen edge (Bruce: the graphic
+//    touched the sides), so bottom anchors sit at 5px; see
+//    tests/overlay-edge-inset.test.js.
 // Run with: npm test
 'use strict';
 const test = require('node:test');
@@ -72,10 +76,10 @@ test('a singer leaves the ticker list when their song starts, not before', () =>
         'once Will is on stage, DJ Bruce is next');
 });
 
-test('bottom-anchored overlays sit at the very bottom of the screen', () => {
+test('bottom-anchored overlays sit at the bottom of the screen, 5px in from the edge', () => {
     for (const position of ['bottom-left', 'bottom-center', 'bottom-right']) {
         const s = Overlays.styleFor({ type: 'image', position, size: 20, rotation: 0, opacity: 100 });
-        assert.strictEqual(s.bottom, '0px', position + ' must anchor at bottom: 0, got ' + s.bottom);
+        assert.strictEqual(s.bottom, '5px', position + ' must anchor at the 5px minimum inset, got ' + s.bottom);
     }
     const top = Overlays.styleFor({ type: 'image', position: 'top-right', size: 20, rotation: 0, opacity: 100 });
     assert.strictEqual(top.top, '12px', 'top anchors are unchanged');
