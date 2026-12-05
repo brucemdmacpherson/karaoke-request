@@ -4,7 +4,11 @@
 // place when the item's track changes, removed only when the
 // item is manually deleted from the queue, and left alone when
 // the item leaves the queue any other way. The player-sync sung
-// list no longer records history. Initials are stored exactly
+// list no longer records history; the sync does backfill an
+// entry for an item still IN its queue that has a track
+// attached but no entry (its attach event never fired or never
+// landed), unless the item was manually deleted (tombstoned).
+// Initials are stored exactly
 // as the player sends them (entered by the singer or the host);
 // the server never derives them from the name on this path.
 //
@@ -198,6 +202,92 @@ test('manual-delete removes exactly that queue item entry', async () => {
     assert.equal(song, undefined, 'the entry is gone');
     const again = await historyEvent({ type: 'manual-delete', queueId: 'q-h1' });
     assert.equal(again.data.removed, 0, 'a repeated delete is a no-op');
+});
+
+test('a queued item with a track but no attach event is backfilled by the sync (the Will case)', async () => {
+    // Bruce's live report, Dec 5, 2026: Will's song (Lightfoot,
+    // Gordon - Wreck Of The Edmund Fitzgerald) played to
+    // completion but never appeared in his history, while a
+    // freshly accepted song (Jordan's) did. The restored /
+    // pre-update queue item's attach event never fired (the
+    // session restore emits no history events) or never landed
+    // (the fire-and-forget POST raced the update restart), and
+    // the organic clear at track end sends nothing by design,
+    // so the entry was lost. The sync carries the whole queue
+    // every poll, so the server backfills the entry for a
+    // queued item that has a track attached and no entry yet.
+    const sync = (body) => api('POST', venuePath('player-sync'), { token: ownerToken, body });
+    let r = await sync({
+        queue: [
+            { queueId: 'q-will-restored', trackId: 'lyrx:100', artist: 'Lightfoot, Gordon', title: 'Wreck Of The Edmund Fitzgerald', singer: 'Will', initials: 'W', kind: 'cdg', rotation: 1, paused: false, pitch: 0 },
+            { queueId: 'q-jordan-fresh', trackId: 'lyrx:101', artist: 'High School Musical', title: 'Bop To The Top', singer: 'Jordan', initials: 'J', kind: 'cdg', rotation: 1, paused: false, pitch: 0 },
+            { queueId: 'q-no-track', trackId: null, artist: 'Unattached Artist', title: 'Unattached Song', singer: 'No Track', initials: 'NT', kind: 'cdg', rotation: 1, paused: false, pitch: 0 }
+        ]
+    });
+    assert.equal(r.status, 200, 'sync: ' + JSON.stringify(r.data));
+    let song = await historySong('Will', 'Lightfoot, Gordon', 'Wreck Of The Edmund Fitzgerald');
+    assert.ok(song, 'the restored item gained its history entry from the sync alone, no attach event sent');
+    assert.equal(song.totalCount, 1);
+    song = await historySong('Jordan', 'High School Musical', 'Bop To The Top');
+    assert.ok(song, 'the freshly queued item is covered the same way');
+    const noTrack = await historySong('No Track', 'Unattached Artist', 'Unattached Song');
+    assert.equal(noTrack, undefined, 'a queued item with NO track attached is not backfilled (nothing was attached)');
+    // The remembered pick sees the backfilled file.
+    const pick = await api('GET', venuePath('remembered-pick') + '?name=Will&initials=W&artist=' + encodeURIComponent('Lightfoot, Gordon') + '&title=' + encodeURIComponent('Wreck Of The Edmund Fitzgerald'), { token: ownerToken });
+    assert.equal(pick.data.found, true, 'remembered pick finds the backfilled track');
+    assert.equal(pick.data.trackId, 'lyrx:100');
+    // A repeated sync (the player polls every couple of
+    // seconds all night) must not duplicate the entry.
+    r = await sync({
+        queue: [
+            { queueId: 'q-will-restored', trackId: 'lyrx:100', artist: 'Lightfoot, Gordon', title: 'Wreck Of The Edmund Fitzgerald', singer: 'Will', initials: 'W', kind: 'cdg', rotation: 1, paused: false, pitch: 0 }
+        ]
+    });
+    assert.equal(r.status, 200);
+    song = await historySong('Will', 'Lightfoot, Gordon', 'Wreck Of The Edmund Fitzgerald');
+    assert.equal(song.totalCount, 1, 'repeated syncs do not duplicate the backfilled entry');
+    // The song finishes (Bruce skipped ahead in it; the end is
+    // still an organic clear): it leaves the queue, rides the
+    // sung list, and the backfilled entry stays.
+    r = await sync({
+        queue: [],
+        sung: [
+            { queueId: 'q-will-restored', singer: 'Will', artist: 'Lightfoot, Gordon', title: 'Wreck Of The Edmund Fitzgerald', pitch: 0, trackId: 'lyrx:100' },
+            { queueId: 'q-jordan-fresh', singer: 'Jordan', artist: 'High School Musical', title: 'Bop To The Top', pitch: 0, trackId: 'lyrx:101' }
+        ]
+    });
+    assert.equal(r.status, 200);
+    song = await historySong('Will', 'Lightfoot, Gordon', 'Wreck Of The Edmund Fitzgerald');
+    assert.ok(song, 'the finished song keeps its backfilled entry');
+    assert.equal(song.totalCount, 1, 'the sung sync did not record it a second time');
+});
+
+test('a stale sync cannot resurrect a manually deleted entry, and a later explicit attach wins', async () => {
+    const sync = (body) => api('POST', venuePath('player-sync'), { token: ownerToken, body });
+    const queued = { queueId: 'q-race-1', trackId: 'lyrx:102', artist: 'Race Artist', title: 'Race Song', singer: 'Race Case', initials: 'RC', kind: 'cdg', rotation: 1, paused: false, pitch: 0 };
+    let r = await historyEvent({ type: 'attach', queueId: 'q-race-1', name: 'Race Case', initials: 'RC', artist: 'Race Artist', title: 'Race Song', pitch: 0, trackId: 'lyrx:102' });
+    assert.equal(r.data.recorded, true);
+    r = await historyEvent({ type: 'manual-delete', queueId: 'q-race-1' });
+    assert.equal(r.data.removed, 1);
+    // A sync that was already in flight when the delete landed
+    // still carries the item in its queue: the backfill must
+    // NOT bring the entry back (the delete tombstones the id).
+    r = await sync({ queue: [queued] });
+    assert.equal(r.status, 200);
+    let song = await historySong('Race Case', 'Race Artist', 'Race Song');
+    assert.equal(song, undefined, 'the in-flight sync did not resurrect the deleted entry');
+    // A later explicit attach for the same queueId (a new
+    // player session reuses q-numbers) is authoritative: it
+    // clears the tombstone and records again.
+    r = await historyEvent({ type: 'attach', queueId: 'q-race-1', name: 'Race Case', initials: 'RC', artist: 'Race Artist', title: 'Race Song', pitch: 0, trackId: 'lyrx:102' });
+    assert.equal(r.data.recorded, true);
+    song = await historySong('Race Case', 'Race Artist', 'Race Song');
+    assert.ok(song, 'the explicit attach recorded the entry again');
+    r = await sync({ queue: [queued] });
+    assert.equal(r.status, 200);
+    song = await historySong('Race Case', 'Race Artist', 'Race Song');
+    assert.equal(song.totalCount, 1, 'the sync keeps exactly the one entry');
+    await historyEvent({ type: 'manual-delete', queueId: 'q-race-1' });
 });
 
 test('attach with no initials stores none (never derived)', async () => {
