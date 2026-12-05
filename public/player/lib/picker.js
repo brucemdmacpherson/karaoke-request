@@ -15,6 +15,9 @@
 //              parenthetical tag on either side ignored), the
 //              currently attached track first, then by title
 //              and id; cap 50.
+// searchChunked / versionsChunked are the same scans in
+// bounded, yielding slices (identical results), for callers
+// that must not block the main thread during playback.
 // Both lists hold only playable tracks: no missing files, no
 // KCP streaming tracks (ostatus '1'), no audio-only tracks,
 // exactly the server's `playable` rule (and the same rule the
@@ -63,6 +66,46 @@
         return out;
     }
 
+    // Chunked twin of search(): identical results, but the
+    // scan runs in bounded slices with a yield between them,
+    // so a caller can keep the main thread responsive during
+    // playback (the player's change-file dialog throttles its
+    // search this way while a track is on stage). Resolves
+    // null when cancelled via opts.isCancelled, distinct from
+    // an empty result set. opts: { chunkSize, yieldFn,
+    // isCancelled }.
+    function searchChunked(tracks, query, options) {
+        var terms = foldText(String(query || '')).split(/\s+/).filter(Boolean);
+        var opts = options || {};
+        var chunkSize = (opts.chunkSize > 0) ? Math.floor(opts.chunkSize) : 8192;
+        var yieldFn = (typeof opts.yieldFn === 'function') ? opts.yieldFn
+            : function () { return new Promise(function (res) { setTimeout(res, 0); }); };
+        var isCancelled = (typeof opts.isCancelled === 'function') ? opts.isCancelled : null;
+        if (!terms.length) return Promise.resolve([]);
+        var out = [];
+        var i = 0;
+        function step() {
+            if (isCancelled && isCancelled()) return null;
+            var end = Math.min(i + chunkSize, tracks.length);
+            for (; i < end; i++) {
+                var track = tracks[i];
+                if (!playable(track)) continue;
+                var hay = foldText(track.artist) + ' ' + foldText(track.title);
+                var ok = true;
+                for (var j = 0; j < terms.length; j++) {
+                    if (hay.indexOf(terms[j]) === -1) { ok = false; break; }
+                }
+                if (ok) {
+                    out.push(track);
+                    if (out.length >= LIMIT) return out;
+                }
+            }
+            if (i >= tracks.length) return out;
+            return yieldFn().then(step);
+        }
+        return Promise.resolve().then(step);
+    }
+
     // The exact versions of one song, mirroring the server's
     // mode=versions: folded artist equality, then a title hit
     // on the folded title (with or without a trailing
@@ -109,6 +152,64 @@
         return out.slice(0, LIMIT);
     }
 
+    // Chunked twin of versions(): identical results (same
+    // collection, same sort, same cap), but the library scan
+    // runs in bounded slices with a yield between them; the
+    // sort happens once the collection completes. Resolves
+    // null when cancelled via opts.isCancelled. opts:
+    // { chunkSize, yieldFn, isCancelled }.
+    function versionsChunked(tracks, artist, title, preferredId, options) {
+        var a = foldText(artist);
+        var t = foldText(title);
+        if (!a || !t) return Promise.resolve([]);
+        var opts = options || {};
+        var chunkSize = (opts.chunkSize > 0) ? Math.floor(opts.chunkSize) : 8192;
+        var yieldFn = (typeof opts.yieldFn === 'function') ? opts.yieldFn
+            : function () { return new Promise(function (res) { setTimeout(res, 0); }); };
+        var isCancelled = (typeof opts.isCancelled === 'function') ? opts.isCancelled : null;
+        var rawT = String(title || '').trim().toLowerCase();
+        var base = rawT.replace(/\s*\([^)]*\)$/, '');
+        var roots = base === rawT ? [rawT] : [rawT, base];
+        var baseFold = foldText(base);
+        var foldRoots = baseFold === t ? [t] : [t, baseFold];
+        var pref = String(preferredId || '');
+        var out = [];
+        var i = 0;
+        function step() {
+            if (isCancelled && isCancelled()) return null;
+            var end = Math.min(i + chunkSize, tracks.length);
+            for (; i < end; i++) {
+                var track = tracks[i];
+                if (!playable(track)) continue;
+                if (foldText(track.artist) !== a) continue;
+                var tt = String(track.title || '').trim().toLowerCase();
+                var tf = foldText(track.title);
+                var hit = foldRoots.some(function (r) { return tf === r; }) ||
+                    roots.some(function (r) {
+                        return tt === r || (tt.indexOf(r + ' (') === 0 && tt.charAt(tt.length - 1) === ')');
+                    });
+                if (!hit) continue;
+                out.push(track);
+            }
+            if (i >= tracks.length) {
+                out.sort(function (x, y) {
+                    if (pref) {
+                        var xp = String(x.id) === pref;
+                        var yp = String(y.id) === pref;
+                        if (xp && !yp) return -1;
+                        if (yp && !xp) return 1;
+                    }
+                    var byTitle = String(x.title || '').localeCompare(String(y.title || ''));
+                    if (byTitle) return byTitle;
+                    return String(x.id || '').localeCompare(String(y.id || ''));
+                });
+                return out.slice(0, LIMIT);
+            }
+            return yieldFn().then(step);
+        }
+        return Promise.resolve().then(step);
+    }
+
     // The dashboard picker's time cell (fmtPickerTime in
     // admin.html): milliseconds rounded to the nearest second,
     // m:ss; blank when the time is missing or not positive.
@@ -124,7 +225,9 @@
         foldText: foldText,
         playable: playable,
         search: search,
+        searchChunked: searchChunked,
         versions: versions,
+        versionsChunked: versionsChunked,
         fmtTimeMs: fmtTimeMs
     };
 });

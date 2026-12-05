@@ -246,6 +246,10 @@ function makeWarmEngine(opts) {
         // irrelevant to the corruption determinations here and
         // is stubbed out like the other environment pieces.
         maybeAnalyseTrack: () => {},
+        // v3.9.60: buildWarmCache paces its phases while a
+        // karaoke track is on stage; nothing is on stage in
+        // this engine, so the pacing is a no-op here.
+        karaokeBusy: () => false,
         ensureAudio: () => {},
         audioCtx: { decodeAudioData: async () => ({ duration: 1, sampleRate: 44100, numberOfChannels: 2 }) },
         bumpCatalogVersion: () => {},
