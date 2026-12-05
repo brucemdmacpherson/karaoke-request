@@ -1,3 +1,14 @@
+# Karaoke Request System v3.9.56 - Changes (2026-12-05)
+
+Change record: `2026-12-05 | Buddy | Muse | Muse Spark | v3.9.56: Auto start drives filler on its own, preview next-up lines removed, next-track prefetch during playback, and singer history records at track attach.`
+
+## NEW in v3.9.56: Auto start filler, faster track starts, attach-based history
+
+- **Auto start drives filler on its own.** Checking Auto start is now sufficient by itself: filler starts at idle, at boot, and after Stop without anyone pushing Start Filler first. The v3.9.53 protections are unchanged (a failed filler start retries once, then the player goes idle; the next karaoke track is never auto-played when filler is configured).
+- **Preview next-up lines removed.** The two "Next up" lines under the player preview window are gone; the queue beside the preview already shows what is next. The current-singer line above the preview and the ticker's next-singers display on the singer screen are unchanged.
+- **Next-track prefetch.** While a track plays, the player loads the next queued track in the background through the full load pipeline, and caches resolved file handles, so Play starts fast. Prefetch activity and hits are recorded on the Load Diagnostics page.
+- **Singer history records at track attach.** A history entry is created the moment a track is attached to an accepted request (or a track is added for a singer from the library), using the initials the singer or host entered, which are never derived or changed by the player or server. Changing the track later updates the same entry; manually deleting the song from the queue removes the entry; a song that clears organically (sung, rotation advance, queue clear) keeps its entry.
+
 # Karaoke Request System v3.9.55 - Changes (2026-12-04)
 
 Change record: `2026-12-04 | Buddy | Muse | Muse Spark | Delete a singer's whole song history from the dashboard: a confirmed "Delete history" button on the singer detail view, backed by a scoped server delete.`
