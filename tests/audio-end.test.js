@@ -9,6 +9,12 @@
 // remains, the track ends there through onTrackEnded instead
 // of playing the tail out. The gates are the existing ones
 // (Auto start on + filler startable, via fillerLooksStartable).
+// Second live round (same day): the fire point moved 1 s
+// BEFORE the audio end, the onset gate became the track-end
+// variant (the stop latch no longer blocks it), and the
+// filler pre-loads at audioEnd - 10 s; those live in
+// tests/filler-preload.test.js, with the lib predicate and
+// the fire-point assertions updated here.
 //
 // The lib tests use synthetic buffers with known tails. The
 // player tests load the real player in a vm like
@@ -115,8 +121,14 @@ test('audio end: pure silence and unreadable buffers are undetermined (null)', (
 
 test('onset predicate: position, tail minimum, and null info', () => {
     const info = { audioEndSec: 6, durationSec: 10, tailSec: 4 };
-    assert.strictEqual(AudioEnd.onsetReached(5.9, info), false, 'before the onset');
-    assert.strictEqual(AudioEnd.onsetReached(6, info), true, 'at the onset');
+    // Dec 5, 2026 (second live round): the fire point moved
+    // to audioEnd - FIRE_LEAD_S (1 s ahead of the silence), so
+    // for a 6 s audio end the predicate fires from 5.0 s.
+    assert.strictEqual(AudioEnd.FIRE_LEAD_S, 1.0, 'the fire lead is 1 s');
+    assert.strictEqual(AudioEnd.PRELOAD_LEAD_S, 10.0, 'the pre-load lead is 10 s');
+    assert.strictEqual(AudioEnd.onsetReached(4.9, info), false, 'before the fire point');
+    assert.strictEqual(AudioEnd.onsetReached(5.0, info), true, 'at the fire point (audioEnd - 1 s)');
+    assert.strictEqual(AudioEnd.onsetReached(6, info), true, 'at the audio end itself');
     assert.strictEqual(AudioEnd.onsetReached(9, info), true, 'past the onset (a seek into the tail)');
     assert.strictEqual(AudioEnd.onsetReached(6, { audioEndSec: 6, durationSec: 6.5, tailSec: 0.5 }), false,
         'a tail under the 1 s minimum never triggers');
@@ -375,7 +387,7 @@ test('player: reaching the precomputed audio end ends the track into the filler 
         assert.ok(Math.abs(c.audioEndSec - 6) < 0.06, 'audio end ~6s, got ' + c.audioEndSec);
         assert.ok(Math.abs(c.audioTailSec - 4) < 0.06, 'tail ~4s, got ' + c.audioTailSec);
 
-        engine.setFilterPositionForTest(5.0); // still audible
+        engine.setFilterPositionForTest(4.9); // still audible, ahead of the fire point (6 - 1 s)
         engine.checkAudioEndOnset();
         await sleep(50);
         assert.ok(engine.state.current, 'no transition while the audio is still sounding');
