@@ -949,6 +949,68 @@ function recordSungHistory(h, item, venue) {
     h.history.push(entry);
     saveHost(h.accountId);
 }
+// Attach-based history (browser player): the history entry is
+// written when a track is ATTACHED to a queue item (the host
+// accepts a request and picks the track, or adds a track from
+// the library for a singer), not when the song is sung. The
+// entry is keyed to the queue item (venueId + queueId), so a
+// later track change updates the SAME entry and a manual queue
+// delete removes exactly that entry; an item that leaves the
+// queue any other way (sung, rotation rollover, whole-queue
+// clear) keeps its entry. Initials are stored exactly as they
+// ride the queue item (entered by the singer or the host);
+// they are never derived from the name here. The upsert makes
+// a repeated attach event for the same queue item harmless:
+// it can never create a duplicate entry.
+function recordAttachedHistory(h, ev, venue) {
+    const queueId = String(ev.queueId || '').slice(0, 100);
+    if (!queueId) return null;
+    const existing = h.history.find(e => e && e.queueId === queueId && String(e.venueId) === String(venue.id));
+    if (existing) {
+        // Track change (or a repeated attach): follow the item's
+        // current track. sungAt stays the attach time. A new
+        // trackId drops the old file path unless the event
+        // carries the new one, so the pair never disagrees.
+        existing.artist = String(ev.artist || '').slice(0, 200);
+        existing.title = String(ev.title || '').slice(0, 200);
+        if (ev.trackId) {
+            existing.trackId = String(ev.trackId).slice(0, 100);
+            if (ev.filePath) existing.filePath = String(ev.filePath).slice(0, 500);
+            else delete existing.filePath;
+        }
+        saveHost(h.accountId);
+        return existing;
+    }
+    const entry = {
+        name: String(ev.name || '').slice(0, 60),
+        initials: String(ev.initials || '').slice(0, 20),
+        artist: String(ev.artist || '').slice(0, 200),
+        title: String(ev.title || '').slice(0, 200),
+        pitch: ev.pitch || '0',
+        singers: Math.max(1, Math.min(4, parseInt(ev.singers, 10) || 1)),
+        venueId: venue.id,
+        venueName: venue.name,
+        sungAt: new Date().toISOString(),
+        queueId
+    };
+    if (ev.trackId) entry.trackId = String(ev.trackId).slice(0, 100);
+    if (ev.filePath) entry.filePath = String(ev.filePath).slice(0, 500);
+    h.history.push(entry);
+    saveHost(h.accountId);
+    return entry;
+}
+// The manual-delete counterpart: drop the history entry keyed
+// to one queue item (this venue only). Entries recorded any
+// other way carry no queueId and are never touched by this.
+function removeAttachedHistory(h, queueId, venue) {
+    const qid = String(queueId || '').slice(0, 100);
+    if (!qid) return 0;
+    const before = h.history.length;
+    h.history = h.history.filter(e => !(e && e.queueId === qid && String(e.venueId) === String(venue.id)));
+    const removed = before - h.history.length;
+    if (removed) saveHost(h.accountId);
+    return removed;
+}
 function activeVenueOf(h) {
     return h.state.venues.find(v => String(v.id) === String(h.state.activeVenueId) && !v.deleted)
         || h.state.venues.find(v => !v.deleted)
@@ -1749,6 +1811,10 @@ function cleanPlayerQueue(list) {
         artist: String(q.artist || '').slice(0, 200),
         title: String(q.title || '').slice(0, 200),
         singer: String(q.singer || '').slice(0, 60),
+        // Attach-based history: the singer's initials ride the
+        // queue item exactly as entered (on the request or by the
+        // host); the server never derives them from the name.
+        initials: String(q.initials || '').slice(0, 20),
         kind: String(q.kind || '').slice(0, 40),
         rotation: Math.max(1, parseInt(q.rotation) || 1),
         paused: !!q.paused,
@@ -1772,6 +1838,10 @@ function cleanPlayerSung(list) {
                 artist: String(x.artist || '').slice(0, 200),
                 title: String(x.title || '').slice(0, 200),
                 singer: String(x.singer || '').slice(0, 60),
+                // The sung entry carries the queue item's initials
+                // as entered, so the Sung Tonight merge does not
+                // derive them from the name either.
+                initials: String(x.initials || '').slice(0, 20),
                 filePath: (x.filePath === undefined || x.filePath === null) ? '' : String(x.filePath).slice(0, 500),
                 pitch: !isNaN(pitchNum) ? Math.max(-5, Math.min(5, pitchNum)) : null,
                 // v3.9.38: the time the player marked it sung,
@@ -1822,34 +1892,14 @@ app.post('/api/admin/venues/:id/player-sync', requireAdmin, (req, res) => {
     if (!isNaN(pitch)) state.pitch = Math.max(-5, Math.min(5, pitch));
     const rot = parseInt(body.currentRotation);
     if (!isNaN(rot)) state.currentRotation = Math.max(1, rot);
-    // v3.9.11: a song the player marks sung lands in the venue
-    // owner's singer history, with the karaoke file it was sung
-    // from, so a repeat request for the same song can reuse that
-    // exact version. The player sends its whole sung list every
-    // poll, so the diff is by queueId: each entry is recorded
-    // exactly once. The player has no initials, so they are
-    // derived from the singer name the same way a web request
-    // does; the pitch is the per-song pitch the queue item
-    // carried, in the same "+2"/"0" form as the local queue.
+    // The player's sung list is stored for the dashboard's Sung
+    // Tonight list only. It no longer records singer history:
+    // history is attach-based now (the player-history endpoint),
+    // written when a track is attached to a queue item, so a
+    // state diff here could not tell a manual queue delete from
+    // an organic clear anyway, and its queueId diff skipped a
+    // fresh session's q1..qn as already recorded.
     if (Array.isArray(body.sung)) {
-        const seenSung = new Set(state.sung.map(x => (x && typeof x === 'object') ? String(x.queueId || '') : ''));
-        for (const s of body.sung) {
-            if (!s || typeof s !== 'object') continue;
-            const qid = String(s.queueId || '');
-            if (!qid || seenSung.has(qid)) continue;
-            const pitchNum = (typeof s.pitch === 'number' && !isNaN(s.pitch)) ? s.pitch : parseInt(s.pitch, 10);
-            const clamped = !isNaN(pitchNum) ? Math.max(-5, Math.min(5, pitchNum)) : 0;
-            recordSungHistory(found.h, {
-                name: String(s.singer || ''),
-                initials: deriveInitials(String(s.singer || '')),
-                artist: String(s.artist || ''),
-                title: String(s.title || ''),
-                pitch: clamped > 0 ? '+' + clamped : String(clamped),
-                singers: 1,
-                trackId: s.trackId || null,
-                filePath: s.filePath || null
-            }, venue);
-        }
         state.sung = cleanPlayerSung(body.sung);
     }
     if (typeof body.fillerOn === 'boolean') state.fillerOn = body.fillerOn;
@@ -2684,6 +2734,47 @@ app.post('/api/admin/venues/:id/inbox/:requestId/accept', requireAdmin, (req, re
     sortQueueByRotation(h);
     saveHost(h.accountId);
     res.json({ success: true, position: st.queue.length });
+});
+
+// Attach-based singer history events from the browser player.
+// The player sends one event when a track is attached to a
+// queue item (accept + picker pick, or a library add), one when
+// the item's track changes, and one when the item is manually
+// deleted from the queue. Events are imperative and keyed by
+// queueId (recordAttachedHistory upserts), so a re-sent attach
+// cannot duplicate an entry, and an organic clear (sung,
+// rotation rollover, whole-queue clear) sends nothing and the
+// entry stays. Initials arrive exactly as entered and are
+// stored unchanged; nothing here derives them from the name.
+app.post('/api/admin/venues/:id/player-history', requireAdmin, (req, res) => {
+    const found = ownPlayerVenue(req, res);
+    if (!found) return;
+    const { venue, h } = found;
+    const body = req.body || {};
+    const type = String(body.type || '');
+    const queueId = String(body.queueId || '').slice(0, 100);
+    if (!queueId) return res.status(400).json({ error: 'queueId is required' });
+    if (type === 'manual-delete') {
+        const removed = removeAttachedHistory(h, queueId, venue);
+        return res.json({ success: true, removed });
+    }
+    if (type === 'attach' || type === 'track-changed') {
+        const pitchNum = (typeof body.pitch === 'number' && !isNaN(body.pitch)) ? body.pitch : parseInt(body.pitch, 10);
+        const clamped = !isNaN(pitchNum) ? Math.max(-5, Math.min(5, pitchNum)) : 0;
+        const entry = recordAttachedHistory(h, {
+            queueId,
+            name: body.name,
+            initials: body.initials,
+            artist: body.artist,
+            title: body.title,
+            pitch: clamped > 0 ? '+' + clamped : String(clamped),
+            singers: body.singers,
+            trackId: body.trackId || null,
+            filePath: body.filePath || null
+        }, venue);
+        return res.json({ success: true, recorded: !!entry });
+    }
+    return res.status(400).json({ error: 'Unknown history event type' });
 });
 
 // The player reports why it could not add an accepted request
@@ -3583,7 +3674,7 @@ app.get('/api/sung', requireAdmin, (req, res) => {
         .filter(x => x && typeof x === 'object' && x.queueId)
         .map(x => ({
             name: x.singer || '',
-            initials: deriveInitials(x.singer || ''),
+            initials: x.initials || '',
             artist: x.artist || '',
             title: x.title || '',
             pitch: (x.pitch === null || x.pitch === undefined) ? '0' : String(x.pitch),

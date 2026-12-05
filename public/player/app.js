@@ -2858,6 +2858,9 @@ function renderQueue() {
         li.appendChild(mkBtn('✕', 'Remove', () => {
             const wasPlaying = state.queue.state.nowPlaying === item.queueId;
             state.queue.remove(item.queueId);
+            // A manual delete takes the item's history entry
+            // with it (organic clears send no such event).
+            sendHistoryEvent('manual-delete', item);
             saveQueueSession();
             refreshQueue();
             if (wasPlaying) {
@@ -2918,9 +2921,14 @@ async function searchLibrary(q) {
         add.textContent = 'Add';
         add.disabled = !!track.missing;
         add.addEventListener('click', () => {
-            state.queue.add(track, $('singerInput').value.trim());
+            const item = state.queue.add(track, $('singerInput').value.trim());
             saveQueueSession();
             refreshQueue();
+            // A track added straight from the library is an
+            // attach too: the history entry is written now. The
+            // add flow has no initials field, so the item carries
+            // none (empty, never derived from the name).
+            if (item) sendHistoryEvent('attach', item, track);
         });
         li.appendChild(title);
         li.appendChild(badge);
@@ -3263,9 +3271,9 @@ function syncBody() {
         nowPlaying: q.nowPlaying,
         pitch: state.pitch,
         currentRotation: q.currentRotation,
-        // v3.9.11: the sung entries carry the file they were sung
-        // from (the library track's LYRX path), so the server can
-        // record it in singer history for the remembered pick.
+        // The sung entries ride the sync for the dashboard's
+        // Sung Tonight list. Singer history is attach-based now
+        // (sendHistoryEvent), so the sync records no history.
         sung: q.sung.slice(0, 100).map(item => {
             const track = item.trackId ? state.libraryById.get(String(item.trackId)) : null;
             return Object.assign({}, item, { filePath: track ? (track.lyrxPath || '') : '' });
@@ -3480,7 +3488,11 @@ async function applyServerCommand(cmd) {
             // Dashboard Tonight's Rotation remove (v3.9.17 queue
             // mirror). If the song on stage is removed, stop it.
             const wasPlaying = state.queue.state.nowPlaying === cmd.queueId;
+            const removedItem = state.queue.state.queue.find(q => q.queueId === cmd.queueId);
             state.queue.remove(cmd.queueId);
+            // A manual delete takes the item's history entry
+            // with it (organic clears send no such event).
+            if (removedItem) sendHistoryEvent('manual-delete', removedItem);
             saveQueueSession();
             refreshQueue();
             if (wasPlaying) {
@@ -3490,8 +3502,9 @@ async function applyServerCommand(cmd) {
             }
         } else if (cmd.type === 'queue-mark-sung') {
             // Dashboard Tonight's Rotation Sung checkbox (v3.9.17
-            // queue mirror): mark one queued song sung. The sung
-            // entry rides the next sync to the server's history.
+            // queue mirror): mark one queued song sung. Marking
+            // sung is an organic clear: the item's history entry
+            // (written at attach time) stays untouched.
             const wasPlaying = state.queue.state.nowPlaying === cmd.queueId;
             const res = state.queue.markSung(cmd.queueId);
             saveQueueSession();
@@ -3514,6 +3527,9 @@ async function applyServerCommand(cmd) {
                 item.artist = cmd.artist;
                 item.title = cmd.title;
                 item.kind = cmd.kind || 'cdg';
+                // The history entry follows the new track (same
+                // entry, keyed by queueId).
+                sendHistoryEvent('track-changed', item, state.libraryById.get(String(cmd.trackId)));
                 saveQueueSession();
                 refreshQueue();
                 setStatus('Changed the file for ' + (item.singer || '') + ' to ' + cmd.title + '.');
@@ -3696,6 +3712,38 @@ function setPendingReason(requestId, reason) {
     }).catch(() => {});
 }
 
+// --- Attach-based singer history --------------------------------------
+// A queued song's history entry is written when a track is
+// ATTACHED to its queue item (an accepted request's picker pick,
+// or a track added straight from the library), updated when the
+// item's track changes, and removed only when the item is
+// manually deleted from the queue. Organic clears (sung to
+// completion, marked sung, rotation rollover, whole-queue Clear)
+// send nothing, so their entries stay. The event carries the
+// item's initials exactly as entered by the singer or the host;
+// the player never derives them from the name. Fire-and-forget
+// like setPendingReason: a failed report must never block the
+// queue action itself.
+function sendHistoryEvent(type, item, track) {
+    if (!state.link || !state.venueId || !item || !item.queueId) return;
+    const p = (typeof item.pitch === 'number' && !isNaN(item.pitch)) ? Math.max(-5, Math.min(5, item.pitch)) : 0;
+    state.link.adminFetch('/api/admin/venues/' + encodeURIComponent(state.venueId) + '/player-history', {
+        method: 'POST',
+        body: JSON.stringify({
+            type,
+            queueId: item.queueId,
+            name: item.singer || '',
+            initials: item.initials || '',
+            artist: item.artist || '',
+            title: item.title || '',
+            pitch: p,
+            singers: item.singers || 1,
+            trackId: item.trackId || null,
+            filePath: track ? (track.lyrxPath || '') : ''
+        })
+    }).catch(() => {});
+}
+
 // --- Host-picked song versions (v3.9.17) -------------------------------------
 // The host picks the karaoke track in the ADMIN DASHBOARD now
 // (the track picker there searches the server's library), and the
@@ -3745,8 +3793,18 @@ async function handleAcceptRequest(cmd) {
     const item = state.queue.add(track, req.name);
     const pitch = parseInt(req.pitch, 10);
     if (!isNaN(pitch)) item.pitch = Math.max(-5, Math.min(5, pitch));
+    // The request's initials stick to the queue item exactly as
+    // entered (they were dropped here before, and the server
+    // derived replacements from the name for the history). The
+    // picked track is already on the item (queue.add stores
+    // trackId) and rides the session save and the server sync.
+    item.initials = req.initials;
+    if (req.singers) item.singers = req.singers;
     saveQueueSession();
     refreshQueue();
+    // Attaching the picked track writes the history entry now,
+    // not when the song is sung.
+    sendHistoryEvent('attach', item, track);
     await ackPendingRequest(req.requestId);
     setStatus('Added ' + track.title + ' for ' + req.name + '.');
 }
@@ -3821,6 +3879,9 @@ function applyChangeFile(track) {
     item.artist = track.artist;
     item.title = track.title;
     item.kind = track.kind;
+    // The history entry follows the item's new track (the server
+    // updates the same entry, keyed by queueId).
+    sendHistoryEvent('track-changed', item, track);
     renderQueue();
     syncNow();
     if (wasPlaying) {

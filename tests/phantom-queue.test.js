@@ -125,7 +125,16 @@ test('add from history with the player on reaches the player, not the local queu
             sung: [{ queueId: 'q-seed', singer: 'Dave Allen', artist: 'ABBA', title: 'Dancing Queen', pitch: 0, trackId: 'lyrx:6' }],
         },
     });
-    assert.equal(r.status, 200, 'seed sung history: ' + JSON.stringify(r.data));
+    assert.equal(r.status, 200, 'seed player sync: ' + JSON.stringify(r.data));
+    // History is attach-based now: the sync's sung list no longer
+    // records it, so Dave's history entry (the remembered pick's
+    // source) is seeded with the player's attach event instead.
+    r = await api('POST', venuePath('player-history'), {
+        token: ownerToken,
+        body: { type: 'attach', queueId: 'q-seed', name: 'Dave Allen', initials: 'DA', artist: 'ABBA', title: 'Dancing Queen', pitch: 0, trackId: 'lyrx:6' },
+    });
+    assert.equal(r.status, 200, 'seed attach history: ' + JSON.stringify(r.data));
+    assert.equal(r.data.recorded, true, 'attach recorded: ' + JSON.stringify(r.data));
     r = await api('GET', `/api/admin/venues/${encodeURIComponent(venueId)}/remembered-pick?name=Dave%20Allen&initials=DA&artist=ABBA&title=Dancing%20Queen`, { token: ownerToken });
     assert.equal(r.status, 200);
     assert.equal(r.data.found, true, 'remembered pick found: ' + JSON.stringify(r.data));
