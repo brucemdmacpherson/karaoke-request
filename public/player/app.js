@@ -4775,6 +4775,16 @@ function openChangeFileDialog(item) {
     $('changeFileSearch').select();
 }
 
+// Dec 5, 2026: the results render as a TABLE in the admin
+// dashboard track picker's layout (Bruce prefers it): one row
+// per track, columns Artist, Title, Album, Key, Time, one
+// click on a row picks it. The styling is the player's dark
+// theme (index.html), not the dashboard's colors. A corrupt
+// zip carries the dashboard's red Corrupted badge (in the
+// dark palette) instead of the old "(corrupted zip)" suffix,
+// and stays clickable (v3.9.57: marked, not blocked). A
+// missing file is dimmed with a Missing badge and cannot be
+// picked, as before.
 function renderChangeFileList() {
     const query = $('changeFileSearch').value.trim();
     const visible = state.library.filter(t => t.kind !== 'audio');
@@ -4787,27 +4797,39 @@ function renderChangeFileList() {
     }
     $('changeFileStatus').textContent = results.length + ' track(s). Click one to use it for this singer.';
     for (const track of results) {
-        const row = document.createElement('button');
-        row.type = 'button';
-        row.className = 'change-file-row';
-        row.disabled = !!track.missing;
-        const main = document.createElement('span');
-        main.textContent = (track.artist ? track.artist + ' - ' : '') + track.title +
-            (track.missing ? ' (missing from disk)' : '') +
-            // v3.9.57: a corrupt zip is marked, not blocked:
-            // the row stays clickable so the host can insist.
-            (track.corrupted ? ' (corrupted zip)' : '');
-        row.appendChild(main);
-        const meta = document.createElement('span');
-        meta.className = 'change-file-meta';
-        const bits = [];
-        if (track.lyrxAlbum) bits.push(track.lyrxAlbum);
-        const key = KeyName.keyName(track.lyrxPitchKey);
-        if (key) bits.push('Key ' + key);
-        if (track.durationMs > 0) bits.push(fmtTime(track.durationMs / 1000));
-        meta.textContent = bits.join('  ·  ');
-        row.appendChild(meta);
-        row.addEventListener('click', () => applyChangeFile(track));
+        const row = document.createElement('tr');
+        row.className = 'change-file-row' + (track.missing ? ' missing' : '');
+        const artistCell = document.createElement('td');
+        artistCell.textContent = track.artist || '';
+        row.appendChild(artistCell);
+        const titleCell = document.createElement('td');
+        titleCell.textContent = track.title || '';
+        if (track.corrupted) {
+            const badge = document.createElement('span');
+            badge.className = 'corrupt-badge';
+            badge.textContent = 'Corrupted';
+            badge.title = (track.corrupted && track.corrupted.reason) || 'This zip failed to open or read';
+            titleCell.appendChild(document.createTextNode(' '));
+            titleCell.appendChild(badge);
+        }
+        if (track.missing) {
+            const badge = document.createElement('span');
+            badge.className = 'missing-badge';
+            badge.textContent = 'Missing';
+            titleCell.appendChild(document.createTextNode(' '));
+            titleCell.appendChild(badge);
+        }
+        row.appendChild(titleCell);
+        const albumCell = document.createElement('td');
+        albumCell.textContent = track.lyrxAlbum || '';
+        row.appendChild(albumCell);
+        const keyCell = document.createElement('td');
+        keyCell.textContent = KeyName.keyName(track.lyrxPitchKey) || '';
+        row.appendChild(keyCell);
+        const timeCell = document.createElement('td');
+        timeCell.textContent = track.durationMs > 0 ? fmtTime(track.durationMs / 1000) : '';
+        row.appendChild(timeCell);
+        if (!track.missing) row.addEventListener('click', () => applyChangeFile(track));
         list.appendChild(row);
     }
 }

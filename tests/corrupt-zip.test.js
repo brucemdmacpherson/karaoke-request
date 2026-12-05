@@ -348,8 +348,10 @@ test('picker surfaces carry the corrupted marker', async () => {
     assert.ok(SERVER_JS.includes('corrupted: !!t.corrupted'), 'the library-search row carries the flag to the dashboard picker');
     assert.ok(SERVER_JS.includes('corruptedReason'), 'the row carries the reason for the badge tooltip');
     assert.ok(ADMIN_HTML.includes('t.corrupted') && ADMIN_HTML.includes('Corrupted</span>'), 'the dashboard accept picker renders a Corrupted badge');
-    assert.strictEqual((APP_JS.match(/\(track\.corrupted \? ' \(corrupted zip\)' : ''\)/g) || []).length, 2,
-        'the player change-file dialog and the library browser both suffix the row');
+    assert.strictEqual((APP_JS.match(/\(track\.corrupted \? ' \(corrupted zip\)' : ''\)/g) || []).length, 1,
+        'the library browser still suffixes the row (the change-file dialog moved to the badge, below)');
+    assert.ok(APP_JS.includes("badge.className = 'corrupt-badge'") && APP_JS.includes("badge.textContent = 'Corrupted'"),
+        'the player change-file dialog shows the dashboard-style Corrupted badge (Dec 5, 2026 layout copy)');
     assert.ok(APP_JS.includes("Marked corrupted in the library."), 'the load path reports the mark in the status line');
     assert.ok(APP_JS.includes("is marked corrupted'"), 'the prefetch skip explains itself in the diagnostics log');
 });
