@@ -74,6 +74,7 @@ function makeEngine(opts) {
         },
         $: el,
         stopPlayback: () => {},
+        saveSetting: async () => {},
         saveQueueSession: () => {},
         refreshQueue: () => {},
         broadcastState: () => {},
@@ -90,6 +91,8 @@ function makeEngine(opts) {
     const src = [
         extractFunction(APP_JS, 'autoMusicOn', false),
         extractFunction(APP_JS, 'fillerConfigured', false),
+        extractFunction(APP_JS, 'updateFillerToggleBtn', false),
+        extractFunction(APP_JS, 'armFillerMode', true),
         extractFunction(APP_JS, 'onTrackEnded', true),
         'this.__end = onTrackEnded; this.__configured = fillerConfigured;'
     ].join('\n');
@@ -150,6 +153,55 @@ test('Auto start off: a finished song still hands the stage to the next singer, 
     await e.end();
     assert.strictEqual(e.calls.fillerStarts, 0, 'no filler attempt with Auto start off');
     assert.deepStrictEqual(e.calls.loadTrack, ['q2'], 'the next singer takes the stage when Auto start is off');
+});
+
+// v3.9.56 (Bruce live on v3.9.55, Dec 5 2026): with Auto start
+// checked and Spotify linked, the filler only auto-started
+// after he had pushed Start Filler once; with the mode never
+// pushed, a song end went idle. The fix: fillerConfigured no
+// longer asks the mode, and the automatic paths arm the mode
+// themselves (armFillerMode) when Auto start is on and a
+// source is configured.
+test('mode never pushed, Auto start on, filler configured: the filler starts and the mode arms', async () => {
+    const e = makeEngine({ fillerMode: false, fillerResults: [true] });
+    await e.end();
+    assert.strictEqual(e.calls.fillerStarts, 1, 'the filler start was attempted without a manual Start Filler');
+    assert.deepStrictEqual(e.calls.loadTrack, [], 'the next karaoke track never autoplays');
+    assert.strictEqual(e.calls.loadNowPlaying, 0, 'loadNowPlaying must not run');
+    assert.strictEqual(e.sandbox.state.filler, true, 'the auto start armed the filler mode');
+});
+
+test('mode never pushed, configured filler failing twice: retry, then idle with the reason, no advance', async () => {
+    const e = makeEngine({ fillerMode: false, fillerResults: [false, false] });
+    await e.end();
+    assert.strictEqual(e.calls.fillerStarts, 2, 'one start plus one retry');
+    assert.deepStrictEqual(e.calls.loadTrack, [], 'the queue must not advance even when the filler cannot start');
+    assert.strictEqual(e.els.nowLine.textContent, 'Filler could not start: test reason',
+        'the idle line carries the filler reason');
+});
+
+test('mode never pushed and nothing configured: the legacy fallback still plays the next singer', async () => {
+    const e = makeEngine({ fillerMode: false, fillerResults: [false], spotifyTokens: null });
+    await e.end();
+    assert.strictEqual(e.calls.fillerStarts, 0, 'no filler attempt when nothing is configured and the mode is off');
+    assert.deepStrictEqual(e.calls.loadTrack, ['q2'], 'with no filler configured, the next singer still takes the stage');
+    assert.strictEqual(e.sandbox.state.filler, false, 'the mode stays off');
+});
+
+test('mode never pushed, Auto start off: no arming, the next singer takes the stage', async () => {
+    const e = makeEngine({ fillerMode: false, autoMusic: false });
+    await e.end();
+    assert.strictEqual(e.calls.fillerStarts, 0, 'no filler attempt with Auto start off');
+    assert.deepStrictEqual(e.calls.loadTrack, ['q2'], 'the next singer takes the stage when Auto start is off');
+    assert.strictEqual(e.sandbox.state.filler, false, 'Auto start off never arms the mode');
+});
+
+test('a filler track ending, mode off but configured: the filler restarts and the mode arms', async () => {
+    const e = makeEngine({ fillerMode: false, fillerResults: [true], finishedQueueId: 'filler-abc' });
+    await e.end();
+    assert.strictEqual(e.calls.fillerStarts, 1, 'the filler restart was attempted');
+    assert.strictEqual(e.calls.loadNowPlaying, 0, 'the waiting singer must not take the stage');
+    assert.strictEqual(e.sandbox.state.filler, true, 'the restart armed the filler mode');
 });
 
 test('Stop routes a loaded singer track through the track-end filler path when filler is configured', () => {
