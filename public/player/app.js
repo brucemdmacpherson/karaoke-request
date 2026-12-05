@@ -283,10 +283,10 @@ async function fadeSpotifyTo(target, ms) {
 // out and the host having to press a button. A normal ending
 // (sound until the track truly ends) is untouched: no sustained
 // end silence, no cutover. Filler must also look startable
-// (filler mode on AND auto music on), so the cutover can never
-// fire with nothing to take over, and it never advances the
-// queue by itself: onTrackEnded starts the filler first when
-// auto music is on.
+// (auto music on and a configured source looking startable), so
+// the cutover can never fire with nothing to take over, and it
+// never advances the queue by itself: onTrackEnded starts the
+// filler first when auto music is on.
 // The level is the real output of the SoundTouch pipeline: the
 // AnalyserNode (created in ensureAudio) sits between the playback
 // node and the gain stage, so it sees the decoded track audio
@@ -343,17 +343,19 @@ function silenceRemainingSeconds(c) {
 }
 
 // Does the filler look startable right now, so a cutover has
-// something to take over? Filler mode and auto music must both
-// be on. For Spotify the account must be linked and Premium; for
-// local filler a folder must be attached. Whether an attached
-// folder actually holds playable files is only known when
-// startFillerTrack tries (the file list is enumerated lazily in
-// the background), so this is a looks-startable check, not a
-// guarantee: startFillerTrack's own result is the final arbiter
-// inside onTrackEnded, which falls back to the next singer when
-// the filler cannot start.
+// something to take over? Auto music must be on. For Spotify the
+// account must be linked and Premium; for local filler a folder
+// must be attached. Whether an attached folder actually holds
+// playable files is only known when startFillerTrack tries (the
+// file list is enumerated lazily in the background), so this is
+// a looks-startable check, not a guarantee: startFillerTrack's
+// own result is the final arbiter inside onTrackEnded, which
+// falls back to the next singer when the filler cannot start.
+// v3.9.56: the filler mode no longer gates this either; the
+// cutover ends the track through onTrackEnded, which arms the
+// mode when Auto start is on and a source is configured.
 function fillerLooksStartable() {
-    if (!state.filler || !autoMusicOn()) return false;
+    if (!autoMusicOn()) return false;
     if ((state.settings && state.settings.fillerSource) === 'spotify') {
         return !!state.spotifyTokens && spotifyPremiumOk();
     }
@@ -2379,20 +2381,13 @@ function finishLoad(current, autoplay) {
     $('nowLine').appendChild(document.createTextNode(
         (current.artist ? current.artist + ' - ' : '') + current.title +
         (current.album ? ' (' + current.album + ')' : '')));
-    // v3.9.54: the Next up line and the queued-songs strip under
-    // the preview belong to a singer song on stage. A filler
-    // track is not a singer song: while it plays (and whenever
-    // nothing is playing, see the guard in tick) queued singers
-    // appear ONLY in the ticker, never on these lines.
-    if (String(current.item && current.item.queueId || '').indexOf('filler-') === 0) {
-        $('nextLine').textContent = '';
-        $('nextSingersLine').textContent = '';
-    } else {
-        $('nextLine').textContent = nextSingerName() ? 'Next up: ' + nextSingerName() : '';
-        $('nextSingersLine').textContent = nextSingers(3).map(q =>
-            (q.singer || 'Next singer') + ' - ' + (q.artist ? q.artist + ' - ' : '') + q.title
-        ).join('  |  ');
-    }
+    // v3.9.56: there are no Next up lines under the preview any
+    // more (Bruce, Dec 5 2026: the queue panel is right beside
+    // the preview, so the "Next up:" line and the queued-songs
+    // strip that used to render here are gone entirely). The
+    // current-singer line above is the only line under the
+    // preview; who is next lives in the queue panel and in the
+    // singer display's ticker, both untouched.
     $('progress').max = state.duration || 0;
     $('progress').value = 0;
     updateProgress();
@@ -2519,18 +2514,6 @@ function autoMarkSungAt90() {
 
 function tick() {
     const c = state.current;
-    // v3.9.54: idle means no Next up line and no queued-songs
-    // strip under the preview, whatever path cleared the track
-    // (a queue remove, a dashboard mark-sung, a clear: several
-    // of those set "Nothing playing" without clearing these
-    // lines, so the last song's Next up lingered over an idle
-    // screen). While idle or on filler, queued singers appear
-    // ONLY in the ticker. Enforced here, every frame, so no
-    // path can leak them back.
-    if (!c || isFillerCurrent()) {
-        if ($('nextLine').textContent) $('nextLine').textContent = '';
-        if ($('nextSingersLine').textContent) $('nextSingersLine').textContent = '';
-    }
     if (c) {
         const pos = currentPosition();
         if (state.playing) {
@@ -2580,8 +2563,6 @@ async function onTrackEnded() {
     if (finished.item && String(finished.item.queueId || '').indexOf('filler-') === 0) {
         state.current = null;
         $('nowLine').textContent = 'Nothing playing';
-        $('nextLine').textContent = '';
-        $('nextSingersLine').textContent = '';
         $('lyricsBox').style.display = 'none';
         // v3.9.39: tell the singer display the track is over. The
         // queue message below already carries idle:true, but the
@@ -2594,7 +2575,12 @@ async function onTrackEnded() {
         // are waiting. Without auto music, a waiting singer takes
         // the stage when the filler track ends, as before; the
         // filler does not start another track on its own.
-        if (state.filler && autoMusicOn()) {
+        // v3.9.56: the gate is Auto start plus (mode on OR filler
+        // configured): with the mode off but a source configured,
+        // the mode is armed and the filler restarts anyway, so
+        // Auto start alone keeps the gap filled.
+        if (autoMusicOn() && (state.filler || fillerConfigured())) {
+            await armFillerMode();
             // v3.9.27: the filler that follows a finished song
             // fades in over CROSSFADE_MS, the song-to-song
             // crossfade, not the plain start fade.
@@ -2644,7 +2630,14 @@ async function onTrackEnded() {
         // so the next karaoke track never autoplays. The advance
         // survives only when no filler is configured at all.
         let fillerBlocksAdvance = false;
-        if (state.filler && autoMusicOn()) {
+        // v3.9.56: the gate is Auto start plus (mode on OR filler
+        // configured). Mode on alone keeps the old attempt (it
+        // fails harmlessly when nothing is configured); mode off
+        // with a configured source arms the mode and starts the
+        // filler, so Auto start no longer needs a first manual
+        // Start Filler push before it does anything.
+        if (autoMusicOn() && (state.filler || fillerConfigured())) {
+            await armFillerMode();
             state.current = null;
             // v3.9.27: the filler that follows a finished song
             // fades in over CROSSFADE_MS, the song-to-song
@@ -2693,8 +2686,6 @@ async function onTrackEnded() {
         // A following singer replaces this line when it loads.
         $('nowLine').textContent = (fillerFailedAtSongEnd && state.fillerStatus)
             ? state.fillerStatus : 'Nothing playing';
-        $('nextLine').textContent = '';
-        $('nextSingersLine').textContent = '';
         $('lyricsBox').style.display = 'none';
         broadcastState();
         broadcastQueue();
@@ -2703,8 +2694,6 @@ async function onTrackEnded() {
     } else {
         state.current = null;
         $('nowLine').textContent = 'Nothing playing';
-        $('nextLine').textContent = '';
-        $('nextSingersLine').textContent = '';
         $('lyricsBox').style.display = 'none';
         // v3.9.39: tell the singer display the track is over, so
         // the preview clears the CDG canvas back to the background
@@ -3616,10 +3605,14 @@ async function applyServerCommand(cmd) {
         } else if (cmd.type === 'filler-auto') {
             // Dashboard auto music toggle (v3.9.12). Turning it
             // on while the filler is on and no singer is singing
-            // fills the gap at once.
+            // fills the gap at once. v3.9.56: a configured source
+            // is enough too, the mode is armed on the way, so
+            // flipping Auto start on from the dashboard fills an
+            // idle gap without a Start Filler push first.
             await saveSetting('autoMusic', !!cmd.on);
             applySettingsToUI();
-            if (cmd.on && state.filler && !state.current && !state.spotifyFillerPlaying) {
+            if (cmd.on && fillerConfigured() && !state.current && !state.spotifyFillerPlaying) {
+                await armFillerMode();
                 await startFillerTrack();
             }
         } else if (cmd.type === 'spotify-playlist') {
@@ -3897,8 +3890,15 @@ function autoMusicOn() {
 // track end must NEVER hand the stage to the next queued karaoke
 // track, even when a filler start fails; the queue-advance
 // fallback survives only for the no-filler-configured case.
+// v3.9.56: configured no longer asks the filler MODE. The mode
+// used to gate every automatic start, so a host who had never
+// pushed Start Filler got no filler at all with Auto start on
+// (Bruce live, Dec 5 2026). The automatic paths now arm the
+// mode themselves (armFillerMode) whenever Auto start is on
+// and filler is configured, so this test is purely "is there a
+// source to start": tokens for Spotify, a stored handle for
+// local.
 function fillerConfigured() {
-    if (!state.filler) return false;
     if ((state.settings && state.settings.fillerSource) === 'spotify') {
         return !!state.spotifyTokens;
     }
@@ -4006,6 +4006,25 @@ function updateFillerToggleBtn() {
     const btn = $('fillerToggleBtn');
     if (!btn) return;
     btn.textContent = state.filler ? '■ Stop filler' : '▶ Start filler';
+}
+
+// v3.9.56: arm the filler mode for an automatic start. Bruce's
+// rule: the Auto start checkbox alone is enough, the filler
+// must start at an idle moment even when the host never pushed
+// Start Filler. The automatic paths (track end, Stop, boot,
+// the dashboard auto-music toggle) call this when Auto start
+// is on and filler is configured, so the mode ends up exactly
+// as if the host had pushed the button: persisted, button
+// flipped, and every mode-following path (the Spotify helpers,
+// the dashboard's filler state) sees it on. Arming is the mode
+// only and starts nothing: the caller does the start, so the
+// v3.9.53 start / retry shape in onTrackEnded is unchanged.
+// setFiller below stays the manual path.
+async function armFillerMode() {
+    if (state.filler) return;
+    state.filler = true;
+    await saveSetting('filler', true);
+    updateFillerToggleBtn();
 }
 
 // v3.9.12: setFiller is async now, because stopping fades out
@@ -5000,7 +5019,10 @@ function wireUI() {
         // queue never autoplays the next karaoke track. In every
         // other case Stop keeps its plain v3.9.52 meaning: halt
         // the loaded track so Play can restart it.
-        if (state.current && !isFillerCurrent() && state.filler &&
+        // v3.9.56: the filler mode no longer gates this either:
+        // Auto start plus a configured source is enough, and
+        // onTrackEnded arms the mode on the way through.
+        if (state.current && !isFillerCurrent() &&
             autoMusicOn() && fillerConfigured()) {
             await onTrackEnded();
             return;
@@ -5553,8 +5575,13 @@ async function init() {
     // playing. When the filler folder has not re-attached yet
     // (permission lapsed), startFillerTrack just reports that
     // and nothing plays; the host Reconnects the folder.
-    if (state.filler && autoMusicOn() && !state.current && !state.spotifyFillerPlaying) {
-        startFillerTrack().catch(() => {});
+    // v3.9.56: the mode is no longer required here either. Auto
+    // start on plus a configured source is enough for a fresh
+    // tab to start filling the gap at boot, arming the mode on
+    // the way; a tab that never had Start Filler pushed no
+    // longer boots into silence.
+    if (autoMusicOn() && fillerConfigured() && !state.current && !state.spotifyFillerPlaying) {
+        armFillerMode().then(() => startFillerTrack()).catch(() => {});
     }
     decoder.render(cdgCtx);
     requestAnimationFrame(tick);
