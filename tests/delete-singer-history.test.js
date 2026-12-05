@@ -15,8 +15,10 @@
 // disk and across a restart.
 //
 // These tests boot a throwaway copy of the server (same pattern as
-// phantom-queue.test.js) and seed history through the real
-// player-sync sung flow. Run with: npm test
+// phantom-queue.test.js) and seed history through the player's
+// attach events (the player-history endpoint); a player-sync with
+// the same songs in its sung list fills Tonight's Sung, which is
+// a different store. Run with: npm test
 'use strict';
 const test = require('node:test');
 const assert = require('node:assert');
@@ -108,8 +110,12 @@ test.before(async () => {
     r = await api('POST', '/api/setup/complete', { token: ownerToken, body: {} });
     assert.equal(r.status, 200, 'setup complete: ' + JSON.stringify(r.data));
 
-    // Seed two singers' history through the real player-sync sung
-    // flow: Will Singer (WS) sang two songs, DJ Bruce (DB) one.
+    // Seed two singers' history through the player's attach
+    // events: Will Singer (WS) has two songs attached, DJ Bruce
+    // (DB) one. A player-sync carrying the same songs in its sung
+    // list fills the player's sung record (Tonight's Sung), which
+    // the delete must leave alone; the sync itself records no
+    // history any more.
     r = await api('POST', venuePath('player-sync'), {
         token: ownerToken,
         body: {
@@ -121,7 +127,17 @@ test.before(async () => {
             ]
         }
     });
-    assert.equal(r.status, 200, 'seed sung history: ' + JSON.stringify(r.data));
+    assert.equal(r.status, 200, 'seed player sync: ' + JSON.stringify(r.data));
+    const attachSeeds = [
+        { queueId: 'q-will-1', name: 'Will Singer', initials: 'WS', artist: 'ABBA', title: 'Dancing Queen', pitch: 0, trackId: 'lyrx:6' },
+        { queueId: 'q-will-2', name: 'Will Singer', initials: 'WS', artist: 'Journey', title: 'Faithfully', pitch: 0 },
+        { queueId: 'q-bruce-1', name: 'DJ Bruce', initials: 'DB', artist: 'Four Seasons', title: "December '63 (Oh What A Night)", pitch: 0, trackId: 'lyrx:9' }
+    ];
+    for (const seed of attachSeeds) {
+        r = await api('POST', venuePath('player-history'), { token: ownerToken, body: { type: 'attach', ...seed } });
+        assert.equal(r.status, 200, 'seed attach history: ' + JSON.stringify(r.data));
+        assert.equal(r.data.recorded, true, 'attach recorded: ' + JSON.stringify(r.data));
+    }
 });
 
 test.after(async () => {

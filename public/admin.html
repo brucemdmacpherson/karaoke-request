@@ -3574,7 +3574,11 @@
                     queue = (data.queue || []).map(q => ({
                         id: String(q.queueId), queueId: String(q.queueId),
                         trackId: q.trackId || null, kind: q.kind || 'cdg',
-                        name: q.singer || '', initials: deriveInitials(q.singer || ''),
+                        // The player's queue items carry the
+                        // singer's initials exactly as entered;
+                        // the mirror shows those, never a
+                        // name-derived replacement.
+                        name: q.singer || '', initials: q.initials || '',
                         title: q.title || '', artist: q.artist || '',
                         singers: 1, pitch: (q.pitch === undefined || q.pitch === null) ? '0' : String(q.pitch),
                         rotation: q.rotation || 1, paused: !!q.paused
