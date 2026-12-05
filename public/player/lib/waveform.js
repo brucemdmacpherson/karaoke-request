@@ -92,6 +92,29 @@
         return peaks;
     }
 
+    // Display headroom (Bruce live on v3.9.58, Dec 5 2026):
+    // every waveform looked blown out, almost solid. The peaks
+    // above normalise the loudest moment to 1.0, and a mastered
+    // karaoke track sits near full scale for most of its length,
+    // so the bars slammed the top and bottom almost everywhere.
+    // The DATA stays as computed (progress, seek, and any other
+    // consumer keep the true peaks); only the DRAWING scales
+    // each peak down by 5 dB, so a full-scale peak reaches
+    // 10^(-5/20) ~= 56% of the half-height and the shape of the
+    // song reads again.
+    var DISPLAY_GAIN_DB = -5;
+    var DISPLAY_GAIN = Math.pow(10, DISPLAY_GAIN_DB / 20);
+
+    // One peak value -> the fraction of the half-height to
+    // draw. Clamped to 0..1; anything non-numeric draws as
+    // silence.
+    function scalePeakForDisplay(peak) {
+        var p = Number(peak);
+        if (!isFinite(p) || p <= 0) return 0;
+        var scaled = p * DISPLAY_GAIN;
+        return scaled > 1 ? 1 : scaled;
+    }
+
     // Playback position -> fraction of the waveform width.
     function fractionForTime(positionSec, durationSec) {
         var d = Number(durationSec);
@@ -154,6 +177,9 @@
     return {
         DEFAULT_BUCKETS: DEFAULT_BUCKETS,
         computePeaks: computePeaks,
+        DISPLAY_GAIN_DB: DISPLAY_GAIN_DB,
+        DISPLAY_GAIN: DISPLAY_GAIN,
+        scalePeakForDisplay: scalePeakForDisplay,
         fractionForTime: fractionForTime,
         timeForFraction: timeForFraction,
         fractionForOffset: fractionForOffset,
