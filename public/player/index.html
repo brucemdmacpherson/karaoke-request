@@ -191,9 +191,18 @@
     <span class="status" id="statusLine">Loading...</span>
     <span class="spacer"></span>
     <button id="singerBtn" type="button">Singer display</button>
-    <a href="cdg-tester.html" target="_blank" rel="noopener" title="Diagnostic page: load a CDG and watch the decoder paint it with full stats">CDG Tester</a>
-    <a href="spotify-tester.html" target="_blank" rel="noopener" title="Diagnostic page: live Spotify playback state, the SDK device in this tab, and a raw log of every Spotify API call">Spotify Tester</a>
-    <a href="load-diagnostics.html" target="_blank" rel="noopener" title="Diagnostic page: a timestamped log of every track load and warm-up stage, so a slow first load shows which step took the time">Load Diagnostics</a>
+    <!-- The three diagnostic pages (CDG Tester, Spotify Tester,
+         Load Diagnostics) live under this one menu now instead of
+         three separate header links; each still opens in its own
+         tab, one extra click away. app.js wires the toggle. -->
+    <div class="diag-menu">
+        <button id="diagnosticsBtn" type="button" aria-haspopup="true" aria-expanded="false">Diagnostics &#9662;</button>
+        <div class="diag-menu-list" id="diagnosticsMenu" hidden>
+            <a href="cdg-tester.html" target="_blank" rel="noopener" title="Diagnostic page: load a CDG and watch the decoder paint it with full stats">CDG Tester</a>
+            <a href="spotify-tester.html" target="_blank" rel="noopener" title="Diagnostic page: live Spotify playback state, the SDK device in this tab, and a raw log of every Spotify API call">Spotify Tester</a>
+            <a href="load-diagnostics.html" target="_blank" rel="noopener" title="Diagnostic page: a timestamped log of every track load and warm-up stage, so a slow first load shows which step took the time">Load Diagnostics</a>
+        </div>
+    </div>
 </header>
 <main>
     <div class="columns">

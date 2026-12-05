@@ -6060,6 +6060,33 @@ function wireUI() {
         const url = state.venueId ? ('singer.html?venue=' + encodeURIComponent(state.venueId)) : 'singer.html';
         singerWindow = window.open(url, 'karaoke-singer', 'width=1280,height=720');
     });
+    // Diagnostics menu: the header button toggles the list of
+    // diagnostic pages (CDG Tester, Spotify Tester, Load
+    // Diagnostics). Picking one opens it in its own tab as
+    // before and closes the menu; a click anywhere else, or
+    // Escape, closes it too. Pure show/hide: nothing here touches
+    // playback, so it is safe to use mid-show.
+    const diagBtn = $('diagnosticsBtn');
+    const diagMenu = $('diagnosticsMenu');
+    if (diagBtn && diagMenu) {
+        const closeDiagMenu = () => {
+            diagMenu.hidden = true;
+            diagBtn.setAttribute('aria-expanded', 'false');
+        };
+        diagBtn.addEventListener('click', (e) => {
+            e.stopPropagation();
+            const open = diagMenu.hidden;
+            diagMenu.hidden = !open;
+            diagBtn.setAttribute('aria-expanded', open ? 'true' : 'false');
+        });
+        diagMenu.addEventListener('click', closeDiagMenu);
+        document.addEventListener('click', (e) => {
+            if (!diagMenu.hidden && !e.target.closest('.diag-menu')) closeDiagMenu();
+        });
+        document.addEventListener('keydown', (e) => {
+            if (e.key === 'Escape') closeDiagMenu();
+        });
+    }
     $('editSaveBtn').addEventListener('click', saveEdit);
     // v3.9.52: the queue row's pencil button (edit singer).
     $('editSingerSaveBtn').addEventListener('click', saveEditSinger);
