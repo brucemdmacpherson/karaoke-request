@@ -4083,6 +4083,22 @@ function bumpCatalogVersion() {
 // with the library-derived one. The IndexedDB 'songbook' store in
 // lib/db.js is left in place, unused.
 
+// Push the queue state to the server at once instead of
+// waiting for the link's 5 s poll (the poll stays the source
+// of truth; this only makes it happen sooner, the same trick
+// as the dashboard's 'player-poll-now' wake). v3.9.60:
+// applyChangeFile and saveEditSinger have called syncNow()
+// since v3.9.52, but the helper was never defined, so both
+// threw a ReferenceError right after doing their work (in
+// applyChangeFile the throw also sat between the attach and
+// its status line). Defined now, guarded like every other
+// link call.
+function syncNow() {
+    if (state.link && typeof state.link.pollNow === 'function') {
+        try { state.link.pollNow(); } catch (e) {}
+    }
+}
+
 function syncBody() {
     const q = state.queue.state;
     return {
@@ -4775,6 +4791,56 @@ function openChangeFileDialog(item) {
     $('changeFileSearch').select();
 }
 
+// Playback-safe searching (v3.9.60, Bruce live Dec 5 2026):
+// opening this dialog while a singer was performing made the
+// song skip. The search was the load: every open and every
+// keystroke ran a fresh filter copy of the whole library
+// (373k records) plus a linear scan, all in one synchronous
+// block on the main thread the CDG render loop (tick) shares,
+// and a query with few matches scans to the very end. Bruce's
+// ruling: the playing track is the priority and the picker
+// does not need to be instantaneous, so while a karaoke track
+// is on stage (karaokeBusy) the search runs through
+// Search.searchTracksChunked in small yielding slices and the
+// results paint when the scan completes; the status line
+// shows a plain "Searching..." meanwhile. When nothing is
+// playing, the search runs synchronously at full speed,
+// exactly as before. A generation counter supersedes an
+// in-flight throttled scan whenever a newer search starts, so
+// stale results never paint over fresher ones.
+const CHANGE_FILE_SEARCH_CHUNK = 2000;
+let changeFileSearchGen = 0;
+let changeFileVisibleCache = null; // {library, tracks}
+
+// The dialog's searchable set (everything but audio-only
+// tracks), rebuilt only when the library array itself is
+// replaced, not on every keystroke.
+function changeFileVisibleTracks() {
+    if (changeFileVisibleCache && changeFileVisibleCache.library === state.library) {
+        return changeFileVisibleCache.tracks;
+    }
+    const tracks = state.library.filter(t => t.kind !== 'audio');
+    changeFileVisibleCache = { library: state.library, tracks };
+    return tracks;
+}
+
+function startChangeFileThrottledSearch(query) {
+    const gen = ++changeFileSearchGen;
+    $('changeFileStatus').textContent = 'Searching...';
+    Search.searchTracksChunked(changeFileVisibleTracks(), query, 100, {
+        chunkSize: CHANGE_FILE_SEARCH_CHUNK,
+        isCancelled: () => gen !== changeFileSearchGen
+    }).then(results => {
+        if (results === null || gen !== changeFileSearchGen) return;
+        renderChangeFileList(results);
+    }).catch(() => {
+        // Never leave the dialog stuck on "Searching...".
+        if (gen === changeFileSearchGen) {
+            $('changeFileStatus').textContent = 'Search failed. Try different words.';
+        }
+    });
+}
+
 // Dec 5, 2026: the results render as a TABLE in the admin
 // dashboard track picker's layout (Bruce prefers it): one row
 // per track, columns Artist, Title, Album, Key, Time, one
@@ -4785,10 +4851,21 @@ function openChangeFileDialog(item) {
 // and stays clickable (v3.9.57: marked, not blocked). A
 // missing file is dimmed with a Missing badge and cannot be
 // picked, as before.
-function renderChangeFileList() {
+function renderChangeFileList(precomputed) {
     const query = $('changeFileSearch').value.trim();
-    const visible = state.library.filter(t => t.kind !== 'audio');
-    const results = Search.searchTracks(visible, query, 100);
+    if (!Array.isArray(precomputed)) {
+        // No results in hand: while a karaoke track is on
+        // stage, hand the search to the throttled scanner and
+        // return; it calls back into this function with the
+        // results when the scan completes. (The input listener
+        // passes its Event here, which is not an array, so it
+        // takes this path too.) Otherwise supersede any
+        // in-flight throttled scan and search synchronously.
+        if (karaokeBusy()) { startChangeFileThrottledSearch(query); return; }
+        changeFileSearchGen++;
+    }
+    const results = Array.isArray(precomputed) ? precomputed
+        : Search.searchTracks(changeFileVisibleTracks(), query, 100);
     const list = $('changeFileList');
     list.innerHTML = '';
     if (!results.length) {
@@ -4839,7 +4916,10 @@ function applyChangeFile(track) {
     changeFileItem = null;
     $('changeFileDialog').close();
     if (!item || !track) return;
-    const wasPlaying = !!(state.queue && state.queue.nowPlaying === item && state.playing);
+    // The attach itself is instant and metadata-only, even
+    // while a singer is on stage (v3.9.60): the queue item
+    // points at the new track and the history entry follows
+    // it. Nothing is read, inflated, or decoded here.
     item.trackId = track.id;
     item.artist = track.artist;
     item.title = track.title;
@@ -4849,13 +4929,45 @@ function applyChangeFile(track) {
     sendHistoryEvent('track-changed', item, track);
     renderQueue();
     syncNow();
-    if (wasPlaying) {
-        // Same rule as the dashboard's queue-change-file
-        // command: restart the singer on the new file.
-        state.playing = false;
-        loadTrack(item, track);
-    }
+    // If the edited item is the one on stage, the attach is
+    // record-only: the performance keeps the file it started
+    // with and nothing reloads under the singer. (The old code
+    // restarted the singer on the new file here. That block
+    // never actually ran: its wasPlaying test compared the
+    // item OBJECT against the queue's nowPlaying, which is a
+    // queueId STRING, so it was always false, and the syncNow()
+    // call above it threw because syncNow was never defined.
+    // The restart is now removed on purpose, per the attach
+    // spec, not by accident.)
+    const onStage = !!((state.current && state.current.item === item) ||
+        (state.queue && state.queue.state && state.queue.state.nowPlaying === item.queueId));
+    if (!onStage) rewarmChangedFile(item);
     setStatus('Changed the file for ' + (item.singer || 'the singer') + ' to ' + (track.artist ? track.artist + ' - ' : '') + track.title + '.');
+}
+
+// The one expensive consequence of a change-track (v3.9.60):
+// if the edited item is what plays next, the warm cache and
+// the in-flight prefetch still hold the OLD track for it (both
+// are keyed by queueId), so the singer's Play would discard
+// them and pay a cold drive read and decode. Discard the stale
+// warm work and re-aim the prefetch at the new track. The
+// re-warm itself runs through buildWarmCache, which paces its
+// phases in yielding slices while a song is on stage, so it
+// makes steady progress alongside the performance and
+// completes when it completes; it does NOT wait for the song
+// to end. When nothing is playing, the re-aim and the warm
+// run at full speed, exactly as any queue change does today.
+function rewarmChangedFile(item) {
+    if (nextPrefetch && nextPrefetch.queueId === item.queueId &&
+        nextPrefetch.trackId !== item.trackId) {
+        invalidateNextPrefetch('the file for the next singer changed');
+    }
+    if (warmCache && warmCache.queueId === item.queueId &&
+        warmCache.trackId !== item.trackId) {
+        loadLog('next-track prefetch discarded', 'the file for the next singer changed');
+        warmCache = null;
+    }
+    maybePrefetchNext();
 }
 
 // --- Edit singer (v3.9.52) ---------------------------------------------------
@@ -6791,6 +6903,32 @@ async function buildWarmCache(track) {
         loadLog('prefetch skipped', (track.artist ? track.artist + ' - ' : '') + track.title + ' is marked corrupted');
         return null;
     }
+    // Playback pacing (v3.9.60): while a karaoke track is on
+    // stage, yield to the main thread between the warm build's
+    // phases (drive read, inflate, decode, audio-end scan), so
+    // the build never runs as one unbroken chain of work
+    // against the performance; it still runs concurrently and
+    // completes when it completes, well before the song ends
+    // in the normal case. The condition is re-checked at every
+    // phase, so a build that starts during a song runs its
+    // remaining phases at full speed once the stage is clear,
+    // and a build with nothing playing never yields at all
+    // (exactly the old behavior). Bruce's ruling, Dec 5 2026:
+    // the playing track is the priority; warm work does not
+    // need to be instantaneous. The first paced phase of a
+    // build logs once, so a throttled run is diagnosable
+    // without a line per phase.
+    let warmPaced = false;
+    const paceWarmPhase = async () => {
+        if (!karaokeBusy()) return;
+        if (!warmPaced) {
+            warmPaced = true;
+            loadLog('warm build throttled', 'a song is on stage: building the warm cache for ' +
+                (track.artist ? track.artist + ' - ' : '') + track.title + ' in yielding slices');
+        }
+        await new Promise(r => setTimeout(r, 0));
+    };
+    await paceWarmPhase();
     const file = await fileForTrack(track);
     if (!file) return null;
     let audioBuf = null, cdgBuf = null, audioEntry = '', cdgEntry = '';
@@ -6834,10 +6972,12 @@ async function buildWarmCache(track) {
     } else {
         audioBuf = await file.arrayBuffer();
     }
+    await paceWarmPhase();
     ensureAudio();
     // Decode a copy: decodeAudioData detaches its input, and the
     // cached bytes are still needed for the blob URL at Play.
     const audioBuffer = await audioCtx.decodeAudioData(audioBuf.slice(0));
+    await paceWarmPhase();
     const cache = { trackId: track.id, audioBuf, cdgBuf, audioBuffer, audioEntry, cdgEntry, queueId: null };
     // Trailing-silence onset: the prefetch computes the audio
     // end from the decoded buffer now, so a prefetched track

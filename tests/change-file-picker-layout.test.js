@@ -8,11 +8,13 @@
 // styled in the player's dark theme. The corrupted marking
 // is the dashboard's red Corrupted badge (dark palette),
 // replacing the "(corrupted zip)" suffix. Change-track
-// semantics are untouched (applyChangeFile: history
-// track-changed event, prefetch invalidation, restart when
-// playing); these tests pin the rendered structure and the
-// row interaction, plus the dashboard-only elements that
-// were deliberately NOT copied.
+// semantics at the time: applyChangeFile attach + history
+// track-changed event + prefetch invalidation (the restart
+// when playing was removed by the v3.9.60 playback-safety
+// change; see tests/change-file-playback-safe.test.js);
+// these tests pin the rendered structure and the row
+// interaction, plus the dashboard-only elements that were
+// deliberately NOT copied.
 // Run with: npm test
 'use strict';
 const test = require('node:test');
@@ -55,7 +57,7 @@ test('the dialog styling stays the player dark theme (layout copy, not a color c
 });
 
 test('renderChangeFileList no longer uses the "(corrupted zip)" suffix', () => {
-    const m = APP_JS.match(/function renderChangeFileList\(\) \{[\s\S]*?\n\}/);
+    const m = APP_JS.match(/function renderChangeFileList\(precomputed\) \{[\s\S]*?\n\}/);
     assert.ok(m, 'renderChangeFileList found');
     assert.ok(!m[0].includes('(corrupted zip)'), 'the old suffix is gone');
     assert.ok(m[0].includes("badge.className = 'corrupt-badge'"), 'the badge is rendered instead');
@@ -91,6 +93,14 @@ function renderWith(tracks, query) {
         state: { library: tracks },
         Search,
         KeyName,
+        // v3.9.60: renderChangeFileList dispatches to a
+        // throttled search while a track is on stage; these
+        // rendering tests exercise the idle (full-speed) path,
+        // so karaokeBusy reports false and the visible-tracks
+        // cache is the plain non-audio filter.
+        karaokeBusy: () => false,
+        changeFileVisibleTracks: () => tracks.filter(t => t.kind !== 'audio'),
+        changeFileSearchGen: 0,
         $: (id) => els[id],
         document: {
             createElement: (tag) => fakeElement(tag),
@@ -101,7 +111,7 @@ function renderWith(tracks, query) {
     };
     sandbox.window = sandbox;
     vm.createContext(sandbox);
-    const src = APP_JS.match(/function renderChangeFileList\(\) \{[\s\S]*?\n\}/)[0];
+    const src = APP_JS.match(/function renderChangeFileList\(precomputed\) \{[\s\S]*?\n\}/)[0];
     vm.runInContext(src + '\nthis.__render = renderChangeFileList;', sandbox);
     vm.runInContext('__render()', sandbox);
     return { els, applied };
