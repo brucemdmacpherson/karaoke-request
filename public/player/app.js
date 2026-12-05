@@ -534,11 +534,18 @@ function currentPosition() {
 
 // --- audio/lyrics sync (lib/sync.js) ---------------------------------------
 // The graphics clock is shifted, never the audio. Effective
-// offset = the loaded track's saved syncOffsetMs + the player
-// systemSyncOffsetMs setting. Positive = graphics later, so the
-// graphics position is the audio position minus the offset
-// (see lib/sync.js for the sign note).
+// offset = a baked-in +200 ms base (LYRICS_BASE_OFFSET_MS: a
+// measured global correction from Bruce's live test, Dec 5
+// 2026; the lyrics ran 200 ms ahead of the audio on every
+// track with both sliders at 0) + the loaded track's saved
+// syncOffsetMs + the player systemSyncOffsetMs setting. The
+// base is not a slider and never shows on one: the System sync
+// slider still starts at / displays 0 with the base underneath
+// it. Positive = graphics later, so the graphics position is
+// the audio position minus the offset (see lib/sync.js for the
+// sign note).
 const SyncLib = window.KaraokeSync || null;
+const LYRICS_BASE_OFFSET_MS = SyncLib && typeof SyncLib.BASE_OFFSET_MS === 'number' ? SyncLib.BASE_OFFSET_MS : 200;
 function clampSyncMs(v) { return SyncLib ? SyncLib.clampOffsetMs(v) : (isFinite(Number(v)) ? Math.max(-300, Math.min(300, Math.round(Number(v)))) : 0); }
 function trackSyncOffsetMs() {
     const c = state.current;
@@ -551,8 +558,11 @@ function systemSyncOffsetMs() {
     return clampSyncMs(state.settings ? state.settings.systemSyncOffsetMs : 0);
 }
 function effectiveSyncOffsetMs() {
-    return SyncLib ? SyncLib.effectiveOffsetMs(trackSyncOffsetMs(), systemSyncOffsetMs())
-        : trackSyncOffsetMs() + systemSyncOffsetMs();
+    // The baked-in base rides underneath both sliders (see the
+    // section header): with track and system at 0 the graphics
+    // still shift by LYRICS_BASE_OFFSET_MS.
+    return SyncLib ? SyncLib.effectiveWithBaseMs(trackSyncOffsetMs(), systemSyncOffsetMs())
+        : LYRICS_BASE_OFFSET_MS + trackSyncOffsetMs() + systemSyncOffsetMs();
 }
 function graphicsPositionSeconds(audioPos) {
     const eff = effectiveSyncOffsetMs();
@@ -6076,6 +6086,33 @@ function wireUI() {
         const url = state.venueId ? ('singer.html?venue=' + encodeURIComponent(state.venueId)) : 'singer.html';
         singerWindow = window.open(url, 'karaoke-singer', 'width=1280,height=720');
     });
+    // Diagnostics menu: the header button toggles the list of
+    // diagnostic pages (CDG Tester, Spotify Tester, Load
+    // Diagnostics). Picking one opens it in its own tab as
+    // before and closes the menu; a click anywhere else, or
+    // Escape, closes it too. Pure show/hide: nothing here touches
+    // playback, so it is safe to use mid-show.
+    const diagBtn = $('diagnosticsBtn');
+    const diagMenu = $('diagnosticsMenu');
+    if (diagBtn && diagMenu) {
+        const closeDiagMenu = () => {
+            diagMenu.hidden = true;
+            diagBtn.setAttribute('aria-expanded', 'false');
+        };
+        diagBtn.addEventListener('click', (e) => {
+            e.stopPropagation();
+            const open = diagMenu.hidden;
+            diagMenu.hidden = !open;
+            diagBtn.setAttribute('aria-expanded', open ? 'true' : 'false');
+        });
+        diagMenu.addEventListener('click', closeDiagMenu);
+        document.addEventListener('click', (e) => {
+            if (!diagMenu.hidden && !e.target.closest('.diag-menu')) closeDiagMenu();
+        });
+        document.addEventListener('keydown', (e) => {
+            if (e.key === 'Escape') closeDiagMenu();
+        });
+    }
     $('editSaveBtn').addEventListener('click', saveEdit);
     // v3.9.52: the queue row's pencil button (edit singer).
     $('editSingerSaveBtn').addEventListener('click', saveEditSinger);
@@ -6831,7 +6868,7 @@ async function init() {
         loadOverlays, saveOverlays, migrateLogoOverlay, broadcastOverlays,
         resolveVenueId, migrateVenueSettings, updateSingerMirror,
         saveSetting, setFillerStatus, fadeOutFiller, autoMusicOn,
-        sync: { clampSyncMs, trackSyncOffsetMs, systemSyncOffsetMs, effectiveSyncOffsetMs, graphicsPositionSeconds, updateSyncUI, setTrackSyncOffsetMs, setSystemSyncOffsetMs, sanitiseTrack },
+        sync: { clampSyncMs, trackSyncOffsetMs, systemSyncOffsetMs, effectiveSyncOffsetMs, graphicsPositionSeconds, updateSyncUI, setTrackSyncOffsetMs, setSystemSyncOffsetMs, sanitiseTrack, baseOffsetMs: LYRICS_BASE_OFFSET_MS },
         // Tempo + key auto-detection (lib/analysis.js).
         analysis: { analyse: (buf) => AnalysisLib ? AnalysisLib.analyse(buf) : null, maybeAnalyseTrack, setManualBpm, setManualKey, trackHasBpm, trackHasKey },
         isFillerCurrent, onTrackEnded, karaokeSongPlaying,
