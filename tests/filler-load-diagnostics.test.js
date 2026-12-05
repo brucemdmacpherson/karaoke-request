@@ -82,9 +82,11 @@ test('app.js logs every filler event kind at its decision points', () => {
         assert.ok(APP_JS.includes("fillerLog('" + ev + "'"), 'app.js must log "filler ' + ev + '"');
     }
     // The started / track-changed identities for Spotify.
-    assert.ok(APP_JS.includes("'; filler=spotify; identity=' + label"),
+    // (The label/playlist id now ride the staged start object
+    // since the stage/fire split for the filler pre-load.)
+    assert.ok(APP_JS.includes("'; filler=spotify; identity=' + staged.label"),
         'a Spotify start logs the playlist / Liked Songs identity');
-    assert.ok(APP_JS.includes("'; playlist=' + playlistId"),
+    assert.ok(APP_JS.includes("'; playlist=' + staged.playlistId"),
         'a Spotify playlist start logs the playlist id');
     assert.ok(APP_JS.includes("fillerLog('track changed', 'filler=spotify; track='"),
         'a Spotify track change logs the new track');
@@ -123,6 +125,11 @@ function makeStartHarness(o) {
         pickFillerFolderFile: async () => (o.pick === undefined ? { name: 'song.mp3' } : o.pick),
         playFillerFile: async () => { calls.play++; return true; },
         startSpotifyFiller: async () => { calls.spotify++; return true; },
+        // The filler pre-load (Dec 5, 2026): never staged in
+        // these scenarios, so the take is empty and the cold
+        // paths below run exactly as before.
+        takeFillerPreload: () => null,
+        firePreloadedFiller: async () => false,
         setFillerStatus: () => {}
     };
     sandbox.window = sandbox;
@@ -219,6 +226,9 @@ function makeSetFillerHarness(o) {
         updateFillerToggleBtn: () => {},
         startFillerTrack: async () => { calls.start++; return true; },
         fadeOutFiller: async () => { calls.fadeOut++; return true; },
+        // setFiller(false) cancels a staged filler pre-load;
+        // none is staged in these scenarios.
+        cancelFillerPreload: () => {},
         setFillerStatus: () => {},
         $: (id) => els[id] || (els[id] = { textContent: '', style: {} })
     };
