@@ -1,0 +1,160 @@
+// Trailing-silence (audio end) detection for the player.
+// Pure JS, no dependencies. Works in the browser
+// (window.KaraokeAudioEnd) and in Node (require), like the
+// other player libs (waveform.js, sync.js, ...).
+//
+// Bruce (Dec 5, 2026): "My goal is to have the filler music
+// start as soon as the track quiets, not before it ends."
+// Karaoke files commonly carry seconds of digital silence
+// after the music stops. The live analyser cutover (v3.9.29)
+// only notices that silence after it has been sustained for
+// 2.5 s and only inside the final 20 s of the file. This lib
+// instead PRECOMPUTES the moment the audible audio ends, from
+// the AudioBuffer the player already decoded at load time, so
+// playback can hand over to the filler at the onset of the
+// trailing silence itself, however long the tail is.
+//
+// Method: the buffer is scanned in 50 ms windows from the
+// END backwards. A window counts as audible when its peak
+// (max absolute sample across every channel) exceeds
+// -50 dBFS (a linear peak of about 0.00316). The audio end is
+// the last sample above that threshold inside the last
+// audible window. Only a silence that runs unbroken from that
+// point to the end of the buffer counts: a quiet passage in
+// the middle of a track is followed by audible windows again,
+// so it can never produce an early end. A slowly fading track
+// crosses the threshold at its fade, and that crossing IS the
+// quiet point by design (below -50 dBFS is not audible in a
+// room). A track with sound right up to the end reports
+// audioEnd == duration and a zero tail (a no-op downstream).
+// A buffer with no audible window at all (pure silence), or
+// one whose samples cannot be read (a test double without
+// channel data), reports null: undetermined, never a guess.
+(function (root, factory) {
+    if (typeof module !== 'undefined' && module.exports) module.exports = factory();
+    else root.KaraokeAudioEnd = factory();
+})(typeof self !== 'undefined' ? self : this, function () {
+    'use strict';
+
+    var THRESHOLD_DB = -50;
+    var THRESHOLD = Math.pow(10, THRESHOLD_DB / 20); // ~0.003162 peak
+    var WINDOW_MS = 50;
+    // The onset transition only replaces the natural ending
+    // when the silent tail is at least this long; a shorter
+    // tail is just the track's last breath and plays out.
+    var MIN_TAIL_S = 1.0;
+
+    // Channel data from a real AudioBuffer (getChannelData) or
+    // from a plain test double ({ channelData: [...] } or
+    // { channels: [...] }). Mirrors lib/waveform.js.
+    function channelData(buffer, ch) {
+        if (!buffer) return null;
+        if (typeof buffer.getChannelData === 'function') {
+            try { return buffer.getChannelData(ch); } catch (e) { return null; }
+        }
+        var sets = buffer.channelData || buffer.channels || null;
+        return sets ? (sets[ch] || null) : null;
+    }
+
+    function channelCount(buffer) {
+        if (!buffer) return 0;
+        if (typeof buffer.numberOfChannels === 'number') return buffer.numberOfChannels;
+        var sets = buffer.channelData || buffer.channels || null;
+        return sets ? sets.length : 0;
+    }
+
+    function sampleLength(buffer) {
+        if (!buffer) return 0;
+        if (typeof buffer.length === 'number') return buffer.length;
+        var d = channelData(buffer, 0);
+        return d ? d.length : 0;
+    }
+
+    function sampleRate(buffer) {
+        var sr = buffer ? Number(buffer.sampleRate) : NaN;
+        return isFinite(sr) && sr > 0 ? sr : 0;
+    }
+
+    // Peak (max absolute sample, every channel) over the
+    // sample range [start, end).
+    function peakInRange(buffer, chans, start, end) {
+        var peak = 0;
+        for (var ch = 0; ch < chans; ch++) {
+            var data = channelData(buffer, ch);
+            if (!data) continue;
+            var stop = Math.min(end, data.length);
+            for (var i = start; i < stop; i++) {
+                var v = data[i];
+                if (v < 0) v = -v;
+                if (v > peak) peak = v;
+            }
+        }
+        return peak;
+    }
+
+    // The audio end of a decoded buffer:
+    //   { audioEndSec, durationSec, tailSec }
+    // or null when it cannot be determined (no readable
+    // samples, no sample rate, or no audible audio at all).
+    function computeAudioEnd(buffer) {
+        var sr = sampleRate(buffer);
+        var len = sampleLength(buffer);
+        var chans = channelCount(buffer);
+        if (!sr || !len || !chans) return null;
+        var durationSec = len / sr;
+        if (typeof buffer.duration === 'number' && isFinite(buffer.duration) && buffer.duration > 0) {
+            durationSec = buffer.duration;
+        }
+        var winSamples = Math.max(1, Math.round(sr * WINDOW_MS / 1000));
+        var winCount = Math.ceil(len / winSamples);
+        // Walk windows from the end until one is audible.
+        for (var w = winCount - 1; w >= 0; w--) {
+            var start = w * winSamples;
+            var end = Math.min(len, start + winSamples);
+            if (peakInRange(buffer, chans, start, end) <= THRESHOLD) continue;
+            // The last audible window: refine to its last
+            // sample above the threshold.
+            var last = -1;
+            for (var ch = 0; ch < chans; ch++) {
+                var data = channelData(buffer, ch);
+                if (!data) continue;
+                for (var i = Math.min(end, data.length) - 1; i >= start; i--) {
+                    var v = data[i];
+                    if (v < 0) v = -v;
+                    if (v > THRESHOLD) { if (i > last) last = i; break; }
+                }
+            }
+            if (last < 0) last = end - 1; // unreachable in practice; stay safe
+            var audioEndSec = (last + 1) / sr;
+            return {
+                audioEndSec: audioEndSec,
+                durationSec: durationSec,
+                tailSec: Math.max(0, durationSec - audioEndSec)
+            };
+        }
+        return null; // no audible audio anywhere in the buffer
+    }
+
+    // Has playback reached the onset of the trailing silence,
+    // and is the tail long enough for the onset transition to
+    // replace the natural ending? Pure predicate over the
+    // computeAudioEnd result; the caller adds the live gates
+    // (playing, filler startable, ...).
+    function onsetReached(positionSec, info, minTailSec) {
+        if (!info) return false;
+        var min = (typeof minTailSec === 'number' && isFinite(minTailSec)) ? minTailSec : MIN_TAIL_S;
+        if (!(info.tailSec >= min)) return false;
+        var pos = Number(positionSec);
+        if (!isFinite(pos)) return false;
+        return pos >= info.audioEndSec;
+    }
+
+    return {
+        THRESHOLD_DB: THRESHOLD_DB,
+        THRESHOLD: THRESHOLD,
+        WINDOW_MS: WINDOW_MS,
+        MIN_TAIL_S: MIN_TAIL_S,
+        computeAudioEnd: computeAudioEnd,
+        onsetReached: onsetReached
+    };
+});

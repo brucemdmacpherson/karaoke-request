@@ -29,6 +29,7 @@ const ServerLink = window.KaraokeServerLink;
 const XmlWrite = window.KaraokeXmlWrite;
 const KeyName = window.KaraokeKeyName;
 const Waveform = window.KaraokeWaveform;
+const AudioEndLib = window.KaraokeAudioEnd || null;
 const AddTracks = window.KaraokeAddTracks;
 
 // --- state -------------------------------------------------------------
@@ -437,6 +438,89 @@ function onSilenceCutover(endWindow) {
         return;
     }
     setStatus('Silent ending: starting filler music over the quiet tail.');
+    onTrackEnded();
+}
+
+// --- trailing-silence onset transition (lib/audioend.js) ------
+// Bruce (Dec 5, 2026): "My goal is to have the filler music
+// start as soon as the track quiets, not before it ends." The
+// analyser cutover above only notices end silence after 2.5 s
+// of it, and only inside the final 20 s of the file. This
+// transition instead uses the audio end PRECOMPUTED from the
+// decoded buffer (lib/audioend.js: the last sample above
+// -50 dBFS): when playback reaches that point, everything
+// left in the file is the silent tail, so the track ends
+// there through the ordinary onTrackEnded flow (sung, then
+// the filler with its usual fade-in) instead of playing the
+// tail out. Nothing fires before the audio has actually gone
+// quiet, and nothing fires at all unless the same gates as
+// the cutover pass (fillerLooksStartable: Auto start on, a
+// configured source ready, no load in flight, no stop latch),
+// so with Auto start off or no filler configured the track
+// simply plays to its real end, exactly as before. A tail
+// shorter than AUDIO_END_MIN_TAIL_S is not worth a transition
+// and also plays out; that case is decided and logged when
+// the audio end is computed, not here. The check runs from
+// tick() and from a 500 ms interval (started in init) for a
+// hidden tab, the same cadence as the silence check. Only
+// decoded-audio tracks are covered (the same set as the
+// cutover); a track whose buffer could not be scanned has no
+// audioEndSec and never transitions early.
+const AUDIO_END_MIN_TAIL_S = AudioEndLib ? AudioEndLib.MIN_TAIL_S : 1.0;
+let audioEndCheckTimer = null; // the hidden-tab interval, started once in init()
+
+// Compute a load's (or a warm cache entry's) audio end from
+// its decoded buffer, once, and log it in the diagnostics.
+// Stores audioEndSec / audioTailSec on the holder object.
+// Undetermined (unreadable samples, or no audible audio in
+// the buffer) leaves the fields unset.
+function noteAudioEnd(holder, label) {
+    if (!holder || !holder.audioBuffer || !AudioEndLib) return;
+    if (typeof holder.audioEndSec === 'number') return;
+    let info = null;
+    try { info = AudioEndLib.computeAudioEnd(holder.audioBuffer); } catch (e) { info = null; }
+    if (!info) return;
+    holder.audioEndSec = info.audioEndSec;
+    holder.audioTailSec = info.tailSec;
+    loadLog('audio end detected',
+        'audioEnd=' + info.audioEndSec.toFixed(2) + 's; duration=' + info.durationSec.toFixed(2) +
+        's; tail=' + info.tailSec.toFixed(2) + 's' +
+        (info.tailSec >= AUDIO_END_MIN_TAIL_S ? '' :
+            '; tail is below the ' + AUDIO_END_MIN_TAIL_S.toFixed(2) + 's minimum, the onset transition stays off for this track') +
+        (label ? '; track=' + label : ''));
+}
+
+// One onset sample. Called from tick() (visible tab) and
+// from the AUDIO_END interval (hidden tab).
+function checkAudioEndOnset() {
+    const c = state.current;
+    // Karaoke tracks only, while playing, with a computed
+    // audio end. A filler track never transitions: it is the
+    // thing the transition starts. A paused track cannot
+    // reach the point (state.playing is false), and a seek
+    // into the tail lands past it, so the next sample fires.
+    if (!c || !c.audioBuffer || !state.playing || isFillerCurrent()) return;
+    if (typeof c.audioEndSec !== 'number' || c.audioEndFired) return;
+    const pos = currentPosition();
+    if (!Number.isFinite(pos) || pos < c.audioEndSec) return;
+    // The position is at or past the audio end: the rest of
+    // the file is the silent tail. A short tail was already
+    // ruled out (and logged) when the audio end was computed.
+    if (!(c.audioTailSec >= AUDIO_END_MIN_TAIL_S)) return;
+    if (!fillerLooksStartable()) {
+        if (!c.audioEndSkipLogged) {
+            c.audioEndSkipLogged = true;
+            loadLog('silence onset skipped',
+                'reason=filler does not look startable (auto music off, the configured source is not ready, a load is in flight, or the stop latch holds); audioEnd=' +
+                c.audioEndSec.toFixed(2) + 's; tail=' + c.audioTailSec.toFixed(2) + 's');
+        }
+        return;
+    }
+    c.audioEndFired = true;
+    loadLog('silence onset transition',
+        'the track audio ended at ' + c.audioEndSec.toFixed(2) + 's of ' + c.audioBuffer.duration.toFixed(2) +
+        's; ending the track there so the filler starts over the ' + c.audioTailSec.toFixed(2) + 's silent tail');
+    setStatus('Track audio ended: starting filler music over the quiet tail.');
     onTrackEnded();
 }
 
@@ -2372,6 +2456,12 @@ async function loadTrackLoad(item, autoplay, depth, fadeInMs, fadeOutMs, gen) {
             // v3.9.52: a warm-up-decoded buffer skips the decode.
             if (warmCache && warmCache.trackId === track.id && warmCache.audioBuffer) {
                 current.audioBuffer = warmCache.audioBuffer;
+                // The prefetch already computed the audio end
+                // from this same buffer; carry it onto the load.
+                if (typeof warmCache.audioEndSec === 'number') {
+                    current.audioEndSec = warmCache.audioEndSec;
+                    current.audioTailSec = warmCache.audioTailSec;
+                }
                 warmCache = null;
                 loadLog('decode skipped', 'warm cache holds the decoded audio');
             } else {
@@ -2391,6 +2481,10 @@ async function loadTrackLoad(item, autoplay, depth, fadeInMs, fadeOutMs, gen) {
             ensureAudio();
             if (warmCache && warmCache.trackId === track.id && warmCache.audioBuffer) {
                 current.audioBuffer = warmCache.audioBuffer;
+                if (typeof warmCache.audioEndSec === 'number') {
+                    current.audioEndSec = warmCache.audioEndSec;
+                    current.audioTailSec = warmCache.audioTailSec;
+                }
                 warmCache = null;
                 loadLog('decode skipped', 'warm cache holds the decoded audio');
             } else {
@@ -2639,6 +2733,13 @@ function finishLoad(current, autoplay) {
     // the XML did not. Record it (server backup + IndexedDB)
     // so the dashboard Time column fills in.
     if (current.audioBuffer) recordKnownDuration(current.trackId, current.audioBuffer.duration);
+    // Trailing-silence onset: a prefetched track arrives with
+    // its audio end already computed by buildWarmCache (copied
+    // onto current in loadTrack); this computes it for a track
+    // that was decoded on the load path itself. No-op when the
+    // fields are already set or the buffer cannot be scanned.
+    if (current.audioBuffer) noteAudioEnd(current,
+        (current.artist ? current.artist + ' - ' : '') + current.title);
     decoder.reset();
     lastCdgPacket = 0;
     decoder.render(cdgCtx);
@@ -2842,6 +2943,9 @@ function tick() {
         // visible. The interval started in init() covers a hidden
         // tab, where this loop is paused; see checkSilenceCutover.
         checkSilenceCutover();
+        // Trailing-silence onset transition (lib/audioend.js):
+        // the precomputed audio end, same visible/hidden split.
+        checkAudioEndOnset();
         if (!state.seeking) drawWaveform();
     } else {
         // Nothing loaded (idle, or between tracks): the
@@ -6197,7 +6301,13 @@ async function buildWarmCache(track) {
     // Decode a copy: decodeAudioData detaches its input, and the
     // cached bytes are still needed for the blob URL at Play.
     const audioBuffer = await audioCtx.decodeAudioData(audioBuf.slice(0));
-    return { trackId: track.id, audioBuf, cdgBuf, audioBuffer, audioEntry, cdgEntry, queueId: null };
+    const cache = { trackId: track.id, audioBuf, cdgBuf, audioBuffer, audioEntry, cdgEntry, queueId: null };
+    // Trailing-silence onset: the prefetch computes the audio
+    // end from the decoded buffer now, so a prefetched track
+    // already knows where its audio stops when Play takes the
+    // cache (loadTrack copies the fields onto the load).
+    noteAudioEnd(cache, (track.artist ? track.artist + ' - ' : '') + track.title);
+    return cache;
 }
 
 // --- next-track prefetch (v3.9.56) -----------------------------------
@@ -6452,6 +6562,9 @@ async function init() {
     // marked sung on time instead of waiting for the tab to
     // become visible again.
     if (!silenceCheckTimer) silenceCheckTimer = setInterval(() => { checkSilenceCutover(); autoMarkSungAt90(); }, SILENCE_CHECK_MS);
+    // The trailing-silence onset check rides the same 500 ms
+    // cadence for a hidden tab (tick covers the visible one).
+    if (!audioEndCheckTimer) audioEndCheckTimer = setInterval(checkAudioEndOnset, SILENCE_CHECK_MS);
     // The show link starts in the background (it waits up to 3 s
     // for the dashboard handoff); the player is usable meanwhile.
     initServerLink().catch(() => {});
@@ -6488,6 +6601,9 @@ async function init() {
         isFillerCurrent, onTrackEnded, karaokeSongPlaying,
         // v3.9.29: silence / dead-air cutover.
         checkSilenceCutover, onSilenceCutover, fillerLooksStartable,
+        // Trailing-silence onset transition (lib/audioend.js).
+        checkAudioEndOnset, noteAudioEnd,
+        getAudioEndConstants: () => ({ minTailS: AUDIO_END_MIN_TAIL_S, thresholdDb: AudioEndLib ? AudioEndLib.THRESHOLD_DB : null, windowMs: AudioEndLib ? AudioEndLib.WINDOW_MS : null }),
         // v3.9.52: Stop vs Pause on the singer display.
         stopPlayback, pausePlayback, isStageStopped: () => stageStopped,
         getSilenceConstants: () => ({ minRemainingS: SILENCE_MIN_REMAINING_S, cutoverMs: SILENCE_CUTOVER_MS, rmsThreshold: SILENCE_RMS_THRESHOLD, checkMs: SILENCE_CHECK_MS }),
