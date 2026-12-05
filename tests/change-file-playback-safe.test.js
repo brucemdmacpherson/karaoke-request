@@ -41,6 +41,7 @@ const ROOT = path.join(__dirname, '..');
 const PLAYER = path.join(ROOT, 'public', 'player');
 const APP_JS = fs.readFileSync(path.join(PLAYER, 'app.js'), 'utf8');
 const Search = require(path.join(PLAYER, 'lib', 'search.js'));
+const Picker = require(path.join(PLAYER, 'lib', 'picker.js'));
 const KeyName = require(path.join(PLAYER, 'lib', 'keyname.js'));
 
 function extractFn(src, name, isAsync) {
@@ -144,9 +145,14 @@ function makeDialogEngine(library, busy) {
         changeFileStatus: fakeElement('p')
     };
     let yields = 0;
-    const countingSearch = Object.assign({}, Search, {
-        searchTracksChunked(tracks, q, limit, opts) {
-            return Search.searchTracksChunked(tracks, q, limit, Object.assign({}, opts, {
+    // The dialog's throttled scan runs the dashboard's own
+    // matching rules via lib/picker.js (the parity merge: the
+    // chunked twins Picker.searchChunked / Picker.
+    // versionsChunked, identical results to the synchronous
+    // Picker scans). Wrap searchChunked to count its yields.
+    const countingPicker = Object.assign({}, Picker, {
+        searchChunked(tracks, q, opts) {
+            return Picker.searchChunked(tracks, q, Object.assign({}, opts, {
                 yieldFn: () => { yields++; return sleep(0); }
             }));
         }
@@ -155,7 +161,8 @@ function makeDialogEngine(library, busy) {
         console,
         setTimeout,
         state: { library },
-        Search: countingSearch,
+        Picker: countingPicker,
+        changeFileItem: null,
         KeyName,
         karaokeBusy: () => busy,
         $: (id) => els[id],
@@ -191,8 +198,12 @@ test('dialog search during playback: "Searching..." first, sliced scan, paints o
     // karaokeBusy stays true for the whole test: the track on
     // stage never ends, so completion here proves the work is
     // throttled-concurrent, not deferred to track end.
-    await waitFor(() => eng.els.changeFileStatus.textContent !== 'Searching...', 'the throttled scan to complete');
-    assert.strictEqual(eng.els.changeFileStatus.textContent, 'No tracks match. Try different words.');
+    await waitFor(() => eng.els.changeFileList.children.length === 1, 'the throttled scan to complete and paint');
+    // The parity dialog's empty state: the dashboard's
+    // in-table empty row, and the status line left blank.
+    assert.strictEqual(eng.els.changeFileStatus.textContent, '');
+    assert.strictEqual(eng.els.changeFileList.children[0].children[0].textContent,
+        'No tracks match. Try different words, or dismiss the request.');
     assert.ok(eng.yields() >= 2, 'the 5000-record scan ran in slices (yields: ' + eng.yields() + ')');
 });
 
@@ -204,7 +215,9 @@ test('dialog search during playback finds and paints a deep match', async () => 
     eng.els.changeFileSearch.value = 'deep cut';
     eng.render();
     await waitFor(() => eng.els.changeFileList.children.length === 1, 'the deep match to paint');
-    assert.ok(eng.els.changeFileStatus.textContent.includes('1 track(s)'));
+    assert.strictEqual(eng.els.changeFileList.children[0].children[1].textContent, 'Deep Cut Finale',
+        'the painted row is the deep match');
+    assert.strictEqual(eng.els.changeFileStatus.textContent, '', 'no result-count line, as in the dashboard picker');
 });
 
 test('a newer keystroke supersedes an in-flight throttled search', async () => {
@@ -229,7 +242,7 @@ test('dialog search while idle paints synchronously, exactly as before', () => {
     eng.els.changeFileSearch.value = 'zebra';
     eng.render();
     assert.strictEqual(eng.els.changeFileList.children.length, 1, 'idle search paints in the same call');
-    assert.ok(eng.els.changeFileStatus.textContent.includes('1 track(s)'));
+    assert.strictEqual(eng.els.changeFileStatus.textContent, '', 'no result-count line, as in the dashboard picker');
     assert.strictEqual(eng.yields(), 0, 'the idle path never touches the chunked scanner');
 });
 

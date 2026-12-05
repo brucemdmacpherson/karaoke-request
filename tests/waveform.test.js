@@ -86,12 +86,15 @@ test('seek: pointer offset within the element maps to a fraction', () => {
     assert.equal(Waveform.fractionForOffset(100, 0), 0);
 });
 
-test('TIME readout: minutes, seconds and tenths like the LYRX header', () => {
-    assert.equal(Waveform.formatTimeTenths(0), '00:00.0');
-    assert.equal(Waveform.formatTimeTenths(101.7), '01:41.7');
-    assert.equal(Waveform.formatTimeTenths(65.25), '01:05.2');
-    assert.equal(Waveform.formatTimeTenths(-3), '00:00.0');
-    assert.equal(Waveform.formatTimeTenths(NaN), '00:00.0');
+test('TIME readout: whole seconds, m:ss, no tenths (Bruce, Dec 5, 2026)', () => {
+    assert.equal(Waveform.formatTime(0), '0:00');
+    assert.equal(Waveform.formatTime(101.7), '1:41');
+    assert.equal(Waveform.formatTime(65.25), '1:05');
+    assert.equal(Waveform.formatTime(240.31), '4:00');
+    assert.equal(Waveform.formatTime(59.9), '0:59');
+    assert.equal(Waveform.formatTime(-3), '0:00');
+    assert.equal(Waveform.formatTime(NaN), '0:00');
+    assert.equal(typeof Waveform.formatTimeTenths, 'undefined', 'the tenths formatter is gone');
 });
 
 test('KEY row: the settled flat pitch_key mapping, 0 and >12 blank', () => {
@@ -121,11 +124,18 @@ test('BPM row: blank when the record carries no BPM (every real track today)', (
     assert.equal(Waveform.bpmLabel({ bpm: -12 }), '');
 });
 
-test('BPM row: a carried value is shown, formatted to two decimals', () => {
-    assert.equal(Waveform.bpmLabel({ bpm: 79 }), '79.00');
-    assert.equal(Waveform.bpmLabel({ bpm: '120.5' }), '120.50');
-    assert.equal(Waveform.bpmLabel({ lyrxBpm: 92.25 }), '92.25');
-    assert.equal(Waveform.bpmLabel({ tempo: 100 }), '100.00');
+test('BPM row: a carried value is shown as a whole number (Bruce, Dec 5, 2026)', () => {
+    assert.equal(Waveform.bpmLabel({ bpm: 79 }), '79');
+    assert.equal(Waveform.bpmLabel({ bpm: '120.5' }), '121');
+    assert.equal(Waveform.bpmLabel({ lyrxBpm: 92.25 }), '92');
+    assert.equal(Waveform.bpmLabel({ tempo: 100 }), '100');
+    assert.equal(Waveform.bpmLabel({ bpm: 104.65 }), '105');
+});
+
+test('BPM row: the label only formats; the stored value keeps its precision', () => {
+    const track = { bpm: 104.65 };
+    assert.equal(Waveform.bpmLabel(track), '105');
+    assert.equal(track.bpm, 104.65, 'bpmLabel must not round the record');
 });
 
 test('player wiring: the waveform replaces the range progress bar in the transport', () => {
@@ -140,4 +150,8 @@ test('player wiring: the waveform replaces the range progress bar in the transpo
     assert.ok(!app.includes("$('progress')"), 'app.js no longer drives the old range bar');
     assert.ok(app.includes('Waveform.computePeaks'), 'peaks come from the decoded buffer at load');
     assert.ok(app.includes('Waveform.bpmLabel'), 'BPM readout goes through the no-invention helper');
+    assert.ok(app.includes('Waveform.formatTime(pos)'), 'TIME readout uses the whole-seconds formatter');
+    assert.ok(!app.includes('formatTimeTenths'), 'no tenths formatting left in the transport');
+    assert.ok(app.includes("value.trim() !== (openedWith || '').trim()"),
+        'meta edit commits only on an actual edit, so a no-change blur cannot rewrite the stored BPM');
 });

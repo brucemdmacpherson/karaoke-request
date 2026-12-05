@@ -28,6 +28,7 @@ const ResolveLib = window.KaraokeResolve;
 const ServerLink = window.KaraokeServerLink;
 const XmlWrite = window.KaraokeXmlWrite;
 const KeyName = window.KaraokeKeyName;
+const Picker = window.KaraokePicker;
 const Waveform = window.KaraokeWaveform;
 const AudioEndLib = window.KaraokeAudioEnd || null;
 const AddTracks = window.KaraokeAddTracks;
@@ -70,7 +71,8 @@ const state = {
     spotifyDeviceId: null,
     spotifyFillerPlaying: false,  // a Spotify track is the current filler
     spotifyPauseIntentional: false, // the pause came from us (yield/stop), not the user/app
-    spotifyLastTrackUri: ''  // current Spotify track, to spot track changes
+    spotifyLastTrackUri: '',  // current Spotify track, to spot track changes
+    spotifyFillerLabel: ''   // playlist/source name of the running Spotify filler; shown small under the now line while it plays
 };
 
 let audioCtx = null, gainNode = null, analyserNode = null;
@@ -475,7 +477,7 @@ function onSilenceCutover(endWindow) {
 // the filler with its usual fade-in) instead of playing the
 // tail out.
 // Dec 5, 2026, second live round: the transition now fires
-// FIRE_LEAD_S (1 s) BEFORE the audio end, so the filler's
+// FIRE_LEAD_S (2 s) BEFORE the audio end, so the filler's
 // fade-up lands on the quiet instead of trailing it (the
 // first version fired at the point and the filler was heard
 // starting after the track unloaded: "we moved backwards").
@@ -532,7 +534,7 @@ function checkAudioEndOnset() {
     const pos = currentPosition();
     // The fire point is FIRE_LEAD_S ahead of the audio end
     // (lib/audioend.js onsetReached carries the same rule):
-    // the filler fade-up begins one second before the silence
+    // the filler fade-up begins two seconds before the silence
     // point, not at it.
     if (!Number.isFinite(pos) || !AudioEndLib || !AudioEndLib.onsetReached(pos, { audioEndSec: c.audioEndSec, tailSec: c.audioTailSec })) return;
     // A short tail was already ruled out (and logged) when
@@ -568,7 +570,7 @@ function checkAudioEndOnset() {
 // --- filler pre-load (Dec 5, 2026) ----------------------------
 // Bruce's addition to the onset fix: a cold Spotify start
 // measured ~5.7 s from the play call to audible music, so
-// even firing 1 s early lands the filler late. When a playing
+// even firing 2 s early lands the filler late. When a playing
 // track's precomputed audio end is PRELOAD_LEAD_S (10 s)
 // away, the next filler is STAGED, silently: for local filler
 // the file is picked and decoded; for Spotify everything in
@@ -2049,6 +2051,14 @@ function sanitiseTrack(rec) {
     }
     if (rec && rec.autoAnalysed) out.autoAnalysed = true;
     else delete out.autoAnalysed;
+    // The detector version that ran the pass (lib/analysis.js
+    // ANALYSIS_VERSION). A track stamped by an older detector
+    // gets one re-check under a newer one for any field still
+    // blank; records from the first detector (v3.9.58) carry
+    // autoAnalysed with no stamp and are read as version 1.
+    const analysisVer = Number(rec ? rec.analysisVersion : NaN);
+    if (isFinite(analysisVer) && analysisVer > 0) out.analysisVersion = Math.floor(analysisVer);
+    else delete out.analysisVersion;
     return out;
 }
 
@@ -2955,16 +2965,34 @@ async function recordKnownDuration(trackId, seconds) {
 // The pass is scheduled (requestIdleCallback, setTimeout
 // fallback) from buildWarmCache (prefetch: background by
 // nature) and from finishLoad (after the load, alongside the
-// playback start), and it only ever runs ONCE per track: the
-// record's autoAnalysed flag is set and persisted when the
-// pass completes, whatever it found. It only FILLS blanks: a
+// playback start), and it runs at most ONCE PER DETECTOR
+// VERSION per track: the record's autoAnalysed flag and
+// analysisVersion stamp are set and persisted when the pass
+// completes, whatever it found, and the current detector
+// never spends the pass on that track again. A track stamped
+// by an OLDER detector (or carrying autoAnalysed with no
+// stamp, which is how the first detector's records look)
+// gets exactly one re-check under the newer detector, for
+// any field still blank: detector v2's minor-key profile
+// fills keys v1 structurally could not (Bruce's "Bop To The
+// Top": BPM 115 saved, key blank, and v1's flag would have
+// locked that blank in forever). It only FILLS blanks: a
 // track with a BPM or a pitch key already (imported, detected
 // earlier, or typed in by the host) is never re-analyzed for
 // that field, and a manual value is never overwritten. The
 // key estimate is a tonic pitch class only (no major/minor in
-// the display); relative-minor and dominant confusion are its
-// known error modes, which is why the KEY readout is editable.
+// the display); dominant confusion is a known error mode,
+// which is why the KEY readout is editable.
 const analysisInFlight = new Set();
+const ANALYSIS_DETECTOR_VERSION = AnalysisLib && AnalysisLib.ANALYSIS_VERSION ? AnalysisLib.ANALYSIS_VERSION : 0;
+
+// The detector version that has passed over this track.
+// Records from detector v1 carry autoAnalysed and no stamp.
+function trackAnalysisVersion(track) {
+    const v = Number(track ? track.analysisVersion : NaN);
+    if (isFinite(v) && v > 0) return Math.floor(v);
+    return track && track.autoAnalysed ? 1 : 0;
+}
 
 function trackHasBpm(track) {
     if (!track) return false;
@@ -2980,8 +3008,11 @@ function trackHasKey(track) {
 
 function maybeAnalyseTrack(track, audioBuffer) {
     if (!AnalysisLib || !track || !audioBuffer) return;
-    if (track.autoAnalysed) return;
     if (trackHasBpm(track) && trackHasKey(track)) return;
+    // Once per detector version: the current detector's pass
+    // is final for this track, even for a field it left
+    // blank. An older stamp (or none) earns one re-check.
+    if (track.autoAnalysed && trackAnalysisVersion(track) >= ANALYSIS_DETECTOR_VERSION) return;
     if (analysisInFlight.has(track.id)) return;
     analysisInFlight.add(track.id);
     const run = async () => {
@@ -2997,18 +3028,32 @@ function maybeAnalyseTrack(track, audioBuffer) {
                 loadLog('bpm detected', 'bpm=' + result.bpm.bpm.toFixed(2) +
                     '; confidence=' + result.bpm.confidence.toFixed(2) + '; track=' + label);
             }
+            let keyMissLogged = false;
             if (result && result.key && !trackHasKey(track)) {
                 track.lyrxPitchKey = result.key.key;
                 changed = true;
                 loadLog('key detected', 'key=' + (KeyName ? KeyName.keyName(result.key.key) : result.key.key) +
                     '; confidence=' + result.key.confidence.toFixed(2) + '; track=' + label);
+            } else if (!trackHasKey(track)) {
+                // A key miss is logged in its own right, with
+                // the best correlation the detector saw, even
+                // when the BPM landed: v1 left Bop To The Top's
+                // blank key unexplained because this line only
+                // existed inside the both-missed case below.
+                const best = result && typeof result.keyBest === 'number' && isFinite(result.keyBest)
+                    ? result.keyBest.toFixed(2) : 'n/a';
+                loadLog('key not detected', 'best=' + best + '; track=' + label);
+                keyMissLogged = true;
             }
-            if (!changed) {
+            if (!changed && !keyMissLogged) {
                 loadLog('track analysis', 'no confident bpm or key found; track=' + label);
             }
             // The pass has run for this track, whatever it
-            // found: never spend the analysis on it again.
+            // found: stamp it with this detector's version and
+            // never spend the analysis on it again (a future
+            // detector version earns it one re-check).
             track.autoAnalysed = true;
+            track.analysisVersion = ANALYSIS_DETECTOR_VERSION;
             try { await DB.putTrack(sanitiseTrack(track)); } catch (e) {}
             if (changed) {
                 markBackupDirty();
@@ -3133,6 +3178,13 @@ function finishLoad(current, autoplay) {
     $('nowLine').appendChild(document.createTextNode(
         (current.artist ? current.artist + ' - ' : '') + current.title +
         (current.album ? ' (' + current.album + ')' : '')));
+    // Dec 5, 2026: the small line under the now line belongs to
+    // the filler display. A karaoke track clears it; a local
+    // filler file labels it (its file name is the now line
+    // above, rendered by this same block, so the pair reads
+    // song-over-source like the Spotify filler's does).
+    setNowSubLine(String(current.item && current.item.queueId || '').indexOf('filler-') === 0
+        ? 'Filler music' : '');
     // v3.9.56: there are no Next up lines under the preview any
     // more (Bruce, Dec 5 2026: the queue panel is right beside
     // the preview, so the "Next up:" line and the queued-songs
@@ -3341,6 +3393,7 @@ async function onTrackEnded() {
     if (finished.item && String(finished.item.queueId || '').indexOf('filler-') === 0) {
         state.current = null;
         $('nowLine').textContent = 'Nothing playing';
+        setNowSubLine('');
         $('lyricsBox').style.display = 'none';
         // v3.9.39: tell the singer display the track is over. The
         // queue message below already carries idle:true, but the
@@ -4779,16 +4832,20 @@ async function handleAcceptRequest(cmd) {
 // old artist + title prefill to see the full list), and the Key
 // column shows note names via lib/keyname.js.
 let changeFileItem = null;
+let changeFileSearchTimer = null;
 
 function openChangeFileDialog(item) {
     if (!item) return;
     changeFileItem = item;
     $('changeFileTitle').textContent = 'Change file for ' + (item.singer || 'singer');
+    // The dashboard picker's subtitle line, in its change-file
+    // form: the song this dialog is about ("artist - title").
+    // (The request-mode subtitle also carries pitch and singer
+    // count; a queued song's file swap has neither to show.)
+    $('changeFileSub').textContent = (item.artist ? item.artist + ' - ' : '') + (item.title || '');
     $('changeFileSearch').value = item.title || '';
     renderChangeFileList();
     $('changeFileDialog').showModal();
-    $('changeFileSearch').focus();
-    $('changeFileSearch').select();
 }
 
 // Playback-safe searching (v3.9.60, Bruce live Dec 5 2026):
@@ -4800,8 +4857,10 @@ function openChangeFileDialog(item) {
 // and a query with few matches scans to the very end. Bruce's
 // ruling: the playing track is the priority and the picker
 // does not need to be instantaneous, so while a karaoke track
-// is on stage (karaokeBusy) the search runs through
-// Search.searchTracksChunked in small yielding slices and the
+// is on stage (karaokeBusy) the scan runs through the
+// chunked twins in lib/picker.js (Picker.searchChunked /
+// Picker.versionsChunked: the dashboard's own matching rules,
+// identical results) in small yielding slices and the
 // results paint when the scan completes; the status line
 // shows a plain "Searching..." meanwhile. When nothing is
 // playing, the search runs synchronously at full speed,
@@ -4826,11 +4885,18 @@ function changeFileVisibleTracks() {
 
 function startChangeFileThrottledSearch(query) {
     const gen = ++changeFileSearchGen;
+    const item = changeFileItem;
     $('changeFileStatus').textContent = 'Searching...';
-    Search.searchTracksChunked(changeFileVisibleTracks(), query, 100, {
+    const opts = {
         chunkSize: CHANGE_FILE_SEARCH_CHUNK,
         isCancelled: () => gen !== changeFileSearchGen
-    }).then(results => {
+    };
+    const scan = query
+        ? Picker.searchChunked(changeFileVisibleTracks(), query, opts)
+        : Picker.versionsChunked(changeFileVisibleTracks(),
+            item ? item.artist || '' : '', item ? item.title || '' : '',
+            item ? item.trackId || '' : '', opts);
+    scan.then(results => {
         if (results === null || gen !== changeFileSearchGen) return;
         renderChangeFileList(results);
     }).catch(() => {
@@ -4848,34 +4914,73 @@ function startChangeFileThrottledSearch(query) {
 // theme (index.html), not the dashboard's colors. A corrupt
 // zip carries the dashboard's red Corrupted badge (in the
 // dark palette) instead of the old "(corrupted zip)" suffix,
-// and stays clickable (v3.9.57: marked, not blocked). A
-// missing file is dimmed with a Missing badge and cannot be
-// picked, as before.
+// and stays clickable (v3.9.57: marked, not blocked).
+//
+// Dec 5, 2026 (parity pass): Bruce live-checked the dialog
+// against the dashboard picker and it still was not the same,
+// so the SEARCH now runs the dashboard's own rules too, via
+// lib/picker.js (the server library-search semantics): folded
+// terms matched against the folded artist + title only, the
+// exact versions of the song (current track pinned first)
+// when the field is cleared, only playable tracks (no
+// missing files, no KCP streaming, no audio-only), capped at
+// 50 rows, and the time cell rounds like the dashboard's
+// fmtPickerTime. The empty state is the dashboard's in-table
+// row, and there is no result-count line, as in the
+// dashboard. The dialog searches the player's own live
+// library rather than the server's backup of it: the player
+// is where the library lives, and the backup is made from
+// it, so the rows are the same set, fresher.
+//
+// The optional `precomputed` argument carries the results of
+// a throttled chunked scan (see startChangeFileThrottledSearch):
+// while a karaoke track is on stage, a call without results
+// hands the scan to that scanner instead of blocking the
+// render loop, and the scanner calls back in with the array.
 function renderChangeFileList(precomputed) {
+    const item = changeFileItem;
     const query = $('changeFileSearch').value.trim();
+    const versionsView = !query;
     if (!Array.isArray(precomputed)) {
         // No results in hand: while a karaoke track is on
-        // stage, hand the search to the throttled scanner and
+        // stage, hand the scan to the throttled scanner and
         // return; it calls back into this function with the
-        // results when the scan completes. (The input listener
-        // passes its Event here, which is not an array, so it
-        // takes this path too.) Otherwise supersede any
-        // in-flight throttled scan and search synchronously.
+        // results when the scan completes. (The debounced
+        // input listener passes no argument, so it takes this
+        // path too.) Otherwise supersede any in-flight
+        // throttled scan and search synchronously.
         if (karaokeBusy()) { startChangeFileThrottledSearch(query); return; }
         changeFileSearchGen++;
     }
     const results = Array.isArray(precomputed) ? precomputed
-        : Search.searchTracks(changeFileVisibleTracks(), query, 100);
+        : versionsView
+            ? (item ? Picker.versions(state.library, item.artist || '', item.title || '', item.trackId || '') : [])
+            : Picker.search(state.library, query);
     const list = $('changeFileList');
     list.innerHTML = '';
     if (!results.length) {
-        $('changeFileStatus').textContent = 'No tracks match. Try different words.';
+        const row = document.createElement('tr');
+        const cell = document.createElement('td');
+        cell.colSpan = 5;
+        cell.className = 'change-file-empty';
+        cell.textContent = 'No tracks match. Try different words, or dismiss the request.';
+        row.appendChild(cell);
+        list.appendChild(row);
+        // The dashboard's versions-empty status, minus its
+        // "send it to Needs Attention" clause: that button
+        // acts on an admin inbox request, and this dialog
+        // works on a song already in the queue, so there is
+        // nothing to send. The search view leaves the status
+        // blank, as the dashboard's search does.
+        $('changeFileStatus').textContent = versionsView
+            ? 'No version of this song is in the library. Try the search.'
+            : '';
         return;
     }
-    $('changeFileStatus').textContent = results.length + ' track(s). Click one to use it for this singer.';
+    $('changeFileStatus').textContent = '';
     for (const track of results) {
         const row = document.createElement('tr');
-        row.className = 'change-file-row' + (track.missing ? ' missing' : '');
+        row.className = 'change-file-row';
         const artistCell = document.createElement('td');
         artistCell.textContent = track.artist || '';
         row.appendChild(artistCell);
@@ -4889,13 +4994,6 @@ function renderChangeFileList(precomputed) {
             titleCell.appendChild(document.createTextNode(' '));
             titleCell.appendChild(badge);
         }
-        if (track.missing) {
-            const badge = document.createElement('span');
-            badge.className = 'missing-badge';
-            badge.textContent = 'Missing';
-            titleCell.appendChild(document.createTextNode(' '));
-            titleCell.appendChild(badge);
-        }
         row.appendChild(titleCell);
         const albumCell = document.createElement('td');
         albumCell.textContent = track.lyrxAlbum || '';
@@ -4904,9 +5002,9 @@ function renderChangeFileList(precomputed) {
         keyCell.textContent = KeyName.keyName(track.lyrxPitchKey) || '';
         row.appendChild(keyCell);
         const timeCell = document.createElement('td');
-        timeCell.textContent = track.durationMs > 0 ? fmtTime(track.durationMs / 1000) : '';
+        timeCell.textContent = Picker.fmtTimeMs(track.durationMs);
         row.appendChild(timeCell);
-        if (!track.missing) row.addEventListener('click', () => applyChangeFile(track));
+        row.addEventListener('click', () => applyChangeFile(track));
         list.appendChild(row);
     }
 }
@@ -5119,6 +5217,7 @@ async function fadeOutFillerInner(ms) {
         stopPlayback();
         state.current = null;
         $('nowLine').textContent = 'Nothing playing';
+        setNowSubLine('');
         $('lyricsBox').style.display = 'none';
         // v3.9.39: the filler track is over too; tell the singer
         // display so the preview goes back to the background.
@@ -5530,6 +5629,21 @@ function spotifyTrackLabel(track) {
     return artists ? artists + ' - ' + (track.name || '') : (track.name || '');
 }
 
+// The small line under the now line (Dec 5, 2026). While
+// filler plays, the now line names the song itself and this
+// line, smaller and muted (see #nowSubLine in style.css),
+// names where it came from: the Spotify playlist for Spotify
+// filler (rendered by onSpotifyPlayerState), 'Filler music'
+// for a local filler file (set by finishLoad, which already
+// puts the file's name on the now line). Anything that takes
+// or clears the stage empties it again.
+function setNowSubLine(text) {
+    const sub = $('nowSubLine');
+    if (!sub) return;
+    sub.textContent = text || '';
+    sub.hidden = !text;
+}
+
 async function ensureSpotifyPlayer() {
     if (state.spotifyPlayer && state.spotifyDeviceId) return state.spotifyDeviceId;
     const client = spotifyClient();
@@ -5720,6 +5834,12 @@ async function fireSpotifyFiller(staged, fadeMs) {
     state.spotifyFillerPlaying = true;
     state.spotifyPauseIntentional = false;
     state.spotifyLastTrackUri = '';
+    // Dec 5, 2026: remember the playlist/source name for the
+    // small line under the now line; onSpotifyPlayerState puts
+    // it there once the SDK reports the song actually playing.
+    // Until that first report, the now line below is the
+    // fallback (the filler identity, as it has always shown).
+    state.spotifyFillerLabel = staged.label;
     fillerLog('started', 'source=' + fillerSourceForLog() + '; filler=spotify; identity=' + staged.label + (staged.playlistId ? '; playlist=' + staged.playlistId : ''));
     $('nowLine').textContent = 'Filler music (Spotify): ' + staged.label;
     setFillerStatus('Playing filler (Spotify): ' + staged.label);
@@ -5840,12 +5960,20 @@ async function verifySpotifyFillerPlaying(deviceId) {
 
 function pauseSpotifyFiller() {
     if (!state.spotifyFillerPlaying && !state.spotifyPlayer) return;
+    const wasPlaying = state.spotifyFillerPlaying;
     state.spotifyPauseIntentional = true;
     state.spotifyFillerPlaying = false;
     state.spotifyLastTrackUri = '';
     if (state.spotifyPlayer) state.spotifyPlayer.pause().catch(() => {});
-    if ($('nowLine').textContent.indexOf('Filler music (Spotify)') === 0) {
+    // Dec 5, 2026: while a song shows, the now line no longer
+    // starts with 'Filler music (Spotify)' (the song itself is
+    // the line now), so the old prefix test cannot spot the
+    // filler display; clear on the playing flag instead, and
+    // take the small playlist line with it.
+    if (wasPlaying) {
+        state.spotifyFillerLabel = '';
         $('nowLine').textContent = 'Nothing playing';
+        setNowSubLine('');
     }
 }
 
@@ -5864,10 +5992,25 @@ function onSpotifyPlayerState(s) {
     // not only on a track change, so the paused track is remembered
     // too: pausing reports the same URI, not a change.
     if (uri) lastSpotifyFillerTrackUri = uri;
+    // Dec 5, 2026: the now line names the song Spotify is
+    // playing (artist - title, the normal size) and the small
+    // line under it names the playlist it came from (Bruce:
+    // "display the song being played by spotify and then in
+    // smaller text the playlist underneath"). Every report
+    // with a named track refreshes both lines, so the first
+    // song of a filler run shows too, not only track changes,
+    // and the song swaps as the playlist advances. A report
+    // with no named track (an ad, or the state not settled
+    // yet) leaves the lines alone: before the first named
+    // track, the start's fallback line still stands.
+    const nowTrackLabel = track ? spotifyTrackLabel(track) : '';
+    if (nowTrackLabel) {
+        $('nowLine').textContent = nowTrackLabel;
+        setNowSubLine(state.spotifyFillerLabel);
+    }
     if (uri && state.spotifyLastTrackUri && uri !== state.spotifyLastTrackUri) {
         state.spotifyLastTrackUri = uri;
         fillerLog('track changed', 'filler=spotify; track=' + (track ? spotifyTrackLabel(track) : '') + '; uri=' + uri);
-        if (track) $('nowLine').textContent = 'Filler music (Spotify): ' + spotifyTrackLabel(track);
         // Auto music (v3.9.12): a new filler track is just the
         // next song in the gap; the waiting singer starts when
         // the host starts it. Without auto music, a waiting
@@ -6273,7 +6416,7 @@ function drawWaveform() {
     const playedX = Math.round(fraction * w);
     if (playedX > 0) drawBars('#ffd23f', playedX);
     // TIME / BPM / KEY row under the waveform.
-    const timeText = Waveform.formatTimeTenths(pos) + ' / ' + Waveform.formatTimeTenths(duration);
+    const timeText = Waveform.formatTime(pos) + ' / ' + Waveform.formatTime(duration);
     if ($('timeLabel').textContent !== timeText) $('timeLabel').textContent = timeText;
     let bpmText = '-', keyText = '-';
     if (karaoke) {
@@ -6364,10 +6507,17 @@ function wireMetaEdit(labelId, editId, commit) {
     const label = $(labelId);
     const input = $(editId);
     if (!label || !input) return;
+    // The text the editor opened with. The BPM label shows a
+    // rounded whole number while the record keeps two decimals,
+    // so a blur that commits the untouched text would silently
+    // rewrite the stored value (104.65 -> 105) and mark it
+    // manual. Only an actual edit commits.
+    let openedWith = null;
     label.addEventListener('click', () => {
         const c = state.current;
         if (!c || !c.trackId || isFillerCurrent()) return;
         input.value = (label.textContent && label.textContent !== '-') ? label.textContent : '';
+        openedWith = input.value;
         label.style.display = 'none';
         input.style.display = '';
         input.focus();
@@ -6379,7 +6529,7 @@ function wireMetaEdit(labelId, editId, commit) {
         const value = input.value;
         input.style.display = 'none';
         label.style.display = '';
-        if (save && c && c.trackId) await commit(c.trackId, value);
+        if (save && c && c.trackId && value.trim() !== (openedWith || '').trim()) await commit(c.trackId, value);
         waveformDrawnSig = '';
         drawWaveform();
     };
@@ -6460,7 +6610,13 @@ function wireUI() {
         changeFileItem = null;
         $('changeFileDialog').close();
     });
-    $('changeFileSearch').addEventListener('input', renderChangeFileList);
+    // The dashboard picker debounces its manual search by
+    // 200 ms; the player dialog does the same (and matches the
+    // player's own library search debounce above).
+    $('changeFileSearch').addEventListener('input', () => {
+        clearTimeout(changeFileSearchTimer);
+        changeFileSearchTimer = setTimeout(renderChangeFileList, 200);
+    });
     $('singerBtn').addEventListener('click', () => {
         // The singer window reads the venue's background, logo, and
         // overlays from IndexedDB itself (v3.9.8: venue-scoped keys),

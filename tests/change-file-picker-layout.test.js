@@ -1,9 +1,9 @@
 // Tests for the player change-track dialog layout (Bruce,
 // Dec 5 2026): the popup from the queue's change-track button
 // did not match the admin dashboard's track picker, whose
-// layout Bruce much prefers. The dialog now renders its
-// results as a table with the dashboard picker's structure
-// (columns Artist, Title, Album, Key, Time; the same editable
+// layout Bruce much prefers. The dialog renders its results
+// as a table with the dashboard picker's structure (columns
+// Artist, Title, Album, Key, Time; the same editable
 // prefilled search; one click on a row picks the track),
 // styled in the player's dark theme. The corrupted marking
 // is the dashboard's red Corrupted badge (dark palette),
@@ -15,6 +15,23 @@
 // these tests pin the rendered structure and the row
 // interaction, plus the dashboard-only elements that were
 // deliberately NOT copied.
+//
+// Parity pass (Dec 5, 2026): Bruce live-checked the result
+// and it still was not the same as the dashboard picker, so
+// the dialog now also matches the dashboard on: the
+// "artist - title" subtitle, the section order (title,
+// subtitle, search, table, status, footer "Not now" button,
+// hint), the search placeholder and input type, the 200 ms
+// search debounce, the dashboard's own search rules
+// (lib/picker.js: folded artist+title matching, exact
+// versions on an empty field, playable tracks only, 50-row
+// cap, rounding time format), the in-table empty row, and
+// no result-count line. Unplayable tracks (missing files,
+// KCP streaming, audio-only) are excluded outright, as the
+// dashboard's picker excludes them, instead of showing
+// dimmed with a Missing badge. The parity pins for the
+// search rules themselves live in
+// tests/change-file-picker-parity.test.js.
 // Run with: npm test
 'use strict';
 const test = require('node:test');
@@ -27,7 +44,7 @@ const ROOT = path.join(__dirname, '..');
 const PLAYER = path.join(ROOT, 'public', 'player');
 const APP_JS = fs.readFileSync(path.join(PLAYER, 'app.js'), 'utf8');
 const INDEX_HTML = fs.readFileSync(path.join(PLAYER, 'index.html'), 'utf8');
-const Search = require(path.join(PLAYER, 'lib', 'search.js'));
+const Picker = require(path.join(PLAYER, 'lib', 'picker.js'));
 const KeyName = require(path.join(PLAYER, 'lib', 'keyname.js'));
 
 test('the dialog markup carries the dashboard picker table structure', () => {
@@ -49,11 +66,41 @@ test('the dialog markup carries the dashboard picker table structure', () => {
     assert.ok(!dialog.includes('Dismiss request'), 'no Dismiss request button in the player dialog');
 });
 
+test('the dialog sections follow the dashboard order: title, subtitle, search, table, status, footer, hint', () => {
+    const at = INDEX_HTML.indexOf('id="changeFileDialog"');
+    const dialog = INDEX_HTML.slice(at, at + 2200);
+    const order = [
+        'id="changeFileTitle"',
+        'id="changeFileSub"',
+        'id="changeFileSearch"',
+        'id="changeFileList"',
+        'id="changeFileStatus"',
+        'id="changeFileCloseBtn"',
+        'change-file-hint'
+    ];
+    let last = -1;
+    for (const marker of order) {
+        const i = dialog.indexOf(marker);
+        assert.ok(i > last, 'section present, in dashboard order: ' + marker);
+        last = i;
+    }
+    assert.ok(dialog.includes('placeholder="Search the karaoke library..."'),
+        'the search placeholder is the dashboard pickers');
+    assert.ok(dialog.includes('<input type="text" id="changeFileSearch"'),
+        'the search field is a text input, like the dashboard (not type=search)');
+    assert.ok(dialog.includes('>Not now</button>'),
+        'the footer close button carries the dashboard change-mode label');
+    assert.ok(dialog.includes('Tap a row to attach that track.'),
+        'the dashboard hint text is under the footer');
+});
+
 test('the dialog styling stays the player dark theme (layout copy, not a color copy)', () => {
     assert.ok(INDEX_HTML.includes('#changeFileDialog {\n        background: #1a1a1a;'),
         'the dialog keeps its dark background');
     assert.ok(INDEX_HTML.includes('.corrupt-badge'), 'the corrupted badge has a dark-theme style');
     assert.ok(!INDEX_HTML.includes('bg-indigo-50'), 'no dashboard utility colors leaked into the player page');
+    assert.ok(INDEX_HTML.includes('width: min(768px, 96vw)'), 'the card is the dashboard pickers max-w-3xl wide');
+    assert.ok(!INDEX_HTML.includes('.missing-badge'), 'the Missing badge styling is gone (unplayable tracks are excluded, as in the dashboard)');
 });
 
 test('renderChangeFileList no longer uses the "(corrupted zip)" suffix', () => {
@@ -63,6 +110,11 @@ test('renderChangeFileList no longer uses the "(corrupted zip)" suffix', () => {
     assert.ok(m[0].includes("badge.className = 'corrupt-badge'"), 'the badge is rendered instead');
     assert.ok(m[0].includes("document.createElement('tr')"), 'rows are table rows');
     assert.ok(m[0].includes("document.createElement('td')"), 'cells are table cells');
+    assert.ok(!m[0].includes('missing-badge'), 'no Missing badge: unplayable tracks never reach the render');
+    assert.ok(m[0].includes('Picker.search(state.library, query)'), 'the search runs the dashboard rules (lib/picker.js)');
+    assert.ok(m[0].includes('Picker.versions(state.library'), 'an empty field shows the exact versions, like the dashboard');
+    assert.ok(m[0].includes('Picker.fmtTimeMs(track.durationMs)'), 'the time cell uses the dashboard rounding format');
+    assert.ok(!m[0].includes('track(s)'), 'no result-count line, as in the dashboard');
 });
 
 // --- rendering, with a recording fake DOM -------------------------------------
@@ -81,7 +133,7 @@ function fakeElement(tag) {
     };
 }
 
-function renderWith(tracks, query) {
+function renderWith(tracks, query, item) {
     const els = {
         changeFileSearch: Object.assign(fakeElement('input'), { value: query || '' }),
         changeFileList: fakeElement('tbody'),
@@ -91,7 +143,7 @@ function renderWith(tracks, query) {
     const sandbox = {
         console,
         state: { library: tracks },
-        Search,
+        Picker,
         KeyName,
         // v3.9.60: renderChangeFileList dispatches to a
         // throttled search while a track is on stage; these
@@ -101,12 +153,12 @@ function renderWith(tracks, query) {
         karaokeBusy: () => false,
         changeFileVisibleTracks: () => tracks.filter(t => t.kind !== 'audio'),
         changeFileSearchGen: 0,
+        changeFileItem: item || null,
         $: (id) => els[id],
         document: {
             createElement: (tag) => fakeElement(tag),
             createTextNode: (text) => ({ isText: true, textContent: text })
         },
-        fmtTime: (s) => Math.floor(s / 60) + ':' + String(Math.floor(s % 60)).padStart(2, '0'),
         applyChangeFile: (track) => { applied.push(track); }
     };
     sandbox.window = sandbox;
@@ -121,24 +173,25 @@ const TRACKS = [
     { id: 't1', kind: 'cdg', artist: 'ABBA', title: 'Waterloo', lyrxAlbum: 'Gold', lyrxPitchKey: '4', durationMs: 187000 },
     { id: 't2', kind: 'cdg', artist: 'ABBA', title: 'Fernando', lyrxAlbum: '', lyrxPitchKey: '1', durationMs: 240000, corrupted: { at: 'x', reason: 'bad zip' } },
     { id: 't3', kind: 'cdg', artist: 'ABBA', title: 'Mamma Mia', lyrxAlbum: 'Gold', lyrxPitchKey: '', durationMs: -1, missing: true },
-    { id: 't4', kind: 'audio', artist: 'ABBA', title: 'Audio Only', lyrxAlbum: '', lyrxPitchKey: '', durationMs: 1000 }
+    { id: 't4', kind: 'audio', artist: 'ABBA', title: 'Audio Only', lyrxAlbum: '', lyrxPitchKey: '', durationMs: 1000 },
+    { id: 't5', kind: 'cdg', artist: 'ABBA', title: 'Streaming Only', lyrxAlbum: '', lyrxPitchKey: '', durationMs: 1000, ostatus: '1' }
 ];
 
 test('rows carry the five dashboard columns in order', () => {
-    const { els } = renderWith(TRACKS, '');
+    const { els } = renderWith(TRACKS, 'ABBA');
     const rows = els.changeFileList.children;
-    assert.strictEqual(rows.length, 3, 'audio-only tracks stay excluded');
+    assert.strictEqual(rows.length, 2, 'only the playable tracks render');
     assert.ok(rows.every(r => r.tagName === 'TR'), 'every result is a table row');
     assert.deepStrictEqual(rows[0].children.map(c => c.textContent),
         ['ABBA', 'Waterloo', 'Gold', 'C', '3:07'],
         'artist, title, album, key (note name), time');
     assert.deepStrictEqual(rows[1].children.map(c => c.textContent),
         ['ABBA', 'Fernando', '', 'A', '4:00']);
-    assert.ok(els.changeFileStatus.textContent.includes('3 track(s)'), 'the status line counts the results');
+    assert.strictEqual(els.changeFileStatus.textContent, '', 'no result-count line, as in the dashboard');
 });
 
 test('a corrupted track shows the Corrupted badge and stays clickable', () => {
-    const { els, applied } = renderWith(TRACKS, '');
+    const { els, applied } = renderWith(TRACKS, 'ABBA');
     const titleCell = els.changeFileList.children[1].children[1];
     const badge = titleCell.children.find(c => c.className === 'corrupt-badge');
     assert.ok(badge, 'the badge is in the title cell');
@@ -151,14 +204,41 @@ test('a corrupted track shows the Corrupted badge and stays clickable', () => {
     assert.strictEqual(applied[0].id, 't2', 'clicking applies the change with that track');
 });
 
-test('a missing track is dimmed, badged, and not clickable; a normal row click applies the change', () => {
-    const { els, applied } = renderWith(TRACKS, '');
-    const missingRow = els.changeFileList.children[2];
-    assert.ok(missingRow.className.includes('missing'), 'the missing row is marked');
-    const badge = missingRow.children[1].children.find(c => c.className === 'missing-badge');
-    assert.ok(badge && badge.textContent === 'Missing', 'the missing badge shows');
-    assert.strictEqual(missingRow.listeners.click, undefined, 'a missing track cannot be picked');
-    els.changeFileList.children[0].listeners.click();
-    assert.strictEqual(applied.length, 1);
-    assert.strictEqual(applied[0].id, 't1', 'a normal row click goes through applyChangeFile (change-track semantics preserved)');
+test('unplayable tracks are excluded outright, as the dashboard picker excludes them', () => {
+    const { els } = renderWith(TRACKS, 'ABBA');
+    const titles = els.changeFileList.children.map(r => r.children[1].textContent);
+    assert.ok(!titles.includes('Mamma Mia'), 'a missing file is not offered (no dimmed row, no Missing badge)');
+    assert.ok(!titles.includes('Streaming Only'), 'a KCP streaming track (ostatus 1) is not offered');
+    assert.ok(!titles.includes('Audio Only'), 'an audio-only track is not offered');
+});
+
+test('an empty search field shows the exact versions, the attached track first', () => {
+    const tracks = TRACKS.concat([
+        { id: 't6', kind: 'cdg', artist: 'ABBA', title: 'Waterloo (Karaoke Version)', lyrxAlbum: '', lyrxPitchKey: '', durationMs: 190000 }
+    ]);
+    const item = { singer: 'Sam', artist: 'ABBA', title: 'Waterloo', trackId: 't6' };
+    const { els } = renderWith(tracks, '', item);
+    const titles = els.changeFileList.children.map(r => r.children[1].textContent);
+    assert.deepStrictEqual(titles, ['Waterloo (Karaoke Version)', 'Waterloo'],
+        'both versions, the currently attached track pinned first');
+});
+
+test('no matches render the dashboard in-table empty row', () => {
+    const { els } = renderWith(TRACKS, 'zzzz nothing');
+    const rows = els.changeFileList.children;
+    assert.strictEqual(rows.length, 1, 'one empty-state row');
+    assert.strictEqual(rows[0].children.length, 1, 'a single cell');
+    assert.strictEqual(rows[0].children[0].colSpan, 5, 'spanning all five columns');
+    assert.strictEqual(rows[0].children[0].textContent,
+        'No tracks match. Try different words, or dismiss the request.',
+        'the dashboard pickers empty-state text, verbatim');
+    assert.strictEqual(els.changeFileStatus.textContent, '', 'the search view leaves the status blank, as the dashboard does');
+});
+
+test('a song with no versions in the library gets the versions-empty status', () => {
+    const item = { singer: 'Sam', artist: 'Nobody', title: 'Not In The Library', trackId: '' };
+    const { els } = renderWith(TRACKS, '', item);
+    assert.strictEqual(els.changeFileStatus.textContent,
+        'No version of this song is in the library. Try the search.',
+        'the dashboard versions-empty status, without the admin-only Needs Attention clause');
 });
