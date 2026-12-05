@@ -79,6 +79,16 @@
     // Exposed in window.__singer so a no-lyrics song can be
     // diagnosed without guessing.
     var cdgSource = 'none';
+    // Audio/lyrics sync: effective offset (track + system) in
+    // ms, broadcast by the operator in song/state messages.
+    // Positive = graphics later, so the graphics position is
+    // the audio position minus the offset (lib/sync.js).
+    var syncOffsetMs = 0;
+    function graphicsPosition(pos) {
+        if (window.KaraokeSync) return window.KaraokeSync.graphicsPositionSeconds(pos, syncOffsetMs);
+        var shifted = (Number(pos) || 0) - syncOffsetMs / 1000;
+        return shifted > 0 ? shifted : 0;
+    }
     function hasVisual() {
         if (kind === 'video') return true;
         if (kind === 'audio') return !!(lyrics && lyrics.length);
@@ -496,6 +506,7 @@
 
     // --- song + state ---------------------------------------------------------
     function showSong(msg) {
+        if (typeof msg.syncOffsetMs === 'number') syncOffsetMs = msg.syncOffsetMs;
         kind = msg.kind;
         currentQueueId = msg.queueId || currentQueueId;
         currentTrackId = msg.trackId || null;
@@ -639,6 +650,7 @@
             updatePlayingClass();
             return;
         }
+        if (typeof msg.syncOffsetMs === 'number') syncOffsetMs = msg.syncOffsetMs;
         playing = !!msg.playing;
         lastBcPosition = msg.position || 0;
         lastBcAt = Date.now();
@@ -655,7 +667,7 @@
             // stop cleared (a CDG with no graphics keeps the title
             // up instead, as in showSong).
             if (playing) canvas.style.display = cdgEmpty ? 'none' : 'block';
-            var target = Math.floor(lastBcPosition * decoder.packetsPerSecond);
+            var target = Math.floor(graphicsPosition(lastBcPosition) * decoder.packetsPerSecond);
             if (target < lastPacket) {
                 decoder.reset();
                 lastPacket = 0;
@@ -666,20 +678,24 @@
                 decoder.render(ctx);
             }
         } else if (kind === 'video') {
+            // The singer's video element is muted (the operator
+            // owns the audio), so its clock is a graphics clock
+            // and takes the sync offset like the CDG clock.
+            var gPos = graphicsPosition(lastBcPosition);
             if (playing) {
                 videoEl.style.display = 'block'; // v3.9.52: undo a Stop's hide
-                if (Math.abs(videoEl.currentTime - lastBcPosition) > 0.4) {
-                    videoEl.currentTime = lastBcPosition;
+                if (Math.abs(videoEl.currentTime - gPos) > 0.4) {
+                    videoEl.currentTime = gPos;
                 }
                 if (videoEl.paused) videoEl.play().catch(function () {});
             } else {
                 videoEl.pause();
-                if (Math.abs(videoEl.currentTime - lastBcPosition) > 0.4) {
-                    videoEl.currentTime = lastBcPosition;
+                if (Math.abs(videoEl.currentTime - gPos) > 0.4) {
+                    videoEl.currentTime = gPos;
                 }
             }
         } else if (kind === 'audio') {
-            updateLyricsBox(lastBcPosition);
+            updateLyricsBox(graphicsPosition(lastBcPosition));
         }
     }
 
@@ -688,14 +704,18 @@
     // operator's audio.
     function tick() {
         if (kind === 'cdg' && cdgData && playing) {
-            var target = Math.floor(songPosition() * decoder.packetsPerSecond);
+            var target = Math.floor(graphicsPosition(songPosition()) * decoder.packetsPerSecond);
+            if (target < lastPacket) {
+                decoder.reset();
+                lastPacket = 0;
+            }
             if (target > lastPacket) {
                 decoder.processRange(cdgData, lastPacket, target);
                 lastPacket = target;
                 decoder.render(ctx);
             }
         } else if (kind === 'audio' && lyrics && playing) {
-            updateLyricsBox(songPosition());
+            updateLyricsBox(graphicsPosition(songPosition()));
         }
         requestAnimationFrame(tick);
     }
@@ -739,6 +759,8 @@
             cdgBytes: cdgData ? cdgData.length : 0,
             cdgGraphicsPackets: cdgData ? window.CdgDecoder.countGraphicsPackets(cdgData) : 0,
             lastPacket: lastPacket,
+            syncOffsetMs: syncOffsetMs,
+            graphicsPosition: graphicsPosition(songPosition()),
             position: songPosition(),
             canvasDisplay: canvas.style.display,
             bodyPlayingVisual: document.body.classList.contains('playing-visual')

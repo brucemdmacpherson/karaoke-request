@@ -999,6 +999,23 @@ function recordAttachedHistory(h, ev, venue) {
     saveHost(h.accountId);
     return entry;
 }
+// Manual-delete tombstones: when the host manually deletes a
+// queue item, the player-history endpoint notes its queueId in
+// the venue's player state. A player-sync that was already in
+// flight when the delete landed still carries the item in its
+// queue, and the sync's attach backfill (see the player-sync
+// handler) must not resurrect the entry the delete just
+// removed. Tombstones are short-lived on purpose: the race they
+// cover is one poll round, and queueIds restart at q1 in a new
+// player session, so a day-old tombstone must never block a
+// future item that reuses the id. An explicit attach event for
+// the id clears its tombstone at once (see player-history).
+const HISTORY_DELETE_TOMBSTONE_MS = 24 * 60 * 60 * 1000;
+function manualDeleteTombstones(state) {
+    const now = Date.now();
+    const list = state && Array.isArray(state.deletedQueueIds) ? state.deletedQueueIds : [];
+    return list.filter(d => d && d.queueId && (now - (Number(d.at) || 0)) < HISTORY_DELETE_TOMBSTONE_MS);
+}
 // The manual-delete counterpart: drop the history entry keyed
 // to one queue item (this venue only). Entries recorded any
 // other way carry no queueId and are never touched by this.
@@ -1655,6 +1672,11 @@ function defaultPlayerState(venue) {
         // filler controls show (source, auto toggle, status,
         // folder, Spotify link and playlists).
         fillerOn: false,
+        // QueueIds the host manually deleted, tombstoned by the
+        // player-history endpoint so an in-flight sync cannot
+        // resurrect their history entries via the attach
+        // backfill (see manualDeleteTombstones).
+        deletedQueueIds: [],
         fillerSource: 'local',
         autoMusic: true,
         // v3.9.28: filler volume (0..1) the player reports in
@@ -1887,17 +1909,59 @@ app.post('/api/admin/venues/:id/player-sync', requireAdmin, (req, res) => {
     const now = new Date().toISOString();
     state.venueCode = venue.code || '';
     state.queue = cleanPlayerQueue(body.queue);
+    // Attach backfill (the missing-entry case Bruce hit on
+    // Dec 5, 2026: Will's song finished and never appeared in
+    // his history, while Jordan's did). The attach event is a
+    // single fire-and-forget POST from the player; if it never
+    // fired (the item was queued before the attach-based build
+    // shipped and came back through the player's session
+    // restore, which emits no history events) or never landed
+    // (the POST raced a server restart for an update and the
+    // player swallows the failure), the entry was lost for
+    // good: the item then leaves the queue as an organic clear,
+    // which by design sends nothing. The queue in every sync IS
+    // the set of items with a track attached, so an item still
+    // in the queue with a trackId and no history entry is
+    // provably a lost attach, and the upsert key (venueId +
+    // queueId) makes backfilling it idempotent. Only items
+    // still IN the queue are backfilled: the sung list below
+    // still records nothing, and a queueId the host manually
+    // deleted is tombstoned (see manualDeleteTombstones) so a
+    // sync already in flight at delete time cannot resurrect
+    // its entry.
+    {
+        const tombstones = manualDeleteTombstones(state);
+        state.deletedQueueIds = tombstones;
+        const tombstoned = new Set(tombstones.map(d => String(d.queueId)));
+        for (const q of state.queue) {
+            if (!q.queueId || !q.trackId || tombstoned.has(q.queueId)) continue;
+            const exists = found.h.history.some(e => e && e.queueId === q.queueId && String(e.venueId) === String(venue.id));
+            if (exists) continue;
+            recordAttachedHistory(found.h, {
+                queueId: q.queueId,
+                name: q.singer,
+                initials: q.initials,
+                artist: q.artist,
+                title: q.title,
+                pitch: q.pitch > 0 ? '+' + q.pitch : String(q.pitch || 0),
+                singers: 1,
+                trackId: q.trackId,
+                filePath: null
+            }, venue);
+        }
+    }
     state.nowPlaying = (body.nowPlaying === null || body.nowPlaying === undefined) ? null : String(body.nowPlaying).slice(0, 100);
     const pitch = parseInt(body.pitch);
     if (!isNaN(pitch)) state.pitch = Math.max(-5, Math.min(5, pitch));
     const rot = parseInt(body.currentRotation);
     if (!isNaN(rot)) state.currentRotation = Math.max(1, rot);
     // The player's sung list is stored for the dashboard's Sung
-    // Tonight list only. It no longer records singer history:
-    // history is attach-based now (the player-history endpoint),
-    // written when a track is attached to a queue item, so a
-    // state diff here could not tell a manual queue delete from
-    // an organic clear anyway, and its queueId diff skipped a
+    // Tonight list only. The sung list records no singer
+    // history: history is attach-based (the player-history
+    // endpoint, plus the backfill above for items still in the
+    // queue), written when a track is attached to a queue item,
+    // so a state diff here could not tell a manual queue delete
+    // from an organic clear anyway, and its queueId diff skipped a
     // fresh session's q1..qn as already recorded.
     if (Array.isArray(body.sung)) {
         state.sung = cleanPlayerSung(body.sung);
@@ -2316,7 +2380,14 @@ app.get('/api/admin/venues/:id/library-search', requireAdmin, (req, res) => {
         key: String(t.lyrxPitchKey || ''),
         timeMs: (t.durationMs === undefined || t.durationMs === null) ? -1 : (isNaN(parseInt(t.durationMs)) ? -1 : parseInt(t.durationMs)),
         kind: String(t.kind || ''),
-        fileName: String(t.lyrxPath || '').split('/').filter(Boolean).pop() || ''
+        fileName: String(t.lyrxPath || '').split('/').filter(Boolean).pop() || '',
+        // v3.9.57: the corrupted-zip mark from the library
+        // record (set by the player when a load or prefetch
+        // found the zip unopenable/unreadable); the picker
+        // shows it as a badge. Marking only: the row stays
+        // pickable.
+        corrupted: !!t.corrupted,
+        corruptedReason: t.corrupted ? String(t.corrupted.reason || '') : ''
     });
     if (String(req.query.mode || 'search') === 'versions') {
         const artist = String(req.query.artist || '');
@@ -2756,9 +2827,29 @@ app.post('/api/admin/venues/:id/player-history', requireAdmin, (req, res) => {
     if (!queueId) return res.status(400).json({ error: 'queueId is required' });
     if (type === 'manual-delete') {
         const removed = removeAttachedHistory(h, queueId, venue);
+        // Tombstone the queueId in the player state, so a
+        // player-sync that was already in flight when this
+        // delete landed (and still carries the item in its
+        // queue) cannot resurrect the entry through the sync's
+        // attach backfill. The list is pruned to fresh entries
+        // when the sync reads it; the cap is a backstop.
+        const ps = loadPlayerState(venue);
+        const list = manualDeleteTombstones(ps);
+        if (!list.some(d => String(d.queueId) === queueId)) list.push({ queueId, at: Date.now() });
+        ps.deletedQueueIds = list.slice(-200);
+        savePlayerState(ps);
         return res.json({ success: true, removed });
     }
     if (type === 'attach' || type === 'track-changed') {
+        // An explicit attach beats an old tombstone for the
+        // same queueId (queueIds restart at q1 in a new player
+        // session, so a reused id is a different item): clear
+        // it, so the sync backfill can maintain this item.
+        const ps = loadPlayerState(venue);
+        if (Array.isArray(ps.deletedQueueIds) && ps.deletedQueueIds.some(d => d && String(d.queueId) === queueId)) {
+            ps.deletedQueueIds = ps.deletedQueueIds.filter(d => !(d && String(d.queueId) === queueId));
+            savePlayerState(ps);
+        }
         const pitchNum = (typeof body.pitch === 'number' && !isNaN(body.pitch)) ? body.pitch : parseInt(body.pitch, 10);
         const clamped = !isNaN(pitchNum) ? Math.max(-5, Math.min(5, pitchNum)) : 0;
         const entry = recordAttachedHistory(h, {
