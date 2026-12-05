@@ -998,6 +998,7 @@ function attachFolder(handle, name) {
     rootHandle = handle;
     rootName = name || handle.name || '';
     resolver = new ResolveLib.FileResolver(handle);
+    clearHandleCaches();
     folderAttached = true;
     updateFolderUI();
 }
@@ -1078,6 +1079,7 @@ async function forgetFolder() {
     rootHandle = null;
     rootName = '';
     resolver = null;
+    clearHandleCaches();
     folderAttached = false;
     try { await DB.clearHandle(); } catch (e) {}
     updateFolderUI();
@@ -1666,19 +1668,46 @@ function trackBlobUrl(blob) {
     return url;
 }
 
+// v3.9.56: resolved file handles, cached in memory by track
+// identity for the session. The expensive half of a drive
+// read is resolving the track's path through the folder tree
+// (worst on a cold or sleeping drive); a repeat play of the
+// same track goes straight to the cached handle's getFile().
+// A handle that no longer opens (file moved or deleted) is
+// dropped and resolved fresh once. Both caches are cleared
+// whenever the drive root changes (attachFolder/forgetFolder),
+// because the handles belong to the old root.
+const trackHandleCache = new Map();
+const siblingHandleCache = new Map();
+function clearHandleCaches() {
+    trackHandleCache.clear();
+    siblingHandleCache.clear();
+}
+
 async function fileForTrack(track) {
     if (!resolver || !track._rel) return null;
+    const cached = trackHandleCache.get(track.id);
+    if (cached) {
+        try { return await cached.getFile(); } catch (e) { trackHandleCache.delete(track.id); }
+    }
     const hit = await resolver.resolveSegments(track._rel);
     if (!hit) return null;
+    trackHandleCache.set(track.id, hit.handle);
     return hit.handle.getFile();
 }
 
 async function siblingFile(track, fileName) {
     if (!resolver || !track._rel) return null;
+    const key = track.id + '|' + String(fileName).toLowerCase();
+    const cached = siblingHandleCache.get(key);
+    if (cached) {
+        try { return await cached.getFile(); } catch (e) { siblingHandleCache.delete(key); }
+    }
     const parent = await resolver.listDir(track._rel.slice(0, -1));
     if (!parent) return null;
     const entry = parent.get(String(fileName).toLowerCase());
     if (!entry || entry.kind !== 'file') return null;
+    siblingHandleCache.set(key, entry.handle);
     return entry.handle.getFile();
 }
 
@@ -1895,6 +1924,13 @@ async function loadTrack(item, autoplay, depth, fadeInMs, fadeOutMs) {
         await fadeOutFiller(fadeOutMs || CROSSFADE_MS);
     }
     if (!isFillerItem) cancelFade();
+    // v3.9.56: a load of any other karaoke track abandons the
+    // next-track prefetch: it was keyed to the previously
+    // playing track's successor, and the track being cued now
+    // takes priority over the background read.
+    if (!isFillerItem && nextPrefetch && nextPrefetch.queueId !== item.queueId) {
+        invalidateNextPrefetch('a different track was cued');
+    }
     state.loadingQueueId = item.queueId;
     const track = state.libraryById.get(item.trackId);
     if (!track || track.missing) {
@@ -1925,6 +1961,25 @@ async function loadTrack(item, autoplay, depth, fadeInMs, fadeOutMs) {
     if (!warmCache && warmPrefetchPromise && warmPrefetchTrackId === track.id) {
         loadLog('waiting for warm-up prefetch', 'the pre-read of this track is still running');
         try { await warmPrefetchPromise; } catch (e) {}
+    }
+    // v3.9.56: the same wait for the next-track prefetch (the
+    // background pre-read that ran while the previous song
+    // played), and the hit report when the cache it built is
+    // this queue entry's: the cache checks below then skip the
+    // drive read, the inflate and the decode entirely.
+    if (nextPrefetch && nextPrefetch.trackId === track.id) {
+        if (!warmCache || warmCache.trackId !== track.id) {
+            loadLog('waiting for next-track prefetch', 'the pre-read of this track is still running');
+            try { await nextPrefetch.promise; } catch (e) {}
+        }
+        if (warmCache && warmCache.trackId === track.id && warmCache.queueId === item.queueId) {
+            loadLog('prefetch hit', (item.singer ? item.singer + ' - ' : '') +
+                (track.artist ? track.artist + ' - ' : '') + track.title +
+                ' was read and decoded before Play');
+        }
+        // Consumed as a target: the payload lives on in
+        // warmCache until the decode step below takes it.
+        nextPrefetch = null;
     }
     try {
         if (track.kind === 'cdg') {
@@ -2361,6 +2416,9 @@ function finishLoad(current, autoplay) {
     loadLog(autoplay ? 'playback start' : 'track loaded',
         (current.singer ? current.singer + ' - ' : '') +
         (current.artist ? current.artist + ' - ' : '') + current.title);
+    // v3.9.56: with this track on stage, start pre-reading the
+    // next one in the background (see maybePrefetchNext).
+    maybePrefetchNext();
     return true;
 }
 
@@ -2676,6 +2734,9 @@ function restoreQueueSession() {
 function refreshQueue() {
     renderQueue();
     broadcastQueue();
+    // v3.9.56: the queue changed, so re-aim (or discard) the
+    // next-track prefetch.
+    maybePrefetchNext();
 }
 
 function renderQueue() {
@@ -5143,7 +5204,7 @@ async function fetchServerVersion() {
 // fast as the rest. Warm-up is best-effort: any step may fail
 // (no folder, empty queue) and the overlay still lifts, and a
 // hard timeout guarantees the overlay can never trap the page.
-let warmCache = null; // {trackId, audioBuf, cdgBuf, audioBuffer, audioEntry, cdgEntry}
+let warmCache = null; // {trackId, audioBuf, cdgBuf, audioBuffer, audioEntry, cdgEntry, queueId}
 let warmupInfo = { done: false, steps: [] };
 // v3.9.54: the in-flight warm-up prefetch, so a Play that
 // arrives while it is still running waits for it instead of
@@ -5225,8 +5286,26 @@ async function prefetchFirstTrack() {
     }
     warmPrefetchTrackId = track.id;
     loadLog('warm-up prefetch start', (track.artist ? track.artist + ' - ' : '') + track.title);
+    const cache = await buildWarmCache(track);
+    if (!cache) { loadLog('warm-up prefetch skipped', 'the track file is not on the drive'); return; }
+    cache.queueId = item.queueId;
+    warmCache = cache;
+    loadLog('warm-up prefetch end', 'bytes and decoded audio cached for ' +
+        (track.artist ? track.artist + ' - ' : '') + track.title);
+}
+
+// Read a track all the way into a warm-cache object: resolve
+// it on the drive, read the bytes, unzip, inflate, decode the
+// audio, WITHOUT storing the result: the caller decides
+// whether the read is still wanted when it finishes. Shared by
+// the warm-up prefetch above (the first track, at boot) and
+// the next-track prefetch below (v3.9.56). Read-only on the
+// track record (entry matching mirrors loadTrack's rules
+// without writing back). Returns null when the track cannot
+// be pre-read (file gone, no mp3+cdg pair, missing sibling).
+async function buildWarmCache(track) {
     const file = await fileForTrack(track);
-    if (!file) { loadLog('warm-up prefetch skipped', 'the track file is not on the drive'); return; }
+    if (!file) return null;
     let audioBuf = null, cdgBuf = null, audioEntry = '', cdgEntry = '';
     if (track.kind === 'cdg' && track.source === 'zip') {
         const zip = await JSZip.loadAsync(file);
@@ -5238,13 +5317,13 @@ async function prefetchFirstTrack() {
         } else if ((!aE || !cE) && matched) {
             aE = zip.file(matched.audioEntry); cE = zip.file(matched.graphicsEntry);
         }
-        if (!aE || !cE) return;
+        if (!aE || !cE) return null;
         audioEntry = aE.name; cdgEntry = cE.name;
         audioBuf = await aE.async('arraybuffer');
         cdgBuf = await cE.async('arraybuffer');
     } else if (track.kind === 'cdg') {
         const cdgFile = await siblingFile(track, track.graphicsPath);
-        if (!cdgFile) return;
+        if (!cdgFile) return null;
         audioBuf = await file.arrayBuffer();
         cdgBuf = await cdgFile.arrayBuffer();
     } else {
@@ -5254,9 +5333,81 @@ async function prefetchFirstTrack() {
     // Decode a copy: decodeAudioData detaches its input, and the
     // cached bytes are still needed for the blob URL at Play.
     const audioBuffer = await audioCtx.decodeAudioData(audioBuf.slice(0));
-    warmCache = { trackId: track.id, audioBuf, cdgBuf, audioBuffer, audioEntry, cdgEntry };
-    loadLog('warm-up prefetch end', 'bytes and decoded audio cached for ' +
-        (track.artist ? track.artist + ' - ' : '') + track.title);
+    return { trackId: track.id, audioBuf, cdgBuf, audioBuffer, audioEntry, cdgEntry, queueId: null };
+}
+
+// --- next-track prefetch (v3.9.56) -----------------------------------
+// Bruce's Dec 5 2026 load log settled where the first-load
+// delay lives: the drive file read took 6.2 s and 12.6 s on
+// the first two loads after boot (0.94 s and 0.005 s once the
+// drive was awake), while unzip, inflate and decode were each
+// under a second. So while a song plays, the next track Play
+// would load is run through the whole pipeline in the
+// background (buildWarmCache, the warm-up prefetch's reader)
+// and held in the warm cache, keyed to its queue entry, so
+// starting it is instant and loadTrack can report a prefetch
+// hit. Only one track is ever held: a queue change that
+// changes what is next discards the old prefetch, and a manual
+// load of a different track abandons it (see loadTrack).
+let nextPrefetch = null; // {queueId, trackId, promise}
+let nextPrefetchGen = 0;
+
+function invalidateNextPrefetch(reason) {
+    if (!nextPrefetch) return;
+    loadLog('next-track prefetch discarded', reason);
+    if (warmCache && warmCache.queueId === nextPrefetch.queueId) warmCache = null;
+    nextPrefetch = null;
+    nextPrefetchGen++;
+}
+
+function startNextPrefetch(item, track) {
+    const gen = ++nextPrefetchGen;
+    const label = (track.artist ? track.artist + ' - ' : '') + track.title;
+    loadLog('next-track prefetch start', (item.singer ? item.singer + ' - ' : '') + label);
+    const promise = (async () => {
+        let cache = null;
+        try { cache = await buildWarmCache(track); } catch (e) { cache = null; }
+        if (gen !== nextPrefetchGen) return; // superseded: the discard was already logged
+        if (cache) {
+            cache.queueId = item.queueId;
+            warmCache = cache;
+            loadLog('next-track prefetch end', 'bytes and decoded audio cached for ' + label);
+        } else {
+            loadLog('next-track prefetch skipped', 'the next track could not be pre-read: ' + label);
+        }
+    })();
+    nextPrefetch = { queueId: item.queueId, trackId: track.id, promise };
+}
+
+// Keep the next-track prefetch aimed at the track Play would
+// load after the one on stage. Called when a track finishes
+// loading (finishLoad) and after every queue change
+// (refreshQueue): a reorder, a removal, or a pause that
+// changes what is next re-aims or discards the prefetch.
+function maybePrefetchNext() {
+    if (!state.queue) return;
+    const cur = state.current;
+    if (!cur || !cur.item || isFillerCurrent()) {
+        // Nothing (or only filler) on stage: start nothing
+        // here, the boot warm-up covers the first track. An
+        // existing prefetch survives only while its entry is
+        // still queued and unpaused.
+        if (nextPrefetch) {
+            const still = state.queue.state.queue.some(i => i.queueId === nextPrefetch.queueId && !i.paused);
+            if (!still) invalidateNextPrefetch('the prefetched entry left the queue');
+        }
+        return;
+    }
+    const item = nextSingers(10).find(i => i.trackId);
+    if (!item) {
+        if (nextPrefetch) invalidateNextPrefetch('nothing follows the playing track');
+        return;
+    }
+    if (nextPrefetch && nextPrefetch.queueId === item.queueId) return;
+    if (nextPrefetch) invalidateNextPrefetch('what plays next changed');
+    const track = state.libraryById.get(item.trackId);
+    if (!track || track.missing || (track.kind !== 'cdg' && track.kind !== 'audio')) return;
+    startNextPrefetch(item, track);
 }
 
 async function warmUpPlayer() {

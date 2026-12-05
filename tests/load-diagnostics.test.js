@@ -110,6 +110,57 @@ test('Play waits for an in-flight prefetch of the same track', () => {
         'loadTrack must await the in-flight prefetch');
 });
 
+// Next-track prefetch (v3.9.56, Bruce's Dec 5 2026 load log):
+// the drive read is the whole delay (6.2 s / 12.6 s on the
+// first loads after boot, under a second once the drive is
+// awake; unzip, inflate and decode each under a second). The
+// warm-up reader (buildWarmCache) now also runs for the track
+// after the one playing, so its read happens during the song.
+test('the warm-up prefetch and the next-track prefetch share one reader', () => {
+    assert.ok(APP_JS.includes('async function buildWarmCache(track)'),
+        'the read+inflate+decode pipeline lives in buildWarmCache');
+    const warm = APP_JS.match(/async function prefetchFirstTrack\(\) \{[\s\S]*?\n\}/);
+    assert.ok(warm && warm[0].includes('await buildWarmCache(track)'),
+        'the warm-up prefetch uses the shared reader');
+    assert.ok(APP_JS.includes('function startNextPrefetch(item, track)'),
+        'the next-track prefetch exists');
+});
+
+test('the next-track prefetch is aimed from load and from queue changes, and logged', () => {
+    assert.ok(APP_JS.includes('function maybePrefetchNext()'), 'the aiming function exists');
+    const finish = APP_JS.match(/function finishLoad\(current, autoplay\) \{[\s\S]*?\n\}/);
+    assert.ok(finish && finish[0].includes('maybePrefetchNext();'),
+        'a finished load aims the prefetch at the next track');
+    const refresh = APP_JS.match(/function refreshQueue\(\) \{[\s\S]*?\n\}/);
+    assert.ok(refresh && refresh[0].includes('maybePrefetchNext();'),
+        'a queue change re-aims or discards the prefetch');
+    for (const ev of ['next-track prefetch start', 'next-track prefetch end', 'next-track prefetch discarded', 'prefetch hit']) {
+        assert.ok(APP_JS.includes("loadLog('" + ev + "'"), 'the load log must record "' + ev + '"');
+    }
+});
+
+test('Play consumes the next-track prefetch and a different cued track abandons it', () => {
+    assert.ok(APP_JS.includes('nextPrefetch && nextPrefetch.trackId === track.id'),
+        'loadTrack must check for a next-track prefetch of this track');
+    assert.ok(APP_JS.includes('await nextPrefetch.promise'),
+        'loadTrack must wait for an in-flight next-track prefetch');
+    assert.ok(APP_JS.includes('warmCache.queueId === item.queueId'),
+        'the prefetch hit is keyed to the queue entry, not just the track');
+    assert.ok(APP_JS.includes('nextPrefetch.queueId !== item.queueId'),
+        'a load of a different queue entry abandons the prefetch');
+    assert.ok(APP_JS.includes('function invalidateNextPrefetch(reason)'),
+        'invalidation is one shared path');
+});
+
+test('resolved file handles are cached per track for the session', () => {
+    assert.ok(APP_JS.includes('trackHandleCache.set(track.id, hit.handle)'),
+        'fileForTrack caches the resolved handle by track id');
+    assert.ok(APP_JS.includes('siblingHandleCache.set(key, entry.handle)'),
+        'siblingFile caches the resolved handle by track and file name');
+    assert.ok(APP_JS.includes('clearHandleCaches();'),
+        'the caches are cleared when the drive root changes');
+});
+
 test('boot stages report warm-up progress before warmUpPlayer runs', () => {
     const init = APP_JS.match(/async function init\(\) \{[\s\S]*?\n\}/);
     assert.ok(init, 'expected to find init in app.js');
