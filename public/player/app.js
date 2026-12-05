@@ -28,6 +28,7 @@ const ResolveLib = window.KaraokeResolve;
 const ServerLink = window.KaraokeServerLink;
 const XmlWrite = window.KaraokeXmlWrite;
 const KeyName = window.KaraokeKeyName;
+const Waveform = window.KaraokeWaveform;
 const AddTracks = window.KaraokeAddTracks;
 
 // --- state -------------------------------------------------------------
@@ -1944,6 +1945,10 @@ async function loadTrack(item, autoplay, depth, fadeInMs, fadeOutMs) {
     const current = {
         item, kind: track.kind, trackId: track.id,
         artist: track.artist, title: track.title,
+        // Waveform row: the stored pitch_key for the KEY readout.
+        // No BPM field exists on any track record (see
+        // lib/waveform.js), so there is nothing to carry here.
+        lyrxPitchKey: track.lyrxPitchKey || '',
         album: track.lyrxAlbum || '', // v3.9.52: for the preview line
         singer: item.singer || '',
         audioBuffer: null, cdgData: null,
@@ -2388,8 +2393,7 @@ function finishLoad(current, autoplay) {
     // current-singer line above is the only line under the
     // preview; who is next lives in the queue panel and in the
     // singer display's ticker, both untouched.
-    $('progress').max = state.duration || 0;
-    $('progress').value = 0;
+    prepareWaveform(current);
     updateProgress();
     updateLyricsDisplay();
     updatePlayButton();
@@ -2545,10 +2549,12 @@ function tick() {
         // visible. The interval started in init() covers a hidden
         // tab, where this loop is paused; see checkSilenceCutover.
         checkSilenceCutover();
-        if (!state.seeking) {
-            $('progress').value = pos;
-            $('timeLabel').textContent = fmtTime(pos) + ' / ' + fmtTime(state.duration);
-        }
+        if (!state.seeking) drawWaveform();
+    } else {
+        // Nothing loaded (idle, or between tracks): the
+        // waveform shows its neutral empty state, never the
+        // previous track's peaks.
+        drawWaveform();
     }
     requestAnimationFrame(tick);
 }
@@ -4896,15 +4902,136 @@ async function initServerLink() {
     }
 }
 
+// --- waveform progress (feature/waveform-progress) -----------------------------
+// The transport progress display is the loaded karaoke track's
+// waveform with the playback progress overlaid on it, LYRX
+// style: the played portion is highlighted over the waveform,
+// the unplayed portion stays plain grey. It replaces the old
+// range progress bar (there is one progress display, not two).
+// Peaks come from the AudioBuffer the load already decoded
+// (lib/waveform.js computePeaks), cached per track id for the
+// session so a repeat play does not recompute them; the
+// prefetch / warm-cache path hands finishLoad the same decoded
+// buffer, so a prefetched track costs one computation, at its
+// first load. Filler (a pseudo item) and idle get a neutral
+// flat waveform, never a stale track's peaks. Under the
+// waveform, the TIME / BPM / KEY row: TIME is the position
+// (tenths) and duration, KEY is the stored pitch_key through
+// the settled flat mapping (lib/keyname.js), and BPM shows
+// only a value the track record actually carries -- no record
+// carries one today (the LYRX XML has no bpm field), so it
+// shows a dash. Nothing is detected or estimated.
+const waveformPeaksCache = new Map(); // trackId -> Float32Array peaks
+let waveformDrawnSig = '';             // last drawn signature (skip no-change redraws)
+let waveformScrubFraction = null;      // seek drag position, while state.seeking
+
+function prepareWaveform(current) {
+    waveformDrawnSig = '';
+    waveformScrubFraction = null;
+    if (!current) return;
+    current.peaks = null;
+    const isFiller = !!(current.item &&
+        String(current.item.queueId || '').indexOf('filler-') === 0);
+    if (isFiller || !current.audioBuffer || !Waveform) return;
+    if (current.trackId && waveformPeaksCache.has(current.trackId)) {
+        current.peaks = waveformPeaksCache.get(current.trackId);
+        return;
+    }
+    try {
+        current.peaks = Waveform.computePeaks(current.audioBuffer, Waveform.DEFAULT_BUCKETS);
+    } catch (e) {
+        current.peaks = null;
+        return;
+    }
+    if (current.trackId && current.peaks) {
+        // Bound the session cache: a long night touches a few
+        // hundred tracks at most, and each entry is ~800 floats.
+        if (waveformPeaksCache.size > 500) waveformPeaksCache.clear();
+        waveformPeaksCache.set(current.trackId, current.peaks);
+    }
+}
+
+function drawWaveform() {
+    const canvas = $('waveform');
+    if (!canvas || !Waveform) return;
+    const c = state.current;
+    const karaoke = !!(c && !isFillerCurrent());
+    const peaks = karaoke ? c.peaks : null;
+    const duration = karaoke ? knownTrackDuration() : 0;
+    let pos = karaoke ? trackPositionSeconds() : 0;
+    let fraction = Waveform.fractionForTime(pos, duration);
+    if (state.seeking && waveformScrubFraction !== null) {
+        fraction = waveformScrubFraction;
+        pos = Waveform.timeForFraction(fraction, duration);
+    }
+    // Size the canvas to its live box (device pixels), so a
+    // window resize redraws the waveform at the new width.
+    const cssWidth = canvas.clientWidth || 0;
+    if (!cssWidth) return;
+    const dpr = window.devicePixelRatio || 1;
+    const w = Math.max(1, Math.round(cssWidth * dpr));
+    const h = Math.max(1, Math.round((canvas.clientHeight || 72) * dpr));
+    const sig = (peaks ? (c.trackId || 'local') + ':' + peaks.length : 'none') +
+        '|' + Math.round(fraction * 2000) + '|' + Math.round(duration * 10) +
+        '|' + w + 'x' + h + '|' + Math.round(pos * 10);
+    if (sig === waveformDrawnSig && canvas.width === w && canvas.height === h) return;
+    waveformDrawnSig = sig;
+    if (canvas.width !== w) canvas.width = w;
+    if (canvas.height !== h) canvas.height = h;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+    ctx.clearRect(0, 0, w, h);
+    const mid = h / 2;
+    // One vertical bar per horizontal pixel, from the peak
+    // bucket under that pixel. Unplayed first (plain grey),
+    // then the played portion clipped to the progress x and
+    // drawn over it in the accent colour.
+    const drawBars = (color, uptoX) => {
+        ctx.fillStyle = color;
+        for (let x = 0; x < uptoX; x++) {
+            let peak = 0;
+            if (peaks && peaks.length) {
+                peak = peaks[Math.min(peaks.length - 1, Math.floor(x / w * peaks.length))] || 0;
+            }
+            const half = Math.max(dpr * 0.75, peak * (mid - dpr));
+            ctx.fillRect(x, mid - half, 1, half * 2);
+        }
+    };
+    drawBars('#7d7d7d', w);
+    const playedX = Math.round(fraction * w);
+    if (playedX > 0) drawBars('#ffd23f', playedX);
+    // TIME / BPM / KEY row under the waveform.
+    const timeText = Waveform.formatTimeTenths(pos) + ' / ' + Waveform.formatTimeTenths(duration);
+    if ($('timeLabel').textContent !== timeText) $('timeLabel').textContent = timeText;
+    let bpmText = '-', keyText = '-';
+    if (karaoke) {
+        const track = c.trackId && state.libraryById ? state.libraryById.get(c.trackId) : null;
+        const bpm = Waveform.bpmLabel(track || c);
+        if (bpm) bpmText = bpm;
+        const key = KeyName.keyName(track ? track.lyrxPitchKey : c.lyrxPitchKey);
+        if (key) keyText = key;
+    }
+    if ($('bpmLabel').textContent !== bpmText) $('bpmLabel').textContent = bpmText;
+    if ($('keyLabel').textContent !== keyText) $('keyLabel').textContent = keyText;
+}
+
+// The pointer position on the waveform as a fraction along it.
+function waveformFractionFromEvent(e) {
+    const canvas = $('waveform');
+    const rect = canvas.getBoundingClientRect();
+    return Waveform.fractionForOffset(e.clientX - rect.left, rect.width);
+}
+
 // --- transport + pitch ---------------------------------------------------------
 function updatePlayButton() {
     $('playBtn').innerHTML = state.playing ? '&#10074;&#10074; Pause' : '&#9654; Play';
 }
 
 function updateProgress() {
-    const pos = currentPosition();
-    if (!state.seeking) $('progress').value = pos;
-    $('timeLabel').textContent = fmtTime(pos) + ' / ' + fmtTime(state.duration);
+    // The waveform IS the progress display now (see
+    // drawWaveform): position, overlay and the TIME readout
+    // all move together.
+    drawWaveform();
 }
 
 async function loadNowPlaying(autoplay, fadeInMs, fadeOutMs) {
@@ -4938,7 +5065,7 @@ function setPitch(n) {
 videoEl.addEventListener('loadedmetadata', () => {
     if (state.current && state.current.kind === 'video' && !state.current.audioBuffer) {
         state.duration = videoEl.duration || 0;
-        $('progress').max = state.duration;
+        waveformDrawnSig = ''; // the duration changed under the same peaks
         updateProgress();
         // v3.9.44: the video element knows the length the XML
         // did not. Record it like the decoded-audio path above.
@@ -5097,14 +5224,45 @@ function wireUI() {
     // Play button. The queue.prev()/next() model methods and the
     // dashboard 'next' command handler stay for compatibility;
     // nothing in the UI calls them now.
-    $('progress').addEventListener('pointerdown', () => { state.seeking = true; });
-    $('progress').addEventListener('input', () => {
-        $('timeLabel').textContent = fmtTime(Number($('progress').value)) + ' / ' + fmtTime(state.duration);
+    // Waveform seek: click or drag on the waveform. This is
+    // the old range bar's contract, kept and completed: the
+    // range bar only committed the seek on release ('change')
+    // after showing the dragged position in the TIME readout;
+    // the waveform shows the dragged position as the overlay
+    // itself while dragging (state.seeking keeps tick from
+    // fighting it) and commits on release. A plain click is a
+    // press + release at one spot, so it seeks at once.
+    const waveformEl = $('waveform');
+    waveformEl.addEventListener('pointerdown', (e) => {
+        if (!state.current || isFillerCurrent()) return;
+        state.seeking = true;
+        waveformScrubFraction = waveformFractionFromEvent(e);
+        try { waveformEl.setPointerCapture(e.pointerId); } catch (err) {}
+        drawWaveform();
+        e.preventDefault();
     });
-    $('progress').addEventListener('change', () => {
+    waveformEl.addEventListener('pointermove', (e) => {
+        if (!state.seeking) return;
+        waveformScrubFraction = waveformFractionFromEvent(e);
+        drawWaveform();
+    });
+    const endWaveformSeek = (e) => {
+        if (!state.seeking) return;
         state.seeking = false;
-        seekTo(Number($('progress').value));
-    });
+        const fraction = waveformScrubFraction;
+        waveformScrubFraction = null;
+        if (fraction !== null) seekTo(Waveform.timeForFraction(fraction, knownTrackDuration()));
+        waveformDrawnSig = '';
+        drawWaveform();
+    };
+    waveformEl.addEventListener('pointerup', endWaveformSeek);
+    waveformEl.addEventListener('pointercancel', endWaveformSeek);
+    // Redraw at the new width when the window resizes (the
+    // draw signature includes the canvas size, so this is a
+    // straight redraw, not a re-layout hack).
+    if (typeof window.addEventListener === 'function') {
+        window.addEventListener('resize', () => { drawWaveform(); });
+    }
     $('volumeSlider').addEventListener('input', () => {
         state.volume = Number($('volumeSlider').value) / 100;
         // applyGain / applySpotifyVolume multiply by the current

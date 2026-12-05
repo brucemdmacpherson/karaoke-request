@@ -1,0 +1,159 @@
+// Waveform progress helpers for the player transport.
+// Pure JS, no dependencies. Works in the browser
+// (window.KaraokeWaveform) and in Node (require), like the
+// other player libs (keyname.js, xml.js, ...).
+//
+// The player already decodes the full karaoke track into an
+// AudioBuffer at load time, so the waveform peaks come from
+// that buffer: one peak (max absolute sample across channels)
+// per bucket, normalised so the loudest bucket is 1. No extra
+// file reads and no extra decode.
+//
+// BPM: NO library track record carries a BPM today. The LYRX
+// XML import (trackRecordFromXml in app.js) reads id, arti,
+// titl, genr, fnam, albm, trck, mediatype, pitch_key,
+// explicit, ostatus and duration_ms -- there is no bpm / tempo
+// attribute in the XML field set, none in the fixture XML the
+// write-back lib mirrors, and no bpm field on the records the
+// server keeps (server.js sanitises lyrxPitchKey / durationMs
+// only). bpmLabel therefore only formats a value when a record
+// actually carries one (a future bpm / lyrxBpm / tempo field);
+// it never estimates or detects a tempo from the audio.
+(function (root, factory) {
+    if (typeof module !== 'undefined' && module.exports) module.exports = factory();
+    else root.KaraokeWaveform = factory();
+})(typeof self !== 'undefined' ? self : this, function () {
+    'use strict';
+
+    var DEFAULT_BUCKETS = 800;
+
+    // Channel data from a real AudioBuffer (getChannelData) or
+    // from a plain test double ({ channelData: [Float32Array] }
+    // or { channels: [...] }).
+    function channelData(buffer, ch) {
+        if (!buffer) return null;
+        if (typeof buffer.getChannelData === 'function') {
+            try { return buffer.getChannelData(ch); } catch (e) { return null; }
+        }
+        var sets = buffer.channelData || buffer.channels || null;
+        return sets ? (sets[ch] || null) : null;
+    }
+
+    function channelCount(buffer) {
+        if (!buffer) return 0;
+        if (typeof buffer.numberOfChannels === 'number') return buffer.numberOfChannels;
+        var sets = buffer.channelData || buffer.channels || null;
+        return sets ? sets.length : 0;
+    }
+
+    function sampleLength(buffer) {
+        if (!buffer) return 0;
+        if (typeof buffer.length === 'number') return buffer.length;
+        var d = channelData(buffer, 0);
+        return d ? d.length : 0;
+    }
+
+    // Peaks for `buffer`: a Float32Array of `bucketCount`
+    // values in 0..1 (max absolute sample per bucket, across
+    // every channel), normalised to the loudest bucket.
+    // Returns an empty Float32Array for a missing / empty /
+    // silent buffer's shape problems; silence yields zeros.
+    function computePeaks(buffer, bucketCount) {
+        var count = Math.floor(Number(bucketCount)) || DEFAULT_BUCKETS;
+        if (count < 1) count = DEFAULT_BUCKETS;
+        var peaks = new Float32Array(count);
+        var len = sampleLength(buffer);
+        var chans = channelCount(buffer);
+        if (!len || !chans) return peaks;
+        var max = 0;
+        for (var b = 0; b < count; b++) {
+            var start = Math.floor(b * len / count);
+            var end = Math.floor((b + 1) * len / count);
+            if (end <= start) end = start + 1;
+            var peak = 0;
+            for (var ch = 0; ch < chans; ch++) {
+                var data = channelData(buffer, ch);
+                if (!data) continue;
+                for (var i = start; i < end && i < data.length; i++) {
+                    var v = Math.abs(data[i]);
+                    if (v > peak) peak = v;
+                }
+            }
+            peaks[b] = peak;
+            if (peak > max) max = peak;
+        }
+        if (max > 0) {
+            for (var j = 0; j < count; j++) peaks[j] = peaks[j] / max;
+        }
+        return peaks;
+    }
+
+    // Playback position -> fraction of the waveform width.
+    function fractionForTime(positionSec, durationSec) {
+        var d = Number(durationSec);
+        if (!isFinite(d) || d <= 0) return 0;
+        var p = Number(positionSec);
+        if (!isFinite(p) || p <= 0) return 0;
+        if (p >= d) return 1;
+        return p / d;
+    }
+
+    // A click / drag position on the waveform -> seek time.
+    function timeForFraction(fraction, durationSec) {
+        var d = Number(durationSec);
+        if (!isFinite(d) || d <= 0) return 0;
+        var f = Number(fraction);
+        if (!isFinite(f) || f <= 0) return 0;
+        if (f >= 1) return d;
+        return f * d;
+    }
+
+    // Pointer x within an element -> fraction along it.
+    function fractionForOffset(offsetX, widthPx) {
+        var w = Number(widthPx);
+        if (!isFinite(w) || w <= 0) return 0;
+        var x = Number(offsetX);
+        if (!isFinite(x) || x <= 0) return 0;
+        if (x >= w) return 1;
+        return x / w;
+    }
+
+    // TIME readout like the LYRX header: 01:41.7 (minutes are
+    // not capped at 59; karaoke tracks are a few minutes long).
+    function formatTimeTenths(sec) {
+        var s = Number(sec);
+        if (!isFinite(s) || s < 0) s = 0;
+        var m = Math.floor(s / 60);
+        var rest = s - m * 60;
+        var whole = Math.floor(rest);
+        var tenth = Math.floor((rest - whole) * 10);
+        return String(m).padStart(2, '0') + ':' +
+            String(whole).padStart(2, '0') + '.' + tenth;
+    }
+
+    // BPM display text: the value only when the track record
+    // actually carries one (see the header note: none do
+    // today), formatted like the LYRX header (79.00). Anything
+    // absent, non-numeric or non-positive displays blank.
+    function bpmLabel(track) {
+        if (!track) return '';
+        var raw = null;
+        if (track.bpm !== undefined && track.bpm !== null && track.bpm !== '') raw = track.bpm;
+        else if (track.lyrxBpm !== undefined && track.lyrxBpm !== null && track.lyrxBpm !== '') raw = track.lyrxBpm;
+        else if (track.tempo !== undefined && track.tempo !== null && track.tempo !== '') raw = track.tempo;
+        if (raw === null) return '';
+        var n = Number(raw);
+        if (!isFinite(n) || n <= 0) return '';
+        return n.toFixed(2);
+    }
+
+    return {
+        DEFAULT_BUCKETS: DEFAULT_BUCKETS,
+        computePeaks: computePeaks,
+        fractionForTime: fractionForTime,
+        timeForFraction: timeForFraction,
+        fractionForOffset: fractionForOffset,
+        formatTimeTenths: formatTimeTenths,
+        bpmLabel: bpmLabel
+    };
+});
