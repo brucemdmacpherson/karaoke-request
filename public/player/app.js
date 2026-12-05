@@ -475,7 +475,7 @@ function onSilenceCutover(endWindow) {
 // the filler with its usual fade-in) instead of playing the
 // tail out.
 // Dec 5, 2026, second live round: the transition now fires
-// FIRE_LEAD_S (1 s) BEFORE the audio end, so the filler's
+// FIRE_LEAD_S (2 s) BEFORE the audio end, so the filler's
 // fade-up lands on the quiet instead of trailing it (the
 // first version fired at the point and the filler was heard
 // starting after the track unloaded: "we moved backwards").
@@ -532,7 +532,7 @@ function checkAudioEndOnset() {
     const pos = currentPosition();
     // The fire point is FIRE_LEAD_S ahead of the audio end
     // (lib/audioend.js onsetReached carries the same rule):
-    // the filler fade-up begins one second before the silence
+    // the filler fade-up begins two seconds before the silence
     // point, not at it.
     if (!Number.isFinite(pos) || !AudioEndLib || !AudioEndLib.onsetReached(pos, { audioEndSec: c.audioEndSec, tailSec: c.audioTailSec })) return;
     // A short tail was already ruled out (and logged) when
@@ -568,7 +568,7 @@ function checkAudioEndOnset() {
 // --- filler pre-load (Dec 5, 2026) ----------------------------
 // Bruce's addition to the onset fix: a cold Spotify start
 // measured ~5.7 s from the play call to audible music, so
-// even firing 1 s early lands the filler late. When a playing
+// even firing 2 s early lands the filler late. When a playing
 // track's precomputed audio end is PRELOAD_LEAD_S (10 s)
 // away, the next filler is STAGED, silently: for local filler
 // the file is picked and decoded; for Spotify everything in
