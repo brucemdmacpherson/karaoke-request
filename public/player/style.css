@@ -212,6 +212,10 @@ main {
 }
 #nowLine { font-size: 22px; margin: 10px 0 10px; }
 #nowLine .singer { color: #ffd23f; font-weight: bold; }
+/* The small line under the now line: while filler plays it
+   names where the song on the now line came from (the Spotify
+   playlist, or local filler), in smaller muted text. */
+#nowSubLine { font-size: 15px; color: #999; margin: -4px 0 10px; }
 
 .controls { display: flex; gap: 8px; justify-content: center; align-items: center; flex-wrap: wrap; margin: 10px 0; }
 .controls button { font-size: 18px; padding: 10px 18px; }

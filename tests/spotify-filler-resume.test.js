@@ -49,6 +49,11 @@ function extractBlock(src, startMarker) {
 
 const HANDLER_SRC = extractBlock(APP_JS, 'function onSpotifyPlayerState(s) {');
 const HELPER_SRC = extractBlock(APP_JS, 'function scheduleSpotifyResumeCheck() {');
+// Dec 5, 2026: the handler also renders the Spotify filler's
+// song/playlist lines under the preview (see
+// tests/spotify-now-playing.test.js); it needs the real
+// small-line helper in scope.
+const SUBLINE_SRC = extractBlock(APP_JS, 'function setNowSubLine(text) {');
 const CHECK_MS = Number((APP_JS.match(/const SPOTIFY_RESUME_CHECK_MS = (\d+);/) || [])[1]);
 
 function makePlayer() {
@@ -94,7 +99,7 @@ function makeHarness() {
     });
     vm.runInContext('let lastSpotifyFillerTrackUri = \'\';\nlet spotifyResumeCheckTimer = null;\n'
         + 'const SPOTIFY_RESUME_CHECK_MS = ' + CHECK_MS + ';\n'
-        + HANDLER_SRC + '\n' + HELPER_SRC, ctx);
+        + SUBLINE_SRC + '\n' + HANDLER_SRC + '\n' + HELPER_SRC, ctx);
     return {
         state, player, timers,
         onState: ctx.onSpotifyPlayerState,

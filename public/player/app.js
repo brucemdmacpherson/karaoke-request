@@ -70,7 +70,8 @@ const state = {
     spotifyDeviceId: null,
     spotifyFillerPlaying: false,  // a Spotify track is the current filler
     spotifyPauseIntentional: false, // the pause came from us (yield/stop), not the user/app
-    spotifyLastTrackUri: ''  // current Spotify track, to spot track changes
+    spotifyLastTrackUri: '',  // current Spotify track, to spot track changes
+    spotifyFillerLabel: ''   // playlist/source name of the running Spotify filler; shown small under the now line while it plays
 };
 
 let audioCtx = null, gainNode = null, analyserNode = null;
@@ -3133,6 +3134,13 @@ function finishLoad(current, autoplay) {
     $('nowLine').appendChild(document.createTextNode(
         (current.artist ? current.artist + ' - ' : '') + current.title +
         (current.album ? ' (' + current.album + ')' : '')));
+    // Dec 5, 2026: the small line under the now line belongs to
+    // the filler display. A karaoke track clears it; a local
+    // filler file labels it (its file name is the now line
+    // above, rendered by this same block, so the pair reads
+    // song-over-source like the Spotify filler's does).
+    setNowSubLine(String(current.item && current.item.queueId || '').indexOf('filler-') === 0
+        ? 'Filler music' : '');
     // v3.9.56: there are no Next up lines under the preview any
     // more (Bruce, Dec 5 2026: the queue panel is right beside
     // the preview, so the "Next up:" line and the queued-songs
@@ -3341,6 +3349,7 @@ async function onTrackEnded() {
     if (finished.item && String(finished.item.queueId || '').indexOf('filler-') === 0) {
         state.current = null;
         $('nowLine').textContent = 'Nothing playing';
+        setNowSubLine('');
         $('lyricsBox').style.display = 'none';
         // v3.9.39: tell the singer display the track is over. The
         // queue message below already carries idle:true, but the
@@ -5007,6 +5016,7 @@ async function fadeOutFillerInner(ms) {
         stopPlayback();
         state.current = null;
         $('nowLine').textContent = 'Nothing playing';
+        setNowSubLine('');
         $('lyricsBox').style.display = 'none';
         // v3.9.39: the filler track is over too; tell the singer
         // display so the preview goes back to the background.
@@ -5418,6 +5428,21 @@ function spotifyTrackLabel(track) {
     return artists ? artists + ' - ' + (track.name || '') : (track.name || '');
 }
 
+// The small line under the now line (Dec 5, 2026). While
+// filler plays, the now line names the song itself and this
+// line, smaller and muted (see #nowSubLine in style.css),
+// names where it came from: the Spotify playlist for Spotify
+// filler (rendered by onSpotifyPlayerState), 'Filler music'
+// for a local filler file (set by finishLoad, which already
+// puts the file's name on the now line). Anything that takes
+// or clears the stage empties it again.
+function setNowSubLine(text) {
+    const sub = $('nowSubLine');
+    if (!sub) return;
+    sub.textContent = text || '';
+    sub.hidden = !text;
+}
+
 async function ensureSpotifyPlayer() {
     if (state.spotifyPlayer && state.spotifyDeviceId) return state.spotifyDeviceId;
     const client = spotifyClient();
@@ -5608,6 +5633,12 @@ async function fireSpotifyFiller(staged, fadeMs) {
     state.spotifyFillerPlaying = true;
     state.spotifyPauseIntentional = false;
     state.spotifyLastTrackUri = '';
+    // Dec 5, 2026: remember the playlist/source name for the
+    // small line under the now line; onSpotifyPlayerState puts
+    // it there once the SDK reports the song actually playing.
+    // Until that first report, the now line below is the
+    // fallback (the filler identity, as it has always shown).
+    state.spotifyFillerLabel = staged.label;
     fillerLog('started', 'source=' + fillerSourceForLog() + '; filler=spotify; identity=' + staged.label + (staged.playlistId ? '; playlist=' + staged.playlistId : ''));
     $('nowLine').textContent = 'Filler music (Spotify): ' + staged.label;
     setFillerStatus('Playing filler (Spotify): ' + staged.label);
@@ -5728,12 +5759,20 @@ async function verifySpotifyFillerPlaying(deviceId) {
 
 function pauseSpotifyFiller() {
     if (!state.spotifyFillerPlaying && !state.spotifyPlayer) return;
+    const wasPlaying = state.spotifyFillerPlaying;
     state.spotifyPauseIntentional = true;
     state.spotifyFillerPlaying = false;
     state.spotifyLastTrackUri = '';
     if (state.spotifyPlayer) state.spotifyPlayer.pause().catch(() => {});
-    if ($('nowLine').textContent.indexOf('Filler music (Spotify)') === 0) {
+    // Dec 5, 2026: while a song shows, the now line no longer
+    // starts with 'Filler music (Spotify)' (the song itself is
+    // the line now), so the old prefix test cannot spot the
+    // filler display; clear on the playing flag instead, and
+    // take the small playlist line with it.
+    if (wasPlaying) {
+        state.spotifyFillerLabel = '';
         $('nowLine').textContent = 'Nothing playing';
+        setNowSubLine('');
     }
 }
 
@@ -5752,10 +5791,25 @@ function onSpotifyPlayerState(s) {
     // not only on a track change, so the paused track is remembered
     // too: pausing reports the same URI, not a change.
     if (uri) lastSpotifyFillerTrackUri = uri;
+    // Dec 5, 2026: the now line names the song Spotify is
+    // playing (artist - title, the normal size) and the small
+    // line under it names the playlist it came from (Bruce:
+    // "display the song being played by spotify and then in
+    // smaller text the playlist underneath"). Every report
+    // with a named track refreshes both lines, so the first
+    // song of a filler run shows too, not only track changes,
+    // and the song swaps as the playlist advances. A report
+    // with no named track (an ad, or the state not settled
+    // yet) leaves the lines alone: before the first named
+    // track, the start's fallback line still stands.
+    const nowTrackLabel = track ? spotifyTrackLabel(track) : '';
+    if (nowTrackLabel) {
+        $('nowLine').textContent = nowTrackLabel;
+        setNowSubLine(state.spotifyFillerLabel);
+    }
     if (uri && state.spotifyLastTrackUri && uri !== state.spotifyLastTrackUri) {
         state.spotifyLastTrackUri = uri;
         fillerLog('track changed', 'filler=spotify; track=' + (track ? spotifyTrackLabel(track) : '') + '; uri=' + uri);
-        if (track) $('nowLine').textContent = 'Filler music (Spotify): ' + spotifyTrackLabel(track);
         // Auto music (v3.9.12): a new filler track is just the
         // next song in the gap; the waiting singer starts when
         // the host starts it. Without auto music, a waiting
