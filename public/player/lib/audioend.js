@@ -43,6 +43,22 @@
     // when the silent tail is at least this long; a shorter
     // tail is just the track's last breath and plays out.
     var MIN_TAIL_S = 1.0;
+    // The onset fires this long BEFORE the audio end (Bruce,
+    // Dec 5 2026, correcting the first live run): the filler
+    // fade-up takes time to become audible (a Spotify start
+    // measured ~5.7 s cold), so the transition starts one
+    // second ahead of the silence point and the fade lands on
+    // the quiet instead of trailing it. The minimum-tail rule
+    // above still applies to the tail itself.
+    var FIRE_LEAD_S = 1.0;
+    // The filler PRE-LOAD lead (Bruce's addition, same day):
+    // this long before the audio end, the next filler is
+    // staged silently (local file decoded; Spotify connected,
+    // transferred, and its track list resolved) so the fire
+    // at the onset is just the play call. A track whose whole
+    // audible length is under this has no room to stage and
+    // skips the pre-load.
+    var PRELOAD_LEAD_S = 10.0;
 
     // Channel data from a real AudioBuffer (getChannelData) or
     // from a plain test double ({ channelData: [...] } or
@@ -135,18 +151,19 @@
         return null; // no audible audio anywhere in the buffer
     }
 
-    // Has playback reached the onset of the trailing silence,
-    // and is the tail long enough for the onset transition to
-    // replace the natural ending? Pure predicate over the
-    // computeAudioEnd result; the caller adds the live gates
-    // (playing, filler startable, ...).
+    // Has playback reached the onset FIRE point (the audio
+    // end minus FIRE_LEAD_S), and is the tail long enough for
+    // the onset transition to replace the natural ending?
+    // Pure predicate over the computeAudioEnd result; the
+    // caller adds the live gates (playing, filler startable,
+    // ...).
     function onsetReached(positionSec, info, minTailSec) {
         if (!info) return false;
         var min = (typeof minTailSec === 'number' && isFinite(minTailSec)) ? minTailSec : MIN_TAIL_S;
         if (!(info.tailSec >= min)) return false;
         var pos = Number(positionSec);
         if (!isFinite(pos)) return false;
-        return pos >= info.audioEndSec;
+        return pos >= info.audioEndSec - FIRE_LEAD_S;
     }
 
     return {
@@ -154,6 +171,8 @@
         THRESHOLD: THRESHOLD,
         WINDOW_MS: WINDOW_MS,
         MIN_TAIL_S: MIN_TAIL_S,
+        FIRE_LEAD_S: FIRE_LEAD_S,
+        PRELOAD_LEAD_S: PRELOAD_LEAD_S,
         computeAudioEnd: computeAudioEnd,
         onsetReached: onsetReached
     };
