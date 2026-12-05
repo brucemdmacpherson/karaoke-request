@@ -49,6 +49,7 @@ const state = {
     // --- show link (v3.9, request server) -------------------------
     venueId: null,          // venue this tab is running the show for
     link: null,             // KaraokeServerLink instance (null until linked)
+    historyOutbox: [],      // v3.9.57: attach-based history events waiting for the server to ack (mirrored in the library DB)
     linkAuthed: false,      // an admin token is available
     catalogVersion: 0,      // bumped on import/edit; pushed when ahead of catalogSyncedVersion
     catalogSyncedVersion: 0,
@@ -3975,15 +3976,119 @@ function setPendingReason(requestId, reason) {
 // completion, marked sung, rotation rollover, whole-queue Clear)
 // send nothing, so their entries stay. The event carries the
 // item's initials exactly as entered by the singer or the host;
-// the player never derives them from the name. Fire-and-forget
-// like setPendingReason: a failed report must never block the
-// queue action itself.
+// the player never derives them from the name.
+//
+// v3.9.57: the send is NOT fire-and-forget any more. Up to
+// v3.9.56 sendHistoryEvent made one POST and swallowed every
+// failure, and it silently dropped the event when the link or
+// the venue id was not up yet; one lost POST (a network blip,
+// the server mid-restart during an install, the first accept
+// of a session landing before the link settled) lost the entry
+// for good, which is how a fresh accept (Will, Dec 5) reached
+// the stage with no history entry while the next accept saved.
+// Events now go into a durable outbox: queued in memory,
+// mirrored into the library DB so a tab reload cannot lose
+// them, and flushed in order with backoff retries until the
+// server answers 200. The queue action itself never waits on
+// the flush. The server's player-sync backfill remains the
+// second net for anything that still slips through.
+let historyFlushTimer = null;
+let historyFlushRunning = false;
+let historyRetryMs = 0;
+
+function persistHistoryOutbox() {
+    try {
+        const p = DB.setMeta('historyOutbox', JSON.stringify(state.historyOutbox || []));
+        if (p && p.catch) p.catch(() => {});
+    } catch (e) {}
+}
+
+function enqueueHistoryEvent(evt) {
+    if (!evt || !evt.queueId || !evt.body) return;
+    if (!Array.isArray(state.historyOutbox)) state.historyOutbox = [];
+    if (evt.type === 'manual-delete') {
+        // A manual delete is terminal for the item: an attach or
+        // track change still waiting for it must never land
+        // after the delete (the server tombstones the queueId
+        // too), so the delete replaces everything queued for it.
+        state.historyOutbox = state.historyOutbox.filter(e => e.queueId !== evt.queueId);
+        state.historyOutbox.push(evt);
+    } else {
+        // A pending manual-delete for the item swallows a later
+        // attach outright. Otherwise the newest attach /
+        // track-changed replaces a pending one in place (the
+        // server upserts by queueId, so only the latest state
+        // of the item matters).
+        if (state.historyOutbox.some(e => e.queueId === evt.queueId && e.type === 'manual-delete')) return;
+        const idx = state.historyOutbox.findIndex(e => e.queueId === evt.queueId);
+        if (idx >= 0) state.historyOutbox[idx] = evt;
+        else state.historyOutbox.push(evt);
+    }
+    persistHistoryOutbox();
+    flushHistoryOutbox();
+}
+
+function scheduleHistoryRetry() {
+    if (historyFlushTimer) return;
+    historyRetryMs = historyRetryMs ? Math.min(historyRetryMs * 2, 30000) : 2000;
+    historyFlushTimer = setTimeout(() => {
+        historyFlushTimer = null;
+        flushHistoryOutbox();
+    }, historyRetryMs);
+}
+
+async function flushHistoryOutbox() {
+    if (historyFlushRunning) return;
+    // Not linked yet (early boot): the events stay queued and
+    // the flush is retried when the link comes up and on the
+    // next event; nothing is dropped for being early.
+    if (!state.link || !state.venueId) return;
+    if (!Array.isArray(state.historyOutbox) || !state.historyOutbox.length) return;
+    historyFlushRunning = true;
+    try {
+        while (state.historyOutbox.length) {
+            const evt = state.historyOutbox[0];
+            let res = null;
+            try {
+                res = await state.link.adminFetch('/api/admin/venues/' + encodeURIComponent(state.venueId) + '/player-history', {
+                    method: 'POST',
+                    body: JSON.stringify(evt.body)
+                });
+            } catch (e) { res = null; }
+            if (!res || res.status !== 200) {
+                scheduleHistoryRetry();
+                return;
+            }
+            state.historyOutbox.shift();
+            historyRetryMs = 0;
+            persistHistoryOutbox();
+        }
+    } finally {
+        historyFlushRunning = false;
+    }
+}
+
+async function restoreHistoryOutbox() {
+    try {
+        const raw = await DB.getMeta('historyOutbox');
+        if (!raw) return;
+        const arr = JSON.parse(raw);
+        if (!Array.isArray(arr)) return;
+        const pending = arr.filter(e => e && e.queueId && e.body);
+        if (pending.length) {
+            state.historyOutbox = pending;
+            flushHistoryOutbox();
+        }
+    } catch (e) {}
+}
+
 function sendHistoryEvent(type, item, track) {
-    if (!state.link || !state.venueId || !item || !item.queueId) return;
+    if (!item || !item.queueId) return;
     const p = (typeof item.pitch === 'number' && !isNaN(item.pitch)) ? Math.max(-5, Math.min(5, item.pitch)) : 0;
-    state.link.adminFetch('/api/admin/venues/' + encodeURIComponent(state.venueId) + '/player-history', {
-        method: 'POST',
-        body: JSON.stringify({
+    enqueueHistoryEvent({
+        type,
+        queueId: item.queueId,
+        body: {
             type,
             queueId: item.queueId,
             name: item.singer || '',
@@ -3994,8 +4099,8 @@ function sendHistoryEvent(type, item, track) {
             singers: item.singers || 1,
             trackId: item.trackId || null,
             filePath: track ? (track.lyrxPath || '') : ''
-        })
-    }).catch(() => {});
+        }
+    });
 }
 
 // --- Host-picked song versions (v3.9.17) -------------------------------------
@@ -5210,6 +5315,7 @@ async function initServerLink() {
         showServerLogin(false);
         setLinkStatus('Linked to the show. Syncing...');
         link.start();
+        flushHistoryOutbox();
     } else {
         showServerLogin(true);
         setLinkStatus('Log in to link this player to the show.');
@@ -5929,6 +6035,7 @@ async function init() {
     await initSpotify();
     state.queue.state.placement = state.settings.placement || 'bottom';
     restoreQueueSession();
+    restoreHistoryOutbox();
     setWarmupProgress(25, 'Loading the library...');
     loadLog('warm-up stage start', 'library load');
     const count = await loadLibraryFromDb();
