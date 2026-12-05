@@ -6161,7 +6161,7 @@ function drawWaveform() {
     const playedX = Math.round(fraction * w);
     if (playedX > 0) drawBars('#ffd23f', playedX);
     // TIME / BPM / KEY row under the waveform.
-    const timeText = Waveform.formatTimeTenths(pos) + ' / ' + Waveform.formatTimeTenths(duration);
+    const timeText = Waveform.formatTime(pos) + ' / ' + Waveform.formatTime(duration);
     if ($('timeLabel').textContent !== timeText) $('timeLabel').textContent = timeText;
     let bpmText = '-', keyText = '-';
     if (karaoke) {
@@ -6252,10 +6252,17 @@ function wireMetaEdit(labelId, editId, commit) {
     const label = $(labelId);
     const input = $(editId);
     if (!label || !input) return;
+    // The text the editor opened with. The BPM label shows a
+    // rounded whole number while the record keeps two decimals,
+    // so a blur that commits the untouched text would silently
+    // rewrite the stored value (104.65 -> 105) and mark it
+    // manual. Only an actual edit commits.
+    let openedWith = null;
     label.addEventListener('click', () => {
         const c = state.current;
         if (!c || !c.trackId || isFillerCurrent()) return;
         input.value = (label.textContent && label.textContent !== '-') ? label.textContent : '';
+        openedWith = input.value;
         label.style.display = 'none';
         input.style.display = '';
         input.focus();
@@ -6267,7 +6274,7 @@ function wireMetaEdit(labelId, editId, commit) {
         const value = input.value;
         input.style.display = 'none';
         label.style.display = '';
-        if (save && c && c.trackId) await commit(c.trackId, value);
+        if (save && c && c.trackId && value.trim() !== (openedWith || '').trim()) await commit(c.trackId, value);
         waveformDrawnSig = '';
         drawWaveform();
     };
