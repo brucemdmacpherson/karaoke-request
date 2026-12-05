@@ -400,11 +400,20 @@ function makeEndEngine(opts) {
             return o.fillerResults[Math.min(calls.fillerStarts - 1, o.fillerResults.length - 1)];
         },
         loadTrack: async (item) => { calls.loadTrack.push(item.queueId); return true; },
-        loadNowPlaying: async () => { calls.loadNowPlaying++; return true; }
+        loadNowPlaying: async () => { calls.loadNowPlaying++; return true; },
+        // v3.9.57 merge: onTrackEnded / armFillerMode also write
+        // the filler diagnostics log (PR #89); the log sink and
+        // the kind helper are stubbed here, the source/reason
+        // globals are declared in the extracted source below.
+        fillerLog: () => {},
+        fillerKindForLog: () => 'local file',
+        fillerSourceForLog: () => 'auto-start'
     };
     sandbox.window = sandbox;
     vm.createContext(sandbox);
     const src = [
+        'let fillerStartSource = "";',
+        'let fillerStopReason = "";',
         extractFunction(APP_JS, 'isFillerCurrent', false),
         extractFunction(APP_JS, 'karaokeBusy', false),
         extractFunction(APP_JS, 'autoMusicOn', false),
