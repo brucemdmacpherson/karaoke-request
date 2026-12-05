@@ -46,11 +46,14 @@
     // The onset fires this long BEFORE the audio end (Bruce,
     // Dec 5 2026, correcting the first live run): the filler
     // fade-up takes time to become audible (a Spotify start
-    // measured ~5.7 s cold), so the transition starts one
-    // second ahead of the silence point and the fade lands on
-    // the quiet instead of trailing it. The minimum-tail rule
-    // above still applies to the tail itself.
-    var FIRE_LEAD_S = 1.0;
+    // measured ~5.7 s cold), so the transition starts ahead
+    // of the silence point and the fade lands on the quiet
+    // instead of trailing it. It started at one second in
+    // v3.9.59; Bruce's live test of that build was "a lot
+    // better", and he fine-tuned the lead to two seconds the
+    // same day. The minimum-tail rule above still applies to
+    // the tail itself.
+    var FIRE_LEAD_S = 2.0;
     // The filler PRE-LOAD lead (Bruce's addition, same day):
     // this long before the audio end, the next filler is
     // staged silently (local file decoded; Spotify connected,

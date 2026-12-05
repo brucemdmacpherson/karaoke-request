@@ -11,7 +11,8 @@
 // records have no pitch_key either, so the TIME / BPM / KEY
 // row showed dashes. This lib estimates both from the audio;
 // app.js runs it OFF the playback path (after playback has
-// started, or during prefetch), at most once per track, and
+// started, or during prefetch), at most once per track per
+// detector version (ANALYSIS_VERSION, below), and
 // saves the results onto the track record (bpm, and
 // lyrxPitchKey in the library's own 1-12, A=1 representation).
 // It only ever FILLS blanks: an imported pitch_key, a
@@ -34,16 +35,20 @@
 // 4 (to ~11 kHz), framed at 1024 samples, and each frame with
 // real energy contributes Goertzel magnitudes at the
 // equal-tempered notes C2-C5, folded into 12 pitch classes.
-// The chroma profile is Pearson-correlated against the
-// Krumhansl major-key profile rotated to each tonic; the
-// best-correlating tonic wins, and a weak best correlation
-// reports unknown. HONEST LIMITS: this estimates a tonic
-// PITCH CLASS only (the display has no major/minor
-// distinction, and the correlation uses the major profile);
-// a track in the relative minor can read as its relative
-// major, and a strong dominant can pull the estimate to the
-// fifth. That is why the host can click the KEY readout and
-// correct it by hand.
+// The chroma profile is Pearson-correlated against BOTH
+// Krumhansl key profiles, major and minor, each rotated to
+// all 12 tonics (24 candidates); the best-correlating
+// candidate wins, and a weak best correlation reports
+// unknown. Detector version 1 (v3.9.58) tested the major
+// profile only, and a minor-centred track whose chroma fits
+// no major rotation (Bruce's "Bop To The Top": BPM found, key
+// blank) came back unknown; version 2 tests both profiles.
+// HONEST LIMITS: this estimates a tonic PITCH CLASS only
+// (the display has no major/minor distinction, so a minor
+// tonic is reported exactly like a major one), and a strong
+// dominant can still pull the estimate to the fifth. That is
+// why the host can click the KEY readout and correct it by
+// hand.
 //
 // Both detectors cap how much audio they scan (tempo the
 // first 180 s, key the first 120 s: karaoke tonal centre and
@@ -71,9 +76,18 @@
     var KEY_MAX_SECONDS = 120;
     var KEY_MIDI_LO = 36; // C2
     var KEY_MIDI_HI = 72; // C5
-    // Krumhansl-Kessler major-key profile, by interval from
-    // the tonic (0 = tonic ... 11 = leading tone).
+    // Krumhansl-Kessler key profiles, by interval from the
+    // tonic (0 = tonic ... 11 = leading tone).
     var MAJOR_PROFILE = [6.35, 2.23, 3.48, 2.33, 4.38, 4.09, 2.52, 5.19, 2.39, 3.66, 2.29, 2.88];
+    var MINOR_PROFILE = [6.33, 2.68, 3.52, 5.38, 2.60, 3.53, 2.54, 4.75, 3.98, 2.69, 3.34, 3.17];
+    // Detector version, stamped onto the track record by
+    // app.js (analysisVersion) so a track passed over by an
+    // older detector gets exactly one re-check under a newer
+    // one. Version 1 was the major-only key detector of
+    // v3.9.58 (it shipped before the stamp existed, so its
+    // records carry autoAnalysed with no analysisVersion);
+    // version 2 adds the minor profile.
+    var ANALYSIS_VERSION = 2;
 
     // --- buffer access (mirrors lib/waveform.js) ----------------
 
@@ -220,15 +234,22 @@
         return num / Math.sqrt(dx * dy);
     }
 
-    // { key, pitchClass, confidence } or null. `key` is the
-    // library representation (1-12, A=1); `pitchClass` is the
-    // same tonic in C=0 terms, for tests and logging.
-    function detectKey(buffer) {
+    // Detailed key result: { key, best }. `key` is the
+    // detection ({ key, pitchClass, confidence, mode } with
+    // `key` in the library representation, 1-12 A=1, and
+    // `pitchClass` the same tonic in C=0 terms, for tests and
+    // logging) or null when no candidate cleared the
+    // confidence floor. `best` is the strongest correlation
+    // seen across all 24 candidates even on a miss, so the
+    // caller can log how close the track came; it is null
+    // when the buffer yielded no chroma at all (silence,
+    // unreadable), where there is no score to report.
+    function detectKeyDetailed(buffer) {
         var mono = monoSamples(buffer, KEY_MAX_SECONDS);
-        if (!mono) return null;
+        if (!mono) return { key: null, best: null };
         var sr = mono.sampleRate / KEY_DECIMATE;
         var len = Math.floor(mono.data.length / KEY_DECIMATE);
-        if (len < KEY_FRAME * 4) return null;
+        if (len < KEY_FRAME * 4) return { key: null, best: null };
         var data = new Float32Array(len);
         for (var i = 0; i < len; i++) {
             var s = 0;
@@ -260,36 +281,65 @@
                 chroma[notes[n].pc] += Math.sqrt(Math.max(0, power)) / KEY_FRAME;
             }
         }
-        if (!framesUsed) return null;
+        if (!framesUsed) return { key: null, best: null };
         var total = 0;
         for (var p = 0; p < 12; p++) total += chroma[p];
-        if (!(total > 0)) return null;
+        if (!(total > 0)) return { key: null, best: null };
         var chromaArr = Array.from(chroma);
-        var bestPc = -1, bestR = -Infinity;
-        for (var tonic = 0; tonic < 12; tonic++) {
-            var profile = new Array(12);
-            for (var idx = 0; idx < 12; idx++) profile[idx] = MAJOR_PROFILE[(idx - tonic + 12) % 12];
-            var r = pearson(chromaArr, profile);
-            if (r > bestR) { bestR = r; bestPc = tonic; }
+        // 24 candidates: both profiles at every tonic. The
+        // winning MODE is reported for logging only; the
+        // tonic pitch class is what the library stores.
+        var candidates = [
+            { profile: MAJOR_PROFILE, mode: 'major' },
+            { profile: MINOR_PROFILE, mode: 'minor' }
+        ];
+        var bestPc = -1, bestR = -Infinity, bestMode = null;
+        for (var c = 0; c < candidates.length; c++) {
+            for (var tonic = 0; tonic < 12; tonic++) {
+                var profile = new Array(12);
+                for (var idx = 0; idx < 12; idx++) profile[idx] = candidates[c].profile[(idx - tonic + 12) % 12];
+                var r = pearson(chromaArr, profile);
+                if (r > bestR) { bestR = r; bestPc = tonic; bestMode = candidates[c].mode; }
+            }
         }
-        if (bestPc < 0 || bestR < KEY_MIN_CONFIDENCE) return null;
-        return { key: keyValueForPitchClass(bestPc), pitchClass: bestPc, confidence: bestR };
+        var best = isFinite(bestR) ? bestR : null;
+        if (bestPc < 0 || bestR < KEY_MIN_CONFIDENCE) return { key: null, best: best };
+        return {
+            key: {
+                key: keyValueForPitchClass(bestPc),
+                pitchClass: bestPc,
+                confidence: bestR,
+                mode: bestMode
+            },
+            best: best
+        };
+    }
+
+    // { key, pitchClass, confidence, mode } or null.
+    function detectKey(buffer) {
+        return detectKeyDetailed(buffer).key;
     }
 
     // One pass over the buffer for both estimates; either may
-    // be null independently.
+    // be null independently. `keyBest` carries the strongest
+    // key correlation even when `key` is null, so a miss is
+    // diagnosable from the log.
     function analyse(buffer) {
-        return { bpm: detectTempo(buffer), key: detectKey(buffer) };
+        var kd = detectKeyDetailed(buffer);
+        return { bpm: detectTempo(buffer), key: kd.key, keyBest: kd.best };
     }
 
     return {
         detectTempo: detectTempo,
         detectKey: detectKey,
+        detectKeyDetailed: detectKeyDetailed,
         analyse: analyse,
         foldBpm: foldBpm,
         keyValueForPitchClass: keyValueForPitchClass,
         TEMPO_MIN_CONFIDENCE: TEMPO_MIN_CONFIDENCE,
         KEY_MIN_CONFIDENCE: KEY_MIN_CONFIDENCE,
-        MAJOR_PROFILE: MAJOR_PROFILE
+        MAJOR_PROFILE: MAJOR_PROFILE,
+        MINOR_PROFILE: MINOR_PROFILE,
+        ANALYSIS_VERSION: ANALYSIS_VERSION
     };
 });
