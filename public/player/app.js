@@ -475,7 +475,7 @@ function onSilenceCutover(endWindow) {
 // the filler with its usual fade-in) instead of playing the
 // tail out.
 // Dec 5, 2026, second live round: the transition now fires
-// FIRE_LEAD_S (1 s) BEFORE the audio end, so the filler's
+// FIRE_LEAD_S (2 s) BEFORE the audio end, so the filler's
 // fade-up lands on the quiet instead of trailing it (the
 // first version fired at the point and the filler was heard
 // starting after the track unloaded: "we moved backwards").
@@ -532,7 +532,7 @@ function checkAudioEndOnset() {
     const pos = currentPosition();
     // The fire point is FIRE_LEAD_S ahead of the audio end
     // (lib/audioend.js onsetReached carries the same rule):
-    // the filler fade-up begins one second before the silence
+    // the filler fade-up begins two seconds before the silence
     // point, not at it.
     if (!Number.isFinite(pos) || !AudioEndLib || !AudioEndLib.onsetReached(pos, { audioEndSec: c.audioEndSec, tailSec: c.audioTailSec })) return;
     // A short tail was already ruled out (and logged) when
@@ -568,7 +568,7 @@ function checkAudioEndOnset() {
 // --- filler pre-load (Dec 5, 2026) ----------------------------
 // Bruce's addition to the onset fix: a cold Spotify start
 // measured ~5.7 s from the play call to audible music, so
-// even firing 1 s early lands the filler late. When a playing
+// even firing 2 s early lands the filler late. When a playing
 // track's precomputed audio end is PRELOAD_LEAD_S (10 s)
 // away, the next filler is STAGED, silently: for local filler
 // the file is picked and decoded; for Spotify everything in
@@ -6204,7 +6204,7 @@ function drawWaveform() {
     const playedX = Math.round(fraction * w);
     if (playedX > 0) drawBars('#ffd23f', playedX);
     // TIME / BPM / KEY row under the waveform.
-    const timeText = Waveform.formatTimeTenths(pos) + ' / ' + Waveform.formatTimeTenths(duration);
+    const timeText = Waveform.formatTime(pos) + ' / ' + Waveform.formatTime(duration);
     if ($('timeLabel').textContent !== timeText) $('timeLabel').textContent = timeText;
     let bpmText = '-', keyText = '-';
     if (karaoke) {
@@ -6295,10 +6295,17 @@ function wireMetaEdit(labelId, editId, commit) {
     const label = $(labelId);
     const input = $(editId);
     if (!label || !input) return;
+    // The text the editor opened with. The BPM label shows a
+    // rounded whole number while the record keeps two decimals,
+    // so a blur that commits the untouched text would silently
+    // rewrite the stored value (104.65 -> 105) and mark it
+    // manual. Only an actual edit commits.
+    let openedWith = null;
     label.addEventListener('click', () => {
         const c = state.current;
         if (!c || !c.trackId || isFillerCurrent()) return;
         input.value = (label.textContent && label.textContent !== '-') ? label.textContent : '';
+        openedWith = input.value;
         label.style.display = 'none';
         input.style.display = '';
         input.focus();
@@ -6310,7 +6317,7 @@ function wireMetaEdit(labelId, editId, commit) {
         const value = input.value;
         input.style.display = 'none';
         label.style.display = '';
-        if (save && c && c.trackId) await commit(c.trackId, value);
+        if (save && c && c.trackId && value.trim() !== (openedWith || '').trim()) await commit(c.trackId, value);
         waveformDrawnSig = '';
         drawWaveform();
     };

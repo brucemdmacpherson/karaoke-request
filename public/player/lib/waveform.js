@@ -145,23 +145,25 @@
         return x / w;
     }
 
-    // TIME readout like the LYRX header: 01:41.7 (minutes are
-    // not capped at 59; karaoke tracks are a few minutes long).
-    function formatTimeTenths(sec) {
+    // TIME readout: whole seconds, m:ss (Bruce, Dec 5, 2026:
+    // drop the tenths; 240.31s reads "4:00"). Minutes are not
+    // capped at 59; karaoke tracks are a few minutes long.
+    // Display only: the position/duration values themselves
+    // keep their full precision.
+    function formatTime(sec) {
         var s = Number(sec);
         if (!isFinite(s) || s < 0) s = 0;
         var m = Math.floor(s / 60);
-        var rest = s - m * 60;
-        var whole = Math.floor(rest);
-        var tenth = Math.floor((rest - whole) * 10);
-        return String(m).padStart(2, '0') + ':' +
-            String(whole).padStart(2, '0') + '.' + tenth;
+        var whole = Math.floor(s - m * 60);
+        return String(m) + ':' + String(whole).padStart(2, '0');
     }
 
     // BPM display text: the value only when the track record
-    // actually carries one (see the header note: none do
-    // today), formatted like the LYRX header (79.00). Anything
-    // absent, non-numeric or non-positive displays blank.
+    // actually carries one (see the header note), shown as a
+    // whole number (Bruce, Dec 5, 2026: drop the decimals;
+    // 104.65 reads "105"). The stored value keeps its two
+    // decimals; only this label rounds. Anything absent,
+    // non-numeric or non-positive displays blank.
     function bpmLabel(track) {
         if (!track) return '';
         var raw = null;
@@ -171,7 +173,7 @@
         if (raw === null) return '';
         var n = Number(raw);
         if (!isFinite(n) || n <= 0) return '';
-        return n.toFixed(2);
+        return String(Math.round(n));
     }
 
     return {
@@ -183,7 +185,7 @@
         fractionForTime: fractionForTime,
         timeForFraction: timeForFraction,
         fractionForOffset: fractionForOffset,
-        formatTimeTenths: formatTimeTenths,
+        formatTime: formatTime,
         bpmLabel: bpmLabel
     };
 });
