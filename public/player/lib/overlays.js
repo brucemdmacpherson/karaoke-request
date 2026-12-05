@@ -107,26 +107,44 @@
         return list.map(normalizeOverlay);
     }
 
+    // Minimum inset from the display edges, in px (Bruce live
+    // on v3.9.58, Dec 5 2026): the overlay graphic touched the
+    // sides of the singer display, so every edge offset the
+    // render path emits is floored at 5 px. This is a MINIMUM,
+    // applied here in styleFor (the one function the singer
+    // display and the player preview mirror both render
+    // through), not a change to stored positions: the editor
+    // still stores the same 3x3 grid choice, and anchors that
+    // already sit further in (top/left/right at 12 px) are
+    // unchanged. Only the bottom anchors move today: they sat
+    // flush at 0 px since v3.9.54 (on top of the ticker);
+    // they now ride 5 px up, still over the ticker area, with
+    // a breath of air from the screen edge.
+    var EDGE_MIN_INSET_PX = 5;
+
+    function edgeInset(px) {
+        return Math.max(EDGE_MIN_INSET_PX, px) + 'px';
+    }
+
     // CSS for one overlay element. The layer is a fixed full-window
     // box; the anchor picks the corner/edge and the centering
     // translate (where the anchor is centered) is combined with the
-    // rotation into one transform. Bottom anchors sit at the very
-    // bottom of the screen (bottom: 0), overlapping the ticker bar:
-    // the overlay layer paints above the ticker on the singer
-    // display (v3.9.54; the old 60px lift kept bottom graphics
-    // floating above the ticker, which Bruce does not want). Size
-    // is width in vw for image/video and font size in px for text.
+    // rotation into one transform. Bottom anchors sit at the
+    // minimum inset above the bottom of the screen, overlapping
+    // the ticker bar: the overlay layer paints above the ticker
+    // on the singer display. Size is width in vw for image/video
+    // and font size in px for text.
     function styleFor(ov) {
         var o = normalizeOverlay(ov);
         var s = { opacity: String(o.opacity / 100) };
         var tx = '', ty = '';
         var pos = o.position;
-        if (pos.indexOf('top') === 0) s.top = '12px';
+        if (pos.indexOf('top') === 0) s.top = edgeInset(12);
         else if (pos.indexOf('middle') === 0) { s.top = '50%'; ty = 'translateY(-50%)'; }
-        else { s.bottom = '0px'; }
-        if (pos.indexOf('left') >= 0) s.left = '12px';
+        else { s.bottom = edgeInset(0); }
+        if (pos.indexOf('left') >= 0) s.left = edgeInset(12);
         else if (pos.indexOf('center') >= 0) { s.left = '50%'; tx = 'translateX(-50%)'; }
-        else s.right = '12px';
+        else s.right = edgeInset(12);
         var transform = [tx, ty, 'rotate(' + o.rotation + 'deg)'].filter(function (x) { return x; }).join(' ');
         if (transform) s.transform = transform;
         if (o.type === 'text') {
@@ -142,6 +160,7 @@
     return {
         POSITIONS: POSITIONS,
         FONTS: FONTS,
+        EDGE_MIN_INSET_PX: EDGE_MIN_INSET_PX,
         newId: newId,
         defaultOverlay: defaultOverlay,
         normalizeOverlay: normalizeOverlay,
