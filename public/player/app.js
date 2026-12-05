@@ -283,10 +283,10 @@ async function fadeSpotifyTo(target, ms) {
 // out and the host having to press a button. A normal ending
 // (sound until the track truly ends) is untouched: no sustained
 // end silence, no cutover. Filler must also look startable
-// (filler mode on AND auto music on), so the cutover can never
-// fire with nothing to take over, and it never advances the
-// queue by itself: onTrackEnded starts the filler first when
-// auto music is on.
+// (auto music on and a configured source looking startable), so
+// the cutover can never fire with nothing to take over, and it
+// never advances the queue by itself: onTrackEnded starts the
+// filler first when auto music is on.
 // The level is the real output of the SoundTouch pipeline: the
 // AnalyserNode (created in ensureAudio) sits between the playback
 // node and the gain stage, so it sees the decoded track audio
@@ -343,17 +343,19 @@ function silenceRemainingSeconds(c) {
 }
 
 // Does the filler look startable right now, so a cutover has
-// something to take over? Filler mode and auto music must both
-// be on. For Spotify the account must be linked and Premium; for
-// local filler a folder must be attached. Whether an attached
-// folder actually holds playable files is only known when
-// startFillerTrack tries (the file list is enumerated lazily in
-// the background), so this is a looks-startable check, not a
-// guarantee: startFillerTrack's own result is the final arbiter
-// inside onTrackEnded, which falls back to the next singer when
-// the filler cannot start.
+// something to take over? Auto music must be on. For Spotify the
+// account must be linked and Premium; for local filler a folder
+// must be attached. Whether an attached folder actually holds
+// playable files is only known when startFillerTrack tries (the
+// file list is enumerated lazily in the background), so this is
+// a looks-startable check, not a guarantee: startFillerTrack's
+// own result is the final arbiter inside onTrackEnded, which
+// falls back to the next singer when the filler cannot start.
+// v3.9.56: the filler mode no longer gates this either; the
+// cutover ends the track through onTrackEnded, which arms the
+// mode when Auto start is on and a source is configured.
 function fillerLooksStartable() {
-    if (!state.filler || !autoMusicOn()) return false;
+    if (!autoMusicOn()) return false;
     if ((state.settings && state.settings.fillerSource) === 'spotify') {
         return !!state.spotifyTokens && spotifyPremiumOk();
     }
@@ -998,6 +1000,7 @@ function attachFolder(handle, name) {
     rootHandle = handle;
     rootName = name || handle.name || '';
     resolver = new ResolveLib.FileResolver(handle);
+    clearHandleCaches();
     folderAttached = true;
     updateFolderUI();
 }
@@ -1078,6 +1081,7 @@ async function forgetFolder() {
     rootHandle = null;
     rootName = '';
     resolver = null;
+    clearHandleCaches();
     folderAttached = false;
     try { await DB.clearHandle(); } catch (e) {}
     updateFolderUI();
@@ -1666,19 +1670,46 @@ function trackBlobUrl(blob) {
     return url;
 }
 
+// v3.9.56: resolved file handles, cached in memory by track
+// identity for the session. The expensive half of a drive
+// read is resolving the track's path through the folder tree
+// (worst on a cold or sleeping drive); a repeat play of the
+// same track goes straight to the cached handle's getFile().
+// A handle that no longer opens (file moved or deleted) is
+// dropped and resolved fresh once. Both caches are cleared
+// whenever the drive root changes (attachFolder/forgetFolder),
+// because the handles belong to the old root.
+const trackHandleCache = new Map();
+const siblingHandleCache = new Map();
+function clearHandleCaches() {
+    trackHandleCache.clear();
+    siblingHandleCache.clear();
+}
+
 async function fileForTrack(track) {
     if (!resolver || !track._rel) return null;
+    const cached = trackHandleCache.get(track.id);
+    if (cached) {
+        try { return await cached.getFile(); } catch (e) { trackHandleCache.delete(track.id); }
+    }
     const hit = await resolver.resolveSegments(track._rel);
     if (!hit) return null;
+    trackHandleCache.set(track.id, hit.handle);
     return hit.handle.getFile();
 }
 
 async function siblingFile(track, fileName) {
     if (!resolver || !track._rel) return null;
+    const key = track.id + '|' + String(fileName).toLowerCase();
+    const cached = siblingHandleCache.get(key);
+    if (cached) {
+        try { return await cached.getFile(); } catch (e) { siblingHandleCache.delete(key); }
+    }
     const parent = await resolver.listDir(track._rel.slice(0, -1));
     if (!parent) return null;
     const entry = parent.get(String(fileName).toLowerCase());
     if (!entry || entry.kind !== 'file') return null;
+    siblingHandleCache.set(key, entry.handle);
     return entry.handle.getFile();
 }
 
@@ -1895,6 +1926,13 @@ async function loadTrack(item, autoplay, depth, fadeInMs, fadeOutMs) {
         await fadeOutFiller(fadeOutMs || CROSSFADE_MS);
     }
     if (!isFillerItem) cancelFade();
+    // v3.9.56: a load of any other karaoke track abandons the
+    // next-track prefetch: it was keyed to the previously
+    // playing track's successor, and the track being cued now
+    // takes priority over the background read.
+    if (!isFillerItem && nextPrefetch && nextPrefetch.queueId !== item.queueId) {
+        invalidateNextPrefetch('a different track was cued');
+    }
     state.loadingQueueId = item.queueId;
     const track = state.libraryById.get(item.trackId);
     if (!track || track.missing) {
@@ -1925,6 +1963,25 @@ async function loadTrack(item, autoplay, depth, fadeInMs, fadeOutMs) {
     if (!warmCache && warmPrefetchPromise && warmPrefetchTrackId === track.id) {
         loadLog('waiting for warm-up prefetch', 'the pre-read of this track is still running');
         try { await warmPrefetchPromise; } catch (e) {}
+    }
+    // v3.9.56: the same wait for the next-track prefetch (the
+    // background pre-read that ran while the previous song
+    // played), and the hit report when the cache it built is
+    // this queue entry's: the cache checks below then skip the
+    // drive read, the inflate and the decode entirely.
+    if (nextPrefetch && nextPrefetch.trackId === track.id) {
+        if (!warmCache || warmCache.trackId !== track.id) {
+            loadLog('waiting for next-track prefetch', 'the pre-read of this track is still running');
+            try { await nextPrefetch.promise; } catch (e) {}
+        }
+        if (warmCache && warmCache.trackId === track.id && warmCache.queueId === item.queueId) {
+            loadLog('prefetch hit', (item.singer ? item.singer + ' - ' : '') +
+                (track.artist ? track.artist + ' - ' : '') + track.title +
+                ' was read and decoded before Play');
+        }
+        // Consumed as a target: the payload lives on in
+        // warmCache until the decode step below takes it.
+        nextPrefetch = null;
     }
     try {
         if (track.kind === 'cdg') {
@@ -2324,20 +2381,13 @@ function finishLoad(current, autoplay) {
     $('nowLine').appendChild(document.createTextNode(
         (current.artist ? current.artist + ' - ' : '') + current.title +
         (current.album ? ' (' + current.album + ')' : '')));
-    // v3.9.54: the Next up line and the queued-songs strip under
-    // the preview belong to a singer song on stage. A filler
-    // track is not a singer song: while it plays (and whenever
-    // nothing is playing, see the guard in tick) queued singers
-    // appear ONLY in the ticker, never on these lines.
-    if (String(current.item && current.item.queueId || '').indexOf('filler-') === 0) {
-        $('nextLine').textContent = '';
-        $('nextSingersLine').textContent = '';
-    } else {
-        $('nextLine').textContent = nextSingerName() ? 'Next up: ' + nextSingerName() : '';
-        $('nextSingersLine').textContent = nextSingers(3).map(q =>
-            (q.singer || 'Next singer') + ' - ' + (q.artist ? q.artist + ' - ' : '') + q.title
-        ).join('  |  ');
-    }
+    // v3.9.56: there are no Next up lines under the preview any
+    // more (Bruce, Dec 5 2026: the queue panel is right beside
+    // the preview, so the "Next up:" line and the queued-songs
+    // strip that used to render here are gone entirely). The
+    // current-singer line above is the only line under the
+    // preview; who is next lives in the queue panel and in the
+    // singer display's ticker, both untouched.
     $('progress').max = state.duration || 0;
     $('progress').value = 0;
     updateProgress();
@@ -2361,6 +2411,9 @@ function finishLoad(current, autoplay) {
     loadLog(autoplay ? 'playback start' : 'track loaded',
         (current.singer ? current.singer + ' - ' : '') +
         (current.artist ? current.artist + ' - ' : '') + current.title);
+    // v3.9.56: with this track on stage, start pre-reading the
+    // next one in the background (see maybePrefetchNext).
+    maybePrefetchNext();
     return true;
 }
 
@@ -2461,18 +2514,6 @@ function autoMarkSungAt90() {
 
 function tick() {
     const c = state.current;
-    // v3.9.54: idle means no Next up line and no queued-songs
-    // strip under the preview, whatever path cleared the track
-    // (a queue remove, a dashboard mark-sung, a clear: several
-    // of those set "Nothing playing" without clearing these
-    // lines, so the last song's Next up lingered over an idle
-    // screen). While idle or on filler, queued singers appear
-    // ONLY in the ticker. Enforced here, every frame, so no
-    // path can leak them back.
-    if (!c || isFillerCurrent()) {
-        if ($('nextLine').textContent) $('nextLine').textContent = '';
-        if ($('nextSingersLine').textContent) $('nextSingersLine').textContent = '';
-    }
     if (c) {
         const pos = currentPosition();
         if (state.playing) {
@@ -2522,8 +2563,6 @@ async function onTrackEnded() {
     if (finished.item && String(finished.item.queueId || '').indexOf('filler-') === 0) {
         state.current = null;
         $('nowLine').textContent = 'Nothing playing';
-        $('nextLine').textContent = '';
-        $('nextSingersLine').textContent = '';
         $('lyricsBox').style.display = 'none';
         // v3.9.39: tell the singer display the track is over. The
         // queue message below already carries idle:true, but the
@@ -2536,7 +2575,12 @@ async function onTrackEnded() {
         // are waiting. Without auto music, a waiting singer takes
         // the stage when the filler track ends, as before; the
         // filler does not start another track on its own.
-        if (state.filler && autoMusicOn()) {
+        // v3.9.56: the gate is Auto start plus (mode on OR filler
+        // configured): with the mode off but a source configured,
+        // the mode is armed and the filler restarts anyway, so
+        // Auto start alone keeps the gap filled.
+        if (autoMusicOn() && (state.filler || fillerConfigured())) {
+            await armFillerMode();
             // v3.9.27: the filler that follows a finished song
             // fades in over CROSSFADE_MS, the song-to-song
             // crossfade, not the plain start fade.
@@ -2586,7 +2630,14 @@ async function onTrackEnded() {
         // so the next karaoke track never autoplays. The advance
         // survives only when no filler is configured at all.
         let fillerBlocksAdvance = false;
-        if (state.filler && autoMusicOn()) {
+        // v3.9.56: the gate is Auto start plus (mode on OR filler
+        // configured). Mode on alone keeps the old attempt (it
+        // fails harmlessly when nothing is configured); mode off
+        // with a configured source arms the mode and starts the
+        // filler, so Auto start no longer needs a first manual
+        // Start Filler push before it does anything.
+        if (autoMusicOn() && (state.filler || fillerConfigured())) {
+            await armFillerMode();
             state.current = null;
             // v3.9.27: the filler that follows a finished song
             // fades in over CROSSFADE_MS, the song-to-song
@@ -2635,8 +2686,6 @@ async function onTrackEnded() {
         // A following singer replaces this line when it loads.
         $('nowLine').textContent = (fillerFailedAtSongEnd && state.fillerStatus)
             ? state.fillerStatus : 'Nothing playing';
-        $('nextLine').textContent = '';
-        $('nextSingersLine').textContent = '';
         $('lyricsBox').style.display = 'none';
         broadcastState();
         broadcastQueue();
@@ -2645,8 +2694,6 @@ async function onTrackEnded() {
     } else {
         state.current = null;
         $('nowLine').textContent = 'Nothing playing';
-        $('nextLine').textContent = '';
-        $('nextSingersLine').textContent = '';
         $('lyricsBox').style.display = 'none';
         // v3.9.39: tell the singer display the track is over, so
         // the preview clears the CDG canvas back to the background
@@ -2676,6 +2723,9 @@ function restoreQueueSession() {
 function refreshQueue() {
     renderQueue();
     broadcastQueue();
+    // v3.9.56: the queue changed, so re-aim (or discard) the
+    // next-track prefetch.
+    maybePrefetchNext();
 }
 
 function renderQueue() {
@@ -3571,10 +3621,14 @@ async function applyServerCommand(cmd) {
         } else if (cmd.type === 'filler-auto') {
             // Dashboard auto music toggle (v3.9.12). Turning it
             // on while the filler is on and no singer is singing
-            // fills the gap at once.
+            // fills the gap at once. v3.9.56: a configured source
+            // is enough too, the mode is armed on the way, so
+            // flipping Auto start on from the dashboard fills an
+            // idle gap without a Start Filler push first.
             await saveSetting('autoMusic', !!cmd.on);
             applySettingsToUI();
-            if (cmd.on && state.filler && !state.current && !state.spotifyFillerPlaying) {
+            if (cmd.on && fillerConfigured() && !state.current && !state.spotifyFillerPlaying) {
+                await armFillerMode();
                 await startFillerTrack();
             }
         } else if (cmd.type === 'spotify-playlist') {
@@ -3897,8 +3951,15 @@ function autoMusicOn() {
 // track end must NEVER hand the stage to the next queued karaoke
 // track, even when a filler start fails; the queue-advance
 // fallback survives only for the no-filler-configured case.
+// v3.9.56: configured no longer asks the filler MODE. The mode
+// used to gate every automatic start, so a host who had never
+// pushed Start Filler got no filler at all with Auto start on
+// (Bruce live, Dec 5 2026). The automatic paths now arm the
+// mode themselves (armFillerMode) whenever Auto start is on
+// and filler is configured, so this test is purely "is there a
+// source to start": tokens for Spotify, a stored handle for
+// local.
 function fillerConfigured() {
-    if (!state.filler) return false;
     if ((state.settings && state.settings.fillerSource) === 'spotify') {
         return !!state.spotifyTokens;
     }
@@ -4006,6 +4067,25 @@ function updateFillerToggleBtn() {
     const btn = $('fillerToggleBtn');
     if (!btn) return;
     btn.textContent = state.filler ? '■ Stop filler' : '▶ Start filler';
+}
+
+// v3.9.56: arm the filler mode for an automatic start. Bruce's
+// rule: the Auto start checkbox alone is enough, the filler
+// must start at an idle moment even when the host never pushed
+// Start Filler. The automatic paths (track end, Stop, boot,
+// the dashboard auto-music toggle) call this when Auto start
+// is on and filler is configured, so the mode ends up exactly
+// as if the host had pushed the button: persisted, button
+// flipped, and every mode-following path (the Spotify helpers,
+// the dashboard's filler state) sees it on. Arming is the mode
+// only and starts nothing: the caller does the start, so the
+// v3.9.53 start / retry shape in onTrackEnded is unchanged.
+// setFiller below stays the manual path.
+async function armFillerMode() {
+    if (state.filler) return;
+    state.filler = true;
+    await saveSetting('filler', true);
+    updateFillerToggleBtn();
 }
 
 // v3.9.12: setFiller is async now, because stopping fades out
@@ -5000,7 +5080,10 @@ function wireUI() {
         // queue never autoplays the next karaoke track. In every
         // other case Stop keeps its plain v3.9.52 meaning: halt
         // the loaded track so Play can restart it.
-        if (state.current && !isFillerCurrent() && state.filler &&
+        // v3.9.56: the filler mode no longer gates this either:
+        // Auto start plus a configured source is enough, and
+        // onTrackEnded arms the mode on the way through.
+        if (state.current && !isFillerCurrent() &&
             autoMusicOn() && fillerConfigured()) {
             await onTrackEnded();
             return;
@@ -5204,7 +5287,7 @@ async function fetchServerVersion() {
 // fast as the rest. Warm-up is best-effort: any step may fail
 // (no folder, empty queue) and the overlay still lifts, and a
 // hard timeout guarantees the overlay can never trap the page.
-let warmCache = null; // {trackId, audioBuf, cdgBuf, audioBuffer, audioEntry, cdgEntry}
+let warmCache = null; // {trackId, audioBuf, cdgBuf, audioBuffer, audioEntry, cdgEntry, queueId}
 let warmupInfo = { done: false, steps: [] };
 // v3.9.54: the in-flight warm-up prefetch, so a Play that
 // arrives while it is still running waits for it instead of
@@ -5286,8 +5369,26 @@ async function prefetchFirstTrack() {
     }
     warmPrefetchTrackId = track.id;
     loadLog('warm-up prefetch start', (track.artist ? track.artist + ' - ' : '') + track.title);
+    const cache = await buildWarmCache(track);
+    if (!cache) { loadLog('warm-up prefetch skipped', 'the track file is not on the drive'); return; }
+    cache.queueId = item.queueId;
+    warmCache = cache;
+    loadLog('warm-up prefetch end', 'bytes and decoded audio cached for ' +
+        (track.artist ? track.artist + ' - ' : '') + track.title);
+}
+
+// Read a track all the way into a warm-cache object: resolve
+// it on the drive, read the bytes, unzip, inflate, decode the
+// audio, WITHOUT storing the result: the caller decides
+// whether the read is still wanted when it finishes. Shared by
+// the warm-up prefetch above (the first track, at boot) and
+// the next-track prefetch below (v3.9.56). Read-only on the
+// track record (entry matching mirrors loadTrack's rules
+// without writing back). Returns null when the track cannot
+// be pre-read (file gone, no mp3+cdg pair, missing sibling).
+async function buildWarmCache(track) {
     const file = await fileForTrack(track);
-    if (!file) { loadLog('warm-up prefetch skipped', 'the track file is not on the drive'); return; }
+    if (!file) return null;
     let audioBuf = null, cdgBuf = null, audioEntry = '', cdgEntry = '';
     if (track.kind === 'cdg' && track.source === 'zip') {
         const zip = await JSZip.loadAsync(file);
@@ -5299,13 +5400,13 @@ async function prefetchFirstTrack() {
         } else if ((!aE || !cE) && matched) {
             aE = zip.file(matched.audioEntry); cE = zip.file(matched.graphicsEntry);
         }
-        if (!aE || !cE) return;
+        if (!aE || !cE) return null;
         audioEntry = aE.name; cdgEntry = cE.name;
         audioBuf = await aE.async('arraybuffer');
         cdgBuf = await cE.async('arraybuffer');
     } else if (track.kind === 'cdg') {
         const cdgFile = await siblingFile(track, track.graphicsPath);
-        if (!cdgFile) return;
+        if (!cdgFile) return null;
         audioBuf = await file.arrayBuffer();
         cdgBuf = await cdgFile.arrayBuffer();
     } else {
@@ -5315,9 +5416,81 @@ async function prefetchFirstTrack() {
     // Decode a copy: decodeAudioData detaches its input, and the
     // cached bytes are still needed for the blob URL at Play.
     const audioBuffer = await audioCtx.decodeAudioData(audioBuf.slice(0));
-    warmCache = { trackId: track.id, audioBuf, cdgBuf, audioBuffer, audioEntry, cdgEntry };
-    loadLog('warm-up prefetch end', 'bytes and decoded audio cached for ' +
-        (track.artist ? track.artist + ' - ' : '') + track.title);
+    return { trackId: track.id, audioBuf, cdgBuf, audioBuffer, audioEntry, cdgEntry, queueId: null };
+}
+
+// --- next-track prefetch (v3.9.56) -----------------------------------
+// Bruce's Dec 5 2026 load log settled where the first-load
+// delay lives: the drive file read took 6.2 s and 12.6 s on
+// the first two loads after boot (0.94 s and 0.005 s once the
+// drive was awake), while unzip, inflate and decode were each
+// under a second. So while a song plays, the next track Play
+// would load is run through the whole pipeline in the
+// background (buildWarmCache, the warm-up prefetch's reader)
+// and held in the warm cache, keyed to its queue entry, so
+// starting it is instant and loadTrack can report a prefetch
+// hit. Only one track is ever held: a queue change that
+// changes what is next discards the old prefetch, and a manual
+// load of a different track abandons it (see loadTrack).
+let nextPrefetch = null; // {queueId, trackId, promise}
+let nextPrefetchGen = 0;
+
+function invalidateNextPrefetch(reason) {
+    if (!nextPrefetch) return;
+    loadLog('next-track prefetch discarded', reason);
+    if (warmCache && warmCache.queueId === nextPrefetch.queueId) warmCache = null;
+    nextPrefetch = null;
+    nextPrefetchGen++;
+}
+
+function startNextPrefetch(item, track) {
+    const gen = ++nextPrefetchGen;
+    const label = (track.artist ? track.artist + ' - ' : '') + track.title;
+    loadLog('next-track prefetch start', (item.singer ? item.singer + ' - ' : '') + label);
+    const promise = (async () => {
+        let cache = null;
+        try { cache = await buildWarmCache(track); } catch (e) { cache = null; }
+        if (gen !== nextPrefetchGen) return; // superseded: the discard was already logged
+        if (cache) {
+            cache.queueId = item.queueId;
+            warmCache = cache;
+            loadLog('next-track prefetch end', 'bytes and decoded audio cached for ' + label);
+        } else {
+            loadLog('next-track prefetch skipped', 'the next track could not be pre-read: ' + label);
+        }
+    })();
+    nextPrefetch = { queueId: item.queueId, trackId: track.id, promise };
+}
+
+// Keep the next-track prefetch aimed at the track Play would
+// load after the one on stage. Called when a track finishes
+// loading (finishLoad) and after every queue change
+// (refreshQueue): a reorder, a removal, or a pause that
+// changes what is next re-aims or discards the prefetch.
+function maybePrefetchNext() {
+    if (!state.queue) return;
+    const cur = state.current;
+    if (!cur || !cur.item || isFillerCurrent()) {
+        // Nothing (or only filler) on stage: start nothing
+        // here, the boot warm-up covers the first track. An
+        // existing prefetch survives only while its entry is
+        // still queued and unpaused.
+        if (nextPrefetch) {
+            const still = state.queue.state.queue.some(i => i.queueId === nextPrefetch.queueId && !i.paused);
+            if (!still) invalidateNextPrefetch('the prefetched entry left the queue');
+        }
+        return;
+    }
+    const item = nextSingers(10).find(i => i.trackId);
+    if (!item) {
+        if (nextPrefetch) invalidateNextPrefetch('nothing follows the playing track');
+        return;
+    }
+    if (nextPrefetch && nextPrefetch.queueId === item.queueId) return;
+    if (nextPrefetch) invalidateNextPrefetch('what plays next changed');
+    const track = state.libraryById.get(item.trackId);
+    if (!track || track.missing || (track.kind !== 'cdg' && track.kind !== 'audio')) return;
+    startNextPrefetch(item, track);
 }
 
 async function warmUpPlayer() {
@@ -5463,8 +5636,13 @@ async function init() {
     // playing. When the filler folder has not re-attached yet
     // (permission lapsed), startFillerTrack just reports that
     // and nothing plays; the host Reconnects the folder.
-    if (state.filler && autoMusicOn() && !state.current && !state.spotifyFillerPlaying) {
-        startFillerTrack().catch(() => {});
+    // v3.9.56: the mode is no longer required here either. Auto
+    // start on plus a configured source is enough for a fresh
+    // tab to start filling the gap at boot, arming the mode on
+    // the way; a tab that never had Start Filler pushed no
+    // longer boots into silence.
+    if (autoMusicOn() && fillerConfigured() && !state.current && !state.spotifyFillerPlaying) {
+        armFillerMode().then(() => startFillerTrack()).catch(() => {});
     }
     decoder.render(cdgCtx);
     requestAnimationFrame(tick);
