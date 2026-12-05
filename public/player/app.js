@@ -1845,6 +1845,30 @@ function stopPlayback() {
     broadcastState();
 }
 
+// v3.9.57: mark a track whose zip is corrupt (Bruce, Dec 5
+// 2026: "if during load, a file is found to have a corrupted
+// zip, it gets marked as corrupted in the track picker"). Only
+// zip-parse and inflate failures count: JSZip.loadAsync
+// rejecting the file, or an entry's async() read failing (bad
+// structure, CRC-style errors, truncated data). A file that is
+// merely missing from the drive, a zip with no mp3+cdg pair
+// inside, and audio the decoder rejects are NOT corruption and
+// never land here. The flag persists on the library record
+// (IndexedDB, and from there into the library backup and the
+// catalog push, because sanitiseTrack carries the whole
+// record), so it survives reloads and the dashboard track
+// picker can show it. Marking only: the track is not deleted,
+// not hidden, and not blocked; the host can still pick it.
+async function markTrackCorrupted(track, err) {
+    const reason = (err && err.message) ? err.message : String(err || 'unknown error');
+    track.corrupted = { at: new Date().toISOString(), reason: String(reason).slice(0, 200) };
+    track.zipUnverified = false;
+    try { await DB.putTrack(sanitiseTrack(track)); } catch (e) {}
+    bumpCatalogVersion();
+    markBackupDirty();
+    loadLog('track marked corrupted', (track.artist ? track.artist + ' - ' : '') + track.title + ': ' + track.corrupted.reason);
+}
+
 // A zip track whose contents fail the lazy check at playback
 // time (no mp3+cdg pair inside, or the zip cannot be opened):
 // mark it missing in the library (persisted, so singer requests
@@ -1853,14 +1877,22 @@ function stopPlayback() {
 // button does (queue.next() + load the next item). Returns the
 // result of loading the next item, or false when the queue is
 // exhausted. `depth` bounds the chain when several bad zips sit
-// in a row.
-async function skipBadZipTrack(item, track, reason, depth, fadeInMs, fadeOutMs) {
-    track.missing = true;
-    track.zipUnverified = false;
-    try { await DB.putTrack(sanitiseTrack(track)); } catch (e) {}
-    bumpCatalogVersion();
-    markBackupDirty();
-    setStatus(reason + ' Marked missing.');
+// in a row. v3.9.57: when corruptErr is passed, the failure was
+// a corrupt zip (see markTrackCorrupted): the track is marked
+// corrupted instead of missing, so it stays pickable and the
+// picker shows why it failed.
+async function skipBadZipTrack(item, track, reason, depth, fadeInMs, fadeOutMs, corruptErr) {
+    if (corruptErr) {
+        await markTrackCorrupted(track, corruptErr);
+        setStatus(reason + ' Marked corrupted in the library.');
+    } else {
+        track.missing = true;
+        track.zipUnverified = false;
+        try { await DB.putTrack(sanitiseTrack(track)); } catch (e) {}
+        bumpCatalogVersion();
+        markBackupDirty();
+        setStatus(reason + ' Marked missing.');
+    }
     const nextId = state.queue.nextPlayableId(item.queueId);
     if (!nextId || (depth || 0) >= 50) {
         state.loadingQueueId = null;
@@ -1998,11 +2030,13 @@ async function loadTrack(item, autoplay, depth, fadeInMs, fadeOutMs) {
                     zip = await JSZip.loadAsync(file);
                 } catch (e) {
                     // Unreadable/corrupt zip: the lazy check fails
-                    // here, before any entry is read.
+                    // here, before any entry is read. v3.9.57:
+                    // this is the corruption case, so the skip
+                    // marks the track corrupted, not missing.
                     state.loadingQueueId = null;
                     return await skipBadZipTrack(item, track,
                         'Could not open the zip for ' + label + ': ' +
-                        (e && e.message ? e.message : String(e)), depth, fadeInMs, fadeOutMs);
+                        (e && e.message ? e.message : String(e)), depth, fadeInMs, fadeOutMs, e);
                 }
                 let audioEntry = track.audioEntry ? zip.file(track.audioEntry) : null;
                 let cdgEntry = track.graphicsEntry ? zip.file(track.graphicsEntry) : null;
@@ -2065,8 +2099,21 @@ async function loadTrack(item, autoplay, depth, fadeInMs, fadeOutMs) {
                     loadLog('inflate skipped', 'warm cache holds the inflated bytes');
                 } else {
                     loadLog('inflate start', audioEntry.name + ' + ' + cdgEntry.name);
-                    audioBuf = await audioEntry.async('arraybuffer');
-                    cdgBuf = await cdgEntry.async('arraybuffer');
+                    try {
+                        audioBuf = await audioEntry.async('arraybuffer');
+                        cdgBuf = await cdgEntry.async('arraybuffer');
+                    } catch (e) {
+                        // v3.9.57: an entry that cannot be
+                        // inflated (CRC mismatch, truncated or
+                        // garbled data) is a corrupt zip, the
+                        // same determination as the unopenable
+                        // zip above: mark the track corrupted
+                        // and move on to the next singer.
+                        state.loadingQueueId = null;
+                        return await skipBadZipTrack(item, track,
+                            'Could not read the zip entries for ' + label + ': ' +
+                            (e && e.message ? e.message : String(e)), depth, fadeInMs, fadeOutMs, e);
+                    }
                     loadLog('inflate end', 'audio ' + audioBuf.byteLength + ' bytes, cdg ' + cdgBuf.byteLength + ' bytes');
                 }
                 current.audioUrl = trackBlobUrl(new Blob([audioBuf]));
@@ -2902,7 +2949,11 @@ async function searchLibrary(q) {
         const title = document.createElement('span');
         title.className = 'title';
         title.textContent = (track.artist ? track.artist + ' - ' : '') + track.title +
-            (track.missing ? ' (missing from disk)' : '');
+            (track.missing ? ' (missing from disk)' : '') +
+            // v3.9.57: same corrupted marker as the change-file
+            // dialog; the Add button stays enabled (it is only
+            // disabled for missing tracks).
+            (track.corrupted ? ' (corrupted zip)' : '');
         // v3.9.52: the Album (the LYRX albm field: the disc, e.g.
         // SC10039) replaces the file-type badge in the library
         // list. The host tells karaoke creators apart by the
@@ -3853,7 +3904,10 @@ function renderChangeFileList() {
         row.disabled = !!track.missing;
         const main = document.createElement('span');
         main.textContent = (track.artist ? track.artist + ' - ' : '') + track.title +
-            (track.missing ? ' (missing from disk)' : '');
+            (track.missing ? ' (missing from disk)' : '') +
+            // v3.9.57: a corrupt zip is marked, not blocked:
+            // the row stays clickable so the host can insist.
+            (track.corrupted ? ' (corrupted zip)' : '');
         row.appendChild(main);
         const meta = document.createElement('span');
         meta.className = 'change-file-meta';
@@ -5387,11 +5441,33 @@ async function prefetchFirstTrack() {
 // without writing back). Returns null when the track cannot
 // be pre-read (file gone, no mp3+cdg pair, missing sibling).
 async function buildWarmCache(track) {
+    // v3.9.57: a track already marked corrupted is not read
+    // again by a prefetch: the read would fail the same way and
+    // the diagnostics would fill with the same failure on every
+    // queue change. The host can still Play it by hand (loadTrack
+    // does not skip corrupted tracks); a prefetch never needs to.
+    if (track.corrupted) {
+        loadLog('prefetch skipped', (track.artist ? track.artist + ' - ' : '') + track.title + ' is marked corrupted');
+        return null;
+    }
     const file = await fileForTrack(track);
     if (!file) return null;
     let audioBuf = null, cdgBuf = null, audioEntry = '', cdgEntry = '';
     if (track.kind === 'cdg' && track.source === 'zip') {
-        const zip = await JSZip.loadAsync(file);
+        // v3.9.57: the prefetch reads the same zip the load path
+        // does, so the same corruption determination applies
+        // here: a zip that cannot be opened or inflated marks
+        // the track corrupted (and the prefetch just yields no
+        // cache, as before). A missing file (null above) and a
+        // zip with no pair inside (null below) are not
+        // corruption and stay unmarked.
+        let zip;
+        try {
+            zip = await JSZip.loadAsync(file);
+        } catch (e) {
+            await markTrackCorrupted(track, e);
+            return null;
+        }
         let aE = track.audioEntry ? zip.file(track.audioEntry) : null;
         let cE = track.graphicsEntry ? zip.file(track.graphicsEntry) : null;
         const matched = ResolveLib.findZipPairForTrack(Object.keys(zip.files), track);
@@ -5402,8 +5478,13 @@ async function buildWarmCache(track) {
         }
         if (!aE || !cE) return null;
         audioEntry = aE.name; cdgEntry = cE.name;
-        audioBuf = await aE.async('arraybuffer');
-        cdgBuf = await cE.async('arraybuffer');
+        try {
+            audioBuf = await aE.async('arraybuffer');
+            cdgBuf = await cE.async('arraybuffer');
+        } catch (e) {
+            await markTrackCorrupted(track, e);
+            return null;
+        }
     } else if (track.kind === 'cdg') {
         const cdgFile = await siblingFile(track, track.graphicsPath);
         if (!cdgFile) return null;
