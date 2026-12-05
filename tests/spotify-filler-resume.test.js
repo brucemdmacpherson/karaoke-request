@@ -79,6 +79,10 @@ function makeHarness() {
     const ctx = vm.createContext({
         state,
         CROSSFADE_MS: 6000,
+        // Filler load-diagnostics logging (Workstream C): the
+        // extracted handler logs Spotify filler track changes;
+        // the log sink is a no-op here.
+        fillerLog: () => {},
         autoMusicOn: () => true,
         fadeOutFiller: async () => true,
         loadNowPlaying: async () => true,

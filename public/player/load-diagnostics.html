@@ -25,7 +25,9 @@
 <body>
 <h1>Load Diagnostics</h1>
 <p class="note">Every track load and warm-up stage the player runs is logged here with a wall-clock
-timestamp and the elapsed time since the first entry of the session. The log lives in this browser
+timestamp and the elapsed time since the first entry of the session. Filler music activity is logged
+here too: every filler start request, start, stop, skip (with the reason), track change and error
+appears as an entry whose event starts with "filler ". The log lives in this browser
 (localStorage), so play a song in the player tab, then come here: Copy the log and send it to Muse
 to find the slow step. This page refreshes itself every second.</p>
 <div class="row">
