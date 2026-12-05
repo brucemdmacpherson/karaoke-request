@@ -257,6 +257,9 @@ async function seedPlayingSong(engine) {
     await engine.loadTrack(item, true);
     assert.ok(engine.state.current, 'track loaded');
     assert.strictEqual(engine.state.playing, true, 'track playing');
+    // Auto start now loads unchecked (the host enables it for
+    // the session): these scenarios run with it on.
+    await engine.saveSetting('autoMusic', true);
     await engine.setFiller(true); // mode on; the loaded song blocks an immediate start
     assert.strictEqual(engine.state.filler, true, 'filler mode on');
 }
