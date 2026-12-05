@@ -781,7 +781,13 @@ const DEFAULT_SETTINGS = {
     // queue, and fills the gap until the host starts the next
     // singer. When off, the filler only plays when the host
     // starts it by hand.
-    autoMusic: true,
+    // The default is OFF and loadSettings forces it off on
+    // every load (see there): Bruce (Dec 5, 2026) wants Auto
+    // start to LOAD UNCHECKED, because a tab that booted with
+    // it on armed the filler at boot and the room got filler
+    // before anyone touched anything. Checking the box turns
+    // it on for the session; a reload starts unchecked again.
+    autoMusic: false,
     // Filler mode (v3.9.37): whether filler music is on at all.
     // It used to live only in memory (state.filler, default
     // false), so a tab reload silently turned the filler off
@@ -876,6 +882,17 @@ async function loadSettings() {
             if (v !== undefined) state.settings[key] = v;
         }
     } catch (e) { /* settings stay default */ }
+    // Auto start loads UNCHECKED (Bruce, Dec 5 2026): whatever
+    // a previous session stored, a fresh player load starts
+    // with auto music off, so the boot resume below can never
+    // arm or start the filler before the host touches anything
+    // (his live log showed the filler starting at every boot
+    // because the setting had persisted on). The stored value
+    // is deliberately NOT honored here and NOT written back:
+    // checking the box (or the dashboard toggle) turns it on
+    // for this session through saveSetting as usual, and the
+    // next reload starts unchecked again.
+    state.settings.autoMusic = false;
     // v3.9.37: restore the filler mode with the settings, so a
     // tab reload keeps it exactly as the host left it. It must
     // land before applySettingsToUI, which paints the filler
@@ -4680,7 +4697,10 @@ function karaokeBusy() {
 }
 
 // Auto music (v3.9.12): the master switch for automatic filler.
-// Defaults on; the setting is per venue, like the filler source.
+// The setting is per venue, like the filler source, but it is
+// session-scoped in effect: loadSettings forces it off on
+// every load (Auto start loads unchecked), so this only reads
+// true after the host checks the box in this session.
 function autoMusicOn() {
     return state.settings ? !!state.settings.autoMusic : true;
 }
@@ -5563,6 +5583,12 @@ async function initSpotify() {
 // Resume the current track (the Play button and the dashboard's
 // resume command share this). A filler track playing means "no
 // singer is singing": stop it and start the next singer instead.
+// Contract (Bruce, Dec 5 2026): Play ONLY plays the karaoke
+// track. This path, loadNowPlaying, and loadTrack must never
+// arm or start the filler; the only filler interaction allowed
+// here is stopping a filler that is already playing so the
+// singer takes the stage. tests/auto-start-loads-unchecked
+// .test.js pins this.
 async function resumePlayback() {
     // A singer takes the stage: fade the filler out first, then
     // load the next singer (v3.9.12). v3.9.43: this is an

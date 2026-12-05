@@ -250,6 +250,9 @@ async function attachFillerWithSong(engine) {
 
 test('(a) Play with a slow load in flight: auto-start never fires and the track reaches playback', async () => {
     const engine = await loadEngine();
+    // Auto start loads unchecked now; the host enables it for
+    // the session, which is the state this scenario tests.
+    await engine.saveSetting('autoMusic', true);
     assert.strictEqual(engine.autoMusicOn(), true, 'precondition: Auto start is on');
     const zipBuf = await makeZip();
     const slow = slowZipHandle(zipBuf);
@@ -322,6 +325,9 @@ test('(d) repeated Play presses during one in-flight load produce a single load'
 
 test('(c) a manual Stop filler sticks for the gap; auto-start resumes after a song plays and ends', async () => {
     const engine = await loadEngine();
+    // Auto start loads unchecked now; enable it for the
+    // session so the song-end auto-start below can run.
+    await engine.saveSetting('autoMusic', true);
     await attachFillerWithSong(engine);
     await engine.setFiller(true);
     await waitFor(() => engine.isFillerCurrent() && engine.state.playing, 'the filler to be playing');
