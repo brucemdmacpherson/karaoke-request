@@ -5882,7 +5882,11 @@ function drawWaveform() {
             if (peaks && peaks.length) {
                 peak = peaks[Math.min(peaks.length - 1, Math.floor(x / w * peaks.length))] || 0;
             }
-            const half = Math.max(dpr * 0.75, peak * (mid - dpr));
+            // Display headroom: the peak is scaled by the
+            // waveform lib's -5 dB display gain (see
+            // lib/waveform.js) so mastered tracks do not draw
+            // as a solid block; the peaks data is untouched.
+            const half = Math.max(dpr * 0.75, Waveform.scalePeakForDisplay(peak) * (mid - dpr));
             ctx.fillRect(x, mid - half, 1, half * 2);
         }
     };
