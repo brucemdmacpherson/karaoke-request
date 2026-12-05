@@ -437,6 +437,75 @@ function currentPosition() {
     return state.position;
 }
 
+// --- audio/lyrics sync (lib/sync.js) ---------------------------------------
+// The graphics clock is shifted, never the audio. Effective
+// offset = the loaded track's saved syncOffsetMs + the player
+// systemSyncOffsetMs setting. Positive = graphics later, so the
+// graphics position is the audio position minus the offset
+// (see lib/sync.js for the sign note).
+const SyncLib = window.KaraokeSync || null;
+function clampSyncMs(v) { return SyncLib ? SyncLib.clampOffsetMs(v) : (isFinite(Number(v)) ? Math.max(-300, Math.min(300, Math.round(Number(v)))) : 0); }
+function trackSyncOffsetMs() {
+    const c = state.current;
+    if (!c) return 0;
+    if (typeof c.syncOffsetMs === 'number') return clampSyncMs(c.syncOffsetMs);
+    const track = c.trackId ? state.libraryById.get(c.trackId) : null;
+    return track ? clampSyncMs(track.syncOffsetMs) : 0;
+}
+function systemSyncOffsetMs() {
+    return clampSyncMs(state.settings ? state.settings.systemSyncOffsetMs : 0);
+}
+function effectiveSyncOffsetMs() {
+    return SyncLib ? SyncLib.effectiveOffsetMs(trackSyncOffsetMs(), systemSyncOffsetMs())
+        : trackSyncOffsetMs() + systemSyncOffsetMs();
+}
+function graphicsPositionSeconds(audioPos) {
+    const eff = effectiveSyncOffsetMs();
+    return SyncLib ? SyncLib.graphicsPositionSeconds(audioPos, eff)
+        : Math.max(0, (Number(audioPos) || 0) - eff / 1000);
+}
+function fmtSyncMs(v) { const n = clampSyncMs(v); return (n > 0 ? '+' : '') + n + ' ms'; }
+function updateSyncUI() {
+    const trackVal = trackSyncOffsetMs();
+    const sysVal = systemSyncOffsetMs();
+    const tSlider = $('trackSyncSlider'); if (tSlider) tSlider.value = String(trackVal);
+    const tVal = $('trackSyncValue'); if (tVal) tVal.textContent = fmtSyncMs(trackVal);
+    const sSlider = $('systemSyncSlider'); if (sSlider) sSlider.value = String(sysVal);
+    const sVal = $('systemSyncValue'); if (sVal) sVal.textContent = fmtSyncMs(sysVal);
+    // No library track on stage (nothing loaded, filler, or a
+    // manually picked file): there is no record to save to.
+    const hasTrack = !!(state.current && state.current.trackId && state.libraryById.get(state.current.trackId));
+    if (tSlider) tSlider.disabled = !hasTrack;
+    const tReset = $('trackSyncResetBtn'); if (tReset) tReset.disabled = !hasTrack;
+}
+async function setTrackSyncOffsetMs(ms) {
+    const c = state.current;
+    if (!c || !c.trackId) return;
+    const track = state.libraryById.get(c.trackId);
+    if (!track) return;
+    const v = clampSyncMs(ms);
+    track.syncOffsetMs = v;
+    c.syncOffsetMs = v;
+    try { await DB.putTrack(sanitiseTrack(track)); } catch (e) {}
+    markBackupDirty();
+    updateSyncUI();
+    broadcastState();
+    // Re-paint at the new offset when paused/stopped: seek
+    // rendering uses the same graphics position.
+    if (!state.playing && c.kind === 'cdg' && c.cdgData) {
+        decoder.reset(); lastCdgPacket = 0;
+        const target = Math.floor(graphicsPositionSeconds(currentPosition()) * decoder.packetsPerSecond);
+        decoder.processRange(c.cdgData, 0, target); lastCdgPacket = target; decoder.render(cdgCtx);
+    }
+    if (!state.playing) updateLyricsDisplay();
+}
+async function setSystemSyncOffsetMs(ms) {
+    await saveSetting('systemSyncOffsetMs', clampSyncMs(ms));
+    updateSyncUI();
+    broadcastState();
+    if (!state.playing) updateLyricsDisplay();
+}
+
 // --- broadcast to the singer window --------------------------------------
 function nextSingers(count) {
     const q = state.queue.state.queue;
@@ -491,7 +560,10 @@ function broadcastSong() {
         cdgData: (c.kind === 'cdg' && c.cdgData && !c.cdgEmpty) ? c.cdgData : null,
         // v3.9.14: the singer shows the song title instead of a
         // black canvas when the .cdg has no graphics.
-        cdgEmpty: !!c.cdgEmpty
+        cdgEmpty: !!c.cdgEmpty,
+        syncOffsetMs: effectiveSyncOffsetMs(),
+        trackSyncOffsetMs: trackSyncOffsetMs(),
+        systemSyncOffsetMs: systemSyncOffsetMs()
     });
 }
 
@@ -533,7 +605,10 @@ function broadcastState() {
         // v3.9.17: the track id, so the singer display can tell
         // whether it is showing the current song or a stale one
         // (and re-ask for the full song when it is stale).
-        trackId: c.trackId || (c.item && c.item.trackId ? c.item.trackId : null)
+        trackId: c.trackId || (c.item && c.item.trackId ? c.item.trackId : null),
+        syncOffsetMs: effectiveSyncOffsetMs(),
+        trackSyncOffsetMs: trackSyncOffsetMs(),
+        systemSyncOffsetMs: systemSyncOffsetMs()
     });
 }
 
@@ -631,7 +706,12 @@ const DEFAULT_SETTINGS = {
     // paths (local filler through applyGain, Spotify filler
     // through applySpotifyVolume). Karaoke tracks keep using
     // state.volume (the Player volume slider) unchanged.
-    fillerVolume: 0.9
+    fillerVolume: 0.9,
+    // System sync (audio/lyrics sync): one player-level offset
+    // in milliseconds, -300..+300, added to the loaded track's
+    // own syncOffsetMs to form the effective graphics offset
+    // (lib/sync.js). Positive = graphics rendered later.
+    systemSyncOffsetMs: 0
 };
 
 // Per-venue display settings (v3.9.8): the ticker, background
@@ -645,7 +725,7 @@ const DEFAULT_SETTINGS = {
 // folder, not a per-venue choice; and the filler volume
 // (v3.9.28), because it is one Mac's output level, like the
 // folder, so the dashboard and the player always share it.
-const GLOBAL_SETTING_KEYS = { spotifyClientId: true, fillerFolderName: true, fillerVolume: true };
+const GLOBAL_SETTING_KEYS = { spotifyClientId: true, fillerFolderName: true, fillerVolume: true, systemSyncOffsetMs: true };
 
 function venueSettingKey(name) {
     if (GLOBAL_SETTING_KEYS[name]) return 'settings:' + name;
@@ -748,6 +828,7 @@ function applySettingsToUI() {
     // v3.9.52: the percentage readouts next to the sliders.
     updateVolumeLabels();
     setChecked('autoMusicPlaybackChk', s.autoMusic);
+    updateSyncUI();
     updateFillerToggleBtn();
     updateFillerFolderUI();
 }
@@ -1374,6 +1455,7 @@ function trackRecordFromXml(attrs) {
         zipUnverified: false,
         key: null,
         edited: false,
+        syncOffsetMs: 0,
         _rel: null
     };
 }
@@ -1533,6 +1615,10 @@ async function importXml() {
             rec.notes = prev.notes;
             rec.edited = true;
         }
+        // Per-track sync offsets survive a re-import for every
+        // track, edited or not (they are not XML data).
+        const prevAny = state.libraryById ? state.libraryById.get(rec.id) : null;
+        if (prevAny && prevAny.syncOffsetMs) rec.syncOffsetMs = clampSyncMs(prevAny.syncOffsetMs);
         if (rec.ostatus === '1') {
             // KCP streaming track: no local file by definition.
             rec.missing = true;
@@ -1648,6 +1734,10 @@ async function reviveViaBasenameIndex(missingTracks) {
 function sanitiseTrack(rec) {
     const out = Object.assign({}, rec);
     delete out._hay;
+    // Per-track sync offset: normalised on every serialize, so
+    // it persists through IndexedDB and (via backupForPush, which
+    // also goes through this shape) the server library backup.
+    out.syncOffsetMs = clampSyncMs(rec ? rec.syncOffsetMs : 0);
     return out;
 }
 
@@ -1788,7 +1878,10 @@ function startAt(offset) {
     state.playing = true;
     silenceSinceMs = 0; // a (re)start or seek restarts the silence clock
     if (c.kind === 'video') {
-        if (videoEl.readyState >= 1) videoEl.currentTime = offset;
+        // Video with decoded audio: the element is muted and
+        // only carries the picture, so its clock is a graphics
+        // clock and takes the sync offset like the CDG clock.
+        if (videoEl.readyState >= 1) videoEl.currentTime = graphicsPositionSeconds(offset);
         videoEl.play().catch(() => {});
     }
     updatePlayButton();
@@ -1813,7 +1906,7 @@ function seekTo(t) {
     decoder.reset();
     lastCdgPacket = 0;
     if (c.kind === 'cdg' && c.cdgData) {
-        const target = Math.floor(t * decoder.packetsPerSecond);
+        const target = Math.floor(graphicsPositionSeconds(t) * decoder.packetsPerSecond);
         decoder.processRange(c.cdgData, 0, target);
         lastCdgPacket = target;
         decoder.render(cdgCtx);
@@ -1946,6 +2039,7 @@ async function loadTrack(item, autoplay, depth, fadeInMs, fadeOutMs) {
         artist: track.artist, title: track.title,
         album: track.lyrxAlbum || '', // v3.9.52: for the preview line
         singer: item.singer || '',
+        syncOffsetMs: clampSyncMs(track.syncOffsetMs),
         audioBuffer: null, cdgData: null,
         videoUrl: null, audioUrl: null, cdgUrl: null,
         useVideoAudio: true, lyrics: null, lyricsText: null
@@ -2391,6 +2485,7 @@ function finishLoad(current, autoplay) {
     $('progress').max = state.duration || 0;
     $('progress').value = 0;
     updateProgress();
+    updateSyncUI();
     updateLyricsDisplay();
     updatePlayButton();
     broadcastSong();
@@ -2437,7 +2532,7 @@ function updateLyricsDisplay() {
         return;
     }
     box.style.display = 'block';
-    const at = window.Lrc.lineAt(c.lyrics, currentPosition());
+    const at = window.Lrc.lineAt(c.lyrics, graphicsPositionSeconds(currentPosition()));
     box.innerHTML = '';
     const mk = (text, cls) => {
         const div = document.createElement('div');
@@ -2518,8 +2613,16 @@ function tick() {
         const pos = currentPosition();
         if (state.playing) {
             if (c.kind === 'cdg' && c.cdgData) {
-                const target = Math.floor(pos * decoder.packetsPerSecond);
-                if (target > lastCdgPacket) {
+                const target = Math.floor(graphicsPositionSeconds(pos) * decoder.packetsPerSecond);
+                if (target < lastCdgPacket) {
+                    // The sync offset increased mid-song: the
+                    // graphics clock moved backwards, so repaint
+                    // from the start up to the new target.
+                    decoder.reset();
+                    decoder.processRange(c.cdgData, 0, target);
+                    lastCdgPacket = target;
+                    decoder.render(cdgCtx);
+                } else if (target > lastCdgPacket) {
                     decoder.processRange(c.cdgData, lastCdgPacket, target);
                     lastCdgPacket = target;
                     decoder.render(cdgCtx);
@@ -2527,7 +2630,8 @@ function tick() {
             }
             if (c.kind === 'video' && c.audioBuffer) {
                 if (videoEl.paused) videoEl.play().catch(() => {});
-                if (Math.abs(videoEl.currentTime - pos) > 0.3) videoEl.currentTime = pos;
+                const gPos = graphicsPositionSeconds(pos);
+                if (Math.abs(videoEl.currentTime - gPos) > 0.3) videoEl.currentTime = gPos;
             }
             if (c.kind === 'audio' && c.lyrics) updateLyricsDisplay();
             // v3.9.38: auto-mark sung at 90% (see
@@ -3162,7 +3266,7 @@ async function commitAddTracks() {
             dir: '', path: '', missing: false, pathResolved: '',
             source: 'file',
             audioEntry: '', graphicsEntry: '', audioPath: '', graphicsPath: '',
-            zipUnverified: false, key: null, edited: false, _rel: null
+            zipUnverified: false, key: null, edited: false, syncOffsetMs: 0, _rel: null
         };
         // Resolve against the karaoke folder right away (sets
         // _rel, the real kind/source, and the missing flag), so
@@ -3390,11 +3494,7 @@ function backupForPush() {
     if (!backupForce && Date.now() - state.lastBackupPushAt < 60000) return null;
     backupForce = false;
     if (!backupCache || backupCacheVersion !== state.backupVersion) {
-        backupCache = state.library.map(t => {
-            const rec = Object.assign({}, t);
-            delete rec._hay;
-            return rec;
-        });
+        backupCache = state.library.map(t => sanitiseTrack(t));
         backupCacheVersion = state.backupVersion;
     }
     state.lastBackupPushAt = Date.now();
@@ -5151,6 +5251,14 @@ function wireUI() {
     $('pitchDownBtn').addEventListener('click', () => setPitch(state.pitch - 1));
     $('pitchUpBtn').addEventListener('click', () => setPitch(state.pitch + 1));
     $('pitchResetBtn').addEventListener('click', () => setPitch(0));
+    const trackSyncSlider = $('trackSyncSlider');
+    if (trackSyncSlider) trackSyncSlider.addEventListener('input', () => { setTrackSyncOffsetMs(Number(trackSyncSlider.value)); });
+    const trackSyncResetBtn = $('trackSyncResetBtn');
+    if (trackSyncResetBtn) trackSyncResetBtn.addEventListener('click', () => { setTrackSyncOffsetMs(0); });
+    const systemSyncSlider = $('systemSyncSlider');
+    if (systemSyncSlider) systemSyncSlider.addEventListener('input', () => { setSystemSyncOffsetMs(Number(systemSyncSlider.value)); });
+    const systemSyncResetBtn = $('systemSyncResetBtn');
+    if (systemSyncResetBtn) systemSyncResetBtn.addEventListener('click', () => { setSystemSyncOffsetMs(0); });
     $('fileInput').addEventListener('change', async ev => {
         await loadManualFiles(ev.target.files);
         ev.target.value = '';
@@ -5690,6 +5798,7 @@ async function init() {
         loadOverlays, saveOverlays, migrateLogoOverlay, broadcastOverlays,
         resolveVenueId, migrateVenueSettings, updateSingerMirror,
         saveSetting, setFillerStatus, fadeOutFiller, autoMusicOn,
+        sync: { clampSyncMs, trackSyncOffsetMs, systemSyncOffsetMs, effectiveSyncOffsetMs, graphicsPositionSeconds, updateSyncUI, setTrackSyncOffsetMs, setSystemSyncOffsetMs, sanitiseTrack },
         isFillerCurrent, onTrackEnded, karaokeSongPlaying,
         // v3.9.29: silence / dead-air cutover.
         checkSilenceCutover, onSilenceCutover, fillerLooksStartable,
