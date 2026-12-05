@@ -258,8 +258,24 @@
         <div class="col-right">
 <section class="panel transport">
             <h2>Player</h2>
-            <input type="range" id="progress" min="0" max="0" step="0.1" value="0">
-            <div id="timeLabel">0:00 / 0:00</div>
+            <!-- Waveform progress (feature/waveform-progress):
+                 the loaded karaoke track's waveform with the
+                 playback progress overlaid on it, LYRX-style
+                 (played portion highlighted over the waveform,
+                 unplayed portion plain). Click or drag on the
+                 waveform to seek. This replaces the old range
+                 progress bar: there is one progress display,
+                 not two. The row under it is the LYRX header
+                 row: TIME (position / duration, tenths), BPM
+                 (only when the track record carries one: no
+                 library record does today, so it shows a dash)
+                 and KEY (the stored pitch_key, flat mapping). -->
+            <canvas id="waveform" height="72"></canvas>
+            <div class="wave-meta">
+                <span class="wave-meta-item">TIME <span id="timeLabel">00:00.0 / 00:00.0</span></span>
+                <span class="wave-meta-item">BPM <span id="bpmLabel">-</span></span>
+                <span class="wave-meta-item">KEY <span id="keyLabel">-</span></span>
+            </div>
             <div class="controls">
                 <!-- v3.9.52: no Prev/Next buttons. They do not fit
                      the host's workflow: Play starts the next
@@ -563,6 +579,7 @@
 <script src="lib/cdg.js"></script>
 <script src="lib/sync.js"></script>
 <script src="lib/keyname.js"></script>
+<script src="lib/waveform.js"></script>
 <script src="lib/addtracks.js"></script>
 <script src="lib/lrc.js"></script>
 <script src="lib/ticker.js"></script>
