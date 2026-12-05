@@ -79,8 +79,9 @@
     // Exposed in window.__singer so a no-lyrics song can be
     // diagnosed without guessing.
     var cdgSource = 'none';
-    // Audio/lyrics sync: effective offset (track + system) in
-    // ms, broadcast by the operator in song/state messages.
+    // Audio/lyrics sync: effective offset (the operator's
+    // baked-in +200 ms base + track + system) in ms, broadcast
+    // by the operator in song/state messages.
     // Positive = graphics later, so the graphics position is
     // the audio position minus the offset (lib/sync.js).
     var syncOffsetMs = 0;
