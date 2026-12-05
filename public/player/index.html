@@ -107,10 +107,11 @@
         width: 100%; background: #111; color: #eee; border: 1px solid #555;
         border-radius: 6px; padding: 8px 10px; font-size: 16px; margin-top: 4px;
     /* Change-file picker dialog (v3.9.52): same look as the
-       overlays dialog; results are full-width rows. */
+       overlays dialog; results are a table in the dashboard
+       picker's layout (Dec 5, 2026). */
     #changeFileDialog {
         background: #1a1a1a; color: #eee; border: 1px solid #555;
-        border-radius: 10px; padding: 0; width: min(680px, 96vw);
+        border-radius: 10px; padding: 0; width: min(820px, 96vw);
     }
     #changeFileDialog::backdrop { background: rgba(0, 0, 0, 0.6); }
     #changeFileDialog header {
@@ -127,13 +128,29 @@
         width: 100%; background: #111; color: #eee; border: 1px solid #555;
         border-radius: 6px; padding: 9px 11px; font-size: 16px; margin-bottom: 10px;
     }
-    #changeFileList { max-height: 52vh; overflow-y: auto; display: flex; flex-direction: column; gap: 6px; }
-    .change-file-row {
-        display: flex; justify-content: space-between; gap: 12px; text-align: left;
-        width: 100%;
+    /* The dashboard picker's table layout in the player's
+       dark palette: muted column headers, hairline row
+       borders, a hover wash on pickable rows. */
+    .change-file-tablewrap { max-height: 52vh; overflow-y: auto; }
+    .change-file-table { width: 100%; border-collapse: collapse; font-size: 14px; }
+    .change-file-table th {
+        text-align: left; color: #999; font-weight: 600;
+        padding: 8px 12px 8px 0; border-bottom: 1px solid #444;
     }
-    .change-file-row:disabled { opacity: 0.45; cursor: default; }
-    .change-file-meta { color: #999; font-size: 13px; white-space: nowrap; }
+    .change-file-table td { padding: 8px 12px 8px 0; border-bottom: 1px solid #2c2c2c; vertical-align: top; }
+    .change-file-table td:first-child { font-weight: 600; }
+    .change-file-row { cursor: pointer; }
+    .change-file-row:hover { background: #26262e; }
+    .change-file-row.missing { opacity: 0.45; cursor: default; }
+    .change-file-row.missing:hover { background: transparent; }
+    .corrupt-badge {
+        background: #5a1f1f; color: #ff9c9c; border-radius: 4px;
+        padding: 1px 6px; font-size: 12px; font-weight: 600; white-space: nowrap;
+    }
+    .missing-badge {
+        background: #333; color: #aaa; border-radius: 4px;
+        padding: 1px 6px; font-size: 12px; font-weight: 600; white-space: nowrap;
+    }
     /* Add to Karaoke Track DB dialogs (v3.9.52): same look as the
        overlays dialog. Each parsed song is one block: the file
        name on its own row, the editable fields under it. */
@@ -191,9 +208,18 @@
     <span class="status" id="statusLine">Loading...</span>
     <span class="spacer"></span>
     <button id="singerBtn" type="button">Singer display</button>
-    <a href="cdg-tester.html" target="_blank" rel="noopener" title="Diagnostic page: load a CDG and watch the decoder paint it with full stats">CDG Tester</a>
-    <a href="spotify-tester.html" target="_blank" rel="noopener" title="Diagnostic page: live Spotify playback state, the SDK device in this tab, and a raw log of every Spotify API call">Spotify Tester</a>
-    <a href="load-diagnostics.html" target="_blank" rel="noopener" title="Diagnostic page: a timestamped log of every track load and warm-up stage, so a slow first load shows which step took the time">Load Diagnostics</a>
+    <!-- The three diagnostic pages (CDG Tester, Spotify Tester,
+         Load Diagnostics) live under this one menu now instead of
+         three separate header links; each still opens in its own
+         tab, one extra click away. app.js wires the toggle. -->
+    <div class="diag-menu">
+        <button id="diagnosticsBtn" type="button" aria-haspopup="true" aria-expanded="false">Diagnostics &#9662;</button>
+        <div class="diag-menu-list" id="diagnosticsMenu" hidden>
+            <a href="cdg-tester.html" target="_blank" rel="noopener" title="Diagnostic page: load a CDG and watch the decoder paint it with full stats">CDG Tester</a>
+            <a href="spotify-tester.html" target="_blank" rel="noopener" title="Diagnostic page: live Spotify playback state, the SDK device in this tab, and a raw log of every Spotify API call">Spotify Tester</a>
+            <a href="load-diagnostics.html" target="_blank" rel="noopener" title="Diagnostic page: a timestamped log of every track load and warm-up stage, so a slow first load shows which step took the time">Load Diagnostics</a>
+        </div>
+    </div>
 </header>
 <main>
     <div class="columns">
@@ -472,12 +498,26 @@
 </dialog>
 <!-- v3.9.52: the change-file picker lives in the player now.
      Search is prefilled with the song title only; rows show the
-     album and the key as a note name. -->
+     album and the key as a note name.
+     Dec 5, 2026: the results are a TABLE with the admin
+     dashboard track picker's layout (columns Artist, Title,
+     Album, Key, Time; one click on a row picks it), which
+     Bruce prefers; the styling stays the player's dark theme.
+     The dashboard-only pieces (the pitch/singers subtitle,
+     Send to Needs Attention, Dismiss request) are not copied:
+     this dialog only swaps the file of a queued song. -->
 <dialog id="changeFileDialog">
     <header><h1 id="changeFileTitle">Change file</h1><button id="changeFileCloseBtn" type="button">Cancel</button></header>
     <main style="display:block">
         <input type="search" id="changeFileSearch" placeholder="Search the library..." autocomplete="off">
-        <div id="changeFileList"></div>
+        <div class="change-file-tablewrap">
+            <table class="change-file-table">
+                <thead>
+                    <tr><th>Artist</th><th>Title</th><th>Album</th><th>Key</th><th>Time</th></tr>
+                </thead>
+                <tbody id="changeFileList"></tbody>
+            </table>
+        </div>
         <p class="hint" id="changeFileStatus"></p>
     </main>
 </dialog>

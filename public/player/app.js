@@ -371,6 +371,26 @@ function fillerLooksStartable() {
     return !!(fillerFolderAttached && fillerHandle);
 }
 
+// The track-end variant of the startable check, used by the
+// silence onset and the filler pre-load below: fillerLooks-
+// Startable WITHOUT the stop latch. The onset REPLACES the
+// natural track end, and the natural end clears the latch
+// (onTrackEnded's karaoke branch), so a stop the host pressed
+// during THIS track (Bruce live, Dec 5 2026: he stopped the
+// filler during Bop To The Top's load, and the latch then
+// blocked that song's onset, so the filler only started after
+// the track fully unloaded) must not block the onset either.
+// Every other gate is unchanged: Auto start on, the
+// configured source ready, no load in flight.
+function fillerStartableAtTrackEnd() {
+    if (!autoMusicOn()) return false;
+    if (state.loadingQueueId) return false;
+    if ((state.settings && state.settings.fillerSource) === 'spotify') {
+        return !!state.spotifyTokens && spotifyPremiumOk();
+    }
+    return !!(fillerFolderAttached && fillerHandle);
+}
+
 // One silence sample. Called from tick() (visible tab) and from
 // the SILENCE_CHECK_MS interval (hidden tab). The heard-audio
 // state is sampled before the filler gate, so audio played while
@@ -453,20 +473,27 @@ function onSilenceCutover(endWindow) {
 // left in the file is the silent tail, so the track ends
 // there through the ordinary onTrackEnded flow (sung, then
 // the filler with its usual fade-in) instead of playing the
-// tail out. Nothing fires before the audio has actually gone
-// quiet, and nothing fires at all unless the same gates as
-// the cutover pass (fillerLooksStartable: Auto start on, a
-// configured source ready, no load in flight, no stop latch),
-// so with Auto start off or no filler configured the track
-// simply plays to its real end, exactly as before. A tail
-// shorter than AUDIO_END_MIN_TAIL_S is not worth a transition
-// and also plays out; that case is decided and logged when
-// the audio end is computed, not here. The check runs from
-// tick() and from a 500 ms interval (started in init) for a
-// hidden tab, the same cadence as the silence check. Only
-// decoded-audio tracks are covered (the same set as the
-// cutover); a track whose buffer could not be scanned has no
-// audioEndSec and never transitions early.
+// tail out.
+// Dec 5, 2026, second live round: the transition now fires
+// FIRE_LEAD_S (1 s) BEFORE the audio end, so the filler's
+// fade-up lands on the quiet instead of trailing it (the
+// first version fired at the point and the filler was heard
+// starting after the track unloaded: "we moved backwards").
+// The gate is the track-end variant of the startable check
+// (fillerStartableAtTrackEnd): the onset replaces the
+// natural track end, so the manual-stop latch is evaluated
+// and cleared here exactly as the natural end clears it,
+// instead of blocking the onset; Auto start off, no filler
+// configured, or a load in flight still block it, and then
+// the track simply plays to its real end, exactly as before.
+// A tail shorter than AUDIO_END_MIN_TAIL_S is not worth a
+// transition and also plays out; that case is decided and
+// logged when the audio end is computed, not here. The check
+// runs from tick() and from a 500 ms interval (started in
+// init) for a hidden tab, the same cadence as the silence
+// check. Only decoded-audio tracks are covered (the same set
+// as the cutover); a track whose buffer could not be scanned
+// has no audioEndSec and never transitions early.
 const AUDIO_END_MIN_TAIL_S = AudioEndLib ? AudioEndLib.MIN_TAIL_S : 1.0;
 let audioEndCheckTimer = null; // the hidden-tab interval, started once in init()
 
@@ -503,26 +530,165 @@ function checkAudioEndOnset() {
     if (!c || !c.audioBuffer || !state.playing || isFillerCurrent()) return;
     if (typeof c.audioEndSec !== 'number' || c.audioEndFired) return;
     const pos = currentPosition();
-    if (!Number.isFinite(pos) || pos < c.audioEndSec) return;
-    // The position is at or past the audio end: the rest of
-    // the file is the silent tail. A short tail was already
-    // ruled out (and logged) when the audio end was computed.
-    if (!(c.audioTailSec >= AUDIO_END_MIN_TAIL_S)) return;
-    if (!fillerLooksStartable()) {
+    // The fire point is FIRE_LEAD_S ahead of the audio end
+    // (lib/audioend.js onsetReached carries the same rule):
+    // the filler fade-up begins one second before the silence
+    // point, not at it.
+    if (!Number.isFinite(pos) || !AudioEndLib || !AudioEndLib.onsetReached(pos, { audioEndSec: c.audioEndSec, tailSec: c.audioTailSec })) return;
+    // A short tail was already ruled out (and logged) when
+    // the audio end was computed; onsetReached re-checks it.
+    if (!fillerStartableAtTrackEnd()) {
         if (!c.audioEndSkipLogged) {
             c.audioEndSkipLogged = true;
             loadLog('silence onset skipped',
-                'reason=filler does not look startable (auto music off, the configured source is not ready, a load is in flight, or the stop latch holds); audioEnd=' +
+                'reason=filler does not look startable at the track end (auto music off, the configured source is not ready, or a load is in flight); audioEnd=' +
                 c.audioEndSec.toFixed(2) + 's; tail=' + c.audioTailSec.toFixed(2) + 's');
         }
         return;
     }
+    // The onset replaces the natural track end, and the
+    // natural end clears the manual-stop latch (onTrackEnded,
+    // karaoke branch): do the same here, so a stop the host
+    // pressed during this track does not hold the filler off
+    // for the gap that follows it (the Bop To The Top case in
+    // Bruce's Dec 5 log).
+    if (state.fillerStopLatch) {
+        state.fillerStopLatch = false;
+        loadLog('silence onset stop latch cleared',
+            'the host stopped the filler during this track; the onset replaces the track end, where the latch clears, so the filler may start');
+    }
     c.audioEndFired = true;
     loadLog('silence onset transition',
-        'the track audio ended at ' + c.audioEndSec.toFixed(2) + 's of ' + c.audioBuffer.duration.toFixed(2) +
-        's; ending the track there so the filler starts over the ' + c.audioTailSec.toFixed(2) + 's silent tail');
+        'firing ' + AudioEndLib.FIRE_LEAD_S.toFixed(2) + 's ahead of the audio end at ' + c.audioEndSec.toFixed(2) + 's of ' + c.audioBuffer.duration.toFixed(2) +
+        's; ending the track there so the filler fade-up lands on the ' + c.audioTailSec.toFixed(2) + 's silent tail');
     setStatus('Track audio ended: starting filler music over the quiet tail.');
     onTrackEnded();
+}
+
+// --- filler pre-load (Dec 5, 2026) ----------------------------
+// Bruce's addition to the onset fix: a cold Spotify start
+// measured ~5.7 s from the play call to audible music, so
+// even firing 1 s early lands the filler late. When a playing
+// track's precomputed audio end is PRELOAD_LEAD_S (10 s)
+// away, the next filler is STAGED, silently: for local filler
+// the file is picked and decoded; for Spotify everything in
+// stageSpotifyFiller runs (SDK connect, playback transfer,
+// shuffle/repeat, the playlist or Liked Songs URI list
+// fetched and shuffled) EXCEPT the play call. The Spotify Web
+// Playback SDK cannot cue a track paused on the device, so
+// the play call itself is the one thing that cannot be
+// pre-staged; the transfer is silent (it does not start
+// playback), but it does move the Spotify session to this
+// tab's device up to 10 s early, the same move a filler start
+// makes. At the fire point, startFillerTrack consumes the
+// staged filler and firing is just the play call (Spotify)
+// or finishLoad on the decoded buffer (local).
+// One slot, tied to the playing track's queue item. The
+// pre-load is cancelled (and logged) when the host seeks,
+// pauses, stops, loads another track, or stops the filler
+// before the fire point; a stale slot whose track no longer
+// matches is dropped at take time. Tracks whose audible
+// length is under the lead skip the stage entirely (there is
+// no room to stage ahead of the fire point).
+let fillerPreload = null; // { queueId, kind, ready, spotify, local }
+
+function cancelFillerPreload(reason) {
+    if (!fillerPreload) return;
+    const p = fillerPreload;
+    fillerPreload = null;
+    fillerLog('preload cancelled', 'reason=' + reason + '; filler=' + p.kind);
+}
+
+// One sample of the pre-load window, on the same cadence as
+// the onset check (tick + the hidden-tab interval).
+function checkFillerPreload() {
+    if (fillerPreload || !AudioEndLib) return;
+    const c = state.current;
+    if (!c || !c.audioBuffer || !state.playing || isFillerCurrent()) return;
+    if (typeof c.audioEndSec !== 'number' || c.audioEndFired) return;
+    if (!(c.audioTailSec >= AUDIO_END_MIN_TAIL_S)) return;
+    if (!(c.audioEndSec > AudioEndLib.PRELOAD_LEAD_S)) return;
+    const pos = currentPosition();
+    if (!Number.isFinite(pos)) return;
+    if (pos < c.audioEndSec - AudioEndLib.PRELOAD_LEAD_S) return;
+    if (pos >= c.audioEndSec - AudioEndLib.FIRE_LEAD_S) return;
+    // Same track-end gates as the onset (the stop latch does
+    // not block staging either; a stop pressed AFTER staging
+    // cancels through setFiller, below).
+    if (!fillerStartableAtTrackEnd()) return;
+    const slot = {
+        queueId: c.item ? c.item.queueId : '',
+        kind: (state.settings && state.settings.fillerSource) === 'spotify' ? 'spotify' : 'local file',
+        ready: false, spotify: null, local: null
+    };
+    fillerPreload = slot;
+    stageFillerPreload(slot, c.audioEndSec).catch(() => {});
+}
+
+async function stageFillerPreload(slot, audioEndSec) {
+    const started = performance.now();
+    fillerLog('preload requested', 'source=auto-start (silence onset pre-load); filler=' + slot.kind +
+        '; audioEnd=' + audioEndSec.toFixed(2) + 's; lead=' + AudioEndLib.PRELOAD_LEAD_S.toFixed(0) + 's');
+    try {
+        if (slot.kind === 'spotify') {
+            const staged = await stageSpotifyFiller(true);
+            if (!staged) {
+                if (fillerPreload === slot) fillerPreload = null;
+                fillerLog('preload cancelled', 'reason=spotify staging failed (see the filler status); filler=spotify');
+                return;
+            }
+            if (fillerPreload !== slot) return; // cancelled while staging
+            slot.spotify = staged;
+        } else {
+            const staged = await stageLocalFiller();
+            if (!staged) {
+                if (fillerPreload === slot) fillerPreload = null;
+                fillerLog('preload cancelled', 'reason=no playable filler file could be decoded; filler=local file');
+                return;
+            }
+            if (fillerPreload !== slot) return; // cancelled while staging
+            slot.local = staged;
+        }
+        slot.ready = true;
+        fillerLog('preload ready', 'filler=' + slot.kind + '; stagingMs=' + Math.round(performance.now() - started));
+    } catch (e) {
+        if (fillerPreload === slot) fillerPreload = null;
+        fillerLog('preload cancelled', 'reason=staging error: ' + (e && e.message ? e.message : e) + '; filler=' + slot.kind);
+    }
+}
+
+// Local staging: pick the file (the usual random pick, with
+// the no-repeat rule) and decode it now, so the fire is only
+// finishLoad. The drive read and the decode are the slow
+// parts of a cold local start (a cold external drive measured
+// 6-27 s at library import); both happen here, silently.
+async function stageLocalFiller() {
+    if (!fillerFolderAttached && fillerHandle) {
+        await restoreFillerFolder();
+    }
+    const file = await pickFillerFolderFile();
+    if (!file) return null;
+    ensureAudio();
+    const buffer = await audioCtx.decodeAudioData(await file.arrayBuffer());
+    return { file, buffer };
+}
+
+// Take the staged filler for the fire, or null. The slot is
+// always cleared: a slot that is not ready yet, or whose
+// source no longer matches the setting, is dropped and the
+// caller falls back to the ordinary cold start.
+function takeFillerPreload() {
+    const p = fillerPreload;
+    if (!p) return null;
+    fillerPreload = null;
+    const kind = (state.settings && state.settings.fillerSource) === 'spotify' ? 'spotify' : 'local file';
+    if (!p.ready || p.kind !== kind) return null;
+    return p;
+}
+
+async function firePreloadedFiller(p, fadeMs) {
+    if (p.kind === 'spotify') return fireSpotifyFiller(p.spotify, fadeMs);
+    return playFillerFile(p.local.file, fadeMs, p.local.buffer);
 }
 
 function currentPosition() {
@@ -534,11 +700,18 @@ function currentPosition() {
 
 // --- audio/lyrics sync (lib/sync.js) ---------------------------------------
 // The graphics clock is shifted, never the audio. Effective
-// offset = the loaded track's saved syncOffsetMs + the player
-// systemSyncOffsetMs setting. Positive = graphics later, so the
-// graphics position is the audio position minus the offset
-// (see lib/sync.js for the sign note).
+// offset = a baked-in +200 ms base (LYRICS_BASE_OFFSET_MS: a
+// measured global correction from Bruce's live test, Dec 5
+// 2026; the lyrics ran 200 ms ahead of the audio on every
+// track with both sliders at 0) + the loaded track's saved
+// syncOffsetMs + the player systemSyncOffsetMs setting. The
+// base is not a slider and never shows on one: the System sync
+// slider still starts at / displays 0 with the base underneath
+// it. Positive = graphics later, so the graphics position is
+// the audio position minus the offset (see lib/sync.js for the
+// sign note).
 const SyncLib = window.KaraokeSync || null;
+const LYRICS_BASE_OFFSET_MS = SyncLib && typeof SyncLib.BASE_OFFSET_MS === 'number' ? SyncLib.BASE_OFFSET_MS : 200;
 function clampSyncMs(v) { return SyncLib ? SyncLib.clampOffsetMs(v) : (isFinite(Number(v)) ? Math.max(-300, Math.min(300, Math.round(Number(v)))) : 0); }
 function trackSyncOffsetMs() {
     const c = state.current;
@@ -551,8 +724,11 @@ function systemSyncOffsetMs() {
     return clampSyncMs(state.settings ? state.settings.systemSyncOffsetMs : 0);
 }
 function effectiveSyncOffsetMs() {
-    return SyncLib ? SyncLib.effectiveOffsetMs(trackSyncOffsetMs(), systemSyncOffsetMs())
-        : trackSyncOffsetMs() + systemSyncOffsetMs();
+    // The baked-in base rides underneath both sliders (see the
+    // section header): with track and system at 0 the graphics
+    // still shift by LYRICS_BASE_OFFSET_MS.
+    return SyncLib ? SyncLib.effectiveWithBaseMs(trackSyncOffsetMs(), systemSyncOffsetMs())
+        : LYRICS_BASE_OFFSET_MS + trackSyncOffsetMs() + systemSyncOffsetMs();
 }
 function graphicsPositionSeconds(audioPos) {
     const eff = effectiveSyncOffsetMs();
@@ -781,7 +957,13 @@ const DEFAULT_SETTINGS = {
     // queue, and fills the gap until the host starts the next
     // singer. When off, the filler only plays when the host
     // starts it by hand.
-    autoMusic: true,
+    // The default is OFF and loadSettings forces it off on
+    // every load (see there): Bruce (Dec 5, 2026) wants Auto
+    // start to LOAD UNCHECKED, because a tab that booted with
+    // it on armed the filler at boot and the room got filler
+    // before anyone touched anything. Checking the box turns
+    // it on for the session; a reload starts unchecked again.
+    autoMusic: false,
     // Filler mode (v3.9.37): whether filler music is on at all.
     // It used to live only in memory (state.filler, default
     // false), so a tab reload silently turned the filler off
@@ -876,6 +1058,17 @@ async function loadSettings() {
             if (v !== undefined) state.settings[key] = v;
         }
     } catch (e) { /* settings stay default */ }
+    // Auto start loads UNCHECKED (Bruce, Dec 5 2026): whatever
+    // a previous session stored, a fresh player load starts
+    // with auto music off, so the boot resume below can never
+    // arm or start the filler before the host touches anything
+    // (his live log showed the filler starting at every boot
+    // because the setting had persisted on). The stored value
+    // is deliberately NOT honored here and NOT written back:
+    // checking the box (or the dashboard toggle) turns it on
+    // for this session through saveSetting as usual, and the
+    // next reload starts unchecked again.
+    state.settings.autoMusic = false;
     // v3.9.37: restore the filler mode with the settings, so a
     // tab reload keeps it exactly as the host left it. It must
     // land before applySettingsToUI, which paints the filler
@@ -1464,12 +1657,14 @@ async function pickFillerFolderFile() {
 // Play one audio File from the filler folder through the same
 // pipeline as a library audio track (decode, then finishLoad),
 // fading in from silence. The track is a filler pseudo item, so
-// it is never in the queue and never marked sung.
-async function playFillerFile(file, fadeMs) {
+// it is never in the queue and never marked sung. preDecoded
+// (the filler pre-load) supplies the already-decoded buffer
+// and skips the read + decode here.
+async function playFillerFile(file, fadeMs, preDecoded) {
     let audioBuf;
     try {
         ensureAudio();
-        audioBuf = await audioCtx.decodeAudioData(await file.arrayBuffer());
+        audioBuf = preDecoded || await audioCtx.decodeAudioData(await file.arrayBuffer());
     } catch (e) {
         fillerLog('error', 'filler=local file; file=' + file.name + '; error=' + (e && e.message ? e.message : e));
         setFillerStatus('Could not play filler file ' + file.name + ': ' + (e && e.message ? e.message : e));
@@ -2006,6 +2201,11 @@ function startAt(offset) {
 
 function pausePlayback() {
     if (!state.playing) return;
+    // A host pause cancels a staged filler pre-load (the fire
+    // point math assumed uninterrupted playback). The track-
+    // end flow's own stop is not a host pause: trackEnding
+    // guards it, so the onset's pre-load survives to be fired.
+    if (!trackEnding) cancelFillerPreload('paused');
     state.position = currentPosition();
     stopNode();
     state.playing = false;
@@ -2017,6 +2217,9 @@ function pausePlayback() {
 function seekTo(t) {
     const c = state.current;
     if (!c) return;
+    // A seek cancels a staged filler pre-load: the position
+    // the staging was timed against no longer applies.
+    cancelFillerPreload('seek');
     t = Math.max(0, Math.min(state.duration || 0, t));
     state.position = t;
     decoder.reset();
@@ -2038,6 +2241,11 @@ function seekTo(t) {
 }
 
 function stopPlayback() {
+    // A host Stop cancels a staged filler pre-load (same
+    // track-ending guard as pausePlayback: the track-end
+    // flow's internal stop must not eat the pre-load it is
+    // about to fire).
+    if (!trackEnding) cancelFillerPreload('stopped');
     pausePlayback();
     state.position = 0;
     // v3.9.52: Stop ends the song (Pause does not): tell the
@@ -2227,6 +2435,10 @@ function fillerLog(event, detail) {
 const inflightLoads = new Map();
 let loadGeneration = 0;
 async function loadTrack(item, autoplay, depth, fadeInMs, fadeOutMs) {
+    // Loading a track (Play for another singer, a change of
+    // file, the next-singer advance) cancels a staged filler
+    // pre-load: the ending it was timed for is not happening.
+    cancelFillerPreload('new track load');
     const key = item && item.queueId ? item.queueId + '|' + (item.trackId || '') : null;
     if (key && inflightLoads.has(key)) return inflightLoads.get(key);
     const gen = ++loadGeneration;
@@ -3106,6 +3318,9 @@ function tick() {
         // Trailing-silence onset transition (lib/audioend.js):
         // the precomputed audio end, same visible/hidden split.
         checkAudioEndOnset();
+        // Filler pre-load staging window (Dec 5, 2026), same
+        // cadence.
+        checkFillerPreload();
         if (!state.seeking) drawWaveform();
     } else {
         // Nothing loaded (idle, or between tracks): the
@@ -4560,6 +4775,16 @@ function openChangeFileDialog(item) {
     $('changeFileSearch').select();
 }
 
+// Dec 5, 2026: the results render as a TABLE in the admin
+// dashboard track picker's layout (Bruce prefers it): one row
+// per track, columns Artist, Title, Album, Key, Time, one
+// click on a row picks it. The styling is the player's dark
+// theme (index.html), not the dashboard's colors. A corrupt
+// zip carries the dashboard's red Corrupted badge (in the
+// dark palette) instead of the old "(corrupted zip)" suffix,
+// and stays clickable (v3.9.57: marked, not blocked). A
+// missing file is dimmed with a Missing badge and cannot be
+// picked, as before.
 function renderChangeFileList() {
     const query = $('changeFileSearch').value.trim();
     const visible = state.library.filter(t => t.kind !== 'audio');
@@ -4572,27 +4797,39 @@ function renderChangeFileList() {
     }
     $('changeFileStatus').textContent = results.length + ' track(s). Click one to use it for this singer.';
     for (const track of results) {
-        const row = document.createElement('button');
-        row.type = 'button';
-        row.className = 'change-file-row';
-        row.disabled = !!track.missing;
-        const main = document.createElement('span');
-        main.textContent = (track.artist ? track.artist + ' - ' : '') + track.title +
-            (track.missing ? ' (missing from disk)' : '') +
-            // v3.9.57: a corrupt zip is marked, not blocked:
-            // the row stays clickable so the host can insist.
-            (track.corrupted ? ' (corrupted zip)' : '');
-        row.appendChild(main);
-        const meta = document.createElement('span');
-        meta.className = 'change-file-meta';
-        const bits = [];
-        if (track.lyrxAlbum) bits.push(track.lyrxAlbum);
-        const key = KeyName.keyName(track.lyrxPitchKey);
-        if (key) bits.push('Key ' + key);
-        if (track.durationMs > 0) bits.push(fmtTime(track.durationMs / 1000));
-        meta.textContent = bits.join('  ·  ');
-        row.appendChild(meta);
-        row.addEventListener('click', () => applyChangeFile(track));
+        const row = document.createElement('tr');
+        row.className = 'change-file-row' + (track.missing ? ' missing' : '');
+        const artistCell = document.createElement('td');
+        artistCell.textContent = track.artist || '';
+        row.appendChild(artistCell);
+        const titleCell = document.createElement('td');
+        titleCell.textContent = track.title || '';
+        if (track.corrupted) {
+            const badge = document.createElement('span');
+            badge.className = 'corrupt-badge';
+            badge.textContent = 'Corrupted';
+            badge.title = (track.corrupted && track.corrupted.reason) || 'This zip failed to open or read';
+            titleCell.appendChild(document.createTextNode(' '));
+            titleCell.appendChild(badge);
+        }
+        if (track.missing) {
+            const badge = document.createElement('span');
+            badge.className = 'missing-badge';
+            badge.textContent = 'Missing';
+            titleCell.appendChild(document.createTextNode(' '));
+            titleCell.appendChild(badge);
+        }
+        row.appendChild(titleCell);
+        const albumCell = document.createElement('td');
+        albumCell.textContent = track.lyrxAlbum || '';
+        row.appendChild(albumCell);
+        const keyCell = document.createElement('td');
+        keyCell.textContent = KeyName.keyName(track.lyrxPitchKey) || '';
+        row.appendChild(keyCell);
+        const timeCell = document.createElement('td');
+        timeCell.textContent = track.durationMs > 0 ? fmtTime(track.durationMs / 1000) : '';
+        row.appendChild(timeCell);
+        if (!track.missing) row.addEventListener('click', () => applyChangeFile(track));
         list.appendChild(row);
     }
 }
@@ -4680,7 +4917,10 @@ function karaokeBusy() {
 }
 
 // Auto music (v3.9.12): the master switch for automatic filler.
-// Defaults on; the setting is per venue, like the filler source.
+// The setting is per venue, like the filler source, but it is
+// session-scoped in effect: loadSettings forces it off on
+// every load (Auto start loads unchecked), so this only reads
+// true after the host checks the box in this session.
 function autoMusicOn() {
     return state.settings ? !!state.settings.autoMusic : true;
 }
@@ -4805,6 +5045,14 @@ async function startFillerTrack(fadeMs) {
         fillerLog('start skipped', 'reason=Spotify filler already playing; source=' + fillerSourceForLog() + '; filler=' + fillerKindForLog());
         return false;
     }
+    // Filler pre-load (Dec 5, 2026): a filler staged during
+    // the ending track fires immediately (the play call only);
+    // a fire that fails falls through to the cold start below.
+    const preloaded = takeFillerPreload();
+    if (preloaded) {
+        if (await firePreloadedFiller(preloaded, fadeMs)) return true;
+        fillerLog('start retry', 'reason=the pre-loaded filler failed to fire; falling back to a cold start; source=' + fillerSourceForLog() + '; filler=' + fillerKindForLog());
+    }
     if ((state.settings && state.settings.fillerSource) === 'spotify') {
         return startSpotifyFiller(fadeMs);
     }
@@ -4915,6 +5163,11 @@ async function setFiller(on) {
             fillerLog('start skipped', 'reason=karaoke track loaded; source=' + requestSource + '; filler=' + fillerKindForLog());
         }
     } else {
+        // A filler stop cancels a staged pre-load: the host
+        // has said no filler, so the staged start is dropped
+        // (the latch below is set as usual; the onset, if it
+        // still comes, evaluates it as a track end).
+        cancelFillerPreload('filler stopped');
         fillerStopReason = requestSource === 'manual' ? 'manual stop' : requestSource + ' (filler off)';
         fillerLog('stop requested', 'reason=' + fillerStopReason + '; filler=' + fillerPlayingKindForLog());
         // v3.9.34: the fade-out runs in the background, it is
@@ -5191,11 +5444,26 @@ function spotifyFillerStatus(text) {
     setFillerStatus(text);
 }
 
-async function startSpotifyFiller(fadeMs) {
+// Stage everything a Spotify filler start needs EXCEPT the
+// play call (Dec 5, 2026, split out of startSpotifyFiller for
+// the filler pre-load): the token/Premium gates, the SDK
+// connect, the playback transfer (silent: it does not start
+// playback), shuffle/repeat, and resolving the play spec (the
+// playlist's or Liked Songs' URIs, fetched and shuffled).
+// Returns { client, deviceId, prevUri, playSpec, label,
+// playlistId } or null when the start cannot happen. With
+// forPreload set, the land-time re-checks are skipped (a
+// karaoke track is SUPPOSED to be playing while the pre-load
+// stages; fireSpotifyFiller re-checks at the play call) and
+// the skip logs/statuses are suppressed (nothing was asked to
+// start yet; the pre-load logs its own cancellation).
+async function stageSpotifyFiller(forPreload) {
     if (!state.spotifyTokens) {
-        fillerLog('start skipped', 'reason=not configured (Spotify account not linked); source=' + fillerSourceForLog() + '; filler=spotify');
-        spotifyFillerStatus('Link your Spotify account to use Spotify filler.');
-        return false;
+        if (!forPreload) {
+            fillerLog('start skipped', 'reason=not configured (Spotify account not linked); source=' + fillerSourceForLog() + '; filler=spotify');
+            spotifyFillerStatus('Link your Spotify account to use Spotify filler.');
+        }
+        return null;
     }
     // v3.9.49: the Premium gate reads the cached profile, and a
     // profile fetch that failed transiently at load (or never ran)
@@ -5206,9 +5474,11 @@ async function startSpotifyFiller(fadeMs) {
     // stale load-time failure.
     if (!state.spotifyProfile) await refreshSpotifyProfile();
     if (!spotifyPremiumOk()) {
-        fillerLog('start skipped', 'reason=Spotify account is not Premium (or the profile could not be read); source=' + fillerSourceForLog() + '; filler=spotify');
-        spotifyFillerStatus('Spotify playback needs a Premium account.');
-        return false;
+        if (!forPreload) {
+            fillerLog('start skipped', 'reason=Spotify account is not Premium (or the profile could not be read); source=' + fillerSourceForLog() + '; filler=spotify');
+            spotifyFillerStatus('Spotify playback needs a Premium account.');
+        }
+        return null;
     }
     // v3.9.41: remember which track the filler stopped on before
     // this start plays anything. A plain play of the same playlist
@@ -5217,18 +5487,15 @@ async function startSpotifyFiller(fadeMs) {
     // advanceSpotifyFillerIfStale (below) skips past it once the
     // start has taken effect.
     const prevUri = lastSpotifyFillerTrackUri;
-    // A local filler track gives way to the Spotify filler.
-    if (isFillerCurrent()) {
-        fillerStopReason = 'source switch (local filler gives way to Spotify filler)';
-        await fadeOutFiller();
-    }
     const client = spotifyClient();
     try {
         const deviceId = await ensureSpotifyPlayer();
         if (!deviceId) {
-            fillerLog('start skipped', 'reason=Spotify player is not ready yet; source=' + fillerSourceForLog() + '; filler=spotify');
-            spotifyFillerStatus('Spotify player is not ready yet.');
-            return false;
+            if (!forPreload) {
+                fillerLog('start skipped', 'reason=Spotify player is not ready yet; source=' + fillerSourceForLog() + '; filler=spotify');
+                spotifyFillerStatus('Spotify player is not ready yet.');
+            }
+            return null;
         }
         await client.transferPlayback(deviceId, false);
         await client.setShuffle(deviceId, true);
@@ -5239,13 +5506,13 @@ async function startSpotifyFiller(fadeMs) {
         // dashboard toggle; if the host pressed Play on a singer
         // meanwhile, abandon the start instead of landing filler
         // on top of the load. Nothing audible has started yet:
-        // the transfer above does not play.
-        if (state.current || state.loadingQueueId) return false;
+        // the transfer above does not play. (Skipped when
+        // staging for the pre-load: a track is playing on
+        // purpose then, and the fire re-checks.)
+        if (!forPreload && (state.current || state.loadingQueueId)) return null;
         const playlistId = state.settings.spotifyPlaylistId || '';
         let label;
-        // Fade in from silence once playback starts (v3.9.12).
-        spotifyFadeLevel = 0;
-        applySpotifyVolume();
+        let playSpec = null;
         if (playlistId) {
             // v3.9.47: the filler used to play a playlist by its
             // context_uri, and Spotify replayed the same fixed
@@ -5274,72 +5541,63 @@ async function startSpotifyFiller(fadeMs) {
             try { playlistUris = await client.getPlaylistTrackUris(playlistId); } catch (e) { playlistUris = null; }
             // v3.9.57: the paginated fetch above is the other
             // slow window; same land-time re-check before the
-            // play call.
-            if (state.current || state.loadingQueueId) {
-                spotifyFadeLevel = 1;
-                applySpotifyVolume();
-                return false;
-            }
+            // play call (skipped while staging a pre-load; the
+            // fire re-checks).
+            if (!forPreload && (state.current || state.loadingQueueId)) return null;
             if (playlistUris && playlistUris.length) {
-                await client.playOn(deviceId, { uris: window.KaraokeSpotify.shuffleUris(playlistUris) });
+                playSpec = { uris: window.KaraokeSpotify.shuffleUris(playlistUris) };
             } else if (playlistUris) {
-                spotifyFadeLevel = 1;
-                applySpotifyVolume();
-                fillerLog('start skipped', 'reason=the selected Spotify playlist has no tracks; source=' + fillerSourceForLog() + '; filler=spotify; playlist=' + playlistId);
-                spotifyFillerStatus('No tracks found in that Spotify playlist.');
-                return false;
+                if (!forPreload) {
+                    fillerLog('start skipped', 'reason=the selected Spotify playlist has no tracks; source=' + fillerSourceForLog() + '; filler=spotify; playlist=' + playlistId);
+                    spotifyFillerStatus('No tracks found in that Spotify playlist.');
+                }
+                return null;
             } else {
-                await client.playOn(deviceId, { context_uri: 'spotify:playlist:' + playlistId });
+                playSpec = { context_uri: 'spotify:playlist:' + playlistId };
             }
             label = spotifyPlaylistName(playlistId) || 'Spotify playlist';
         } else {
             const uris = await client.getLikedTrackUris(50);
             // v3.9.57: same land-time re-check as the playlist
-            // path above, before the play call.
-            if (state.current || state.loadingQueueId) {
-                spotifyFadeLevel = 1;
-                applySpotifyVolume();
-                return false;
-            }
+            // path above, before the play call (skipped while
+            // staging a pre-load; the fire re-checks).
+            if (!forPreload && (state.current || state.loadingQueueId)) return null;
             if (!uris.length) {
-                spotifyFadeLevel = 1;
-                applySpotifyVolume();
-                fillerLog('start skipped', 'reason=no Liked Songs found on this Spotify account; source=' + fillerSourceForLog() + '; filler=spotify');
-                spotifyFillerStatus('No Liked Songs found on this Spotify account.');
-                return false;
+                if (!forPreload) {
+                    fillerLog('start skipped', 'reason=no Liked Songs found on this Spotify account; source=' + fillerSourceForLog() + '; filler=spotify');
+                    spotifyFillerStatus('No Liked Songs found on this Spotify account.');
+                }
+                return null;
             }
             shuffleArray(uris);
-            await client.playOn(deviceId, { uris });
+            playSpec = { uris };
             label = 'Liked Songs';
         }
-        state.spotifyFillerPlaying = true;
-        state.spotifyPauseIntentional = false;
-        state.spotifyLastTrackUri = '';
-        fillerLog('started', 'source=' + fillerSourceForLog() + '; filler=spotify; identity=' + label + (playlistId ? '; playlist=' + playlistId : ''));
-        $('nowLine').textContent = 'Filler music (Spotify): ' + label;
-        setFillerStatus('Playing filler (Spotify): ' + label);
-        broadcastState();
-        // v3.9.34: the fade-in runs in the background, it is not
-        // awaited here. startSpotifyFiller is awaited by the poll
-        // round (a dashboard filler command), so awaiting a 3 s
-        // fade held the whole round, and the sync that tells the
-        // dashboard the filler is on, behind the fade; in a
-        // background tab the throttled fade stretched that to a
-        // minute, the SDK sat at ~0 volume while Spotify reported
-        // playing, and the filler looked silent and delayed.
-        // Playback is already going; the fade raises it from 0.
-        fadeSpotifyTo(1, fadeMs || FADE_MS).catch(() => {});
-        // v3.9.34: check in the background that Spotify really is
-        // playing on this tab's SDK device (see below); a mismatch
-        // is reported in the filler status instead of silence.
-        verifySpotifyFillerPlaying(deviceId);
-        // v3.9.41: a restart that replayed the track the filler
-        // stopped on moves on to the next song instead (below).
-        // Fire-and-forget, like the verify above: the filler is
-        // already playing, and a slow check must not hold the
-        // poll round the way the v3.9.34 fades used to.
-        advanceSpotifyFillerIfStale(deviceId, prevUri);
-        return true;
+        return { client, deviceId, prevUri, playSpec, label, playlistId };
+    } catch (e) {
+        if (!forPreload) {
+            fillerLog('error', 'filler=spotify; error=' + (e && e.message ? e.message : e));
+            spotifyFillerStatus('Spotify filler could not start: ' + (e && e.message ? e.message : e));
+        }
+        return null;
+    }
+}
+
+// Fire a staged Spotify start: the play call and everything
+// that follows it. This is the ONLY step of a Spotify start
+// that makes sound, which is why the pre-load stages
+// everything else ahead of time. The v3.9.57 land-time
+// re-check lives here now, at the play call itself.
+async function fireSpotifyFiller(staged, fadeMs) {
+    if (!staged) return false;
+    const client = staged.client;
+    const deviceId = staged.deviceId;
+    if (state.current || state.loadingQueueId) return false;
+    // Fade in from silence once playback starts (v3.9.12).
+    spotifyFadeLevel = 0;
+    applySpotifyVolume();
+    try {
+        await client.playOn(deviceId, staged.playSpec);
     } catch (e) {
         spotifyFadeLevel = 1;
         applySpotifyVolume();
@@ -5347,6 +5605,45 @@ async function startSpotifyFiller(fadeMs) {
         spotifyFillerStatus('Spotify filler could not start: ' + (e && e.message ? e.message : e));
         return false;
     }
+    state.spotifyFillerPlaying = true;
+    state.spotifyPauseIntentional = false;
+    state.spotifyLastTrackUri = '';
+    fillerLog('started', 'source=' + fillerSourceForLog() + '; filler=spotify; identity=' + staged.label + (staged.playlistId ? '; playlist=' + staged.playlistId : ''));
+    $('nowLine').textContent = 'Filler music (Spotify): ' + staged.label;
+    setFillerStatus('Playing filler (Spotify): ' + staged.label);
+    broadcastState();
+    // v3.9.34: the fade-in runs in the background, it is not
+    // awaited here. startSpotifyFiller is awaited by the poll
+    // round (a dashboard filler command), so awaiting a 3 s
+    // fade held the whole round, and the sync that tells the
+    // dashboard the filler is on, behind the fade; in a
+    // background tab the throttled fade stretched that to a
+    // minute, the SDK sat at ~0 volume while Spotify reported
+    // playing, and the filler looked silent and delayed.
+    // Playback is already going; the fade raises it from 0.
+    fadeSpotifyTo(1, fadeMs || FADE_MS).catch(() => {});
+    // v3.9.34: check in the background that Spotify really is
+    // playing on this tab's SDK device (see below); a mismatch
+    // is reported in the filler status instead of silence.
+    verifySpotifyFillerPlaying(deviceId);
+    // v3.9.41: a restart that replayed the track the filler
+    // stopped on moves on to the next song instead (below).
+    // Fire-and-forget, like the verify above: the filler is
+    // already playing, and a slow check must not hold the
+    // poll round the way the v3.9.34 fades used to.
+    advanceSpotifyFillerIfStale(deviceId, staged.prevUri);
+    return true;
+}
+
+async function startSpotifyFiller(fadeMs) {
+    // A local filler track gives way to the Spotify filler.
+    if (isFillerCurrent()) {
+        fillerStopReason = 'source switch (local filler gives way to Spotify filler)';
+        await fadeOutFiller();
+    }
+    const staged = await stageSpotifyFiller(false);
+    if (!staged) return false;
+    return fireSpotifyFiller(staged, fadeMs);
 }
 
 // v3.9.41: a manual Start Filler after a Stop replayed the track
@@ -5563,6 +5860,12 @@ async function initSpotify() {
 // Resume the current track (the Play button and the dashboard's
 // resume command share this). A filler track playing means "no
 // singer is singing": stop it and start the next singer instead.
+// Contract (Bruce, Dec 5 2026): Play ONLY plays the karaoke
+// track. This path, loadNowPlaying, and loadTrack must never
+// arm or start the filler; the only filler interaction allowed
+// here is stopping a filler that is already playing so the
+// singer takes the stage. tests/auto-start-loads-unchecked
+// .test.js pins this.
 async function resumePlayback() {
     // A singer takes the stage: fade the filler out first, then
     // load the next singer (v3.9.12). v3.9.43: this is an
@@ -5846,7 +6149,11 @@ function drawWaveform() {
             if (peaks && peaks.length) {
                 peak = peaks[Math.min(peaks.length - 1, Math.floor(x / w * peaks.length))] || 0;
             }
-            const half = Math.max(dpr * 0.75, peak * (mid - dpr));
+            // Display headroom: the peak is scaled by the
+            // waveform lib's -5 dB display gain (see
+            // lib/waveform.js) so mastered tracks do not draw
+            // as a solid block; the peaks data is untouched.
+            const half = Math.max(dpr * 0.75, Waveform.scalePeakForDisplay(peak) * (mid - dpr));
             ctx.fillRect(x, mid - half, 1, half * 2);
         }
     };
@@ -6050,6 +6357,33 @@ function wireUI() {
         const url = state.venueId ? ('singer.html?venue=' + encodeURIComponent(state.venueId)) : 'singer.html';
         singerWindow = window.open(url, 'karaoke-singer', 'width=1280,height=720');
     });
+    // Diagnostics menu: the header button toggles the list of
+    // diagnostic pages (CDG Tester, Spotify Tester, Load
+    // Diagnostics). Picking one opens it in its own tab as
+    // before and closes the menu; a click anywhere else, or
+    // Escape, closes it too. Pure show/hide: nothing here touches
+    // playback, so it is safe to use mid-show.
+    const diagBtn = $('diagnosticsBtn');
+    const diagMenu = $('diagnosticsMenu');
+    if (diagBtn && diagMenu) {
+        const closeDiagMenu = () => {
+            diagMenu.hidden = true;
+            diagBtn.setAttribute('aria-expanded', 'false');
+        };
+        diagBtn.addEventListener('click', (e) => {
+            e.stopPropagation();
+            const open = diagMenu.hidden;
+            diagMenu.hidden = !open;
+            diagBtn.setAttribute('aria-expanded', open ? 'true' : 'false');
+        });
+        diagMenu.addEventListener('click', closeDiagMenu);
+        document.addEventListener('click', (e) => {
+            if (!diagMenu.hidden && !e.target.closest('.diag-menu')) closeDiagMenu();
+        });
+        document.addEventListener('keydown', (e) => {
+            if (e.key === 'Escape') closeDiagMenu();
+        });
+    }
     $('editSaveBtn').addEventListener('click', saveEdit);
     // v3.9.52: the queue row's pencil button (edit singer).
     $('editSingerSaveBtn').addEventListener('click', saveEditSinger);
@@ -6771,8 +7105,9 @@ async function init() {
     // become visible again.
     if (!silenceCheckTimer) silenceCheckTimer = setInterval(() => { checkSilenceCutover(); autoMarkSungAt90(); }, SILENCE_CHECK_MS);
     // The trailing-silence onset check rides the same 500 ms
-    // cadence for a hidden tab (tick covers the visible one).
-    if (!audioEndCheckTimer) audioEndCheckTimer = setInterval(checkAudioEndOnset, SILENCE_CHECK_MS);
+    // cadence for a hidden tab (tick covers the visible one),
+    // and the filler pre-load window check rides with it.
+    if (!audioEndCheckTimer) audioEndCheckTimer = setInterval(() => { checkAudioEndOnset(); checkFillerPreload(); }, SILENCE_CHECK_MS);
     // The show link starts in the background (it waits up to 3 s
     // for the dashboard handoff); the player is usable meanwhile.
     initServerLink().catch(() => {});
@@ -6805,7 +7140,7 @@ async function init() {
         loadOverlays, saveOverlays, migrateLogoOverlay, broadcastOverlays,
         resolveVenueId, migrateVenueSettings, updateSingerMirror,
         saveSetting, setFillerStatus, fadeOutFiller, autoMusicOn,
-        sync: { clampSyncMs, trackSyncOffsetMs, systemSyncOffsetMs, effectiveSyncOffsetMs, graphicsPositionSeconds, updateSyncUI, setTrackSyncOffsetMs, setSystemSyncOffsetMs, sanitiseTrack },
+        sync: { clampSyncMs, trackSyncOffsetMs, systemSyncOffsetMs, effectiveSyncOffsetMs, graphicsPositionSeconds, updateSyncUI, setTrackSyncOffsetMs, setSystemSyncOffsetMs, sanitiseTrack, baseOffsetMs: LYRICS_BASE_OFFSET_MS },
         // Tempo + key auto-detection (lib/analysis.js).
         analysis: { analyse: (buf) => AnalysisLib ? AnalysisLib.analyse(buf) : null, maybeAnalyseTrack, setManualBpm, setManualKey, trackHasBpm, trackHasKey },
         isFillerCurrent, onTrackEnded, karaokeSongPlaying,
@@ -6813,7 +7148,11 @@ async function init() {
         checkSilenceCutover, onSilenceCutover, fillerLooksStartable,
         // Trailing-silence onset transition (lib/audioend.js).
         checkAudioEndOnset, noteAudioEnd,
-        getAudioEndConstants: () => ({ minTailS: AUDIO_END_MIN_TAIL_S, thresholdDb: AudioEndLib ? AudioEndLib.THRESHOLD_DB : null, windowMs: AudioEndLib ? AudioEndLib.WINDOW_MS : null }),
+        // Filler pre-load (Dec 5, 2026).
+        checkFillerPreload, cancelFillerPreload,
+        getFillerPreload: () => fillerPreload,
+        seekTo,
+        getAudioEndConstants: () => ({ minTailS: AUDIO_END_MIN_TAIL_S, thresholdDb: AudioEndLib ? AudioEndLib.THRESHOLD_DB : null, windowMs: AudioEndLib ? AudioEndLib.WINDOW_MS : null, fireLeadS: AudioEndLib ? AudioEndLib.FIRE_LEAD_S : null, preloadLeadS: AudioEndLib ? AudioEndLib.PRELOAD_LEAD_S : null }),
         // v3.9.52: Stop vs Pause on the singer display.
         stopPlayback, pausePlayback, isStageStopped: () => stageStopped,
         getSilenceConstants: () => ({ minRemainingS: SILENCE_MIN_REMAINING_S, cutoverMs: SILENCE_CUTOVER_MS, rmsThreshold: SILENCE_RMS_THRESHOLD, checkMs: SILENCE_CHECK_MS }),
