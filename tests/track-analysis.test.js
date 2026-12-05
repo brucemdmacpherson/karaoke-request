@@ -5,11 +5,18 @@
 // detector and then save it to the database?" -- and key
 // detection rides the same pass. The detectors run on the
 // AudioBuffer the player already decoded, off the playback
-// path, at most once per track, and only ever FILL blanks on
-// the record: bpm (manual values flagged and never replaced)
-// and lyrxPitchKey in the library's 1-12, A=1 representation.
-// The host can click the BPM / KEY readouts and correct
-// either by hand.
+// path, at most once per track per detector version, and
+// only ever FILL blanks on the record: bpm (manual values
+// flagged and never replaced) and lyrxPitchKey in the
+// library's 1-12, A=1 representation. The host can click
+// the BPM / KEY readouts and correct either by hand.
+//
+// Detector v2 adds the Krumhansl MINOR profile (v1 tested
+// major only and left minor-centred tracks like "Bop To
+// The Top" with a permanently blank key), logs a key miss
+// with the best score it saw, and stamps each record with
+// analysisVersion so a v1 record with a blank key earns
+// exactly one re-check under v2.
 //
 // The lib tests use synthetic buffers with known tempos
 // (click tracks) and known tonal centres (chord
@@ -142,6 +149,65 @@ test('key: the pitch-class conversion matches the settled A=1 mapping', () => {
     assert.strictEqual(Analysis.keyValueForPitchClass(8), 12, 'Ab');
     assert.strictEqual(Analysis.detectKey(fakeBuffer([new Float32Array(8 * SR)])), null,
         'silence has no key');
+});
+
+// A tone profile shaped like an A-minor tonal centre the
+// major profile fits poorly: strong tonic and minor third,
+// a weak fifth. Detector v1 (major profile only) returned
+// null for this shape: the "Bop To The Top" failure, a real
+// track that got its BPM and a permanently blank key.
+function minorProfileTrack() {
+    const weights = [6.59, 2.60, 4.95, 6.29, 3.19, 4.09, 2.47, 2.69, 1.81, 1.75, 2.39, 4.74];
+    const data = new Float32Array(8 * SR);
+    for (let i = 0; i < data.length; i++) {
+        let v = 0;
+        for (let k = 0; k < 12; k++) v += weights[k] * 0.05 * Math.sin(2 * Math.PI * midiFreq(57 + k) * i / SR);
+        data[i] = v;
+    }
+    return fakeBuffer([data]);
+}
+
+test('key: a minor tonal centre the major profile missed is now detected', () => {
+    const got = Analysis.detectKey(minorProfileTrack());
+    assert.ok(got, 'the minor-shaped profile is detected under v2');
+    assert.strictEqual(got.pitchClass, 9, 'the tonic is A, got pitch class ' + got.pitchClass);
+    assert.strictEqual(got.key, 1, 'A maps to library value 1, got ' + got.key);
+    assert.strictEqual(got.mode, 'minor', 'the win came from the minor profile, got ' + got.mode);
+    // A natural-minor progression: Am Dm E Am.
+    const prog = Analysis.detectKey(chordTrack([[57, 60, 64], [62, 65, 69], [64, 68, 71], [57, 60, 64]], 2, 2));
+    assert.ok(prog, 'A minor progression detected');
+    assert.strictEqual(prog.pitchClass, 9, 'A minor reads as pitch class A, got ' + prog.pitchClass);
+    assert.strictEqual(prog.mode, 'minor', 'the minor progression wins via the minor profile, got ' + prog.mode);
+});
+
+test('key: major detection is unchanged by the minor candidates', () => {
+    const a = Analysis.detectKey(chordTrack([[57, 61, 64], [62, 66, 69], [64, 68, 71], [57, 61, 64]], 2, 2));
+    assert.ok(a, 'A major still detected');
+    assert.strictEqual(a.key, 1, 'A major still reads as A (1)');
+    assert.strictEqual(a.mode, 'major', 'the A major win still comes from the major profile, got ' + a.mode);
+});
+
+test('key: a below-floor miss reports the best score it saw', () => {
+    // All twelve pitch classes at equal strength: a flat
+    // chroma fits no key, major or minor.
+    const data = new Float32Array(8 * SR);
+    for (let i = 0; i < data.length; i++) {
+        let v = 0;
+        for (let k = 0; k < 12; k++) v += 0.05 * Math.sin(2 * Math.PI * midiFreq(57 + k) * i / SR);
+        data[i] = v;
+    }
+    const buf = fakeBuffer([data]);
+    assert.strictEqual(Analysis.detectKey(buf), null, 'a flat chroma is still unknown, not a guess');
+    const detailed = Analysis.detectKeyDetailed(buf);
+    assert.strictEqual(detailed.key, null, 'the detailed result agrees: no key');
+    assert.ok(typeof detailed.best === 'number' && detailed.best > 0 && detailed.best < Analysis.KEY_MIN_CONFIDENCE,
+        'the miss exposes its best score (got ' + detailed.best + '), so the log can say how close it came');
+    const whole = Analysis.analyse(buf);
+    assert.strictEqual(whole.key, null, 'analyse agrees: no key');
+    assert.strictEqual(whole.keyBest, detailed.best, 'analyse carries the same best score for the log line');
+    // Silence has no chroma at all: no score to report.
+    assert.deepStrictEqual(Analysis.detectKeyDetailed(fakeBuffer([new Float32Array(8 * SR)])),
+        { key: null, best: null }, 'silence reports no best score');
 });
 
 test('key input parsing: names, sharps, and numbers; junk rejected', () => {
@@ -389,6 +455,15 @@ async function waitAnalysed(engine, track, ms) {
     return false;
 }
 
+async function waitAnalysisVersion(track, version, ms) {
+    const t0 = Date.now();
+    while (Date.now() - t0 < (ms || 8000)) {
+        if (Number(track.analysisVersion) === version) return true;
+        await sleep(50);
+    }
+    return false;
+}
+
 function stopLink(engine) {
     try { if (engine.state.link) engine.state.link.stop(); } catch (e) {}
 }
@@ -407,10 +482,13 @@ test('player: a track missing both values is analysed once and the results persi
         assert.ok(Math.abs(stored.bpm - 120) <= 3, 'the stored record carries the bpm');
         assert.strictEqual(Number(stored.lyrxPitchKey), 1, 'the stored record carries the key');
         assert.strictEqual(stored.autoAnalysed, true, 'the stored record carries the analysed flag');
+        assert.strictEqual(stored.analysisVersion, Analysis.ANALYSIS_VERSION,
+            'the stored record carries the detector version stamp');
         // Serialize round trip (the IndexedDB / backup shape):
         const out = engine.sync.sanitiseTrack(track);
-        assert.ok(Math.abs(out.bpm - 120) <= 3 && out.autoAnalysed === true && Number(out.lyrxPitchKey) === 1,
-            'bpm, key and the flag survive sanitiseTrack');
+        assert.ok(Math.abs(out.bpm - 120) <= 3 && out.autoAnalysed === true && Number(out.lyrxPitchKey) === 1 &&
+            out.analysisVersion === Analysis.ANALYSIS_VERSION,
+            'bpm, key, the flag and the version stamp survive sanitiseTrack');
     } finally {
         stopLink(engine);
     }
@@ -463,6 +541,67 @@ test('player: a track that already has both values is not analysed again', async
         await sleep(400);
         assert.strictEqual(engine.__putCount(), before, 'no library write: the pass did not run');
         assert.strictEqual(track.bpm, 88, 'bpm untouched');
+        assert.strictEqual(Number(track.lyrxPitchKey), 6, 'key untouched');
+    } finally {
+        stopLink(engine);
+    }
+});
+
+// The Bop To The Top shape, as v1 left it in the library:
+// BPM saved, key blank, autoAnalysed set, and NO version
+// stamp (v1 shipped before the stamp existed). The v2
+// detector earns that record exactly one re-check.
+test('player: a v1-stamped blank-key track gets exactly one re-check under v2', async () => {
+    const engine = await loadEngine();
+    try {
+        const track = await seedTrack(engine, { bpm: 115, autoAnalysed: true });
+        engine.analysis.maybeAnalyseTrack(track, songBuffer());
+        assert.ok(await waitAnalysisVersion(track, Analysis.ANALYSIS_VERSION),
+            'the re-check ran and stamped the current detector version');
+        assert.strictEqual(track.bpm, 115, 'the saved bpm was not re-analyzed or replaced');
+        assert.strictEqual(Number(track.lyrxPitchKey), 1, 'the blank key was filled by the re-check');
+        const stored = engine.__dbTracks().find(t => t.id === 't1');
+        assert.strictEqual(stored.analysisVersion, Analysis.ANALYSIS_VERSION,
+            'the version stamp persisted, so the re-check cannot repeat');
+        // Even if the key were STILL blank after the re-check,
+        // the current detector does not get a second pass.
+        delete track.lyrxPitchKey;
+        const before = engine.__putCount();
+        engine.analysis.maybeAnalyseTrack(track, songBuffer());
+        await sleep(400);
+        assert.strictEqual(engine.__putCount(), before, 'no second pass at the current version');
+        assert.ok(!track.lyrxPitchKey, 'the key stays blank: the lock held');
+    } finally {
+        stopLink(engine);
+    }
+});
+
+test('player: a current-version blank-key track is not re-analysed', async () => {
+    const engine = await loadEngine();
+    try {
+        const track = await seedTrack(engine, {
+            bpm: 115, autoAnalysed: true, analysisVersion: Analysis.ANALYSIS_VERSION
+        });
+        const before = engine.__putCount();
+        engine.analysis.maybeAnalyseTrack(track, songBuffer());
+        await sleep(400);
+        assert.strictEqual(engine.__putCount(), before, 'no library write: the pass did not run');
+        assert.ok(!track.lyrxPitchKey, 'key still blank and untouched');
+    } finally {
+        stopLink(engine);
+    }
+});
+
+test('player: a track with a key never re-runs, whatever its stamp', async () => {
+    const engine = await loadEngine();
+    try {
+        // No version stamp (a v1 record) but the key is
+        // already there: there is nothing for v2 to fill.
+        const track = await seedTrack(engine, { bpm: 115, lyrxPitchKey: 6, autoAnalysed: true });
+        const before = engine.__putCount();
+        engine.analysis.maybeAnalyseTrack(track, songBuffer());
+        await sleep(400);
+        assert.strictEqual(engine.__putCount(), before, 'no library write: the pass did not run');
         assert.strictEqual(Number(track.lyrxPitchKey), 6, 'key untouched');
     } finally {
         stopLink(engine);

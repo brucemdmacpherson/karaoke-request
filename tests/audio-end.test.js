@@ -122,12 +122,15 @@ test('audio end: pure silence and unreadable buffers are undetermined (null)', (
 test('onset predicate: position, tail minimum, and null info', () => {
     const info = { audioEndSec: 6, durationSec: 10, tailSec: 4 };
     // Dec 5, 2026 (second live round): the fire point moved
-    // to audioEnd - FIRE_LEAD_S (1 s ahead of the silence), so
-    // for a 6 s audio end the predicate fires from 5.0 s.
-    assert.strictEqual(AudioEnd.FIRE_LEAD_S, 1.0, 'the fire lead is 1 s');
+    // to audioEnd - FIRE_LEAD_S, ahead of the silence. The
+    // lead shipped at 1 s in v3.9.59; Bruce live-tested it,
+    // called it "a lot better", and fine-tuned it to 2 s the
+    // same day, so for a 6 s audio end the predicate fires
+    // from 4.0 s.
+    assert.strictEqual(AudioEnd.FIRE_LEAD_S, 2.0, 'the fire lead is 2 s');
     assert.strictEqual(AudioEnd.PRELOAD_LEAD_S, 10.0, 'the pre-load lead is 10 s');
-    assert.strictEqual(AudioEnd.onsetReached(4.9, info), false, 'before the fire point');
-    assert.strictEqual(AudioEnd.onsetReached(5.0, info), true, 'at the fire point (audioEnd - 1 s)');
+    assert.strictEqual(AudioEnd.onsetReached(3.9, info), false, 'before the fire point');
+    assert.strictEqual(AudioEnd.onsetReached(4.0, info), true, 'at the fire point (audioEnd - 2 s)');
     assert.strictEqual(AudioEnd.onsetReached(6, info), true, 'at the audio end itself');
     assert.strictEqual(AudioEnd.onsetReached(9, info), true, 'past the onset (a seek into the tail)');
     assert.strictEqual(AudioEnd.onsetReached(6, { audioEndSec: 6, durationSec: 6.5, tailSec: 0.5 }), false,
@@ -387,7 +390,7 @@ test('player: reaching the precomputed audio end ends the track into the filler 
         assert.ok(Math.abs(c.audioEndSec - 6) < 0.06, 'audio end ~6s, got ' + c.audioEndSec);
         assert.ok(Math.abs(c.audioTailSec - 4) < 0.06, 'tail ~4s, got ' + c.audioTailSec);
 
-        engine.setFilterPositionForTest(4.9); // still audible, ahead of the fire point (6 - 1 s)
+        engine.setFilterPositionForTest(3.9); // still audible, ahead of the fire point (6 - 2 s)
         engine.checkAudioEndOnset();
         await sleep(50);
         assert.ok(engine.state.current, 'no transition while the audio is still sounding');

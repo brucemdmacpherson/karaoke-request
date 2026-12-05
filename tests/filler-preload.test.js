@@ -1,9 +1,11 @@
 // Tests for the silence-onset corrections (Dec 5, 2026,
 // second live round on v3.9.58):
 //
-// 1. The onset fires 1 s BEFORE the audio end (the fade-up
-//    lands on the silence instead of trailing it). The lib
-//    predicate side lives in tests/audio-end.test.js.
+// 1. The onset fires BEFORE the audio end (the fade-up
+//    lands on the silence instead of trailing it): 1 s as
+//    first shipped in v3.9.59, fine-tuned to 2 s after
+//    Bruce live-tested that build. The lib predicate side
+//    lives in tests/audio-end.test.js.
 // 2. The onset treats the manual-stop latch as the natural
 //    track end does (clears it): Bruce stopped the filler
 //    during Bop To The Top's load (18:15:36), the latch then
@@ -275,14 +277,14 @@ function logHas(engine, event, detailPart) {
 // --- the Bop To The Top regression -------------------------------------------
 
 test('a stop latch set during the track does not block its onset (Bop To The Top regression)', async () => {
-    decodeTotalSec = 10; decodeAudibleSec = 6; // audioEnd ~6, fire point 5.0
+    decodeTotalSec = 10; decodeAudibleSec = 6; // audioEnd ~6, fire point 4.0
     const engine = await loadEngine();
     try {
         await seedPlayingSong(engine);
         // Bruce pressed Stop filler while this track was
         // loading: the latch is set before the onset arrives.
         engine.state.fillerStopLatch = true;
-        engine.setFilterPositionForTest(5.0); // the fire point: audioEnd - 1 s
+        engine.setFilterPositionForTest(4.0); // the fire point: audioEnd - 2 s
         engine.checkAudioEndOnset();
         await waitFor(() => (engine.state.queue.state.sung || []).length === 1, 'the song to be marked sung at the onset');
         assert.strictEqual(engine.state.fillerStopLatch, false, 'the onset cleared the latch, as the natural end does');
@@ -296,14 +298,14 @@ test('a stop latch set during the track does not block its onset (Bop To The Top
 
 // --- the pre-load --------------------------------------------------------------
 
-test('pre-load stages at audioEnd - 10 s silently and fires at audioEnd - 1 s with no second decode', async () => {
+test('pre-load stages at audioEnd - 10 s silently and fires at audioEnd - 2 s with no second decode', async () => {
     decodeTotalSec = 40; decodeAudibleSec = 30; // audioEnd ~30, tail ~10
     const engine = await loadEngine();
     try {
         await seedPlayingSong(engine);
         const c = engine.state.current;
         assert.ok(Math.abs(c.audioEndSec - 30) < 0.1, 'audio end ~30s, got ' + c.audioEndSec);
-        assert.strictEqual(engine.getAudioEndConstants().fireLeadS, 1, 'fire lead exposed as 1 s');
+        assert.strictEqual(engine.getAudioEndConstants().fireLeadS, 2, 'fire lead exposed as 2 s');
         assert.strictEqual(engine.getAudioEndConstants().preloadLeadS, 10, 'pre-load lead exposed as 10 s');
 
         engine.setFilterPositionForTest(19.5); // before the staging window (20 s)
@@ -320,7 +322,7 @@ test('pre-load stages at audioEnd - 10 s silently and fires at audioEnd - 1 s wi
         assert.strictEqual(engine.state.current.trackId, 't1', 'the karaoke track is still on stage');
         assert.ok(!logHas(engine, 'filler started'), 'nothing audible started during staging');
 
-        engine.setFilterPositionForTest(29.0); // the fire point: audioEnd - 1 s
+        engine.setFilterPositionForTest(28.0); // the fire point: audioEnd - 2 s
         engine.checkAudioEndOnset();
         await waitFor(() => engine.isFillerCurrent(), 'the pre-loaded filler to fire at the onset');
         assert.strictEqual((engine.state.queue.state.sung || []).length, 1, 'the song was marked sung');
