@@ -57,6 +57,7 @@ const state = {
     lastBackupPushAt: 0,
     filler: false,          // filler-music mode (random audio tracks when nothing is queued)
     fillerStatus: '',       // what the filler is doing, or why it did not start; pushed to the dashboard
+    fillerStopLatch: false, // v3.9.57: a manual Stop filler sets this; auto-start stays off until a karaoke track ends (or the tab reloads)
     overlays: [],            // video overlays for the singer display (v3.9.5, LYRX-style)
     // --- Spotify filler (v3.9.6, PKCE, no secret) ------------------
     spotifyTokens: null,     // {accessToken, refreshToken, expiresAt} from IndexedDB ('meta' store)
@@ -356,6 +357,10 @@ function silenceRemainingSeconds(c) {
 // mode when Auto start is on and a source is configured.
 function fillerLooksStartable() {
     if (!autoMusicOn()) return false;
+    // v3.9.57: not while another load is in flight (the host
+    // already cued the next track), and not while a manual Stop
+    // filler latch holds for this gap.
+    if (state.loadingQueueId || state.fillerStopLatch) return false;
     if ((state.settings && state.settings.fillerSource) === 'spotify') {
         return !!state.spotifyTokens && spotifyPremiumOk();
     }
@@ -1298,6 +1303,10 @@ async function playFillerFile(file, fadeMs) {
         setFillerStatus('Could not play filler file ' + file.name + ': ' + (e && e.message ? e.message : e));
         return false;
     }
+    // v3.9.57: the decode above can take seconds on a big file;
+    // if a karaoke track was loaded or started loading meanwhile,
+    // drop this filler file instead of stomping the stage.
+    if (state.current || state.loadingQueueId) return false;
     const label = file.name.replace(/\.[^.]+$/, '');
     const current = {
         item: { queueId: 'filler-' + Date.now().toString(36), trackId: '', artist: '', title: label, singer: '', kind: 'audio', rotation: 0, paused: false },
@@ -1940,7 +1949,38 @@ function loadLog(event, detail) {
     } catch (e) {}
 }
 
+// v3.9.57: one load per queue item at a time. A second Play
+// press for the item already loading used to start a second
+// load from the top: a fresh drive read from byte zero that
+// discarded the in-flight one, so on a slow drive the track
+// could never finish loading at all (the host's Load
+// Diagnostics showed ten load attempts for one track, none
+// completing). A repeat press for the same item and version
+// now waits on the in-flight load instead. A press for a
+// DIFFERENT version of the same queue item (change file) is a
+// new load and supersedes: the generation counter makes the
+// older load drop its result at the end instead of stomping
+// the track the newer load is putting on stage. The load is
+// also marked in flight (state.loadingQueueId) BEFORE the
+// filler fade-out inside the load, so the whole load window
+// reads as karaoke-busy to the filler auto-start gates.
+const inflightLoads = new Map();
+let loadGeneration = 0;
 async function loadTrack(item, autoplay, depth, fadeInMs, fadeOutMs) {
+    const key = item && item.queueId ? item.queueId + '|' + (item.trackId || '') : null;
+    if (key && inflightLoads.has(key)) return inflightLoads.get(key);
+    const gen = ++loadGeneration;
+    if (key && String(item.queueId).indexOf('filler-') !== 0) state.loadingQueueId = item.queueId;
+    const p = loadTrackLoad(item, autoplay, depth, fadeInMs, fadeOutMs, gen);
+    if (key) inflightLoads.set(key, p);
+    try { return await p; }
+    finally {
+        if (key && inflightLoads.get(key) === p) inflightLoads.delete(key);
+        if (key && state.loadingQueueId === item.queueId && !state.current) state.loadingQueueId = null;
+    }
+}
+
+async function loadTrackLoad(item, autoplay, depth, fadeInMs, fadeOutMs, gen) {
     // A singer track always wins over filler, but it fades the
     // filler out instead of cutting it off (v3.9.12, v3.9.27).
     // fadeOutMs is the fade length: CROSSFADE_MS for an
@@ -2030,9 +2070,18 @@ async function loadTrack(item, autoplay, depth, fadeInMs, fadeOutMs) {
                     zip = await JSZip.loadAsync(file);
                 } catch (e) {
                     // Unreadable/corrupt zip: the lazy check fails
-                    // here, before any entry is read. v3.9.57:
-                    // this is the corruption case, so the skip
-                    // marks the track corrupted, not missing.
+                    // here, before any entry is read.
+                    // v3.9.57: a superseded load drops its result
+                    // instead of skipping the queue past the track
+                    // a newer load is putting on stage.
+                    if (gen !== loadGeneration) {
+                        if (state.loadingQueueId === item.queueId) state.loadingQueueId = null;
+                        return false;
+                    }
+                    // v3.9.57: this is the corruption case, so
+                    // the skip below marks the track corrupted,
+                    // not missing (skipBadZipTrack marks it
+                    // from the error passed at the tail).
                     state.loadingQueueId = null;
                     return await skipBadZipTrack(item, track,
                         'Could not open the zip for ' + label + ': ' +
@@ -2078,6 +2127,12 @@ async function loadTrack(item, autoplay, depth, fadeInMs, fadeOutMs) {
                 if (!audioEntry || !cdgEntry) {
                     // No mp3+cdg pair in this zip (or the stored
                     // entries are gone): the track cannot play.
+                    // v3.9.57: same superseded-load guard as the
+                    // unreadable-zip path above.
+                    if (gen !== loadGeneration) {
+                        if (state.loadingQueueId === item.queueId) state.loadingQueueId = null;
+                        return false;
+                    }
                     state.loadingQueueId = null;
                     return await skipBadZipTrack(item, track,
                         'That zip has no mp3+cdg pair inside: ' + label + '.', depth, fadeInMs, fadeOutMs);
@@ -2108,7 +2163,16 @@ async function loadTrack(item, autoplay, depth, fadeInMs, fadeOutMs) {
                         // garbled data) is a corrupt zip, the
                         // same determination as the unopenable
                         // zip above: mark the track corrupted
-                        // and move on to the next singer.
+                        // and move on to the next singer. A
+                        // superseded load still leaves the
+                        // corrupted mark but must not skip the
+                        // queue past the newer load, so the
+                        // generation guard runs first here.
+                        if (gen !== loadGeneration) {
+                            await markTrackCorrupted(track, e);
+                            if (state.loadingQueueId === item.queueId) state.loadingQueueId = null;
+                            return false;
+                        }
                         state.loadingQueueId = null;
                         return await skipBadZipTrack(item, track,
                             'Could not read the zip entries for ' + label + ': ' +
@@ -2201,6 +2265,15 @@ async function loadTrack(item, autoplay, depth, fadeInMs, fadeOutMs) {
         state.loadingQueueId = null;
         loadLog('load failed', e && e.message ? e.message : String(e));
         setStatus('Could not load track: ' + e.message);
+        return false;
+    }
+    // v3.9.57: a newer Play superseded this load while it was
+    // reading (change file to another version, or the host cued
+    // a different singer): drop the result instead of stomping
+    // the track that load is putting on stage.
+    if (gen !== loadGeneration) {
+        if (state.loadingQueueId === item.queueId) state.loadingQueueId = null;
+        loadLog('load superseded', 'a newer load replaced this one before it finished');
         return false;
     }
     // A singer request can carry its own pitch: apply it for this
@@ -2627,20 +2700,28 @@ async function onTrackEnded() {
         // the mode is armed and the filler restarts anyway, so
         // Auto start alone keeps the gap filled.
         if (autoMusicOn() && (state.filler || fillerConfigured())) {
-            await armFillerMode();
-            // v3.9.27: the filler that follows a finished song
-            // fades in over CROSSFADE_MS, the song-to-song
-            // crossfade, not the plain start fade.
-            if (await startFillerTrack(CROSSFADE_MS)) return;
-            // v3.9.53: filler is configured, so a failed restart
-            // gets one retry and then dead air with the reason in
-            // the filler status; Auto start must never hand the
-            // stage to a waiting singer. The fall-through to the
-            // waiting singer below survives only when no filler
-            // is configured at all (v3.9.26).
-            if (fillerConfigured()) {
+            // v3.9.57: a manual Stop filler earlier in this same
+            // gap holds. A filler track ending is the same idle
+            // moment continuing, not a new one, so auto-start
+            // does not restart what the host just stopped. The
+            // latch clears when a karaoke track ends (the karaoke
+            // branch below) or when the tab reloads.
+            if (!state.fillerStopLatch) {
+                await armFillerMode();
+                // v3.9.27: the filler that follows a finished song
+                // fades in over CROSSFADE_MS, the song-to-song
+                // crossfade, not the plain start fade.
                 if (await startFillerTrack(CROSSFADE_MS)) return;
-                return;
+                // v3.9.53: filler is configured, so a failed restart
+                // gets one retry and then dead air with the reason in
+                // the filler status; Auto start must never hand the
+                // stage to a waiting singer. The fall-through to the
+                // waiting singer below survives only when no filler
+                // is configured at all (v3.9.26).
+                if (fillerConfigured()) {
+                    if (await startFillerTrack(CROSSFADE_MS)) return;
+                    return;
+                }
             }
         }
         const waiting = state.queue.state.queue.some(x => !x.paused);
@@ -2654,6 +2735,23 @@ async function onTrackEnded() {
         const res = state.queue.markSung(finished.item.queueId);
         saveQueueSession();
         refreshQueue();
+        // v3.9.57: a karaoke track ending is the genuine new idle
+        // moment, so a manual Stop filler from an earlier gap no
+        // longer holds: clear the stop latch before the filler
+        // gates below run.
+        state.fillerStopLatch = false;
+        // v3.9.57: a load the host already started (Play pressed
+        // on the next singer during this song's final seconds)
+        // owns the stage: do not start the filler over it and do
+        // not cue a second load here. The in-flight load
+        // finishes and plays on its own.
+        if (state.loadingQueueId) {
+            state.current = null;
+            trackEnding = false;
+            broadcastQueue();
+            updatePlayBtn();
+            return;
+        }
         // Auto music (v3.9.12): when it is on and filler mode is
         // on, the filler fills the gap after every song, even when
         // singers are waiting. The next singer starts when the
@@ -3678,7 +3776,12 @@ async function applyServerCommand(cmd) {
             // idle gap without a Start Filler push first.
             await saveSetting('autoMusic', !!cmd.on);
             applySettingsToUI();
-            if (cmd.on && fillerConfigured() && !state.current && !state.spotifyFillerPlaying) {
+            // v3.9.57: karaokeBusy (not just state.current) gates
+            // the immediate start, and a manual Stop filler latch
+            // holds for the rest of the gap: flipping Auto start
+            // on does not resurrect a filler the host just
+            // stopped, and never starts one over a loading track.
+            if (cmd.on && fillerConfigured() && !karaokeBusy() && !state.spotifyFillerPlaying && !state.fillerStopLatch) {
                 await armFillerMode();
                 await startFillerTrack();
             }
@@ -3990,6 +4093,21 @@ function isFillerCurrent() {
         String(state.current.item.queueId || '').indexOf('filler-') === 0);
 }
 
+// v3.9.57: is a karaoke track occupying the stage in ANY part of
+// its cycle: loading (an in-flight load counts from the moment
+// Play is pressed), loaded/cued, playing, or paused? The filler
+// auto-start gates used to test only state.current, which is
+// assigned at the END of a load (finishLoad), so the whole load
+// window (fade-out, drive read, unzip, decode: 6-27 s on the
+// host's external drive) looked exactly like an idle gap and an
+// automatic start could fire into it, fight the load, and leave
+// filler playing that Stop could not kill (Bruce live, Dec 5
+// 2026). Every automatic filler start now gates on this.
+function karaokeBusy() {
+    if (state.loadingQueueId) return true;
+    return !!(state.current && !isFillerCurrent());
+}
+
 // Auto music (v3.9.12): the master switch for automatic filler.
 // Defaults on; the setting is per venue, like the filler source.
 function autoMusicOn() {
@@ -4085,7 +4203,11 @@ async function fadeOutFillerInner(ms) {
 // start from silence, CROSSFADE_MS when this filler follows a
 // song that just ended.
 async function startFillerTrack(fadeMs) {
-    if (!state.filler || state.current) return false;
+    // v3.9.57: a karaoke load in flight blocks the start too,
+    // not just a loaded track: state.current stays null for the
+    // whole load, so without the loading test an automatic start
+    // fired into the load window (Bruce live, Dec 5 2026).
+    if (!state.filler || state.current || state.loadingQueueId) return false;
     if (state.spotifyFillerPlaying) return false;
     if ((state.settings && state.settings.fillerSource) === 'spotify') {
         return startSpotifyFiller(fadeMs);
@@ -4109,6 +4231,12 @@ async function startFillerTrack(fadeMs) {
         setFillerStatus('Pick a filler folder in the player settings to use local filler music.');
         return false;
     }
+    // v3.9.57: re-check at land time. The awaits above (folder
+    // restore, file pick) can span the moment the host presses
+    // Play on a singer; a start that was legitimate when it
+    // began must not land on top of the load that began
+    // meanwhile.
+    if (state.current || state.loadingQueueId) return false;
     return playFillerFile(file, fadeMs);
 }
 
@@ -4155,13 +4283,19 @@ async function setFiller(on) {
     await saveSetting('filler', state.filler);
     updateFillerToggleBtn();
     if (state.filler) {
+        // v3.9.57: turning the filler on by hand is a fresh
+        // instruction: it clears the manual-stop latch.
+        state.fillerStopLatch = false;
         // If a filler track is fading out (a recent Stop), wait
         // for it to finish, then start; otherwise the mode is on
         // but nothing plays.
         if (fillerFadeOutPromise) await fillerFadeOutPromise;
-        if (!state.current && !state.spotifyFillerPlaying) {
+        // v3.9.57: a karaoke load in flight blocks the immediate
+        // start too (the mode still turns on, and the filler
+        // takes the gap when that song ends).
+        if (!state.current && !state.loadingQueueId && !state.spotifyFillerPlaying) {
             await startFillerTrack();
-        } else if (state.current && !isFillerCurrent()) {
+        } else if ((state.current || state.loadingQueueId) && !isFillerCurrent()) {
             // v3.9.34: a song is loaded (playing or paused), so
             // the filler cannot start over it. The mode is on
             // and the button flips, but nothing audible used to
@@ -4179,6 +4313,15 @@ async function setFiller(on) {
         // a background tab the throttled fade stretched that to
         // a minute. The mode is off now; the fade-out finishes
         // the stop on its own.
+        // v3.9.57: a manual stop latches. Auto start must not
+        // undo it on the same idle moment (the PR #80 arming
+        // paths treated mode-off + configured + nothing playing
+        // as a fresh gap and restarted the filler the host had
+        // just stopped, which is why Stop seemed not to work).
+        // The latch clears when a karaoke track ends, when the
+        // filler is turned back on by hand, or on reload (boot
+        // is a genuine idle moment).
+        state.fillerStopLatch = true;
         fadeOutFiller().catch(() => {});
         setFillerStatus('Filler music is off.');
     }
@@ -4471,6 +4614,14 @@ async function startSpotifyFiller(fadeMs) {
         await client.transferPlayback(deviceId, false);
         await client.setShuffle(deviceId, true);
         await client.setRepeat(deviceId, 'context');
+        // v3.9.57: re-check at land time. Getting here can take
+        // seconds (the SDK connect alone can), and this start may
+        // have been fired fire-and-forget at boot or from a
+        // dashboard toggle; if the host pressed Play on a singer
+        // meanwhile, abandon the start instead of landing filler
+        // on top of the load. Nothing audible has started yet:
+        // the transfer above does not play.
+        if (state.current || state.loadingQueueId) return false;
         const playlistId = state.settings.spotifyPlaylistId || '';
         let label;
         // Fade in from silence once playback starts (v3.9.12).
@@ -4502,6 +4653,14 @@ async function startSpotifyFiller(fadeMs) {
             // of starting a context that cannot play.
             let playlistUris = null;
             try { playlistUris = await client.getPlaylistTrackUris(playlistId); } catch (e) { playlistUris = null; }
+            // v3.9.57: the paginated fetch above is the other
+            // slow window; same land-time re-check before the
+            // play call.
+            if (state.current || state.loadingQueueId) {
+                spotifyFadeLevel = 1;
+                applySpotifyVolume();
+                return false;
+            }
             if (playlistUris && playlistUris.length) {
                 await client.playOn(deviceId, { uris: window.KaraokeSpotify.shuffleUris(playlistUris) });
             } else if (playlistUris) {
@@ -4515,6 +4674,13 @@ async function startSpotifyFiller(fadeMs) {
             label = spotifyPlaylistName(playlistId) || 'Spotify playlist';
         } else {
             const uris = await client.getLikedTrackUris(50);
+            // v3.9.57: same land-time re-check as the playlist
+            // path above, before the play call.
+            if (state.current || state.loadingQueueId) {
+                spotifyFadeLevel = 1;
+                applySpotifyVolume();
+                return false;
+            }
             if (!uris.length) {
                 spotifyFadeLevel = 1;
                 applySpotifyVolume();
@@ -5722,7 +5888,14 @@ async function init() {
     // tab to start filling the gap at boot, arming the mode on
     // the way; a tab that never had Start Filler pushed no
     // longer boots into silence.
-    if (autoMusicOn() && fillerConfigured() && !state.current && !state.spotifyFillerPlaying) {
+    // v3.9.57: the start this fires is fire-and-forget and can
+    // land seconds later (the Spotify SDK connect); the
+    // land-time re-checks inside startFillerTrack /
+    // startSpotifyFiller / playFillerFile are what keep a late
+    // landing off a karaoke load the host started meanwhile.
+    // The latch cannot be set this early in a fresh tab, but
+    // the test is here so every automatic path reads the same.
+    if (autoMusicOn() && fillerConfigured() && !karaokeBusy() && !state.spotifyFillerPlaying && !state.fillerStopLatch) {
         armFillerMode().then(() => startFillerTrack()).catch(() => {});
     }
     decoder.render(cdgCtx);
@@ -5766,7 +5939,7 @@ async function init() {
         setPendingReason,
         singerCapError,
         syncBody, catalogForPush, backupForPush, updateServerSongbookSet,
-        setFiller, startFillerTrack, writeBackXml, restoreBackup,
+        setFiller, startFillerTrack, karaokeBusy, writeBackXml, restoreBackup,
         backupNow, resumePlayback, bumpCatalogVersion,
         loadOverlays, saveOverlays, migrateLogoOverlay, broadcastOverlays,
         resolveVenueId, migrateVenueSettings, updateSingerMirror,
