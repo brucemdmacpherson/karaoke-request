@@ -2326,20 +2326,13 @@ function finishLoad(current, autoplay) {
     $('nowLine').appendChild(document.createTextNode(
         (current.artist ? current.artist + ' - ' : '') + current.title +
         (current.album ? ' (' + current.album + ')' : '')));
-    // v3.9.54: the Next up line and the queued-songs strip under
-    // the preview belong to a singer song on stage. A filler
-    // track is not a singer song: while it plays (and whenever
-    // nothing is playing, see the guard in tick) queued singers
-    // appear ONLY in the ticker, never on these lines.
-    if (String(current.item && current.item.queueId || '').indexOf('filler-') === 0) {
-        $('nextLine').textContent = '';
-        $('nextSingersLine').textContent = '';
-    } else {
-        $('nextLine').textContent = nextSingerName() ? 'Next up: ' + nextSingerName() : '';
-        $('nextSingersLine').textContent = nextSingers(3).map(q =>
-            (q.singer || 'Next singer') + ' - ' + (q.artist ? q.artist + ' - ' : '') + q.title
-        ).join('  |  ');
-    }
+    // v3.9.56: there are no Next up lines under the preview any
+    // more (Bruce, Dec 5 2026: the queue panel is right beside
+    // the preview, so the "Next up:" line and the queued-songs
+    // strip that used to render here are gone entirely). The
+    // current-singer line above is the only line under the
+    // preview; who is next lives in the queue panel and in the
+    // singer display's ticker, both untouched.
     $('progress').max = state.duration || 0;
     $('progress').value = 0;
     updateProgress();
@@ -2463,18 +2456,6 @@ function autoMarkSungAt90() {
 
 function tick() {
     const c = state.current;
-    // v3.9.54: idle means no Next up line and no queued-songs
-    // strip under the preview, whatever path cleared the track
-    // (a queue remove, a dashboard mark-sung, a clear: several
-    // of those set "Nothing playing" without clearing these
-    // lines, so the last song's Next up lingered over an idle
-    // screen). While idle or on filler, queued singers appear
-    // ONLY in the ticker. Enforced here, every frame, so no
-    // path can leak them back.
-    if (!c || isFillerCurrent()) {
-        if ($('nextLine').textContent) $('nextLine').textContent = '';
-        if ($('nextSingersLine').textContent) $('nextSingersLine').textContent = '';
-    }
     if (c) {
         const pos = currentPosition();
         if (state.playing) {
@@ -2524,8 +2505,6 @@ async function onTrackEnded() {
     if (finished.item && String(finished.item.queueId || '').indexOf('filler-') === 0) {
         state.current = null;
         $('nowLine').textContent = 'Nothing playing';
-        $('nextLine').textContent = '';
-        $('nextSingersLine').textContent = '';
         $('lyricsBox').style.display = 'none';
         // v3.9.39: tell the singer display the track is over. The
         // queue message below already carries idle:true, but the
@@ -2649,8 +2628,6 @@ async function onTrackEnded() {
         // A following singer replaces this line when it loads.
         $('nowLine').textContent = (fillerFailedAtSongEnd && state.fillerStatus)
             ? state.fillerStatus : 'Nothing playing';
-        $('nextLine').textContent = '';
-        $('nextSingersLine').textContent = '';
         $('lyricsBox').style.display = 'none';
         broadcastState();
         broadcastQueue();
@@ -2659,8 +2636,6 @@ async function onTrackEnded() {
     } else {
         state.current = null;
         $('nowLine').textContent = 'Nothing playing';
-        $('nextLine').textContent = '';
-        $('nextSingersLine').textContent = '';
         $('lyricsBox').style.display = 'none';
         // v3.9.39: tell the singer display the track is over, so
         // the preview clears the CDG canvas back to the background
