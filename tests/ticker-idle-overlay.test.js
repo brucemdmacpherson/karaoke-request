@@ -15,6 +15,9 @@
 //    idle (or on filler), queued singers appear ONLY in the
 //    ticker; tick() now enforces the clearing every frame and
 //    finishLoad no longer fills the lines for a filler track.
+//    v3.9.56: Bruce then removed the two lines entirely (the
+//    queue panel sits right beside the preview), so the last
+//    test below now pins their absence instead of the clearing.
 // 3. A bottom-anchored graphic overlay floated 60px above the
 //    bottom of the singer display so it would clear the ticker.
 //    Bruce wants it at the very bottom, ON TOP OF the ticker:
@@ -92,17 +95,17 @@ test('the overlay layer paints above the ticker, and the ticker keeps its v3.9.5
         'the ticker keeps bottom: 0 and zero top margin');
 });
 
-test('idle lines: tick enforces the clearing and finishLoad keeps filler off the Next up lines', () => {
-    const tick = APP_JS.match(/function tick\(\) \{[\s\S]*?\n\}/);
-    assert.ok(tick, 'expected to find tick in app.js');
-    assert.ok(tick[0].includes('if (!c || isFillerCurrent())'),
-        'tick must clear the next lines whenever nothing (or only filler) is playing');
-    assert.ok(tick[0].includes("$('nextSingersLine').textContent = '';"),
-        'tick must clear the queued-songs strip while idle');
-    assert.ok(APP_JS.includes("indexOf('filler-') === 0"),
-        'finishLoad must recognise a filler track');
+test('no Next up lines under the preview at all (v3.9.56: removed, the queue panel is beside it)', () => {
+    const html = fs.readFileSync(path.join(PLAYER, 'index.html'), 'utf8');
+    assert.ok(!html.includes('id="nextLine"'), 'the Next up element is gone from the player page');
+    assert.ok(!html.includes('id="nextSingersLine"'), 'the queued-songs strip element is gone from the player page');
+    assert.ok(!APP_JS.includes('nextLine'), 'app.js never touches a Next up line');
+    assert.ok(!APP_JS.includes('nextSingersLine'), 'app.js never touches the queued-songs strip');
+    assert.ok(html.includes('id="nowLine"'), 'the current-singer line stays');
     const finish = APP_JS.match(/function finishLoad\(current, autoplay\) \{[\s\S]*?\n\}/);
     assert.ok(finish, 'expected to find finishLoad in app.js');
-    assert.ok(finish[0].includes("$('nextLine').textContent = '';"),
-        'finishLoad must clear the Next up line for a filler track');
+    assert.ok(finish[0].includes("(current.album ? ' (' + current.album + ')' : '')"),
+        'finishLoad still builds the current-singer line with the album');
+    assert.ok(APP_JS.includes('function nextSingers(count)'),
+        'the next-singers list behind the singer display ticker is untouched');
 });
