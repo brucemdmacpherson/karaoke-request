@@ -700,11 +700,18 @@ function currentPosition() {
 
 // --- audio/lyrics sync (lib/sync.js) ---------------------------------------
 // The graphics clock is shifted, never the audio. Effective
-// offset = the loaded track's saved syncOffsetMs + the player
-// systemSyncOffsetMs setting. Positive = graphics later, so the
-// graphics position is the audio position minus the offset
-// (see lib/sync.js for the sign note).
+// offset = a baked-in +200 ms base (LYRICS_BASE_OFFSET_MS: a
+// measured global correction from Bruce's live test, Dec 5
+// 2026; the lyrics ran 200 ms ahead of the audio on every
+// track with both sliders at 0) + the loaded track's saved
+// syncOffsetMs + the player systemSyncOffsetMs setting. The
+// base is not a slider and never shows on one: the System sync
+// slider still starts at / displays 0 with the base underneath
+// it. Positive = graphics later, so the graphics position is
+// the audio position minus the offset (see lib/sync.js for the
+// sign note).
 const SyncLib = window.KaraokeSync || null;
+const LYRICS_BASE_OFFSET_MS = SyncLib && typeof SyncLib.BASE_OFFSET_MS === 'number' ? SyncLib.BASE_OFFSET_MS : 200;
 function clampSyncMs(v) { return SyncLib ? SyncLib.clampOffsetMs(v) : (isFinite(Number(v)) ? Math.max(-300, Math.min(300, Math.round(Number(v)))) : 0); }
 function trackSyncOffsetMs() {
     const c = state.current;
@@ -717,8 +724,11 @@ function systemSyncOffsetMs() {
     return clampSyncMs(state.settings ? state.settings.systemSyncOffsetMs : 0);
 }
 function effectiveSyncOffsetMs() {
-    return SyncLib ? SyncLib.effectiveOffsetMs(trackSyncOffsetMs(), systemSyncOffsetMs())
-        : trackSyncOffsetMs() + systemSyncOffsetMs();
+    // The baked-in base rides underneath both sliders (see the
+    // section header): with track and system at 0 the graphics
+    // still shift by LYRICS_BASE_OFFSET_MS.
+    return SyncLib ? SyncLib.effectiveWithBaseMs(trackSyncOffsetMs(), systemSyncOffsetMs())
+        : LYRICS_BASE_OFFSET_MS + trackSyncOffsetMs() + systemSyncOffsetMs();
 }
 function graphicsPositionSeconds(audioPos) {
     const eff = effectiveSyncOffsetMs();
@@ -947,7 +957,13 @@ const DEFAULT_SETTINGS = {
     // queue, and fills the gap until the host starts the next
     // singer. When off, the filler only plays when the host
     // starts it by hand.
-    autoMusic: true,
+    // The default is OFF and loadSettings forces it off on
+    // every load (see there): Bruce (Dec 5, 2026) wants Auto
+    // start to LOAD UNCHECKED, because a tab that booted with
+    // it on armed the filler at boot and the room got filler
+    // before anyone touched anything. Checking the box turns
+    // it on for the session; a reload starts unchecked again.
+    autoMusic: false,
     // Filler mode (v3.9.37): whether filler music is on at all.
     // It used to live only in memory (state.filler, default
     // false), so a tab reload silently turned the filler off
@@ -1042,6 +1058,17 @@ async function loadSettings() {
             if (v !== undefined) state.settings[key] = v;
         }
     } catch (e) { /* settings stay default */ }
+    // Auto start loads UNCHECKED (Bruce, Dec 5 2026): whatever
+    // a previous session stored, a fresh player load starts
+    // with auto music off, so the boot resume below can never
+    // arm or start the filler before the host touches anything
+    // (his live log showed the filler starting at every boot
+    // because the setting had persisted on). The stored value
+    // is deliberately NOT honored here and NOT written back:
+    // checking the box (or the dashboard toggle) turns it on
+    // for this session through saveSetting as usual, and the
+    // next reload starts unchecked again.
+    state.settings.autoMusic = false;
     // v3.9.37: restore the filler mode with the settings, so a
     // tab reload keeps it exactly as the host left it. It must
     // land before applySettingsToUI, which paints the filler
@@ -4868,7 +4895,10 @@ function karaokeBusy() {
 }
 
 // Auto music (v3.9.12): the master switch for automatic filler.
-// Defaults on; the setting is per venue, like the filler source.
+// The setting is per venue, like the filler source, but it is
+// session-scoped in effect: loadSettings forces it off on
+// every load (Auto start loads unchecked), so this only reads
+// true after the host checks the box in this session.
 function autoMusicOn() {
     return state.settings ? !!state.settings.autoMusic : true;
 }
@@ -5808,6 +5838,12 @@ async function initSpotify() {
 // Resume the current track (the Play button and the dashboard's
 // resume command share this). A filler track playing means "no
 // singer is singing": stop it and start the next singer instead.
+// Contract (Bruce, Dec 5 2026): Play ONLY plays the karaoke
+// track. This path, loadNowPlaying, and loadTrack must never
+// arm or start the filler; the only filler interaction allowed
+// here is stopping a filler that is already playing so the
+// singer takes the stage. tests/auto-start-loads-unchecked
+// .test.js pins this.
 async function resumePlayback() {
     // A singer takes the stage: fade the filler out first, then
     // load the next singer (v3.9.12). v3.9.43: this is an
@@ -6091,7 +6127,11 @@ function drawWaveform() {
             if (peaks && peaks.length) {
                 peak = peaks[Math.min(peaks.length - 1, Math.floor(x / w * peaks.length))] || 0;
             }
-            const half = Math.max(dpr * 0.75, peak * (mid - dpr));
+            // Display headroom: the peak is scaled by the
+            // waveform lib's -5 dB display gain (see
+            // lib/waveform.js) so mastered tracks do not draw
+            // as a solid block; the peaks data is untouched.
+            const half = Math.max(dpr * 0.75, Waveform.scalePeakForDisplay(peak) * (mid - dpr));
             ctx.fillRect(x, mid - half, 1, half * 2);
         }
     };
@@ -6295,6 +6335,33 @@ function wireUI() {
         const url = state.venueId ? ('singer.html?venue=' + encodeURIComponent(state.venueId)) : 'singer.html';
         singerWindow = window.open(url, 'karaoke-singer', 'width=1280,height=720');
     });
+    // Diagnostics menu: the header button toggles the list of
+    // diagnostic pages (CDG Tester, Spotify Tester, Load
+    // Diagnostics). Picking one opens it in its own tab as
+    // before and closes the menu; a click anywhere else, or
+    // Escape, closes it too. Pure show/hide: nothing here touches
+    // playback, so it is safe to use mid-show.
+    const diagBtn = $('diagnosticsBtn');
+    const diagMenu = $('diagnosticsMenu');
+    if (diagBtn && diagMenu) {
+        const closeDiagMenu = () => {
+            diagMenu.hidden = true;
+            diagBtn.setAttribute('aria-expanded', 'false');
+        };
+        diagBtn.addEventListener('click', (e) => {
+            e.stopPropagation();
+            const open = diagMenu.hidden;
+            diagMenu.hidden = !open;
+            diagBtn.setAttribute('aria-expanded', open ? 'true' : 'false');
+        });
+        diagMenu.addEventListener('click', closeDiagMenu);
+        document.addEventListener('click', (e) => {
+            if (!diagMenu.hidden && !e.target.closest('.diag-menu')) closeDiagMenu();
+        });
+        document.addEventListener('keydown', (e) => {
+            if (e.key === 'Escape') closeDiagMenu();
+        });
+    }
     $('editSaveBtn').addEventListener('click', saveEdit);
     // v3.9.52: the queue row's pencil button (edit singer).
     $('editSingerSaveBtn').addEventListener('click', saveEditSinger);
@@ -7051,7 +7118,7 @@ async function init() {
         loadOverlays, saveOverlays, migrateLogoOverlay, broadcastOverlays,
         resolveVenueId, migrateVenueSettings, updateSingerMirror,
         saveSetting, setFillerStatus, fadeOutFiller, autoMusicOn,
-        sync: { clampSyncMs, trackSyncOffsetMs, systemSyncOffsetMs, effectiveSyncOffsetMs, graphicsPositionSeconds, updateSyncUI, setTrackSyncOffsetMs, setSystemSyncOffsetMs, sanitiseTrack },
+        sync: { clampSyncMs, trackSyncOffsetMs, systemSyncOffsetMs, effectiveSyncOffsetMs, graphicsPositionSeconds, updateSyncUI, setTrackSyncOffsetMs, setSystemSyncOffsetMs, sanitiseTrack, baseOffsetMs: LYRICS_BASE_OFFSET_MS },
         // Tempo + key auto-detection (lib/analysis.js).
         analysis: { analyse: (buf) => AnalysisLib ? AnalysisLib.analyse(buf) : null, maybeAnalyseTrack, setManualBpm, setManualKey, trackHasBpm, trackHasKey },
         isFillerCurrent, onTrackEnded, karaokeSongPlaying,

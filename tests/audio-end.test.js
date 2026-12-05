@@ -364,6 +364,9 @@ async function seedPlayingSong(engine, extraItems) {
         engine.state.queue.state.queue.push(extra.item);
     }
     engine.state.queue.state.nowPlaying = 'q1';
+    // Auto start now loads unchecked (the host enables it for
+    // the session): these scenarios run with it on.
+    await engine.saveSetting('autoMusic', true);
     await engine.setFiller(true);
     await engine.loadTrack(item, true);
     assert.ok(engine.state.current, 'track loaded');
