@@ -9,16 +9,20 @@
 // per bucket, normalised so the loudest bucket is 1. No extra
 // file reads and no extra decode.
 //
-// BPM: NO library track record carries a BPM today. The LYRX
-// XML import (trackRecordFromXml in app.js) reads id, arti,
-// titl, genr, fnam, albm, trck, mediatype, pitch_key,
-// explicit, ostatus and duration_ms -- there is no bpm / tempo
-// attribute in the XML field set, none in the fixture XML the
-// write-back lib mirrors, and no bpm field on the records the
-// server keeps (server.js sanitises lyrxPitchKey / durationMs
-// only). bpmLabel therefore only formats a value when a record
-// actually carries one (a future bpm / lyrxBpm / tempo field);
-// it never estimates or detects a tempo from the audio.
+// BPM: no library track record carries a BPM from the
+// import. The LYRX XML import (trackRecordFromXml in app.js)
+// reads id, arti, titl, genr, fnam, albm, trck, mediatype,
+// pitch_key, explicit, ostatus and duration_ms -- there is
+// no bpm / tempo attribute in the XML field set, none in the
+// fixture XML the write-back lib mirrors, and no bpm field on
+// the records the server keeps (server.js sanitises
+// lyrxPitchKey / durationMs only). The value reaches the
+// record another way: the player's own detector
+// (lib/analysis.js) estimates the tempo from the decoded
+// audio in a background pass and saves it, or the host clicks
+// the readout and types one in. bpmLabel itself still only
+// FORMATS a value the record actually carries (bpm / lyrxBpm
+// / tempo); it never estimates or detects anything.
 (function (root, factory) {
     if (typeof module !== 'undefined' && module.exports) module.exports = factory();
     else root.KaraokeWaveform = factory();

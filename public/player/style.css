@@ -211,6 +211,10 @@ main {
 .wave-meta { display: flex; gap: 28px; justify-content: center; align-items: center; flex-wrap: wrap; margin-top: 6px; color: #777; font-size: 13px; letter-spacing: 1px; }
 .wave-meta .wave-meta-item span { color: #ddd; font-size: 15px; letter-spacing: 0; margin-left: 6px; }
 #timeLabel { min-width: 110px; display: inline-block; text-align: left; }
+/* BPM / KEY values are click-to-edit (the host corrects the
+   detector, or fills a value in by hand). */
+#bpmLabel, #keyLabel { cursor: pointer; }
+.wave-meta-edit { background: #141414; color: #ddd; border: 1px solid #555; border-radius: 4px; font-size: 15px; margin-left: 6px; padding: 1px 4px; }
 .pitch { display: flex; gap: 8px; justify-content: center; align-items: center; flex-wrap: wrap; margin-top: 8px; }
 .pitch .value { font-size: 22px; font-weight: bold; min-width: 90px; color: #ffd23f; }
 input[type="range"] { accent-color: #ffd23f; }

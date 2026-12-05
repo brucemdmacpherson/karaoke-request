@@ -31,6 +31,7 @@ const KeyName = window.KaraokeKeyName;
 const Waveform = window.KaraokeWaveform;
 const AudioEndLib = window.KaraokeAudioEnd || null;
 const AddTracks = window.KaraokeAddTracks;
+const AnalysisLib = window.KaraokeAnalysis || null;
 
 // --- state -------------------------------------------------------------
 const state = {
@@ -1839,6 +1840,20 @@ function sanitiseTrack(rec) {
     // it persists through IndexedDB and (via backupForPush, which
     // also goes through this shape) the server library backup.
     out.syncOffsetMs = clampSyncMs(rec ? rec.syncOffsetMs : 0);
+    // Detected / manual BPM (lib/analysis.js): normalised the
+    // same way. bpmManual marks a value the host typed in, so
+    // detection never replaces it; autoAnalysed marks that the
+    // one-time detection pass has run for this track.
+    const bpmVal = Number(rec ? rec.bpm : NaN);
+    if (isFinite(bpmVal) && bpmVal > 0) {
+        out.bpm = Math.round(bpmVal * 100) / 100;
+        out.bpmManual = !!(rec && rec.bpmManual);
+    } else {
+        delete out.bpm;
+        delete out.bpmManual;
+    }
+    if (rec && rec.autoAnalysed) out.autoAnalysed = true;
+    else delete out.autoAnalysed;
     return out;
 }
 
@@ -2709,6 +2724,142 @@ async function recordKnownDuration(trackId, seconds) {
     } catch (e) {}
 }
 
+// --- tempo + key auto-detection (lib/analysis.js) -------------
+// Bruce (Dec 5, 2026): "Are we able to build our own BPM
+// detector and then save it to the database?" No library
+// record carries a BPM (the LYRX XML has no bpm field) and
+// most have no pitch_key, so the waveform's TIME / BPM / KEY
+// row showed dashes. The player already decodes each track's
+// full audio, so a one-time background pass estimates the
+// tempo (onset-flux autocorrelation) and the key (chroma
+// profile correlation) from that buffer and saves them onto
+// the track record: bpm (with bpmManual for host-typed
+// values) and lyrxPitchKey in the library's own 1-12, A=1
+// representation, both through sanitiseTrack, so they persist
+// to IndexedDB and the server backup and the row just reads
+// them back.
+//
+// WHEN it runs matters: never on the playback critical path.
+// The pass is scheduled (requestIdleCallback, setTimeout
+// fallback) from buildWarmCache (prefetch: background by
+// nature) and from finishLoad (after the load, alongside the
+// playback start), and it only ever runs ONCE per track: the
+// record's autoAnalysed flag is set and persisted when the
+// pass completes, whatever it found. It only FILLS blanks: a
+// track with a BPM or a pitch key already (imported, detected
+// earlier, or typed in by the host) is never re-analyzed for
+// that field, and a manual value is never overwritten. The
+// key estimate is a tonic pitch class only (no major/minor in
+// the display); relative-minor and dominant confusion are its
+// known error modes, which is why the KEY readout is editable.
+const analysisInFlight = new Set();
+
+function trackHasBpm(track) {
+    if (!track) return false;
+    const n = Number(track.bpm);
+    return isFinite(n) && n > 0;
+}
+
+function trackHasKey(track) {
+    if (!track) return false;
+    const n = Number(track.lyrxPitchKey);
+    return isFinite(n) && n >= 1 && n <= 12;
+}
+
+function maybeAnalyseTrack(track, audioBuffer) {
+    if (!AnalysisLib || !track || !audioBuffer) return;
+    if (track.autoAnalysed) return;
+    if (trackHasBpm(track) && trackHasKey(track)) return;
+    if (analysisInFlight.has(track.id)) return;
+    analysisInFlight.add(track.id);
+    const run = async () => {
+        try {
+            let result = null;
+            try { result = AnalysisLib.analyse(audioBuffer); } catch (e) { result = null; }
+            const label = (track.artist ? track.artist + ' - ' : '') + track.title;
+            let changed = false;
+            if (result && result.bpm && !trackHasBpm(track)) {
+                track.bpm = result.bpm.bpm;
+                track.bpmManual = false;
+                changed = true;
+                loadLog('bpm detected', 'bpm=' + result.bpm.bpm.toFixed(2) +
+                    '; confidence=' + result.bpm.confidence.toFixed(2) + '; track=' + label);
+            }
+            if (result && result.key && !trackHasKey(track)) {
+                track.lyrxPitchKey = result.key.key;
+                changed = true;
+                loadLog('key detected', 'key=' + (KeyName ? KeyName.keyName(result.key.key) : result.key.key) +
+                    '; confidence=' + result.key.confidence.toFixed(2) + '; track=' + label);
+            }
+            if (!changed) {
+                loadLog('track analysis', 'no confident bpm or key found; track=' + label);
+            }
+            // The pass has run for this track, whatever it
+            // found: never spend the analysis on it again.
+            track.autoAnalysed = true;
+            try { await DB.putTrack(sanitiseTrack(track)); } catch (e) {}
+            if (changed) {
+                markBackupDirty();
+                // If this track is on stage, its row values
+                // just changed under the waveform.
+                if (state.current && state.current.trackId === track.id) {
+                    waveformDrawnSig = '';
+                    drawWaveform();
+                }
+            }
+        } catch (e) {
+            // Detection is best-effort: a failure must never
+            // disturb playback or the library.
+        } finally {
+            analysisInFlight.delete(track.id);
+        }
+    };
+    if (typeof requestIdleCallback === 'function') {
+        try { requestIdleCallback(() => { run(); }, { timeout: 5000 }); return; } catch (e) {}
+    }
+    setTimeout(() => { run(); }, 0);
+}
+
+// The host's own BPM for a track (the TIME / BPM / KEY row
+// edit): saved as a manual value, which detection never
+// replaces. Returns false for an unusable value.
+async function setManualBpm(trackId, value) {
+    const track = state.libraryById ? state.libraryById.get(trackId) : null;
+    const n = Number(value);
+    if (!track || !isFinite(n) || n < 20 || n > 400) return false;
+    track.bpm = Math.round(n * 100) / 100;
+    track.bpmManual = true;
+    try { await DB.putTrack(sanitiseTrack(track)); } catch (e) {}
+    markBackupDirty();
+    loadLog('bpm set manually', 'bpm=' + track.bpm.toFixed(2) + '; track=' +
+        (track.artist ? track.artist + ' - ' : '') + track.title);
+    if (state.current && state.current.trackId === track.id) {
+        waveformDrawnSig = '';
+        drawWaveform();
+    }
+    return true;
+}
+
+// The host's own key for a track (same row edit): a note
+// name ('Bb', 'F#') or a number 1-12, saved into the same
+// lyrxPitchKey field the import uses. Detection only fills
+// blanks, so a manual key is never replaced.
+async function setManualKey(trackId, input) {
+    const track = state.libraryById ? state.libraryById.get(trackId) : null;
+    const v = (KeyName && KeyName.parseKeyInput) ? KeyName.parseKeyInput(input) : null;
+    if (!track || !v) return false;
+    track.lyrxPitchKey = v;
+    try { await DB.putTrack(sanitiseTrack(track)); } catch (e) {}
+    markBackupDirty();
+    loadLog('key set manually', 'key=' + (KeyName ? KeyName.keyName(v) : v) + '; track=' +
+        (track.artist ? track.artist + ' - ' : '') + track.title);
+    if (state.current && state.current.trackId === track.id) {
+        waveformDrawnSig = '';
+        drawWaveform();
+    }
+    return true;
+}
+
 function finishLoad(current, autoplay) {
     state.loadingQueueId = null;
     stopNode();
@@ -2803,6 +2954,15 @@ function finishLoad(current, autoplay) {
     // v3.9.56: with this track on stage, start pre-reading the
     // next one in the background (see maybePrefetchNext).
     maybePrefetchNext();
+    // Tempo + key detection for this track, scheduled off the
+    // playback path (see maybeAnalyseTrack): a no-op for a
+    // track that already carries both values or was analysed
+    // before, and for a prefetched track the prefetch already
+    // scheduled it.
+    if (current.audioBuffer && current.trackId) {
+        const libTrack = state.libraryById ? state.libraryById.get(current.trackId) : null;
+        if (libTrack) maybeAnalyseTrack(libTrack, current.audioBuffer);
+    }
     return true;
 }
 
@@ -5606,9 +5766,14 @@ async function initServerLink() {
 // waveform, the TIME / BPM / KEY row: TIME is the position
 // (tenths) and duration, KEY is the stored pitch_key through
 // the settled flat mapping (lib/keyname.js), and BPM shows
-// only a value the track record actually carries -- no record
-// carries one today (the LYRX XML has no bpm field), so it
-// shows a dash. Nothing is detected or estimated.
+// the value the track record carries. No record carries one
+// from the import (the LYRX XML has no bpm field); the value
+// appears once the player's own detector (lib/analysis.js)
+// has estimated it from the decoded audio and saved it to the
+// record, or the host has typed one in. This display never
+// estimates anything itself: it formats what the record
+// holds, and a record with nothing shows a dash. Clicking
+// the BPM or KEY value edits it (wireMetaEdit).
 const waveformPeaksCache = new Map(); // trackId -> Float32Array peaks
 let waveformDrawnSig = '';             // last drawn signature (skip no-change redraws)
 let waveformScrubFraction = null;      // seek drag position, while state.seeking
@@ -5770,7 +5935,45 @@ function bindSetting(id, key, parse) {
     });
 }
 
+// Click-to-edit for the BPM and KEY values in the TIME /
+// BPM / KEY row: clicking the value swaps it for a small
+// input; Enter or blur saves (through setManualBpm /
+// setManualKey, so the value lands on the track record as a
+// manual value detection never replaces), Escape cancels.
+// Only a loaded karaoke track can be edited.
+function wireMetaEdit(labelId, editId, commit) {
+    const label = $(labelId);
+    const input = $(editId);
+    if (!label || !input) return;
+    label.addEventListener('click', () => {
+        const c = state.current;
+        if (!c || !c.trackId || isFillerCurrent()) return;
+        input.value = (label.textContent && label.textContent !== '-') ? label.textContent : '';
+        label.style.display = 'none';
+        input.style.display = '';
+        input.focus();
+        if (input.select) input.select();
+    });
+    const done = async (save) => {
+        if (input.style.display === 'none') return; // already closed (Enter, then blur)
+        const c = state.current;
+        const value = input.value;
+        input.style.display = 'none';
+        label.style.display = '';
+        if (save && c && c.trackId) await commit(c.trackId, value);
+        waveformDrawnSig = '';
+        drawWaveform();
+    };
+    input.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') { e.preventDefault(); done(true); }
+        else if (e.key === 'Escape') { e.preventDefault(); done(false); }
+    });
+    input.addEventListener('blur', () => { done(true); });
+}
+
 function wireUI() {
+    wireMetaEdit('bpmLabel', 'bpmEdit', (trackId, v) => setManualBpm(trackId, v));
+    wireMetaEdit('keyLabel', 'keyEdit', (trackId, v) => setManualKey(trackId, v));
     $('pickFolderBtn').addEventListener('click', async () => {
         if (await pickFolder()) {
             await restoreXmlHandle();
@@ -6307,6 +6510,11 @@ async function buildWarmCache(track) {
     // already knows where its audio stops when Play takes the
     // cache (loadTrack copies the fields onto the load).
     noteAudioEnd(cache, (track.artist ? track.artist + ' - ' : '') + track.title);
+    // Tempo + key detection rides the prefetch (see
+    // maybeAnalyseTrack): it is scheduled, not run inline, so
+    // the cache above is not delayed by it, and a Play waiting
+    // on this prefetch never waits on the analysis.
+    maybeAnalyseTrack(track, audioBuffer);
     return cache;
 }
 
@@ -6598,6 +6806,8 @@ async function init() {
         resolveVenueId, migrateVenueSettings, updateSingerMirror,
         saveSetting, setFillerStatus, fadeOutFiller, autoMusicOn,
         sync: { clampSyncMs, trackSyncOffsetMs, systemSyncOffsetMs, effectiveSyncOffsetMs, graphicsPositionSeconds, updateSyncUI, setTrackSyncOffsetMs, setSystemSyncOffsetMs, sanitiseTrack },
+        // Tempo + key auto-detection (lib/analysis.js).
+        analysis: { analyse: (buf) => AnalysisLib ? AnalysisLib.analyse(buf) : null, maybeAnalyseTrack, setManualBpm, setManualKey, trackHasBpm, trackHasKey },
         isFillerCurrent, onTrackEnded, karaokeSongPlaying,
         // v3.9.29: silence / dead-air cutover.
         checkSilenceCutover, onSilenceCutover, fillerLooksStartable,
