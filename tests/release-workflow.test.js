@@ -118,13 +118,21 @@ test('CLI promotion rewrites a changelog copy in place', () => {
     assert.ok(out.includes('- old entry stays'));
 });
 
-test('the repo CHANGES.md seeds Unreleased with the stack entries', async () => {
-    const { checkUnreleased } = await import(SCRIPT_URL);
+test('the repo CHANGES.md carries the promoted v3.9.68 stack entries', () => {
+    // The stack entries were seeded under Unreleased by PRs
+    // #148/#149 and promoted into the v3.9.68 section when the
+    // first Release run cut that version, so they are asserted
+    // there now; the check/promotion behavior itself is covered
+    // against fixtures above, not against live seed content.
     const changes = read('CHANGES.md');
-    const check = checkUnreleased(changes);
-    assert.strictEqual(check.ok, true, check.reason);
-    assert.ok(check.body.includes('PR #148'), 'Unreleased must cover the single-source PR');
-    assert.ok(check.body.includes('Release workflow'), 'Unreleased must cover the Release workflow PR');
+    assert.strictEqual(changes.indexOf('## Unreleased'), 0,
+        'CHANGES.md tops with the Unreleased section');
+    const v68 = changes.indexOf('# Karaoke Request System v3.9.68 - Changes');
+    assert.ok(v68 > 0, 'the v3.9.68 section exists below Unreleased');
+    const v67 = changes.indexOf('# Karaoke Request System v3.9.67 - Changes', v68);
+    const section = changes.slice(v68, v67 === -1 ? undefined : v67);
+    assert.ok(section.includes('PR #148'), 'the promoted v3.9.68 section covers the single-source PR');
+    assert.ok(section.includes('PR #149'), 'the promoted v3.9.68 section covers the Release workflow PR');
 });
 
 test('release.yml is dispatch-only, can push and dispatch, and runs the release steps', () => {
