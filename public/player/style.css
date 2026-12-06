@@ -117,6 +117,12 @@ main {
 .badge.album:empty { display: none; }
 .list li.playing { background: #2a2408; }
 .list li.paused { opacity: 0.5; }
+/* PR 3 of the queue redesign: an unattached queue row (no
+   track picked yet, trackId null) renders dark orange, so
+   the host can see at a glance which queued songs cannot
+   play until a track is attached. Attached rows keep the
+   plain row background above. */
+.list li.unattached { background: #542a00; box-shadow: inset 4px 0 0 #ff7b00; }
 .list li.divider {
     background: #222;
     color: #ffd23f;
