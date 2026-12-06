@@ -112,12 +112,22 @@ test.before(async () => {
             library: [
                 { id: 'lib:unique', artist: 'Unique Artist', title: 'Unique Song', kind: 'cdg', lyrxPath: '/music/unique.zip', durationMs: 1000 },
                 { id: 'lib:dup1', artist: 'Dup Artist', title: 'Dup Song', kind: 'cdg', lyrxPath: '/music/dup1.zip', durationMs: 1000 },
-                { id: 'lib:dup2', artist: 'Dup Artist', title: 'Dup Song', kind: 'cdg', lyrxPath: '/music/dup2.zip', durationMs: 1000 }
+                { id: 'lib:dup2', artist: 'Dup Artist', title: 'Dup Song', kind: 'cdg', lyrxPath: '/music/dup2.zip', durationMs: 1000 },
+                // Rem Song in TWO versions, one of them the
+                // remembered pick seeded in test (b): with a
+                // venue library present, a remembered id is
+                // validated against it (a stale id falls
+                // through to path / unique-match resolution),
+                // so the remembered track must be IN the
+                // library to win; two versions keep the
+                // unique-match step from rescuing it instead.
+                { id: 'lyrx:rem', artist: 'Rem Artist', title: 'Rem Song', kind: 'cdg', lyrxPath: '/music/rem.zip', durationMs: 1000 },
+                { id: 'lyrx:rem-alt', artist: 'Rem Artist', title: 'Rem Song', kind: 'cdg', lyrxPath: '/music/rem-alt.zip', durationMs: 1000 }
             ]
         }
     });
     assert.equal(r.status, 200, 'library backup seed: ' + JSON.stringify(r.data));
-    assert.equal(r.data.count, 3);
+    assert.equal(r.data.count, 5);
 });
 
 test.after(async () => {
