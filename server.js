@@ -1016,6 +1016,18 @@ function manualDeleteTombstones(state) {
     const list = state && Array.isArray(state.deletedQueueIds) ? state.deletedQueueIds : [];
     return list.filter(d => d && d.queueId && (now - (Number(d.at) || 0)) < HISTORY_DELETE_TOMBSTONE_MS);
 }
+// Note one manual delete in a player state's tombstone list
+// (pruned to fresh entries, deduplicated, capped; the caller
+// saves the state). Shared by the player-history endpoint (the
+// player reporting a delete) and the player-command endpoint
+// (the dashboard deleting with no player connected), so both
+// writers leave the list in exactly the same shape.
+function noteManualDeleteTombstone(state, queueId) {
+    const list = manualDeleteTombstones(state);
+    if (!list.some(d => String(d.queueId) === String(queueId))) list.push({ queueId, at: Date.now() });
+    state.deletedQueueIds = list.slice(-200);
+    return state.deletedQueueIds;
+}
 // The manual-delete counterpart: drop the history entry keyed
 // to one queue item (this venue only). Entries recorded any
 // other way carry no queueId and are never touched by this.
@@ -1908,7 +1920,28 @@ app.post('/api/admin/venues/:id/player-sync', requireAdmin, (req, res) => {
     const state = loadPlayerState(venue);
     const now = new Date().toISOString();
     state.venueCode = venue.code || '';
+    // Reconcile against dashboard edits the player has not
+    // acked yet (see the player-command handler): a
+    // queue-remove / queue-mark-sung issued while this player
+    // was away is already applied to the mirror, so a sync
+    // built from a restored session queue that still carries
+    // the item must not write it back. The pending command is
+    // the reconciliation record: the player's poll applies the
+    // inbox before it syncs and acks what it applied, so by
+    // the time a command leaves this list the player's own
+    // queue no longer carries the item either, and the filter
+    // below is a no-op for it.
+    const pendingRemoveIds = new Set();
+    const pendingSungIds = new Set();
+    for (const c of (Array.isArray(state.pendingCommands) ? state.pendingCommands : [])) {
+        if (!c || !c.queueId) continue;
+        if (c.type === 'queue-remove') pendingRemoveIds.add(String(c.queueId));
+        else if (c.type === 'queue-mark-sung') pendingSungIds.add(String(c.queueId));
+    }
     state.queue = cleanPlayerQueue(body.queue);
+    if (pendingRemoveIds.size || pendingSungIds.size) {
+        state.queue = state.queue.filter(q => !pendingRemoveIds.has(String(q.queueId)) && !pendingSungIds.has(String(q.queueId)));
+    }
     // Attach backfill (the missing-entry case Bruce hit on
     // Dec 5, 2026: Will's song finished and never appeared in
     // his history, while Jordan's did). The attach event is a
@@ -1964,7 +1997,23 @@ app.post('/api/admin/venues/:id/player-sync', requireAdmin, (req, res) => {
     // from an organic clear anyway, and its queueId diff skipped a
     // fresh session's q1..qn as already recorded.
     if (Array.isArray(body.sung)) {
+        const storedSung = state.sung;
         state.sung = cleanPlayerSung(body.sung);
+        if (pendingSungIds.size) {
+            // Same reconciliation for the sung list: the
+            // dashboard marked an item sung offline and the
+            // shared file's sung entry (written at command
+            // time) must survive a stale sync whose own sung
+            // list does not carry the item yet. Once the
+            // player's list catches up, the entry rides in
+            // with it and this keep is a no-op.
+            const incomingIds = new Set(state.sung.map(x => (x && typeof x === 'object') ? String(x.queueId) : ''));
+            for (const kept of storedSung) {
+                if (kept && typeof kept === 'object' && kept.queueId && pendingSungIds.has(String(kept.queueId)) && !incomingIds.has(String(kept.queueId))) {
+                    state.sung.push(kept);
+                }
+            }
+        }
     }
     if (typeof body.fillerOn === 'boolean') state.fillerOn = body.fillerOn;
     // v3.9.12: the dashboard filler controls read these on every
@@ -2746,6 +2795,83 @@ app.post('/api/admin/venues/:id/player-command', requireAdmin, (req, res) => {
     if (state.pendingCommands.length >= 500) {
         return res.status(400).json({ error: 'Too many un-acked player commands are queued. Wait for the player to pick them up.' });
     }
+    // Offline edits (Bruce's live report, Dec 5, 2026): he
+    // closed the player with two singers queued, deleted one
+    // and marked the other Sung from the dashboard, confirmed
+    // both dialogs, and both singers persisted until he loaded
+    // the player again. The commands only ever waited in
+    // pendingCommands, and the dashboard renders the mirror
+    // (state.queue / state.sung), which nothing but a player
+    // sync ever changed. queue-remove, queue-mark-sung, and
+    // queue-clear therefore apply to the mirror HERE, at
+    // command time, so
+    // the dashboard reflects them at once with no player
+    // connected; the command still queues, and when a player
+    // returns it applies the same edit to its own queue (a
+    // convergence, not a second effect: its manual-delete
+    // history event for a remove finds the entry already gone,
+    // and removeAttachedHistory is a no-op then). The
+    // player-sync handler reconciles in the other direction
+    // for removes and sung-marks: while one is un-acked, a
+    // sync from a player that has not applied it yet cannot
+    // write the item back into the mirror. A clear converges
+    // differently: the returning player adopts the emptied
+    // file on boot and then applies the queued clear to its
+    // own queue, so its syncs agree with the file.
+    if (type === 'queue-remove') {
+        state.queue = state.queue.filter(q => String(q.queueId) !== command.queueId);
+        // A dashboard delete is a manual delete, exactly as if
+        // the player had reported it: the item's attach-based
+        // history entry is removed, and the queueId is
+        // tombstoned so an in-flight sync cannot backfill the
+        // entry back (see manualDeleteTombstones). Both happen
+        // even if the item is already out of the mirror queue,
+        // so the history outcome never depends on a player
+        // window being open to relay the event (in a fresh tab
+        // session the returning player's restored queue does
+        // not even contain the item, and its remove handler
+        // sends no event at all).
+        removeAttachedHistory(found.h, command.queueId, found.venue);
+        noteManualDeleteTombstone(state, command.queueId);
+    } else if (type === 'queue-mark-sung') {
+        const idx = state.queue.findIndex(q => String(q.queueId) === command.queueId);
+        if (idx !== -1) {
+            const item = state.queue[idx];
+            state.queue.splice(idx, 1);
+            // Marking sung is an organic clear: the history
+            // entry stays untouched. The item joins the
+            // mirrored sung list, so the dashboard's Sung
+            // Tonight shows it at once; the player appends its
+            // own sung entry when it applies the command, and
+            // its next sync replaces this list with its own
+            // (the sync handler keeps this entry until then if
+            // the id is still missing there).
+            const alreadySung = state.sung.some(s => s && typeof s === 'object' && String(s.queueId) === command.queueId);
+            if (!alreadySung) {
+                state.sung.push({
+                    queueId: item.queueId,
+                    trackId: item.trackId ?? null,
+                    artist: item.artist,
+                    title: item.title,
+                    singer: item.singer,
+                    initials: item.initials,
+                    filePath: '',
+                    pitch: typeof item.pitch === 'number' ? item.pitch : null,
+                    sungAt: new Date().toISOString()
+                });
+            }
+        }
+    } else if (type === 'queue-clear') {
+        // Clear Rotation is the same class of edit (a
+        // whole-queue removal), so the shared file empties at
+        // command time too, with the player's own clear()
+        // effects: queue empty, nothing on stage, rotation
+        // back to 1. An organic clear: the sung list and every
+        // history entry stay exactly as they are.
+        state.queue = [];
+        state.nowPlaying = null;
+        state.currentRotation = 1;
+    }
     state.pendingCommands.push(command);
     state.updatedAt = new Date().toISOString();
     savePlayerState(state);
@@ -2834,9 +2960,7 @@ app.post('/api/admin/venues/:id/player-history', requireAdmin, (req, res) => {
         // attach backfill. The list is pruned to fresh entries
         // when the sync reads it; the cap is a backstop.
         const ps = loadPlayerState(venue);
-        const list = manualDeleteTombstones(ps);
-        if (!list.some(d => String(d.queueId) === queueId)) list.push({ queueId, at: Date.now() });
-        ps.deletedQueueIds = list.slice(-200);
+        noteManualDeleteTombstone(ps, queueId);
         savePlayerState(ps);
         return res.json({ success: true, removed });
     }

@@ -3577,9 +3577,17 @@ async function onTrackEnded() {
 }
 
 // --- queue UI ---------------------------------------------------------------
+// When this tab last wrote its session copy of the queue
+// (stamped by saveQueueSession, read back by
+// restoreQueueSession). adoptServerQueueState compares it
+// against the shared server queue file's last-seen time to
+// tell whether the file moved after this copy was written.
+let queueSessionSavedAt = 0;
 function saveQueueSession() {
     try {
-        sessionStorage.setItem(SESSION_QUEUE_KEY, JSON.stringify(state.queue.serialize()));
+        const data = state.queue.serialize();
+        data.savedAt = Date.now();
+        sessionStorage.setItem(SESSION_QUEUE_KEY, JSON.stringify(data));
     } catch (e) {}
 }
 
@@ -3587,10 +3595,87 @@ function restoreQueueSession() {
     try {
         const raw = sessionStorage.getItem(SESSION_QUEUE_KEY);
         if (!raw) return false;
-        return state.queue.restore(JSON.parse(raw));
+        const data = JSON.parse(raw);
+        queueSessionSavedAt = (data && typeof data.savedAt === 'number') ? data.savedAt : 0;
+        return state.queue.restore(data);
     } catch (e) {
         return false;
     }
+}
+
+// Shared queue file (Bruce's architecture, Dec 5, 2026): the
+// queue lives in ONE server-side file (the venue's
+// player-state.json) that the dashboard and this player both
+// reference. The dashboard edits that file directly and
+// renders from it; this player writes its own queue changes
+// through to it on every sync. On boot, then, the file wins
+// over this tab's sessionStorage copy whenever the file has
+// moved since that copy was written: the dashboard may have
+// removed or sung singers while no player was open, or
+// another player may have run the show in between (in
+// principle any player can run a show from the same file).
+// Adoption is wholesale (queue, sung list, rotation) because
+// the file is the single source of truth. The dashboard
+// commands still waiting in the file are delivered on the
+// first poll after this and apply as no-ops against the
+// adopted queue, so every effect lands exactly once. When
+// the local copy is the freshest state there is (a reload
+// within one poll cycle of the operator's own last change,
+// before any sync carried it), it stands instead: the file
+// has not moved since it was written.
+async function adoptServerQueueState(link) {
+    if (!link || !state.venueId) return false;
+    let res;
+    try {
+        res = await link.adminFetch('/api/admin/venues/' + encodeURIComponent(state.venueId) + '/player', { method: 'GET' });
+    } catch (e) { return false; }
+    if (!res || res.status !== 200 || !res.data) return false;
+    const srv = res.data;
+    // The file becomes the shared truth once a player has
+    // established it (browserPlayer). Before that there is
+    // nothing to adopt: this player's first sync creates the
+    // file from its local queue.
+    if (!srv.browserPlayer) return false;
+    const serverQueue = Array.isArray(srv.queue) ? srv.queue : [];
+    const serverSung = (Array.isArray(srv.sung) ? srv.sung : []).filter(x => x && typeof x === 'object');
+    const local = state.queue.state;
+    const serverIds = new Set(serverQueue.map(q => String(q && q.queueId)));
+    const localIds = new Set(local.queue.map(q => String(q.queueId)));
+    const queueDiffers = serverIds.size !== localIds.size || [...serverIds].some(id => !localIds.has(id));
+    if (!queueDiffers && local.queue.length) return false;
+    if (!serverQueue.length && !local.queue.length && !serverSung.length) return false;
+    // Did the file move after this tab's copy was written?
+    // Either a dashboard queue edit is still waiting un-acked
+    // in it (those pending commands ARE the file moving), or a
+    // player was seen polling after the local save (a later
+    // life of this player, or another player entirely). If
+    // neither, the local copy is newer than the file and
+    // stands.
+    const pendingEdit = (Array.isArray(srv.pendingCommands) ? srv.pendingCommands : [])
+        .some(c => c && (c.type === 'queue-remove' || c.type === 'queue-mark-sung' || c.type === 'queue-clear'));
+    const lastSeenMs = Date.parse(srv.lastSeen || '') || 0;
+    if (!pendingEdit && lastSeenMs < queueSessionSavedAt) return false;
+    // New ids minted after adoption must not collide with the
+    // adopted ones (ids are 'q' + counter).
+    let counter = local.counter || 1;
+    for (const q of serverQueue.concat(serverSung)) {
+        const m = /^q(\d+)$/.exec(String(q.queueId || ''));
+        if (m) counter = Math.max(counter, parseInt(m[1], 10) + 1);
+    }
+    const adopted = state.queue.restore({
+        queue: serverQueue.map(q => Object.assign({}, q)),
+        nowPlaying: null,
+        pitch: typeof srv.pitch === 'number' ? srv.pitch : 0,
+        currentRotation: srv.currentRotation || 1,
+        lastAddedQueueId: null,
+        sung: serverSung.map(x => Object.assign({}, x)),
+        counter
+    });
+    if (!adopted) return false;
+    saveQueueSession();
+    refreshQueue();
+    loadLog('server queue adopted', serverQueue.length + ' queued, ' + serverSung.length + ' sung; the shared queue file wins over the local session copy');
+    return true;
 }
 
 function refreshQueue() {
@@ -6300,6 +6385,10 @@ async function initServerLink() {
         state.linkAuthed = true;
         showServerLogin(false);
         setLinkStatus('Linked to the show. Syncing...');
+        // Adopt the shared server queue file BEFORE the first
+        // poll syncs this tab's restored session queue up over
+        // it (see adoptServerQueueState).
+        await adoptServerQueueState(link);
         link.start();
         flushHistoryOutbox();
     } else {
