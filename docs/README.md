@@ -1,9 +1,13 @@
 # Docs
 
-Technical review of the karaoke request system, December 2026. Start with the review, then the plan.
+Start with the latest Buddy review for release findings and recommendations. The technical review and cleanup plan cover the wider system.
 
 | File | What it is | Read it if you are |
 |---|---|---|
+| [v3.9.67-buddy-handoff.md](v3.9.67-buddy-handoff.md) | Paste-ready fix order and acceptance checks for Buddy and Muse. | Picking up the review findings. |
+| [v3.9.67-buddy-review.md](v3.9.67-buddy-review.md) | Review of v3.9.61–v3.9.67 with priorities and verification for Buddy. | Preparing the next release or rehearsing a show. |
+| [v3.9.60-buddy-review.md](v3.9.60-buddy-review.md) | Review of history, track loading, filler transitions and the two track pickers. | Checking regressions from the previous review. |
+| [v3.9.56-buddy-review.md](v3.9.56-buddy-review.md) | Review of the browser player through v3.9.56. | Tracing earlier player and history findings. |
 | [technical-review.md](technical-review.md) | What the system is, how it fits together, what is done well, and the risks (High, Medium, Low) with file and line references. | Anyone who wants to understand the system or its risks. |
 | [audit-review.md](audit-review.md) | A second look at `AUDIT.md`: which claims hold, which need correcting, and what the audit missed. | Anyone who will keep `AUDIT.md` current. |
 | [search-improvements.md](search-improvements.md) | Song search: what to improve without an LLM, the LLM evaluation, and an implementation plan. The prototype is [search-prototype.js](search-prototype.js). | Anyone deciding on search or the LLM idea. |
@@ -18,8 +22,6 @@ Related files outside this folder:
 - `README.md`: install and operating guide for the owner and hosts.
 
 Finding IDs (H1, M3, L11 and so on) appear in the technical review and are reused in the plan and the audit review, so each item can be tracked across all three.
-
-No application code was changed in this review. The only changes are the files in this folder and a short section in the main README.
 
 ## Who edits these files (read this before you change anything)
 
@@ -49,3 +51,5 @@ Several people and AI tools work on this project, and they do not share a memory
 | 2026-12-03 | Ken | Claude Code | Claude (model not recorded) | Added the v3.9 follow-up review. Marked resale-only findings as roadmap (personal use for now). |
 | 2026-12-03 | Ken | Claude Code | Claude Sonnet 5.5 | Added this section on who edits these files and how to record changes. |
 | 2026-12-03 | Ken | Claude Code | Claude Sonnet 5.5 | Added docker.md describing the first Docker setup and its design decisions. |
+| 2026-12-06 | unattended | Codex | GPT-6 | Indexed the Buddy release reviews and added v3.9.67 findings and deployment notes. |
+| 2026-12-06 | unattended | Codex | GPT-6 | Indexed the paste-ready implementation handoff for Buddy and Muse. |

@@ -153,6 +153,14 @@ library from disk.
 After finishing setup, use **Songs** in the owner dashboard to add more
 songs or import a CSV. For individual entries, use **+ Add Song**.
 
+## Spotify filler and Creator
+
+Set `SPOTIFY_REDIRECT_URI` in your local `.env` to the full redirect URI registered in your Spotify app. The scheme, hostname, path and trailing slash must match. Apply the environment change with `docker compose up -d`, then reload the player and check its Spotify settings. Configure tipping with the venue's Tip the Host settings in the dashboard.
+
+The stock image runs the dashboard and player. Creator jobs require tools installed inside the container. Extraction uses yt-dlp and ffmpeg. Remove Vocals uses Demucs and its model. Video auto-sync uses ffmpeg and Tesseract. Installing the tools on the Docker host leaves them outside the container. Use a custom image that provides the tools and makes them available to the container user. See the `KARAOKE_CREATOR_*` settings for executable overrides. [Environment template](../.env.example) · [Dockerfile](../Dockerfile)
+
+Creator working files live under `data/players/<venueId>/creator-jobs/` on the Docker host. The dashboard saves the finished MP3 and LRC to a folder selected in Chrome on the dashboard machine. Choose the root folder the player already uses so the recorded relative path points to the files. Include the karaoke drive in your backup plan.
+
 ## Back up and restore
 
 To protect against disk loss or accidental deletion, back up **both
@@ -210,3 +218,4 @@ the mount source.
 | 2026-12-04 | unattended | Codex | GPT-6 | Recorded Docker upgrade and rollback checks and switched image builds to `npm ci` with a committed lockfile. |
 | 2026-12-04 | unattended | Codex | GPT-6 | Documented the required host mount, standalone startup, backups and browser storage. |
 | 2026-12-04 | unattended | Codex | GPT-6 | Explained how branch changes and the review worktree affect live Docker data, and how the setup wizard appends songs. |
+| 2026-12-06 | unattended | Codex | GPT-6 | Documented Spotify setup and the Docker and drive requirements for Creator. |
