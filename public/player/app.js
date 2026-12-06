@@ -5739,6 +5739,15 @@ function persistHistoryOutbox() {
 function enqueueHistoryEvent(evt) {
     if (!evt || !evt.queueId || !evt.body) return;
     if (!Array.isArray(state.historyOutbox)) state.historyOutbox = [];
+    // Every queued event carries its own identity, minted here
+    // and persisted with it, so the flush loop can acknowledge
+    // the SPECIFIC event a 200 answers (see flushHistoryOutbox).
+    // A newer mutation that replaces this event in the queue
+    // gets a fresh id, so the older event's ack can never be
+    // mistaken for the newer event's.
+    if (!evt.outboxId) {
+        evt.outboxId = 'h' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 10);
+    }
     // Events belong to one queue item, and a queue item is the
     // queueId AND its singer: queueIds are reused once an item
     // leaves the queue, so coalescing by the id alone could let
@@ -5819,9 +5828,22 @@ async function flushHistoryOutbox() {
                 scheduleHistoryRetry();
                 return;
             }
-            state.historyOutbox.shift();
-            historyRetryMs = 0;
-            persistHistoryOutbox();
+            // Acknowledge the SPECIFIC event that was sent, not
+            // whatever sits at the head now (v3.9.67 Buddy review
+            // P1 #4). While this POST was in flight, a newer
+            // mutation for the same item could replace the head
+            // in place (attach / track-changed) or filter it out
+            // and push itself (manual delete); an unconditional
+            // shift() here dropped that newer event without ever
+            // sending it. If the sent event is no longer queued,
+            // it was superseded: ack nothing, and the loop goes
+            // on to send the newer event still at the head.
+            const ackIdx = state.historyOutbox.findIndex(e => e === evt || (evt.outboxId && e && e.outboxId === evt.outboxId));
+            if (ackIdx >= 0) {
+                state.historyOutbox.splice(ackIdx, 1);
+                historyRetryMs = 0;
+                persistHistoryOutbox();
+            }
         }
     } finally {
         historyFlushRunning = false;
