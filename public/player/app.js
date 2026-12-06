@@ -2412,6 +2412,12 @@ function loadLog(event, detail) {
 //                           itself a new track, so local filler
 //                           logs each file as "filler started")
 //   filler error            filler=<kind>; error=<what went wrong>
+//   filler sdk heal start   reason=<typed SDK failure code>;
+//                           source=<who asked>
+//   filler sdk heal ok      stagingMs=<ms the rebuild took>
+//   filler sdk heal failed  error=<what the rebuild hit>
+//   filler sdk not ready    device dropped, will reconnect on
+//                           next start; device=<spotify device id>
 //
 // Sources: auto-start (song ended / filler track ended / boot
 // resume / silence cutover), manual (the player's Start/Stop
@@ -5653,6 +5659,12 @@ async function setFiller(on) {
         // v3.9.57: turning the filler on by hand is a fresh
         // instruction: it clears the manual-stop latch.
         state.fillerStopLatch = false;
+        // Dec 5, 2026: a fresh manual start (this button or
+        // the dashboard command, which routes through here)
+        // also re-arms the one automatic SDK heal, so a host
+        // who asks again after a failed heal gets the heal
+        // with the new start.
+        spotifyHealAttempted = false;
         // If a filler track is fading out (a recent Stop), wait
         // for it to finish, then start; otherwise the mode is on
         // but nothing plays.
@@ -5974,6 +5986,66 @@ function armSpotifyGestureActivation() {
     document.addEventListener('keydown', activate);
 }
 
+// Dec 5, 2026: the SDK self-heal guard. A filler start
+// whose staging fails with the SDK load/connect class gets
+// ONE automatic heal (see healSpotifySdk) per start chain;
+// this flag is what makes it one. It resets when a connect
+// succeeds (a later, separate wedge may heal again) and on
+// a fresh manual start (setFiller(true): the host asking
+// again is a new instruction). The song-end handler's own
+// single retry re-enters the start with the flag still set
+// after a failed heal, so it can never stack a second heal
+// on top of the first.
+let spotifyHealAttempted = false;
+
+// The healable failure class: the typed errors the wrapper
+// (lib/spotify.js) puts on SDK script-load and connect
+// failures. Everything else (not linked, not Premium, an
+// empty playlist, a Web API error, a token rejection) keeps
+// today's behaviour and never heals; authentication errors
+// reach the app as SDK events through onError, not as
+// connect() rejections, so they never classify as healable
+// either.
+function isSdkHealableError(e) {
+    return !!(e && typeof e.code === 'string' && e.code.indexOf('SDK_') === 0);
+}
+
+// Dec 5, 2026: rebuild the Spotify SDK from scratch after
+// a load/connect failure: disconnect the failed wrapper
+// (so its half-built Player cannot leak another "Karaoke
+// Player Filler" Connect device), drop the app-side player
+// and device id, and connect again through the normal
+// path. The wrapper's fresh script load is a genuinely
+// new fetch now (the failed script element was removed),
+// which is the one condition a plain retry never changed
+// in Bruce's Dec 5 test: three identical timeouts, dead
+// air, only a tab reload recovered. Tokens are untouched:
+// the rebuild rides the client's ensureToken() exactly
+// like any connect, and a heal failure never clears them.
+// Returns true when the rebuilt player is ready.
+async function healSpotifySdk(err) {
+    const startedAt = Date.now();
+    fillerLog('sdk heal start', 'reason=' + (err && err.code ? err.code : 'SDK_ERROR') + '; source=' + fillerSourceForLog());
+    const stale = state.spotifyPlayer;
+    state.spotifyPlayer = null;
+    state.spotifyDeviceId = null;
+    if (stale) {
+        try { await stale.disconnect(); } catch (e) {}
+    }
+    try {
+        const deviceId = await ensureSpotifyPlayer();
+        if (!deviceId) {
+            fillerLog('sdk heal failed', 'error=Spotify player is not ready yet');
+            return false;
+        }
+        fillerLog('sdk heal ok', 'stagingMs=' + (Date.now() - startedAt));
+        return true;
+    } catch (e) {
+        fillerLog('sdk heal failed', 'error=' + (e && e.message ? e.message : e));
+        return false;
+    }
+}
+
 async function ensureSpotifyPlayer() {
     armSpotifyGestureActivation();
     if (state.spotifyPlayer && state.spotifyDeviceId) return state.spotifyDeviceId;
@@ -5985,11 +6057,34 @@ async function ensureSpotifyPlayer() {
         },
         volume: state.volume,
         onReady: (deviceId) => { state.spotifyDeviceId = deviceId; },
+        onNotReady: (droppedId) => {
+            // Dec 5, 2026: the SDK dropped the device. The
+            // wrapper nulled only its own internal id, so
+            // without this the fast path above kept handing
+            // out the dead state.spotifyDeviceId forever and
+            // no start ever reconnected. Clear the app-side
+            // pair (only when the dropped id is the one the
+            // state holds; a stale wrapper's late event must
+            // not clear a newer connection) and log it, so
+            // the next start reconnects through the normal
+            // path.
+            if (!droppedId || (state.spotifyDeviceId && state.spotifyDeviceId !== droppedId)) return;
+            const stale = state.spotifyPlayer;
+            state.spotifyPlayer = null;
+            state.spotifyDeviceId = null;
+            if (stale) {
+                try { stale.disconnect(); } catch (e) {}
+            }
+            fillerLog('sdk not ready', 'device dropped, will reconnect on next start; device=' + droppedId);
+        },
         onStateChange: onSpotifyPlayerState,
         onError: (msg) => { spotifySetStatus('Spotify player: ' + msg); }
     });
     const deviceId = await sdk.connect();
     state.spotifyPlayer = sdk;
+    // A successful connect re-arms the one automatic heal
+    // for the next separate failure (see spotifyHealAttempted).
+    spotifyHealAttempted = false;
     return deviceId;
 }
 
@@ -6045,7 +6140,12 @@ async function stageSpotifyFiller(forPreload) {
     // start has taken effect.
     const prevUri = lastSpotifyFillerTrackUri;
     const client = spotifyClient();
-    try {
+    // Dec 5, 2026: the staging body runs through this inner
+    // function so a failed attempt can be re-run once after
+    // an SDK heal (see the catch below), with every gate and
+    // land-time re-check applying to the healed attempt
+    // exactly as to the first.
+    const attemptStage = async () => {
         const deviceId = await ensureSpotifyPlayer();
         if (!deviceId) {
             if (!forPreload) {
@@ -6131,7 +6231,31 @@ async function stageSpotifyFiller(forPreload) {
             label = 'Liked Songs';
         }
         return { client, deviceId, prevUri, playSpec, label, playlistId };
+    };
+    try {
+        return await attemptStage();
     } catch (e) {
+        // Dec 5, 2026: ONE automatic heal for the SDK
+        // load/connect failure class, then a hard stop. The
+        // heal rebuilds the SDK from scratch (the one thing
+        // a plain retry never changed in Bruce's Dec 5 test)
+        // and the healed attempt re-runs the whole staging
+        // body, so the land-time re-checks above remain the
+        // last word before any play call: a karaoke load
+        // that began during the heal still abandons the
+        // start at the re-check, and a pre-load whose slot
+        // was cancelled meanwhile is dropped by the caller's
+        // slot checks as usual. A second failure of any kind
+        // falls through to the ordinary error path below,
+        // exactly as today: the start returns null and the
+        // callers produce their usual skipped / dead-air
+        // lines. The heal never touches the stop latch.
+        if (isSdkHealableError(e) && !spotifyHealAttempted) {
+            spotifyHealAttempted = true;
+            if (await healSpotifySdk(e)) {
+                try { return await attemptStage(); } catch (e2) { e = e2; }
+            }
+        }
         if (!forPreload) {
             fillerLog('error', 'filler=spotify; error=' + (e && e.message ? e.message : e));
             spotifyFillerStatus('Spotify filler could not start: ' + (e && e.message ? e.message : e));
