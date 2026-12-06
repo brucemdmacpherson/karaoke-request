@@ -549,6 +549,113 @@
         return base || 'Untitled';
     }
 
+    // --- Safe save (v3.9.67 review P1 #1) --------------------------------
+    // The save identity, collision plan, concurrency guard and
+    // the two-file write itself. Unlike the helpers above these
+    // touch the drive, but only through the directory handle the
+    // caller passes in, so tests drive them with a fake folder.
+    // Rules: detect a collision BEFORE writing anything, never
+    // overwrite without an explicit host confirmation, keep ONE
+    // library ID across retries of the same save, block a second
+    // save while one is in flight, and never publish (publish:
+    // false) when the LRC write fails after the MP3 succeeded.
+
+    // One ID per (job, file base): a retry reuses the stored ID,
+    // a different job or name mints a fresh one via makeId.
+    function resolveCreatorSaveId(state, key, makeId) {
+        state = state || {};
+        if (state.saveId && state.saveKey === key) return state.saveId;
+        var id = makeId();
+        state.saveId = id;
+        state.saveKey = key;
+        return id;
+    }
+
+    function tryBeginCreatorSave(state) {
+        if (!state || state.saving) return false;
+        state.saving = true;
+        return true;
+    }
+
+    function endCreatorSave(state) {
+        if (state) state.saving = false;
+    }
+
+    function planCreatorSave(existing, confirmedReplace) {
+        var collision = !!(existing && (existing.mp3 || existing.lrc));
+        if (!collision) return { action: 'write', collision: false, needsConfirmation: false };
+        if (confirmedReplace) return { action: 'replace', collision: true, needsConfirmation: false };
+        return { action: 'blocked', collision: true, needsConfirmation: true };
+    }
+
+    function shouldPublishCreatorSave(result) {
+        return !!(result && result.ok && result.mp3Written && result.lrcWritten);
+    }
+
+    async function driveFileExists(dir, name) {
+        try {
+            await dir.getFileHandle(name);
+            return true;
+        } catch (e) {
+            if (e && (e.name === 'NotFoundError' || e.code === 8)) return false;
+            // Some implementations surface a plain not-found message.
+            if (e && /not found|notfound|no such file/i.test(String(e.message || e))) return false;
+            throw e;
+        }
+    }
+
+    async function writeOneDriveFile(dir, name, data) {
+        var handle = await dir.getFileHandle(name, { create: true });
+        var writable = await handle.createWritable();
+        try {
+            await writable.write(data);
+        } catch (e) {
+            try { await writable.close(); } catch (ignored) {}
+            throw e;
+        }
+        await writable.close();
+    }
+
+    // Writes base + '.mp3' then base + '.lrc' (names overridable
+    // via options.mp3Name / options.lrcName). options.confirmReplace
+    // may be a boolean or a (possibly async) function called with
+    // the collision details; anything falsy blocks the write
+    // before a single byte lands. The result's `publish` flag is
+    // the ONLY signal the caller may use to publish the library
+    // record: it is true solely when both files are on the drive.
+    async function writeCreatorTrackFiles(dir, base, mp3Data, lrcText, options) {
+        options = options || {};
+        var mp3Name = options.mp3Name || (base + '.mp3');
+        var lrcName = options.lrcName || (base + '.lrc');
+        var existing = {
+            mp3: await driveFileExists(dir, mp3Name),
+            lrc: await driveFileExists(dir, lrcName)
+        };
+        var confirmed = options.confirmReplace;
+        if (typeof confirmed === 'function') {
+            confirmed = planCreatorSave(existing, false).needsConfirmation
+                ? await confirmed({ base: base, mp3Name: mp3Name, lrcName: lrcName, existingMp3: existing.mp3, existingLrc: existing.lrc })
+                : true;
+        }
+        var plan = planCreatorSave(existing, !!confirmed);
+        if (plan.action === 'blocked') {
+            return { ok: false, blocked: true, collision: true, needsConfirmation: true, publish: false, mp3Written: false, lrcWritten: false, wrote: [], existing: existing,
+                error: mp3Name + ' / ' + lrcName + ' already exist on the drive and were not overwritten.' };
+        }
+        try {
+            await writeOneDriveFile(dir, mp3Name, mp3Data);
+        } catch (e) {
+            return { ok: false, incomplete: false, publish: false, mp3Written: false, lrcWritten: false, wrote: [], existing: existing, error: e };
+        }
+        try {
+            await writeOneDriveFile(dir, lrcName, lrcText);
+        } catch (e) {
+            return { ok: false, incomplete: true, publish: false, mp3Written: true, lrcWritten: false, wrote: [mp3Name], existing: existing, error: e,
+                message: 'Incomplete save: ' + mp3Name + ' was written to the drive, but ' + lrcName + ' failed, so the track was NOT added to the library.' };
+        }
+        return { ok: true, collision: plan.collision, publish: true, mp3Written: true, lrcWritten: true, wrote: [mp3Name, lrcName], existing: existing };
+    }
+
     return {
         parseYouTubeId: parseYouTubeId,
         isYouTubeUrl: isYouTubeUrl,
@@ -576,6 +683,12 @@
         tapProgress: tapProgress,
         formatLrcTime: formatLrcTime,
         buildLrc: buildLrc,
-        trackFileBase: trackFileBase
+        trackFileBase: trackFileBase,
+        resolveCreatorSaveId: resolveCreatorSaveId,
+        tryBeginCreatorSave: tryBeginCreatorSave,
+        endCreatorSave: endCreatorSave,
+        planCreatorSave: planCreatorSave,
+        shouldPublishCreatorSave: shouldPublishCreatorSave,
+        writeCreatorTrackFiles: writeCreatorTrackFiles
     };
 });
