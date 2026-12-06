@@ -221,5 +221,11 @@ test('Stop routes a loaded singer track through the track-end filler path when f
     assert.ok(m, 'expected to find the stop button handler in app.js');
     assert.ok(m[0].includes('await onTrackEnded();'), 'Stop ends the track through onTrackEnded so the filler takes the gap');
     assert.ok(m[0].includes('fillerConfigured()'), 'the Stop routing is gated on filler being configured');
-    assert.ok(m[0].includes('stopPlayback();'), 'the plain Stop remains for every other case');
+    // Dec 6, 2026: the plain Stop now goes through the host
+    // Stop fade wrapper (it fades the track out over 2 s and
+    // then runs the same plain stop), and the track-end
+    // route fades first via runStopFade; the routing pinned
+    // here is unchanged.
+    assert.ok(m[0].includes('await runStopFade(state.current);'), 'the track-end route fades the track out first');
+    assert.ok(m[0].includes('await stopPlaybackWithFade();'), 'the plain Stop remains for every other case (through the Stop fade wrapper)');
 });
