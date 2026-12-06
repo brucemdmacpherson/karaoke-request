@@ -1775,9 +1775,27 @@ function savePlayerCatalog(venue, catalogVersion, catalog, source, songbookCount
 // capping at 200k would leave a third of the library
 // unsearchable. durationMs is the XML duration_ms (ms, -1 when
 // unknown); the picker shows it as the Time column when known.
-function cleanLibraryBackup(list) {
-    if (!Array.isArray(list)) return [];
-    return list.map(t => ({
+//
+// Dec 5, 2026 (one server library file): this file
+// (players/<venueId>/library-backup.json) is the ONE library
+// both track pickers read: the dashboard picker has searched
+// it since v3.9.17, and the player's change-track picker
+// queries the same library-search endpoint now instead of the
+// player's local IndexedDB copy (Bruce: two independent
+// databases do not make sense; a track changed on one side
+// must show that change when picked on the other). For the
+// file to serve as the canonical library it must carry every
+// field the player writes onto a record, so the cleaner now
+// also preserves the corrupted-zip mark (the library-search
+// row has read t.corrupted since v3.9.57, but the cleaner
+// dropped it, so a full backup upload silently erased the
+// mark from the server file), the detected/manual BPM, the
+// per-track sync offset, and the analysis stamps. The
+// per-track upsert endpoint (player-backup-track) cleans
+// through the same single-record function.
+function cleanLibraryBackupRecord(t) {
+    t = (t && typeof t === 'object') ? t : {};
+    const out = {
         id: String(t.id ?? '').slice(0, 100),
         lyrxId: (t.lyrxId === undefined || t.lyrxId === null) ? '' : String(t.lyrxId).slice(0, 100),
         artist: String(t.artist || '').slice(0, 200),
@@ -1798,7 +1816,37 @@ function cleanLibraryBackup(list) {
         pathResolved: (t.pathResolved === undefined || t.pathResolved === null) ? '' : String(t.pathResolved).slice(0, 40),
         edited: !!t.edited,
         _rel: Array.isArray(t._rel) ? t._rel.slice(0, 20).map(s => String(s).slice(0, 200)) : null
-    }));
+    };
+    // The corrupted-zip mark (v3.9.57): an object with when it
+    // was marked and why; anything else is not a mark.
+    if (t.corrupted && typeof t.corrupted === 'object') {
+        out.corrupted = {
+            at: String(t.corrupted.at || '').slice(0, 40),
+            reason: String(t.corrupted.reason || '').slice(0, 200)
+        };
+    }
+    // Detected / manual BPM (the player's sanitiseTrack shape:
+    // a finite value above zero, two decimals; bpmManual marks
+    // a host-typed value detection must never replace).
+    const bpmVal = Number(t.bpm);
+    if (isFinite(bpmVal) && bpmVal > 0) {
+        out.bpm = Math.round(bpmVal * 100) / 100;
+        out.bpmManual = !!t.bpmManual;
+    }
+    // Per-track sync offset, clamped to the slider range the
+    // player's lib/sync.js enforces (-300..+300 ms).
+    const syncVal = Number(t.syncOffsetMs);
+    out.syncOffsetMs = isFinite(syncVal) ? Math.max(-300, Math.min(300, Math.round(syncVal))) : 0;
+    // Analysis stamps (lib/analysis.js): the pass has run, and
+    // which detector version ran it.
+    if (t.autoAnalysed) out.autoAnalysed = true;
+    const analysisVer = Number(t.analysisVersion);
+    if (isFinite(analysisVer) && analysisVer > 0) out.analysisVersion = Math.floor(analysisVer);
+    return out;
+}
+function cleanLibraryBackup(list) {
+    if (!Array.isArray(list)) return [];
+    return list.map(cleanLibraryBackupRecord);
 }
 
 // Chunked upload for the big player payloads (mirrored catalog,
@@ -2256,6 +2304,50 @@ app.post('/api/admin/venues/:id/player-backup-duration', requireAdmin, (req, res
     res.json({ success: true, updated: true, durationMs });
 });
 
+// Dec 5, 2026 (one server library file): upsert ONE track
+// record into the stored library file, the write-through
+// companion to player-backup-duration. The full backup upload
+// is a 373k-record chunked transfer that the player defers
+// while a song is playing, so a library edit made mid-show
+// (Edit Track, a manual or detected BPM/Key save, a
+// corrupted-zip mark, an Add to Karaoke Track DB commit)
+// used to reach the server file, and therefore the other
+// side's picker, only whenever the next full push ran.
+// Bruce's ruling is that both pickers read this one file, so
+// the player now writes each changed record through at once
+// with this endpoint: the record is cleaned with the same
+// cleaner the full upload uses, replaced in place when its
+// id is already in the file (library order is search order,
+// so an edit must not move the row), and appended when it is
+// new. The file's mtime changes on save, so the picker's
+// search cache (keyed by mtime) picks the change up on the
+// very next search from either side. Like the duration
+// endpoint, a venue with no library file yet gets a 404: the
+// first full backup upload creates the file, and the player's
+// dirty flag keeps the change for that upload. Body:
+// { track: {...} }.
+app.post('/api/admin/venues/:id/player-backup-track', requireAdmin, (req, res) => {
+    const found = ownPlayerVenue(req, res);
+    if (!found) return;
+    const body = req.body || {};
+    const raw = (body.track && typeof body.track === 'object') ? body.track : null;
+    const trackId = raw ? String(raw.id || '') : '';
+    if (!raw || !trackId || trackId.length > 100) {
+        return res.status(400).json({ error: 'Bad track update: a track object with an id is required.' });
+    }
+    const saved = loadPlayerBackup(found.venue);
+    if (!saved) return res.status(404).json({ error: 'No library backup yet for this venue.' });
+    const record = cleanLibraryBackupRecord(raw);
+    const at = saved.library.findIndex(t => String(t.id || '') === trackId);
+    const created = at < 0;
+    if (created) saved.library.push(record);
+    else saved.library[at] = record;
+    saved.updatedAt = new Date().toISOString();
+    saved.count = saved.library.length;
+    saveJson(playerBackupFile(found.venue.id), saved);
+    res.json({ success: true, created, count: saved.count });
+});
+
 // Fetch the stored library backup (null when none exists yet).
 // The browser player restores from this when its local library
 // is lost.
@@ -2330,6 +2422,11 @@ app.get('/api/admin/venues/:id/player', requireAdmin, (req, res) => {
 // library without re-reading and re-parsing a large JSON file on
 // every keystroke. The folded artist/title are precomputed once
 // per backup, so each search is plain string comparisons.
+// Dec 5, 2026: the player's change-track picker queries this
+// same endpoint now (one server library file for both
+// pickers), and the per-track write-through endpoint
+// (player-backup-track) bumps the file's mtime on every edit,
+// so the cache invalidation below covers both sides.
 const librarySearchCache = {};
 function cachedLibraryBackup(venue) {
     const file = playerBackupFile(venue.id);

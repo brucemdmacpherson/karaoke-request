@@ -15,11 +15,20 @@
 //   1. lib/search.js searchTracksChunked: identical results
 //      to searchTracks, scanned in bounded slices with yields
 //      between them, cancellable.
-//   2. The dialog: while karaokeBusy, renderChangeFileList
-//      shows "Searching..." and paints only when the sliced
-//      scan completes (the track never "ends" in the test, so
-//      completion proves there is no defer-until-track-end);
-//      while idle it paints synchronously, as before.
+//   2. The dialog search. (Updated Dec 5, 2026 for the
+//      one-server-library change: the primary search is now
+//      the server's library-search round-trip, so during
+//      playback there is no local scan at all; the sliced
+//      local scan remains as the fallback when the server
+//      cannot be reached, and for an unlinked player. The
+//      tests pin both: with a link, "Searching..." then the
+//      server's rows, zero scan yields; without one, while
+//      karaokeBusy the sliced scan paints only when it
+//      completes (the track never "ends" in the test, so
+//      completion proves there is no defer-until-track-end),
+//      and while idle the local search paints synchronously,
+//      as before. A failed server search falls back to the
+//      local library for that search only and logs it.)
 //   3. applyChangeFile: the attach and the history event are
 //      immediate even during playback; the stale prefetch /
 //      warm cache for the edited next-up item is discarded and
@@ -138,13 +147,15 @@ function fakeElement(tag) {
     };
 }
 
-function makeDialogEngine(library, busy) {
+function makeDialogEngine(library, busy, opts) {
+    const o = opts || {};
     const els = {
         changeFileSearch: Object.assign(fakeElement('input'), { value: '' }),
         changeFileList: fakeElement('tbody'),
         changeFileStatus: fakeElement('p')
     };
     let yields = 0;
+    const logs = [];
     // The dialog's throttled scan runs the dashboard's own
     // matching rules via lib/picker.js (the parity merge: the
     // chunked twins Picker.searchChunked / Picker.
@@ -160,11 +171,17 @@ function makeDialogEngine(library, busy) {
     const sandbox = {
         console,
         setTimeout,
-        state: { library },
+        // Dec 5, 2026 (one server library file): the dialog's
+        // primary search is the server's library-search via
+        // state.link; an engine without a link exercises the
+        // local paths (the fallback, and the only path an
+        // unlinked player has).
+        state: { library, link: o.link || null, venueId: 'venue-1' },
         Picker: countingPicker,
         changeFileItem: null,
         KeyName,
         karaokeBusy: () => busy,
+        loadLog: (ev, detail) => { logs.push(ev + '|' + (detail || '')); },
         $: (id) => els[id],
         document: {
             createElement: (tag) => fakeElement(tag),
@@ -178,15 +195,26 @@ function makeDialogEngine(library, busy) {
     const prelude = APP_JS.match(/const CHANGE_FILE_SEARCH_CHUNK = \d+;\nlet changeFileSearchGen = \d+;\nlet changeFileVisibleCache = null;[^\n]*/)[0];
     const src = [
         prelude,
+        'let changeFileFallbackReason = \'\';',
+        extractFn(APP_JS, 'pickerRowToTrack', false),
         extractFn(APP_JS, 'changeFileVisibleTracks', false),
+        extractFn(APP_JS, 'changeFileLocalSearch', false),
+        extractFn(APP_JS, 'changeFileLocalFallback', false),
+        extractFn(APP_JS, 'startChangeFileServerSearch', false),
         extractFn(APP_JS, 'startChangeFileThrottledSearch', false),
         extractFn(APP_JS, 'renderChangeFileList', false),
-        'this.__render = renderChangeFileList;'
+        'this.__render = renderChangeFileList;',
+        'this.__setItem = (it) => { changeFileItem = it; };'
     ].join('\n');
     vm.runInContext(src, sandbox);
-    return { els, render: () => sandbox.__render(), yields: () => yields };
+    return { els, render: () => sandbox.__render(), yields: () => yields, logs, setItem: (it) => sandbox.__setItem(it) };
 }
 
+// The four dialog tests below run the engine WITHOUT a
+// server link: they pin the local search paths, which since
+// the one-server-library change are the fallback (used for one
+// search when the server cannot be reached) and the only path
+// an unlinked player has. The server-first tests follow them.
 test('dialog search during playback: "Searching..." first, sliced scan, paints on completion', async () => {
     const tracks = bigLibrary(5000);
     const eng = makeDialogEngine(tracks, true);
@@ -244,6 +272,119 @@ test('dialog search while idle paints synchronously, exactly as before', () => {
     assert.strictEqual(eng.els.changeFileList.children.length, 1, 'idle search paints in the same call');
     assert.strictEqual(eng.els.changeFileStatus.textContent, '', 'no result-count line, as in the dashboard picker');
     assert.strictEqual(eng.yields(), 0, 'the idle path never touches the chunked scanner');
+});
+
+// --- 2b. the dialog search, server-first (one server library file) ------------
+// Dec 5, 2026: the dialog's primary search is the server's
+// library-search endpoint, the same request the dashboard
+// picker makes. These tests give the engine a fake link and
+// pin: the server rows are what paint (even mid-playback,
+// with no local scan at all), the empty field asks for the
+// exact versions, and a failed server search falls back to
+// the local library for that search only, with the fallback
+// logged to Load Diagnostics.
+
+function serverRow(over) {
+    return Object.assign({
+        trackId: 'srv-1', artist: 'Server Artist', title: 'Server Side Song',
+        album: 'Server Album', key: '5', timeMs: 201000, kind: 'cdg',
+        fileName: 'server.zip', corrupted: false, corruptedReason: ''
+    }, over || {});
+}
+
+test('dialog search during playback asks the server and paints its rows, no local scan', async () => {
+    const tracks = bigLibrary(300);
+    tracks[7].title = 'Server Side Local Decoy';
+    tracks[7]._hay = Search.haystack(tracks[7]);
+    const urls = [];
+    const link = {
+        adminFetch: async (url) => {
+            urls.push(url);
+            await sleep(5);
+            return { status: 200, data: { success: true, total: 1, backup: true, items: [serverRow()] } };
+        }
+    };
+    const eng = makeDialogEngine(tracks, true, { link });
+    eng.els.changeFileSearch.value = 'server side';
+    eng.render();
+    assert.strictEqual(eng.els.changeFileStatus.textContent, 'Searching...',
+        'the round-trip announces itself while it is out');
+    assert.strictEqual(eng.els.changeFileList.children.length, 0, 'nothing painted before the answer lands');
+    await waitFor(() => eng.els.changeFileList.children.length === 1, 'the server rows to paint');
+    const row = eng.els.changeFileList.children[0];
+    assert.strictEqual(row.children[0].textContent, 'Server Artist', 'the painted row is the server\'s, not the local decoy\'s');
+    assert.strictEqual(row.children[1].textContent, 'Server Side Song');
+    assert.strictEqual(row.children[2].textContent, 'Server Album');
+    assert.strictEqual(eng.yields(), 0, 'no local scan ran at all: the throttling requirement is met by there being no scan');
+    assert.strictEqual(urls.length, 1);
+    assert.ok(urls[0].startsWith('/api/admin/venues/venue-1/library-search?'), 'the request is the dashboard\'s endpoint: ' + urls[0]);
+    assert.ok(urls[0].includes('q=server%20side'), 'the query rides in q: ' + urls[0]);
+    assert.strictEqual(eng.logs.length, 0, 'a served search logs no fallback');
+});
+
+test('dialog empty field asks the server for the exact versions of the queued song', async () => {
+    const urls = [];
+    const link = {
+        adminFetch: async (url) => {
+            urls.push(url);
+            return { status: 200, data: { success: true, total: 1, backup: true, items: [serverRow({ title: 'My Song (Karaoke Version)' })] } };
+        }
+    };
+    const eng = makeDialogEngine(bigLibrary(50), false, { link });
+    eng.setItem({ queueId: 'q1', artist: 'Some Artist', title: 'My Song', trackId: 'cur-9' });
+    eng.els.changeFileSearch.value = '';
+    eng.render();
+    await waitFor(() => eng.els.changeFileList.children.length === 1, 'the versions rows to paint');
+    assert.strictEqual(urls.length, 1);
+    assert.ok(urls[0].includes('mode=versions'), 'versions mode: ' + urls[0]);
+    assert.ok(urls[0].includes('artist=Some%20Artist'), 'the queued artist rides along: ' + urls[0]);
+    assert.ok(urls[0].includes('title=My%20Song'), 'the queued title rides along: ' + urls[0]);
+    assert.ok(urls[0].includes('trackId=cur-9'), 'the current track is named so the server pins it first: ' + urls[0]);
+    assert.strictEqual(eng.els.changeFileList.children[0].children[1].textContent, 'My Song (Karaoke Version)');
+});
+
+test('a failed server search falls back to the local library for that search and logs it', async () => {
+    const tracks = bigLibrary(300);
+    tracks[42].title = 'Zebra Unique';
+    tracks[42]._hay = Search.haystack(tracks[42]);
+    const link = { adminFetch: async () => ({ status: 0, data: null, error: 'network' }) };
+    const eng = makeDialogEngine(tracks, false, { link });
+    eng.els.changeFileSearch.value = 'zebra';
+    eng.render();
+    await waitFor(() => eng.els.changeFileList.children.length === 1, 'the local fallback rows to paint');
+    assert.strictEqual(eng.els.changeFileList.children[0].children[1].textContent, 'Zebra Unique',
+        'the fallback paints the local copy\'s match');
+    assert.ok(eng.logs.some(l => l.startsWith('picker search fell back to local library')),
+        'the fallback is logged to Load Diagnostics: ' + JSON.stringify(eng.logs));
+});
+
+test('a failed server search during playback falls back to the throttled local scan', async () => {
+    const tracks = bigLibrary(5000);
+    tracks[4999].title = 'Deep Cut Finale';
+    tracks[4999]._hay = Search.haystack(tracks[4999]);
+    const link = { adminFetch: async () => ({ status: 0, data: null, error: 'network' }) };
+    const eng = makeDialogEngine(tracks, true, { link });
+    eng.els.changeFileSearch.value = 'deep cut';
+    eng.render();
+    await waitFor(() => eng.els.changeFileList.children.length === 1, 'the fallback scan to paint');
+    assert.strictEqual(eng.els.changeFileList.children[0].children[1].textContent, 'Deep Cut Finale');
+    assert.ok(eng.yields() >= 2, 'the fallback scan still yields in slices during playback (yields: ' + eng.yields() + ')');
+    assert.ok(eng.logs.some(l => l.startsWith('picker search fell back to local library')),
+        'the fallback is logged: ' + JSON.stringify(eng.logs));
+});
+
+test('a server with no library file yet falls back to the local library and logs it', async () => {
+    const tracks = bigLibrary(300);
+    tracks[42].title = 'Zebra Unique';
+    tracks[42]._hay = Search.haystack(tracks[42]);
+    const link = { adminFetch: async () => ({ status: 200, data: { success: true, total: 0, items: [], backup: false } }) };
+    const eng = makeDialogEngine(tracks, false, { link });
+    eng.els.changeFileSearch.value = 'zebra';
+    eng.render();
+    await waitFor(() => eng.els.changeFileList.children.length === 1, 'the local fallback rows to paint');
+    assert.strictEqual(eng.els.changeFileList.children[0].children[1].textContent, 'Zebra Unique');
+    assert.ok(eng.logs.some(l => l.includes('no library file')),
+        'the log names the reason: ' + JSON.stringify(eng.logs));
 });
 
 // --- 3. applyChangeFile, extracted ---------------------------------------------
