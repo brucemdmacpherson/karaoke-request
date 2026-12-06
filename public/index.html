@@ -73,9 +73,12 @@
         
         <div id="songList" class="bg-white rounded-2xl shadow-sm divide-y divide-gray-100 border border-gray-200 overflow-hidden"></div>
 
-        <!-- TIP THE HOST (v2.4) - URL/label/visibility from Settings -->
-        <div id="tipButtonWrap" class="mt-8 mb-4 text-center">
-            <a id="tipLink" href="https://venmo.com/code?user_id=2456926596104192374&created=1796102676" target="_blank" rel="noopener" class="inline-flex items-center gap-2 px-6 py-3 bg-[#008CFF] hover:bg-[#0077d9] text-white rounded-full font-bold text-base shadow-md transition">
+        <!-- TIP THE HOST (v2.4) - URL/label/visibility from Settings.
+             Starts hidden with a placeholder href: the button only
+             appears once the venue's configured tip link loads, so
+             no payment handle is ever baked into the page. -->
+        <div id="tipButtonWrap" class="mt-8 mb-4 text-center hidden">
+            <a id="tipLink" href="#" target="_blank" rel="noopener" class="inline-flex items-center gap-2 px-6 py-3 bg-[#008CFF] hover:bg-[#0077d9] text-white rounded-full font-bold text-base shadow-md transition">
                 💵 <span id="tipLabel">Tip the Host</span>
             </a>
         </div>

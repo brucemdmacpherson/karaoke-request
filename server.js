@@ -4508,14 +4508,18 @@ app.post('/api/venues/code', requireAdmin, (req, res) => {
 
 // Public config for one venue: theme, requests on/off, live poll.
 // venueId or code query param selects the venue; without either,
-// the owner's active venue is used.
+// the owner's active venue is used. spotifyRedirectUri is instance
+// config from the server .env (SPOTIFY_REDIRECT_URI): the player
+// needs it for the Spotify link flow, and it is not a secret (it
+// must match the URI registered in the operator's Spotify app).
 app.get('/api/config', (req, res) => {
     const { host, venue } = resolvePublicHost(req);
     res.json({
         ...publicVenue(venue),
         requestsEnabled: host.state.requestsEnabled,
         activePoll: publicPoll(activePollFor(host, venue.id)),
-        version: VERSION
+        version: VERSION,
+        spotifyRedirectUri: (process.env.SPOTIFY_REDIRECT_URI || '').trim()
     });
 });
 

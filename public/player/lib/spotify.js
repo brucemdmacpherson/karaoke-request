@@ -7,10 +7,13 @@
 // filler yields to a waiting singer at the next track boundary,
 // exactly like the local-folder filler does.
 //
-// Redirect URI (fixed): the player page on the public domain. Bruce
-// must register exactly this URI in his Spotify developer app, or
-// Spotify refuses the login.
-//   https://karaokesinger.bmacpherson.ddns.net/player/
+// Redirect URI: instance config, never hardcoded. The server
+// supplies it from its .env (SPOTIFY_REDIRECT_URI) through
+// GET /api/config, and the player passes it in via
+// setRedirectUri(). It must be exactly the URI registered in the
+// operator's Spotify developer app, or Spotify refuses the login.
+// Empty means "not configured": the link flow says so instead of
+// sending the browser to Spotify with a wrong URI.
 //
 // Playback needs a Spotify Premium account: the SDK cannot play
 // on a free account, and the player says so instead of failing
@@ -25,7 +28,9 @@
     var TOKEN_URL = 'https://accounts.spotify.com/api/token';
     var API_BASE = 'https://api.spotify.com/v1';
     var SDK_PATH = 'vendor/spotify-player.js';
-    var REDIRECT_URI = 'https://karaokesinger.bmacpherson.ddns.net/player/';
+    // Set from server config (SPOTIFY_REDIRECT_URI in the server
+    // .env) via setRedirectUri(); empty until configured.
+    var REDIRECT_URI = '';
     var SCOPES = [
         'streaming',
         'user-read-playback-state',
@@ -83,12 +88,34 @@
         return base64Url(new Uint8Array(hash));
     }
 
+    function setRedirectUri(uri) {
+        REDIRECT_URI = (uri || '').trim();
+    }
+
+    function getRedirectUri() {
+        return REDIRECT_URI;
+    }
+
+    // The redirect URI a flow should use: an explicit per-call
+    // value wins, then the server-configured one. Empty is a
+    // configuration error, not a silent default: Spotify would
+    // reject the login anyway, so fail here with the fix named.
+    function configuredRedirectUri(opts) {
+        var uri = (opts && opts.redirectUri) || REDIRECT_URI;
+        if (!uri) {
+            throw new Error('Spotify redirect URI is not configured on this server. ' +
+                'Set SPOTIFY_REDIRECT_URI in the server .env to the exact redirect URI ' +
+                'registered in your Spotify developer app, then reload this page.');
+        }
+        return uri;
+    }
+
     function buildAuthUrl(opts) {
         var q = new URLSearchParams({
             response_type: 'code',
             client_id: opts.clientId,
             scope: SCOPES.join(' '),
-            redirect_uri: opts.redirectUri || REDIRECT_URI,
+            redirect_uri: configuredRedirectUri(opts),
             state: opts.state,
             code_challenge_method: 'S256',
             code_challenge: opts.challenge
@@ -127,7 +154,7 @@
         var data = await postToken({
             grant_type: 'authorization_code',
             code: opts.code,
-            redirect_uri: opts.redirectUri || REDIRECT_URI,
+            redirect_uri: configuredRedirectUri(opts),
             client_id: opts.clientId,
             code_verifier: opts.verifier
         }, opts.fetchFn);
@@ -645,13 +672,14 @@
         };
     }
 
-    return {
+    var api = {
         AUTH_URL: AUTH_URL,
         TOKEN_URL: TOKEN_URL,
         API_BASE: API_BASE,
         SDK_PATH: SDK_PATH,
-        REDIRECT_URI: REDIRECT_URI,
         SCOPES: SCOPES,
+        setRedirectUri: setRedirectUri,
+        getRedirectUri: getRedirectUri,
         generateVerifier: generateVerifier,
         generateState: generateState,
         challengeFor: challengeFor,
@@ -663,4 +691,13 @@
         createClient: createClient,
         createSdkPlayer: createSdkPlayer
     };
+    // REDIRECT_URI stays readable as a property (the player reads
+    // KaraokeSpotify.REDIRECT_URI), but it must reflect the value
+    // set later via setRedirectUri(), so it is a live getter, not
+    // the snapshot the factory started with.
+    Object.defineProperty(api, 'REDIRECT_URI', {
+        enumerable: true,
+        get: function () { return REDIRECT_URI; }
+    });
+    return api;
 });

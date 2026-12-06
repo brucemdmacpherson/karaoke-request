@@ -1512,7 +1512,7 @@ function updateFolderUI() {
         const reasonEl = $('folderReason');
         if (reasonEl) {
             if (!window.isSecureContext) {
-                reasonEl.textContent = 'This page is not on a secure connection (HTTPS), and the folder picker needs HTTPS. Open the player at https://karaokesinger.bmacpherson.ddns.net/player/ instead of a plain http or LAN-IP address.';
+                reasonEl.textContent = 'This page is not on a secure connection (HTTPS), and the folder picker needs HTTPS. Open the player at this server\'s public HTTPS address (the player page address you use for shows) instead of a plain http or LAN-IP address.';
             } else {
                 reasonEl.textContent = 'This browser cannot pick a folder. Use Chrome.';
             }
@@ -6624,6 +6624,18 @@ async function linkSpotify() {
         spotifySetStatus('Enter your Spotify Client ID first (from your Spotify developer app).');
         return;
     }
+    // The redirect URI is server instance config (SPOTIFY_REDIRECT_URI
+    // in the server .env), fetched with /api/config. Without it the
+    // login cannot work, so say so here instead of sending the
+    // browser to Spotify with a missing or wrong URI.
+    if (window.KaraokeSpotify && !window.KaraokeSpotify.getRedirectUri() && !serverConfig) {
+        await fetchServerVersion();
+    }
+    const redirectUri = window.KaraokeSpotify ? window.KaraokeSpotify.getRedirectUri() : '';
+    if (!redirectUri) {
+        spotifySetStatus('Spotify is not configured on this server. Set SPOTIFY_REDIRECT_URI in the server .env to the exact redirect URI registered in your Spotify developer app, then reload this page.');
+        return;
+    }
     const verifier = window.KaraokeSpotify.generateVerifier();
     const stateParam = window.KaraokeSpotify.generateState();
     let challenge;
@@ -6637,7 +6649,7 @@ async function linkSpotify() {
         sessionStorage.setItem('spotify-pkce-verifier', verifier);
         sessionStorage.setItem('spotify-oauth-state', stateParam);
     } catch (e) {}
-    location.href = window.KaraokeSpotify.buildAuthUrl({ clientId, state: stateParam, challenge });
+    location.href = window.KaraokeSpotify.buildAuthUrl({ clientId, state: stateParam, challenge, redirectUri });
 }
 
 async function handleSpotifyCallback() {
@@ -6677,10 +6689,17 @@ async function handleSpotifyCallback() {
         updateSpotifyUI();
         return true;
     }
+    // The token exchange must send the same redirect URI the auth
+    // step used: the server-configured one (see linkSpotify). The
+    // callback can land before the boot-time config fetch finished,
+    // so fetch it now if it is not in yet.
+    if (window.KaraokeSpotify && !window.KaraokeSpotify.getRedirectUri() && !serverConfig) {
+        await fetchServerVersion();
+    }
     try {
         const ex = await window.KaraokeSpotify.exchangeCode({
             clientId, code, verifier,
-            redirectUri: window.KaraokeSpotify.REDIRECT_URI
+            redirectUri: window.KaraokeSpotify.getRedirectUri()
         });
         await spotifySaveTokens(window.KaraokeSpotify.tokensFromExchange(ex, ''));
         await refreshSpotifyProfile();
@@ -8443,13 +8462,24 @@ function wireUI() {
 // GET /api/config, which returns the server's VERSION constant),
 // so the host can tell which version is running. The endpoint is
 // public and needs no auth; same origin, so a relative URL works.
+// The same response carries the server's Spotify redirect URI
+// (SPOTIFY_REDIRECT_URI in the server .env, instance config that
+// is never hardcoded in the player); it is stored on the Spotify
+// lib for the link flow and shown in the Spotify settings hint.
+let serverConfig = null;
 async function fetchServerVersion() {
     try {
         const res = await fetch('/api/config');
         if (!res.ok) return;
         const data = await res.json();
+        serverConfig = data;
         const el = $('serverVersionLabel');
         if (el && data.version) el.textContent = 'v' + data.version;
+        if (window.KaraokeSpotify && window.KaraokeSpotify.setRedirectUri) {
+            window.KaraokeSpotify.setRedirectUri(data.spotifyRedirectUri || '');
+        }
+        const uriEl = $('spotifyRedirectUriText');
+        if (uriEl) uriEl.textContent = data.spotifyRedirectUri || 'not configured on this server';
     } catch (e) { /* offline or unreachable: leave the placeholder */ }
 }
 // --- Warm-up (v3.9.52) -------------------------------------------------------
