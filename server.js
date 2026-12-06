@@ -3980,7 +3980,13 @@ function uniqueLibraryMatch(venue, artist, title) {
 // references a file) but that reference could not be
 // resolved to a playable library track, so the caller can
 // say why the row landed unattached instead of the failure
-// staying silent (Dec 6, 2026).
+// staying silent (Dec 6, 2026). A remembered id is also
+// validated against the venue library when the venue has
+// one: a STALE id (in no current library record) no longer
+// short-circuits the order above; resolution continues
+// through the entry's file path and the unique exact match,
+// and only a total failure lands the row unattached with
+// the stale reference named in attachFailure.
 function resolveAutoAttach(h, venue, item, explicitTrackId) {
     const libTrack = (trackId) => {
         if (!venue || !trackId) return null;
@@ -3993,37 +3999,68 @@ function resolveAutoAttach(h, venue, item, explicitTrackId) {
         const track = libTrack(explicit);
         return { trackId: explicit, track, filePath: track ? (track.lyrxPath || '') : '', attachFailure: null };
     }
+    let attachFailure = null;
     const pick = rememberedPickFor(h, item.name, item.initials, item.artist, item.title);
     if (pick && pick.trackId) {
         const trackId = String(pick.trackId).slice(0, 100);
         const track = libTrack(trackId);
-        if (track || !pick.filePath) {
-            return { trackId, track, filePath: track ? (track.lyrxPath || '') : (pick.filePath || ''), attachFailure: null };
+        if (track) {
+            return { trackId, track, filePath: track.lyrxPath || '', attachFailure: null };
         }
-        // The pick's trackId names nothing in the current
-        // library (the id form drifted, see the legacy note
-        // above) but the SAME entry's file path still
-        // resolves: the path is the reference that survived,
-        // so the resolved track wins over the stale id.
-        const byPath = libraryTrackByPath(venue, pick.filePath);
-        if (byPath && byPath.id && isPlayableLibraryTrack(byPath)) {
-            return { trackId: String(byPath.id).slice(0, 100), track: byPath, filePath: byPath.lyrxPath || pick.filePath, attachFailure: null };
+        const hasLibrary = !!(venue && cachedLibraryBackup(venue));
+        if (!hasLibrary) {
+            // No venue library to validate the remembered id
+            // against: keep the pre-validation behaviour and
+            // trust the id, the way venues with no library
+            // backup on the server have always worked.
+            return { trackId, track: null, filePath: pick.filePath || '', attachFailure: null };
         }
-        return { trackId, track: null, filePath: pick.filePath || '', attachFailure: null };
+        // The venue HAS a library and the pick's trackId
+        // names nothing in it: the id is STALE (the id form
+        // drifted, see the legacy note above). Do not return
+        // it as if attached: the row would look attached
+        // until Play failed on an id nothing can load. Keep
+        // resolving instead. First the SAME entry's file
+        // path: when it still resolves, the path is the
+        // reference that survived, so the resolved track
+        // wins over the stale id.
+        if (pick.filePath) {
+            const byPath = libraryTrackByPath(venue, pick.filePath);
+            if (byPath && byPath.id && isPlayableLibraryTrack(byPath)) {
+                return { trackId: String(byPath.id).slice(0, 100), track: byPath, filePath: byPath.lyrxPath || pick.filePath, attachFailure: null };
+            }
+            attachFailure = {
+                ref: trackId + ' / ' + String(pick.filePath).slice(0, 400),
+                reason: byPath
+                    ? 'that file is in the library but is missing or not a playable karaoke track, and the remembered track is not in the venue library'
+                    : 'the remembered track is not in the venue library and that file is not in the venue library either'
+            };
+        } else {
+            attachFailure = {
+                ref: trackId,
+                reason: 'that track is not in the venue library'
+            };
+        }
+        // Fall through with attachFailure held: another
+        // entry's file path (below) or a unique exact match
+        // can still rescue the attach, and only when every
+        // step fails does the row land unattached, carrying
+        // this failure as its attachError diagnostic.
     }
-    let attachFailure = null;
     const fileRef = rememberedFileRefFor(h, item.name, item.initials, item.artist, item.title);
     if (fileRef && fileRef.filePath) {
         const track = libraryTrackByPath(venue, fileRef.filePath);
         if (track && track.id && isPlayableLibraryTrack(track)) {
             return { trackId: String(track.id).slice(0, 100), track, filePath: track.lyrxPath || fileRef.filePath, attachFailure: null };
         }
-        attachFailure = {
-            ref: String(fileRef.filePath).slice(0, 500),
-            reason: track
-                ? 'that file is in the library but is missing or not a playable karaoke track'
-                : 'that file is not in the venue library'
-        };
+        if (!attachFailure) {
+            attachFailure = {
+                ref: String(fileRef.filePath).slice(0, 500),
+                reason: track
+                    ? 'that file is in the library but is missing or not a playable karaoke track'
+                    : 'that file is not in the venue library'
+            };
+        }
     }
     const unique = uniqueLibraryMatch(venue, item.artist, item.title);
     if (unique && unique.id) {
