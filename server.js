@@ -2845,6 +2845,7 @@ function creatorJobView(job) {
         hasVideo: !!job.videoFile,
         hasInstrumental: !!job.instrumentalFile,
         vocalSkipped: !!job.vocalSkipped,
+        autoSync: job.autoSync || null,
         createdAt: job.createdAt
     };
 }
@@ -3018,6 +3019,60 @@ app.post('/api/admin/venues/:id/creator/jobs/:jobId/skip-vocals', requireAdmin, 
     job.vocalSkipped = true;
     job.status = 'instrumental-ready';
     job.error = null;
+    res.json({ success: true, job: creatorJobView(job) });
+});
+// Video auto-sync (PR 3 of the Creator stack): for a source
+// that is already a karaoke track, sample frames from the
+// downloaded video, OCR the on-screen lyrics, and draft the
+// timing. The OCR never supplies the words: the server's
+// observations are matched against the studio's known lines
+// by lib/creator.js (video supplies timing, text supplies
+// words). The frame/OCR work is this one boundary: ffmpeg
+// samples the lyric region, Tesseract reads each frame; a
+// missing binary is the same clear job error as the other
+// tools. The shipped boundary reports appearance timing
+// only (highlighted is always false): the matcher's
+// sweep-preference activates when a boundary supplies
+// highlight marks, which needs a colour-analysis pass the
+// stock tools here do not provide.
+async function sampleOcrObservations(job) {
+    const dir = creatorJobDir(job.venueId, job.id);
+    if (!job.videoFile) throw new Error('No downloaded video is available for auto-sync (the extraction did not keep one).');
+    const framesDir = path.join(dir, 'autosync-frames');
+    fs.mkdirSync(framesDir, { recursive: true });
+    const fps = 2;
+    await runCreatorTool(job, 'ffmpeg', CREATOR_FFMPEG, [
+        '-y', '-i', path.join(dir, job.videoFile),
+        '-vf', 'fps=' + fps + ',crop=iw:ih*0.6:0:ih*0.4',
+        path.join(framesDir, 'frame-%05d.png')
+    ]);
+    const frames = fs.readdirSync(framesDir).filter(f => /^frame-\d+\.png$/i.test(f)).sort();
+    if (!frames.length) throw new Error('ffmpeg sampled no frames from the video.');
+    const observations = [];
+    for (let i = 0; i < frames.length; i++) {
+        const out = await runCreatorTool(job, 'Tesseract', CREATOR_TESSERACT, [
+            path.join(framesDir, frames[i]), 'stdout', '--psm', '6'
+        ], 60000);
+        const lines = out.stdout.split('\n').map(s => s.trim()).filter(Boolean)
+            .map(text => ({ text, highlighted: false }));
+        observations.push({ t: i / fps, lines });
+    }
+    return observations;
+}
+async function runCreatorAutoSync(job, knownText) {
+    const observations = await sampleOcrObservations(job);
+    job.autoSync = Creator.buildAutoSyncSession(knownText, observations);
+}
+app.post('/api/admin/venues/:id/creator/jobs/:jobId/auto-sync', requireAdmin, (req, res) => {
+    const found = ownPlayerVenue(req, res);
+    if (!found) return;
+    const job = findCreatorJob(req, res, found);
+    if (!job) return;
+    if (!job.videoFile) return res.status(400).json({ error: 'Auto-sync needs the downloaded video, and this job has none.' });
+    if (job.step) return res.status(409).json({ error: 'A Creator step is already running for this job.' });
+    const lyrics = String((req.body && req.body.lyrics) || '');
+    if (!lyrics.trim()) return res.status(400).json({ error: 'Import or paste the lyrics first: auto-sync times the known lines, it does not read them off the screen.' });
+    runCreatorStep(job, 'autosync', 'autosyncing', j => runCreatorAutoSync(j, lyrics));
     res.json({ success: true, job: creatorJobView(job) });
 });
 app.get('/api/admin/venues/:id/creator/jobs/:jobId/file/:kind', requireAdmin, (req, res) => {

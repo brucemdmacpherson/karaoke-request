@@ -195,6 +195,152 @@
         return lines.length >= 4 && String(text || '').trim().length >= 40;
     }
 
+    // --- Video auto-sync -------------------------------------
+    // For a source that is already a karaoke track, the server
+    // samples frames and OCRs the on-screen lyrics. The OCR is
+    // never the lyric text: events detected in the frames are
+    // fuzzy-matched against the studio's known lines, the
+    // known text supplies the words and the video supplies
+    // the timing. Where a frame marks the active line as
+    // highlighted (the colour sweep has reached it), that
+    // sing-start is preferred over the line's first
+    // appearance, because karaoke lines often preview early.
+
+    // Fold text the way OCR noise needs: case, accents and
+    // punctuation gone, so "Dont stop be1ievin" and "Don't
+    // Stop Believin'" land close (the digit is the fuzzy
+    // matcher's problem, not the fold's).
+    function foldOcrText(s) {
+        var t = String(s || '');
+        try { t = t.normalize('NFD').replace(/[̀-ͯ]/g, ''); } catch (e) {}
+        return t.toLowerCase().replace(/[^a-z0-9 ]+/g, ' ').replace(/\s+/g, ' ').trim();
+    }
+
+    function levenshtein(a, b) {
+        var m = a.length, n = b.length;
+        if (!m) return n;
+        if (!n) return m;
+        var prev = [], cur = [], i, j;
+        for (j = 0; j <= n; j++) prev[j] = j;
+        for (i = 1; i <= m; i++) {
+            cur[0] = i;
+            for (j = 1; j <= n; j++) {
+                cur[j] = Math.min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+            }
+            var tmp = prev; prev = cur; cur = tmp;
+        }
+        return prev[n];
+    }
+
+    // 0..1 similarity of two lyric lines: character-level
+    // (Levenshtein ratio) blended with word overlap, both on
+    // folded text, so typical OCR noise (a wrong letter, a
+    // dropped apostrophe, a swapped word) still scores high.
+    function lyricSimilarity(a, b) {
+        var x = foldOcrText(a), y = foldOcrText(b);
+        if (!x || !y) return 0;
+        if (x === y) return 1;
+        var ratio = 1 - levenshtein(x, y) / Math.max(x.length, y.length);
+        var xs = {}, ys = {}, union = {}, inter = 0;
+        x.split(' ').forEach(function (w) { xs[w] = 1; union[w] = 1; });
+        y.split(' ').forEach(function (w) { ys[w] = 1; union[w] = 1; });
+        Object.keys(xs).forEach(function (w) { if (ys[w]) inter++; });
+        var jac = inter / Math.max(1, Object.keys(union).length);
+        return Math.round((0.6 * ratio + 0.4 * jac) * 1000) / 1000;
+    }
+
+    // Turn frame observations into line events. An
+    // observation is { t, lines: [{ text, highlighted }] }
+    // (a bare string line counts as not highlighted). A line
+    // that vanishes for more than GAP seconds and returns is
+    // a NEW event (chorus repeats). One-frame flicker is
+    // dropped unless the sweep marked it.
+    var OCR_EVENT_GAP_S = 5;
+    function detectLineEvents(observations) {
+        var instances = [];
+        var open = Object.create(null);
+        (observations || []).forEach(function (obs) {
+            if (!obs || typeof obs.t !== 'number') return;
+            (obs.lines || []).forEach(function (line) {
+                var text = typeof line === 'string' ? line : (line && line.text) || '';
+                var key = foldOcrText(text);
+                if (!key) return;
+                var inst = open[key];
+                if (!inst || obs.t - inst.lastT > OCR_EVENT_GAP_S) {
+                    inst = { text: text, appearT: obs.t, singT: null, seen: 0, lastT: obs.t };
+                    instances.push(inst);
+                    open[key] = inst;
+                }
+                inst.seen++;
+                inst.lastT = obs.t;
+                if (line && line.highlighted && inst.singT === null) inst.singT = obs.t;
+            });
+        });
+        return instances
+            .filter(function (ev) { return ev.seen >= 2 || ev.singT !== null; })
+            .sort(function (a, b) { return a.appearT - b.appearT; });
+    }
+
+    var OCR_MATCH_THRESHOLD = 0.55;
+    // Match events to the known lyric lines, in order (both
+    // sequences run in song order, so a match never looks
+    // behind the last one taken). The stamp is the event's
+    // sing-start when the sweep supplied one, else its first
+    // appearance. Events with no confident match and known
+    // lines with no event are reported, never guessed.
+    function matchOcrEvents(events, knownLines) {
+        var known = [];
+        (knownLines || []).forEach(function (line, i) {
+            if (foldOcrText(line)) known.push({ i: i, text: line });
+        });
+        var stamps = {};
+        var matched = [];
+        var unmatchedOcr = [];
+        var cursor = 0;
+        (events || []).forEach(function (ev) {
+            var best = null;
+            for (var j = cursor; j < known.length; j++) {
+                var sc = lyricSimilarity(ev.text, known[j].text);
+                if (!best || sc > best.score) best = { pos: j, score: sc };
+                if (sc >= 0.92) break;
+            }
+            if (best && best.score >= OCR_MATCH_THRESHOLD) {
+                var lineIndex = known[best.pos].i;
+                var t = ev.singT !== null && ev.singT !== undefined ? ev.singT : ev.appearT;
+                stamps[lineIndex] = Math.round(t * 100) / 100;
+                matched.push({ lineIndex: lineIndex, t: stamps[lineIndex], score: best.score, viaHighlight: ev.singT !== null && ev.singT !== undefined });
+                cursor = best.pos + 1;
+            } else {
+                unmatchedOcr.push(ev.text);
+            }
+        });
+        var matchedIdx = {};
+        matched.forEach(function (m) { matchedIdx[m.lineIndex] = true; });
+        var unmatchedLines = known.filter(function (k) { return !matchedIdx[k.i]; }).map(function (k) { return k.i; });
+        return { stamps: stamps, matched: matched, unmatchedOcr: unmatchedOcr, unmatchedLines: unmatchedLines };
+    }
+
+    // The whole draft: a tap-sync session for the known
+    // lyrics with the matched stamps applied, plus the
+    // report the studio shows. usable means at least two
+    // lines got confident stamps; below that the draft is
+    // not worth loading and the host falls back to tap sync
+    // with nothing lost.
+    function buildAutoSyncSession(knownText, observations) {
+        var session = createTapSession(knownText);
+        var events = detectLineEvents(observations);
+        var m = matchOcrEvents(events, session.lines);
+        Object.keys(m.stamps).forEach(function (k) { session.stamps[k] = m.stamps[k]; });
+        return {
+            lines: session.lines,
+            stamps: session.stamps,
+            matched: m.matched,
+            unmatchedOcr: m.unmatchedOcr,
+            unmatchedLines: m.unmatchedLines,
+            usable: m.matched.length >= 2
+        };
+    }
+
     function stripToLines(html) {
         var body = String(html || '');
         body = body.replace(/<script[\s\S]*?<\/script>/gi, ' ');
@@ -417,6 +563,11 @@
         rankLyricsCandidates: rankLyricsCandidates,
         lyricsUsable: lyricsUsable,
         extractLyricsFromPage: extractLyricsFromPage,
+        foldOcrText: foldOcrText,
+        lyricSimilarity: lyricSimilarity,
+        detectLineEvents: detectLineEvents,
+        matchOcrEvents: matchOcrEvents,
+        buildAutoSyncSession: buildAutoSyncSession,
         splitLyricLines: splitLyricLines,
         createTapSession: createTapSession,
         nextTapIndex: nextTapIndex,
