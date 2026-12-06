@@ -330,6 +330,35 @@ sudo ./install.sh rollback
 Restores the last backup's code and restarts the service. Data is
 left alone on purpose.
 
+## Releasing (maintainers)
+
+The version is single-sourced in `package.json`; no other live file
+carries a version stamp (server.js and install.sh both read it from
+there). Releases are cut by automation, not by a version-bump PR:
+
+- **Feature PRs carry no version.** A PR that changes behavior adds
+  its entry under the `## Unreleased` heading at the top of
+  `CHANGES.md` and touches no version stamp.
+- **Merging does not change the version.** `main` can sit ahead of
+  the last release, and the Docker workflow no longer builds on
+  plain pushes, so a merge push never emits an artifact stamped
+  with the previous version's number.
+- **Releasing is one manual run.** In the Actions tab, run the
+  **Release** workflow. It refuses to run when the Unreleased
+  section is missing or empty, bumps the patch version
+  (`npm version patch`, syncing `package.json` and
+  `package-lock.json`), promotes the Unreleased entries in
+  `CHANGES.md` to the new versioned section
+  (`scripts/promote-changelog.mjs`), commits the result straight to
+  `main`, and dispatches the Docker build.
+- **The artifact appears under the new version.** The Docker build
+  runs once, from the bumped commit, and retains
+  `karaoke-request-<version>` as a downloadable Actions artifact
+  for 90 days, as before. The dashboard update check reads the
+  version from `package.json` on `main`, so it notices the new
+  release on its next check, and installing it works exactly as in
+  Updating above.
+
 ## Reset the owner password
 
 ```bash
