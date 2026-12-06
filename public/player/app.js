@@ -820,7 +820,7 @@ function currentPosition() {
 // sign note).
 const SyncLib = window.KaraokeSync || null;
 const LYRICS_BASE_OFFSET_MS = SyncLib && typeof SyncLib.BASE_OFFSET_MS === 'number' ? SyncLib.BASE_OFFSET_MS : 200;
-function clampSyncMs(v) { return SyncLib ? SyncLib.clampOffsetMs(v) : (isFinite(Number(v)) ? Math.max(-300, Math.min(300, Math.round(Number(v)))) : 0); }
+function clampSyncMs(v) { return SyncLib ? SyncLib.clampOffsetMs(v) : (isFinite(Number(v)) ? Math.max(-3000, Math.min(3000, Math.round(Number(v)))) : 0); }
 function trackSyncOffsetMs() {
     const c = state.current;
     if (!c) return 0;
