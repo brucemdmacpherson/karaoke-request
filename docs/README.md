@@ -4,6 +4,7 @@ Start with the latest Buddy review for release findings and recommendations. The
 
 | File | What it is | Read it if you are |
 |---|---|---|
+| [v3.9.67-buddy-handoff.md](v3.9.67-buddy-handoff.md) | Paste-ready fix order and acceptance checks for Buddy and Muse. | Picking up the review findings. |
 | [v3.9.67-buddy-review.md](v3.9.67-buddy-review.md) | Review of v3.9.61–v3.9.67 with priorities and verification for Buddy. | Preparing the next release or rehearsing a show. |
 | [v3.9.60-buddy-review.md](v3.9.60-buddy-review.md) | Review of history, track loading, filler transitions and the two track pickers. | Checking regressions from the previous review. |
 | [v3.9.56-buddy-review.md](v3.9.56-buddy-review.md) | Review of the browser player through v3.9.56. | Tracing earlier player and history findings. |
@@ -51,3 +52,4 @@ Several people and AI tools work on this project, and they do not share a memory
 | 2026-12-03 | Ken | Claude Code | Claude Sonnet 5.5 | Added this section on who edits these files and how to record changes. |
 | 2026-12-03 | Ken | Claude Code | Claude Sonnet 5.5 | Added docker.md describing the first Docker setup and its design decisions. |
 | 2026-12-06 | unattended | Codex | GPT-6 | Indexed the Buddy release reviews and added v3.9.67 findings and deployment notes. |
+| 2026-12-06 | unattended | Codex | GPT-6 | Indexed the paste-ready implementation handoff for Buddy and Muse. |
