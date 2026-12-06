@@ -108,6 +108,12 @@ class FakeAudioContext {
     constructor() { this.state = 'running'; this.currentTime = 0; this.destination = {}; }
     resume() { return Promise.resolve(); }
     createGain() { return { gain: { value: 1 }, connect: () => {}, disconnect: () => {} }; }
+    createBufferSource() {
+        // The filler deck's sources (the deck is the local
+        // filler's own audio path; it plays buffer sources on
+        // its own context).
+        return { buffer: null, onended: null, connect: () => {}, disconnect: () => {}, start: () => {}, stop: () => {} };
+    }
     createAnalyser() {
         return {
             fftSize: 2048, connect: () => {}, disconnect: () => {},

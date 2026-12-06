@@ -119,6 +119,12 @@ class FakeAudioContext {
     constructor() { this.state = 'running'; this.currentTime = 0; this.destination = {}; }
     resume() { return Promise.resolve(); }
     createGain() { return { gain: { value: 1 }, connect: () => {}, disconnect: () => {} }; }
+    createBufferSource() {
+        // The filler deck's sources (the deck is the local
+        // filler's own audio path; it plays buffer sources on
+        // its own context).
+        return { buffer: null, onended: null, connect: () => {}, disconnect: () => {}, start: () => {}, stop: () => {} };
+    }
     createAnalyser() {
         return {
             fftSize: 2048, connect: () => {}, disconnect: () => {},
@@ -286,11 +292,20 @@ test('a stop latch set during the track does not block its onset (Bop To The Top
         engine.state.fillerStopLatch = true;
         engine.setFilterPositionForTest(4.0); // the fire point: audioEnd - 2 s
         engine.checkAudioEndOnset();
-        await waitFor(() => (engine.state.queue.state.sung || []).length === 1, 'the song to be marked sung at the onset');
+        await waitFor(() => engine.isFillerCurrent(), 'the filler to start at the onset, on its own path');
         assert.strictEqual(engine.state.fillerStopLatch, false, 'the onset cleared the latch, as the natural end does');
         assert.ok(logHas(engine, 'silence onset stop latch cleared'), 'the latch clearing is logged');
         assert.ok(!logHas(engine, 'silence onset skipped'), 'the onset was not skipped');
-        await waitFor(() => engine.isFillerCurrent(), 'the filler to start at the onset');
+        // The second audio path: at the fire point the filler
+        // is sounding on its own path while the song is still
+        // on stage, not yet sung. The song ends when its audio
+        // end is reached, and the filler plays on.
+        assert.strictEqual((engine.state.queue.state.sung || []).length, 0, 'the song is not marked sung at the fire point');
+        assert.ok(engine.state.current && engine.state.current.trackId === 't1', 'the song is still the current track during the overlap');
+        engine.setFilterPositionForTest(6.5); // past the audio end (~6)
+        engine.checkAudioEndOnset();
+        await waitFor(() => (engine.state.queue.state.sung || []).length === 1, 'the song to be marked sung when its audio end is reached');
+        assert.ok(engine.isFillerCurrent(), 'the filler is still playing after the song ended');
     } finally {
         stopLink(engine);
     }
@@ -325,10 +340,25 @@ test('pre-load stages at audioEnd - 10 s silently and fires at audioEnd - 2 s wi
         engine.setFilterPositionForTest(28.0); // the fire point: audioEnd - 2 s
         engine.checkAudioEndOnset();
         await waitFor(() => engine.isFillerCurrent(), 'the pre-loaded filler to fire at the onset');
-        assert.strictEqual((engine.state.queue.state.sung || []).length, 1, 'the song was marked sung');
-        assert.strictEqual(engine.state.current.audioBuffer, stagedBuffer,
+        // The second audio path: the filler fires onto the
+        // deck while the song plays out its last audible
+        // seconds, so at the fire point the song is not ended:
+        // not sung, still the current track, and the deck is
+        // sounding the pre-decoded buffer itself.
+        assert.strictEqual((engine.state.queue.state.sung || []).length, 0, 'the song is not marked sung at the fire point');
+        assert.strictEqual(engine.state.current.trackId, 't1', 'the karaoke track is still on stage during the overlap');
+        const deck = engine.getFillerDeck();
+        assert.ok(deck, 'the filler is playing on the deck');
+        assert.strictEqual(deck.buffer, stagedBuffer,
             'the fire played the pre-decoded buffer itself (no second decode at the fire point)');
         assert.strictEqual(engine.getFillerPreload(), null, 'the pre-load slot was consumed');
+        assert.ok(logHas(engine, 'silence onset filler live'), 'the overlap is logged');
+
+        engine.setFilterPositionForTest(30.5); // past the audio end (~30)
+        engine.checkAudioEndOnset();
+        await waitFor(() => (engine.state.queue.state.sung || []).length === 1, 'the song to be marked sung at its audio end');
+        assert.ok(engine.isFillerCurrent(), 'the filler is still playing after the song ended');
+        assert.strictEqual(engine.getFillerDeck().buffer, stagedBuffer, 'the same deck entry is still sounding');
     } finally {
         stopLink(engine);
     }
