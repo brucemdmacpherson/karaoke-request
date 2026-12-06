@@ -1,0 +1,70 @@
+# Build the karaoke-request Docker image on every push to main.
+#
+# Build-only by design (Bruce's call, 2026-12-05): the image is never pushed
+# to a registry. Instead each build is retained inside GitHub Actions as a
+# downloadable artifact (the saved image tar, named with the package version)
+# so previous builds stay available for change tracking. Artifacts are kept
+# for 90 days, which is GitHub's maximum retention.
+name: Docker build
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out the repo
+        uses: actions/checkout@v4
+
+      - name: Read the package version
+        id: version
+        run: echo "version=$(node -p "require('./package.json').version")" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build the image (build only, no registry push)
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          push: false
+          load: true
+          tags: |
+            karaoke-request:${{ steps.version.outputs.version }}
+            karaoke-request:latest
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Save the built image to a tar
+        run: |
+          docker save "karaoke-request:${{ steps.version.outputs.version }}" \
+            -o "karaoke-request-${{ steps.version.outputs.version }}.tar"
+          ls -lh "karaoke-request-${{ steps.version.outputs.version }}.tar"
+
+      - name: Retain the image as a workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: karaoke-request-${{ steps.version.outputs.version }}
+          path: karaoke-request-${{ steps.version.outputs.version }}.tar
+          if-no-files-found: error
+          retention-days: 90
+
+      - name: Write the build summary
+        run: |
+          {
+            echo "## Docker build"
+            echo ""
+            echo "- Package version: ${{ steps.version.outputs.version }}"
+            echo "- Image: karaoke-request:${{ steps.version.outputs.version }} (also tagged latest)"
+            echo "- Image digest: ${{ steps.build.outputs.digest }}"
+            echo "- Commit: ${{ github.sha }}"
+            echo "- Retained artifact: karaoke-request-${{ steps.version.outputs.version }} (saved image tar, kept 90 days)"
+          } >> "$GITHUB_STEP_SUMMARY"
