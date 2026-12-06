@@ -59,6 +59,21 @@
          (max-w-7xl), so their left and right edges always line up,
          however wide the window is. -->
     <div id="mainDashboard" class="hidden">
+        <!-- v3.9.65: version update notice. Hidden unless the
+             server's update check knows a newer version than the
+             running one and this user has not dismissed that
+             version (see fetchUpdateNotice below). Notification
+             only: the link goes to the retained Docker artifact. -->
+        <div id="updateNotice" class="hidden max-w-7xl mx-auto mt-4 bg-amber-50 border border-amber-300 text-amber-900 rounded-xl px-4 py-3 shadow-sm">
+            <div class="flex items-start gap-3">
+                <div class="flex-1">
+                    <p id="updateNoticeText" class="font-bold text-sm"></p>
+                    <p id="updateNoticeSummary" class="text-sm mt-1 hidden"></p>
+                    <a id="updateNoticeDownload" href="#" target="_blank" rel="noopener" class="inline-block mt-2 text-sm font-semibold text-blue-700 hover:underline">Download</a>
+                </div>
+                <button onclick="dismissUpdateNotice()" class="text-amber-700 hover:text-amber-900 font-bold px-2 leading-none" title="Dismiss this update notice">✕</button>
+            </div>
+        </div>
         <nav class="bg-gray-800 text-white shadow-md relative max-w-7xl mx-auto mt-4 rounded-xl">
             <div class="flex justify-between items-center gap-3 px-4 py-3">
                 <div class="flex items-center gap-3 shrink-0">
@@ -1492,6 +1507,7 @@
             });
             fetchSystemStatus();
             fetchServerVersion();
+            fetchUpdateNotice();
         });
 
         function toggleDropdown(id) {
@@ -1535,6 +1551,7 @@
                 sessionStorage.setItem('adminAccount', JSON.stringify(data.account));
                 currentAccount = data.account;
                 applyAccountUI();
+                fetchUpdateNotice();
                 document.getElementById('loginScreen').classList.add('hidden');
                 document.getElementById('loginError').classList.add('hidden');
                 loadVenues();
@@ -1641,6 +1658,65 @@
                 const el = document.getElementById('serverVersionLabel');
                 if (el && data.version) el.textContent = 'v' + data.version;
             } catch (e) { /* offline or unreachable: leave the placeholder */ }
+        }
+
+        // v3.9.65: version update notice. The server checks (at
+        // most every 6 hours, and only when an update-check token
+        // is configured) whether main has a newer version; this
+        // reads that cached result and shows the banner when a
+        // newer version is known. Dismissal is per user and per
+        // version, kept in localStorage so it survives reloads:
+        // dismissing vX hides vX, and a later vY shows again.
+        // With no token configured the endpoint reports nothing,
+        // so the banner simply never appears.
+        let updateNoticeInfo = null;
+
+        function updateNoticeDismissKey() {
+            let user = 'admin';
+            try {
+                const a = JSON.parse(sessionStorage.getItem('adminAccount') || 'null');
+                if (a && a.username) user = a.username;
+            } catch (e) { /* fall back to the shared key */ }
+            return 'karaokeUpdateDismissed:' + user;
+        }
+
+        async function fetchUpdateNotice() {
+            if (sessionStorage.getItem('adminAuth') !== 'true') return;
+            try {
+                const res = await adminFetch('/api/update-check');
+                if (!res.ok) return;
+                updateNoticeInfo = await res.json();
+                renderUpdateNotice();
+            } catch (e) { /* silent: no banner, no error */ }
+        }
+
+        function renderUpdateNotice() {
+            const box = document.getElementById('updateNotice');
+            if (!box) return;
+            const d = updateNoticeInfo;
+            let show = false;
+            if (d && d.updateAvailable && d.latestVersion) {
+                let dismissed = null;
+                try { dismissed = localStorage.getItem(updateNoticeDismissKey()); } catch (e) { /* storage unavailable: show */ }
+                show = dismissed !== d.latestVersion;
+            }
+            if (!show) { box.classList.add('hidden'); return; }
+            document.getElementById('updateNoticeText').textContent = `Update available: v${d.latestVersion} (you are running v${d.currentVersion})`;
+            const sum = document.getElementById('updateNoticeSummary');
+            if (d.summary) { sum.textContent = d.summary; sum.classList.remove('hidden'); }
+            else { sum.textContent = ''; sum.classList.add('hidden'); }
+            const link = document.getElementById('updateNoticeDownload');
+            link.href = d.downloadUrl || '#';
+            link.textContent = d.artifactName ? `Download the Docker image (${d.artifactName})` : 'Download';
+            box.classList.remove('hidden');
+        }
+
+        function dismissUpdateNotice() {
+            if (updateNoticeInfo && updateNoticeInfo.latestVersion) {
+                try { localStorage.setItem(updateNoticeDismissKey(), updateNoticeInfo.latestVersion); } catch (e) { /* best effort */ }
+            }
+            const box = document.getElementById('updateNotice');
+            if (box) box.classList.add('hidden');
         }
 
         async function fetchSystemStatus() {

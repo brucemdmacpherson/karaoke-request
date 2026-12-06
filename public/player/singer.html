@@ -8,7 +8,27 @@
 <style>
     * { box-sizing: border-box; }
     body { margin: 0; background: #000; color: #fff; font-family: -apple-system, "Segoe UI", Helvetica, Arial, sans-serif; text-align: center; overflow: hidden; }
-    #content { position: relative; z-index: 1; height: calc(100vh - 48px); display: flex; flex-direction: column; }
+    /* Ticker size, one shared definition (Bruce, Dec 6, 2026):
+       the ticker was the only fixed-pixel element on this page.
+       Everything else scales with the viewport height (the vh
+       sizes above and below), so it keeps its proportions
+       between the small embedded preview (singer.html?embed=1 in
+       the operator tab) and the full-screen singer display; the
+       fixed 48 px bar and 24 px text did not, so the ticker
+       looked smaller on the big screen than in the preview. The
+       size is now defined once, here, at the vh rate this page's
+       own sizes use (24 px is 3vh and 48 px is 6vh at the 800 px
+       viewport height where the page's vh/px pairs meet),
+       floored at the old pixel values: at or below 800 px tall,
+       the preview included, the ticker renders exactly as
+       before, and on taller screens it grows with the viewport
+       like everything else on the page. Both surfaces load this
+       same page, so the one definition covers both and they
+       cannot drift apart. The bar height, the text size and
+       line-height, the content area's bottom reserve, and the
+       full-screen status offset all read these two variables. */
+    :root { --ticker-bar-height: max(48px, 6vh); --ticker-font-size: max(24px, 3vh); }
+    #content { position: relative; z-index: 1; height: calc(100vh - var(--ticker-bar-height)); display: flex; flex-direction: column; }
     #singerName { font-size: min(9vh, 72px); font-weight: bold; color: #ffd23f; padding: 2vh 10px 0; min-height: 11vh; }
     #songTitle { font-size: min(4vh, 32px); color: #ccc; padding: 0 10px; }
     #cdgCanvas { position: fixed; inset: 0; width: 100%; height: 100%; background: #000; image-rendering: pixelated; }
@@ -21,7 +41,7 @@
        no top margin, and its sides are inset 10 px so the graphic
        overlay never touches the left/right screen edges. Height,
        transparency, and the missing top border are unchanged. */
-    #tickerBar { position: fixed; left: 10px; right: 10px; bottom: 0; margin-top: 0; height: 48px; z-index: 3; background: transparent; border-top: none; overflow: hidden; display: none; }
+    #tickerBar { position: fixed; left: 10px; right: 10px; bottom: 0; margin-top: 0; height: var(--ticker-bar-height); z-index: 3; background: transparent; border-top: none; overflow: hidden; display: none; }
     /* v3.9.40: the ticker background is transparent on BOTH the
        standalone singer window and the embedded dashboard preview
        (same page, singer.html?embed=1), so the lyrics and the
@@ -31,7 +51,7 @@
        the ticker text is gone on both the singer display and the
        embedded preview (same page). Text, size, position, and the
        transparent background are unchanged. */
-    #tickerText { display: inline-block; white-space: nowrap; line-height: 48px; font-size: 24px; color: #fff; padding-left: 0; animation: ticker-scroll 30s linear infinite; will-change: transform; }
+    #tickerText { display: inline-block; white-space: nowrap; line-height: var(--ticker-bar-height); font-size: var(--ticker-font-size); color: #fff; padding-left: 0; animation: ticker-scroll 30s linear infinite; will-change: transform; }
     @keyframes ticker-scroll { from { transform: translateX(0); } to { transform: translateX(-50%); } }
     /* Singer-display background + logo (v3.9.3): the background sits
        behind the stage (the CDG canvas and video keep their own
@@ -73,7 +93,7 @@
     body.playing-visual #songTitle { display: none !important; }
     #fsBtn { position: fixed; top: 12px; right: 12px; z-index: 5; background: rgba(20,20,20,0.85); color: #fff; border: 1px solid #666; border-radius: 6px; padding: 8px 14px; font-size: 15px; cursor: pointer; }
     #fsBtn:hover { border-color: #ffd23f; }
-    #fsStatus { position: fixed; left: 50%; bottom: 64px; transform: translateX(-50%); z-index: 5; background: rgba(20,20,20,0.9); color: #ffd23f; border: 1px solid #666; border-radius: 6px; padding: 8px 16px; font-size: 16px; display: none; }
+    #fsStatus { position: fixed; left: 50%; bottom: calc(var(--ticker-bar-height) + 16px); transform: translateX(-50%); z-index: 5; background: rgba(20,20,20,0.9); color: #ffd23f; border: 1px solid #666; border-radius: 6px; padding: 8px 16px; font-size: 16px; display: none; }
 </style>
 </head>
 <body>

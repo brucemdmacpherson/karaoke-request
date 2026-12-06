@@ -42,6 +42,10 @@ const Songbook = require('./public/player/lib/songbook.js');
 // exactly where the player's queue lands when it applies the
 // same command (see withMirrorQueue below).
 const KaraokeQueue = require('./public/player/lib/queue.js');
+// The version update check's pure logic (version comparison,
+// GitHub contents decoding, CHANGES.md top-entry parsing, status
+// payload) lives in the player lib, UMD like the others.
+const UpdateCheck = require('./public/player/lib/updatecheck.js');
 // Karaoke Creator shared logic (UMD, same pattern): YouTube
 // link parsing, metadata guesses, Genius response parsing and
 // lyrics extraction. The process boundaries (yt-dlp, Demucs)
@@ -51,7 +55,7 @@ const Creator = require('./public/player/lib/creator.js');
 
 const app = express();
 const port = Number(process.env.KARAOKE_PORT || 12345);
-const VERSION = '3.9.64';
+const VERSION = '3.9.65';
 
 // === CONFIGURATION (.ENV LOADER) ===
 const envPath = path.join(__dirname, '.env');
@@ -501,6 +505,99 @@ function getFooterSettings() {
 function saveFooterSettings(footer) {
     saveJson(serverSettingsFile, { footer });
 }
+
+// === VERSION UPDATE CHECK (v3.9.65) ===
+// Periodically compares the running VERSION against the version
+// on the repo's main branch (package.json via the GitHub API,
+// plus the top CHANGES.md entry as the "what changed" summary)
+// and exposes the result at GET /api/update-check, where the
+// admin dashboard turns it into a dismissible "Update available"
+// notice with a link to the retained Docker artifact. Built for
+// Docker installs (Ken's) and for flagging any install that has
+// fallen behind. Notification ONLY: nothing here downloads or
+// installs anything.
+//
+// The repo is PRIVATE, so the check needs a read-only token:
+// UPDATE_CHECK_TOKEN (or GITHUB_TOKEN) from the server env /
+// .env, sent as a Bearer header. With no token configured, or
+// when a check fails, the feature is SILENT: no banner, no
+// error surfaced to hosts, at most a debug log line. Checks run
+// at most once every 6 hours; the last attempt and its result
+// persist in update-check.json next to the other data files.
+const updateCheckFile = path.join(__dirname, 'update-check.json');
+const UPDATE_CHECK_INTERVAL_MS = 6 * 60 * 60 * 1000;
+const UPDATE_CHECK_POLL_MS = 30 * 60 * 1000;
+const updateCheckRepo = process.env.UPDATE_CHECK_REPO || UpdateCheck.REPO;
+const updateCheckApiBase = (process.env.UPDATE_CHECK_API_BASE || 'https://api.github.com').replace(/\/+$/, '');
+function updateCheckToken() {
+    return process.env.UPDATE_CHECK_TOKEN || process.env.GITHUB_TOKEN || '';
+}
+function loadUpdateCheckCache() {
+    try {
+        if (fs.existsSync(updateCheckFile)) {
+            const parsed = JSON.parse(fs.readFileSync(updateCheckFile, 'utf8'));
+            if (parsed && typeof parsed === 'object') return parsed;
+        }
+    } catch (e) { /* a corrupt cache is disposable: start over */ }
+    return { checkedAt: 0, latestVersion: null, summary: null, lastLoggedVersion: null, lastError: null };
+}
+let updateCheckCache = loadUpdateCheckCache();
+let updateCheckInFlight = false;
+async function fetchRepoFile(pathInRepo) {
+    const url = `${updateCheckApiBase}/repos/${updateCheckRepo}/contents/${pathInRepo}?ref=main`;
+    const res = await fetch(url, {
+        headers: {
+            'Authorization': 'Bearer ' + updateCheckToken(),
+            'Accept': 'application/vnd.github+json',
+            'User-Agent': 'karaoke-request-update-check'
+        },
+        signal: AbortSignal.timeout(15000)
+    });
+    if (!res.ok) throw new Error(`GitHub API ${res.status} for ${pathInRepo}`);
+    const text = UpdateCheck.decodeGithubContent(await res.json());
+    if (text === null) throw new Error(`Undecodable GitHub response for ${pathInRepo}`);
+    return text;
+}
+async function runUpdateCheck() {
+    if (updateCheckInFlight) return;
+    if (!updateCheckToken()) return; // silent by design: no token, no check
+    updateCheckInFlight = true;
+    try {
+        const latestVersion = UpdateCheck.parsePackageJsonVersion(await fetchRepoFile('package.json'));
+        if (!latestVersion) throw new Error('No version found in main package.json');
+        let summary = null;
+        try {
+            summary = UpdateCheck.parseChangelogTopEntry(await fetchRepoFile('CHANGES.md')).summary;
+        } catch (e) { /* the version alone is enough; the summary is a bonus */ }
+        updateCheckCache.checkedAt = Date.now();
+        updateCheckCache.latestVersion = latestVersion;
+        updateCheckCache.summary = summary;
+        updateCheckCache.lastError = null;
+        // One clear log line when an update is first detected
+        // (Docker operators read container logs), once per version.
+        if (UpdateCheck.isNewerVersion(latestVersion, VERSION) && updateCheckCache.lastLoggedVersion !== latestVersion) {
+            updateCheckCache.lastLoggedVersion = latestVersion;
+            console.log(`⬆️  Update available: v${latestVersion} is ready (this server runs v${VERSION}). Download the Docker image artifact (${UpdateCheck.artifactNameFor(latestVersion)}): ${UpdateCheck.downloadUrlFor()}`);
+        }
+        saveJson(updateCheckFile, updateCheckCache);
+    } catch (e) {
+        // Silent: record the failure for the cooldown and move on.
+        updateCheckCache.checkedAt = Date.now();
+        updateCheckCache.lastError = String((e && e.message) || e);
+        try { saveJson(updateCheckFile, updateCheckCache); } catch (e2) { /* cache is best-effort */ }
+        if (process.env.UPDATE_CHECK_DEBUG) console.log('Update check failed (will retry after the cooldown):', updateCheckCache.lastError);
+    } finally {
+        updateCheckInFlight = false;
+    }
+}
+function maybeRunUpdateCheck() {
+    if (Date.now() - (updateCheckCache.checkedAt || 0) >= UPDATE_CHECK_INTERVAL_MS) runUpdateCheck();
+}
+// First check shortly after boot, then a periodic staleness poll;
+// the 6-hour cooldown above is what actually limits the fetches.
+const updateCheckBootDelayMs = Number(process.env.UPDATE_CHECK_BOOT_DELAY_MS || 30000);
+setTimeout(maybeRunUpdateCheck, updateCheckBootDelayMs).unref();
+setInterval(maybeRunUpdateCheck, UPDATE_CHECK_POLL_MS).unref();
 // One-time upgrade: v3.0 kept SMTP settings on each host. If the
 // server has no mail config yet, adopt the OWNER's old SMTP setup
 // so nothing has to be re-entered after the upgrade. Reads the raw
@@ -4504,6 +4601,17 @@ app.post('/api/venues/code', requireAdmin, (req, res) => {
     venue.code = code;
     saveHost(h.accountId);
     res.json({ success: true, venue: publicVenue(venue) });
+});
+
+// Version update status (v3.9.65): the dashboard reads this on
+// load and shows a dismissible notice when a newer version is
+// known. This is a pure read of the last check's cached result;
+// it never forces a re-check (the 6-hour server-side cadence
+// governs fetches), and with no token configured it simply
+// reports that no update is known. Any logged-in dashboard role
+// may read it; the notice is informational only.
+app.get('/api/update-check', requireAdmin, (req, res) => {
+    res.json(UpdateCheck.buildUpdateStatus(updateCheckCache, VERSION, !!updateCheckToken()));
 });
 
 // Public config for one venue: theme, requests on/off, live poll.
