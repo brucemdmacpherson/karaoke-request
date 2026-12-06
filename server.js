@@ -1931,6 +1931,14 @@ function defaultPlayerState(venue) {
         // to unset (via the show-mode endpoint) re-arms it.
         showPromptLatched: false,
         queue: [],
+        // Library convergence (Ken v3.9.67 P1 #2): records
+        // upserted server-side through player-backup-track
+        // (the Creator publish path above all) that a linked
+        // player has not adopted yet. The inbox poll delivers
+        // them and player-ack removes them by id, exactly like
+        // pendingCommands; a player that is offline during a
+        // Creator save finds them waiting when it reconnects.
+        pendingLibraryUpserts: [],
         nowPlaying: null,
         pitch: 0,
         currentRotation: 1,
@@ -2059,7 +2067,8 @@ function loadPlayerState(venue) {
             queue: Array.isArray(saved.queue) ? saved.queue : [],
             sung: Array.isArray(saved.sung) ? saved.sung : [],
             pendingRequests: Array.isArray(saved.pendingRequests) ? saved.pendingRequests : [],
-            pendingCommands: Array.isArray(saved.pendingCommands) ? saved.pendingCommands : []
+            pendingCommands: Array.isArray(saved.pendingCommands) ? saved.pendingCommands : [],
+            pendingLibraryUpserts: Array.isArray(saved.pendingLibraryUpserts) ? saved.pendingLibraryUpserts : []
         };
         // First touch migrates the old pending flow away (see
         // migratePendingRequests) and persists the result, so
@@ -2279,7 +2288,29 @@ function cleanLibraryBackupRecord(t) {
     // file would drop it on every upsert and the player would
     // lose the card whenever it restored from this file.
     if (t.titleCard) out.titleCard = String(t.titleCard).slice(0, 200);
+    // Library convergence provenance (Ken v3.9.67 P1 #2): the
+    // stamp the per-track upsert endpoint puts on a record it
+    // publishes server-side. A full player snapshot that does
+    // not carry a stamped record must preserve it (the player
+    // snapshot is stale for that record, not a deletion), so
+    // the stamp has to survive this cleaner in both directions:
+    // in the server file, and in a snapshot from a player that
+    // adopted the record and carries the stamp back.
+    if (t.serverUpsertedAt) out.serverUpsertedAt = String(t.serverUpsertedAt).slice(0, 40);
     return out;
+}
+// Queue one server-upserted record for delivery to the linked
+// player through the inbox poll (see pendingLibraryUpserts in
+// defaultPlayerState). One entry per track id: a repeat upsert
+// replaces the queued copy, so the player always adopts the
+// newest published version.
+function queueLibraryUpsert(venue, record) {
+    const state = loadPlayerState(venue);
+    const list = Array.isArray(state.pendingLibraryUpserts) ? state.pendingLibraryUpserts : [];
+    const at = list.findIndex(r => r && String(r.id || '') === String(record.id || ''));
+    if (at >= 0) list[at] = record; else list.push(record);
+    state.pendingLibraryUpserts = list;
+    savePlayerState(state);
 }
 function cleanLibraryBackup(list) {
     if (!Array.isArray(list)) return [];
@@ -2685,7 +2716,15 @@ app.get('/api/admin/venues/:id/player-inbox', requireAdmin, (req, res) => {
     // v3.9.17: songbookSet rides along so the player learns it on
     // every poll (the sync response is not surfaced to the app).
     const { songbookSet, songbookCount } = playerCatalogMetadata(found.venue);
-    res.json({ requests: state.pendingRequests, commands: state.pendingCommands, songbookSet, songbookCount });
+    res.json({
+        requests: state.pendingRequests, commands: state.pendingCommands, songbookSet, songbookCount,
+        // Library convergence: server-published records this
+        // player has not adopted yet (see queueLibraryUpsert).
+        // They ride every poll until acked, so a player that
+        // was offline during a Creator save receives them on
+        // reconnect with no reload and no restore.
+        libraryUpserts: Array.isArray(state.pendingLibraryUpserts) ? state.pendingLibraryUpserts : []
+    });
 });
 
 // v3.9.11: remembered pick. When the host Accepts a pending
@@ -2728,8 +2767,12 @@ app.post('/api/admin/venues/:id/player-ack', requireAdmin, (req, res) => {
     const state = loadPlayerState(found.venue);
     const reqIds = new Set((Array.isArray(body.requestIds) ? body.requestIds : []).map(String));
     const cmdIds = new Set((Array.isArray(body.commandIds) ? body.commandIds : []).map(String));
+    const libIds = new Set((Array.isArray(body.libraryUpsertIds) ? body.libraryUpsertIds : []).map(String));
     state.pendingRequests = state.pendingRequests.filter(r => !reqIds.has(String(r.id)));
     state.pendingCommands = state.pendingCommands.filter(c => !cmdIds.has(String(c.id)));
+    if (libIds.size && Array.isArray(state.pendingLibraryUpserts)) {
+        state.pendingLibraryUpserts = state.pendingLibraryUpserts.filter(r => !libIds.has(String(r && r.id)));
+    }
     state.lastSeen = new Date().toISOString();
     stampPlayerHeartbeat(state);
     savePlayerState(state);
@@ -3516,6 +3559,39 @@ app.post('/api/admin/venues/:id/player-backup', requireAdmin, (req, res) => {
         }
     }
     const cleaned = cleanLibraryBackup(all);
+    // Library convergence (Ken v3.9.67 P1 #2): a full snapshot
+    // is the player's local library, which cannot contain a
+    // record published server-side after that player last
+    // adopted one (a Creator save while the player was already
+    // open, or while it was offline). Blindly replacing the
+    // server file with the snapshot erased such a record even
+    // though every write reported success, while its files and
+    // its songbook entry survived. So: a record in the current
+    // server file that carries the serverUpsertedAt provenance
+    // stamp and is ABSENT from the snapshot is preserved
+    // (appended, in server-file order). A record the snapshot
+    // does carry wins as-is, except that a stamped id keeps
+    // its stamp when the snapshot's copy has lost it (the
+    // player adopted the record before the stamp existed
+    // locally), so provenance is never lost going forward.
+    // Records that only ever lived in snapshots carry no
+    // stamp, so a snapshot that drops one still removes it:
+    // the snapshot stays authoritative for its own records.
+    const existing = loadPlayerBackup(found.venue);
+    const preserved = [];
+    if (existing && Array.isArray(existing.library)) {
+        const snapshotById = new Map(cleaned.map(t => [String(t.id || ''), t]));
+        for (const old of existing.library) {
+            if (!old || !old.serverUpsertedAt || !old.id) continue;
+            const inSnapshot = snapshotById.get(String(old.id));
+            if (inSnapshot) {
+                if (!inSnapshot.serverUpsertedAt) inSnapshot.serverUpsertedAt = old.serverUpsertedAt;
+            } else {
+                preserved.push(old);
+                cleaned.push(old);
+            }
+        }
+    }
     saveJson(playerBackupFile(found.venue.id), {
         venueId: found.venue.id,
         venueCode: found.venue.code || '',
@@ -3524,8 +3600,23 @@ app.post('/api/admin/venues/:id/player-backup', requireAdmin, (req, res) => {
         count: cleaned.length,
         library: cleaned
     });
+    // A snapshot that already carries a queued upsert's id has
+    // adopted that record (or a newer copy of it), so its
+    // pending delivery is done; preserved records stay queued
+    // until the player acks them through the inbox.
+    if (preserved.length || (existing && Array.isArray(existing.library))) {
+        const state = loadPlayerState(found.venue);
+        if (Array.isArray(state.pendingLibraryUpserts) && state.pendingLibraryUpserts.length) {
+            const preservedIds = new Set(preserved.map(t => String(t.id)));
+            const kept = state.pendingLibraryUpserts.filter(r => r && preservedIds.has(String(r.id || '')));
+            if (kept.length !== state.pendingLibraryUpserts.length) {
+                state.pendingLibraryUpserts = kept;
+                savePlayerState(state);
+            }
+        }
+    }
     try { fs.rmSync(dir, { recursive: true, force: true }); } catch (e) {}
-    res.json({ success: true, count: cleaned.length });
+    res.json({ success: true, count: cleaned.length, preserved: preserved.length, preservedTracks: preserved });
 });
 
 // v3.9.44: fill in one track's duration in the stored library
@@ -3596,6 +3687,14 @@ app.post('/api/admin/venues/:id/player-backup-track', requireAdmin, (req, res) =
     const saved = loadPlayerBackup(found.venue);
     if (!saved) return res.status(404).json({ error: 'No library backup yet for this venue.' });
     const record = cleanLibraryBackupRecord(raw);
+    // Library convergence provenance: every record published
+    // through this endpoint is stamped server-side, so a later
+    // full snapshot from a player that never saw it preserves
+    // it instead of erasing it (see the player-backup merge),
+    // and the record is queued for delivery to the linked
+    // player through its inbox poll, so an already-open player
+    // can find, attach, and play it without a reload.
+    record.serverUpsertedAt = new Date().toISOString();
     const at = saved.library.findIndex(t => String(t.id || '') === trackId);
     const created = at < 0;
     if (created) saved.library.push(record);
@@ -3603,6 +3702,7 @@ app.post('/api/admin/venues/:id/player-backup-track', requireAdmin, (req, res) =
     saved.updatedAt = new Date().toISOString();
     saved.count = saved.library.length;
     saveJson(playerBackupFile(found.venue.id), saved);
+    queueLibraryUpsert(found.venue, record);
     res.json({ success: true, created, count: saved.count });
 });
 
