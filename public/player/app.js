@@ -3380,7 +3380,10 @@ function autoMarkSungAt90() {
     // is the same performance, and only its finish counts.
     if (!c.perfCounted) {
         c.perfCounted = true;
-        sendHistoryEvent('performed', c.item, null);
+        // Guarded: the diagnostics/test harnesses that drive
+        // this function in isolation do not all provide the
+        // history sender; in the player it is always defined.
+        if (typeof sendHistoryEvent === 'function') sendHistoryEvent('performed', c.item, null);
     }
     saveQueueSession();
     refreshQueue();
@@ -3534,7 +3537,9 @@ async function onTrackEnded() {
         // of them can inflate the count.
         if (res && !finished.perfCounted) {
             finished.perfCounted = true;
-            sendHistoryEvent('performed', finished.item, null);
+            // Guarded for the same reason as the 90% auto-mark:
+            // isolated harnesses may not provide the sender.
+            if (typeof sendHistoryEvent === 'function') sendHistoryEvent('performed', finished.item, null);
         }
         saveQueueSession();
         refreshQueue();
@@ -4920,6 +4925,13 @@ function scheduleHistoryRetry() {
         historyFlushTimer = null;
         flushHistoryOutbox();
     }, historyRetryMs);
+    // A background retry must never be the thing keeping a
+    // host process alive on its own. In the browser setTimeout
+    // returns a number and this is a no-op; under Node (the
+    // test harnesses run this file in a vm) the timer object
+    // gets unref'd so a drained test can exit while a retry
+    // is still pending.
+    if (historyFlushTimer && typeof historyFlushTimer.unref === 'function') historyFlushTimer.unref();
 }
 
 async function flushHistoryOutbox() {

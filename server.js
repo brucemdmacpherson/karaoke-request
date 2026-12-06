@@ -1000,9 +1000,28 @@ function recordAttachedHistory(h, ev, venue) {
     if (!queueId) return null;
     const key = singerKey(ev.name, ev.initials);
     const held = h.history.find(e => e && e.queueId === queueId && String(e.venueId) === String(venue.id));
-    if (held && !(singerKey(held.name, held.initials) === key && sameSongTitle(held.title, ev.title))) {
-        held.formerQueueId = queueId;
-        delete held.queueId;
+    // The detach below guards a queueId CLAIM. What
+    // "belongs to this item" means depends on the event:
+    //   - attach: singer AND song must match. Anything else
+    //     means the id was reused and the held entry is a
+    //     previous item's, not this item's to rewrite.
+    //   - track-changed: the item's own instruction to
+    //     re-point its entry (the dashboard change-file
+    //     mirror op lands here too). A change-file never
+    //     changes the singer, so a SINGER match is enough
+    //     and the rewrite further down follows the entry in
+    //     place, even across a song change; a singer
+    //     mismatch means the id has moved on to another
+    //     singer's item and the entry is not this item's.
+    if (held) {
+        const singerMatch = singerKey(held.name, held.initials) === key;
+        const follows = ev.type === 'track-changed'
+            ? singerMatch
+            : singerMatch && sameSongTitle(held.title, ev.title);
+        if (!follows) {
+            held.formerQueueId = queueId;
+            delete held.queueId;
+        }
     }
     let existing = h.history.find(e => e && e.queueId === queueId && String(e.venueId) === String(venue.id));
     if (!existing) {
@@ -3303,10 +3322,9 @@ app.post('/api/admin/venues/:id/player-command', requireAdmin, (req, res) => {
             // The history entry follows the new track at
             // command time too, through the same upsert the
             // player's track-changed event lands on
-            // (recordAttachedHistory keys on venueId +
-            // queueId + singer + song and rewrites
-            // artist/title/trackId in place), so History shows
-            // the dashboard's pick
+            // (recordAttachedHistory with type 'track-changed'
+            // rewrites the item's own entry in place), so
+            // History shows the dashboard's pick
             // with no player connected. When the returning
             // player applies the command and sends its own
             // track-changed event, the upsert rewrites the
@@ -3320,6 +3338,7 @@ app.post('/api/admin/venues/:id/player-command', requireAdmin, (req, res) => {
             // restores the new track's path when it lands.
             recordAttachedHistory(found.h, {
                 queueId: item.queueId,
+                type: 'track-changed',
                 name: item.singer,
                 initials: item.initials,
                 artist: item.artist,
@@ -3439,6 +3458,7 @@ app.post('/api/admin/venues/:id/player-history', requireAdmin, (req, res) => {
         const clamped = !isNaN(pitchNum) ? Math.max(-5, Math.min(5, pitchNum)) : 0;
         const entry = recordAttachedHistory(h, {
             queueId,
+            type,
             name: body.name,
             initials: body.initials,
             artist: body.artist,
