@@ -2860,7 +2860,7 @@ async function markTrackCorrupted(track, err) {
 // a corrupt zip (see markTrackCorrupted): the track is marked
 // corrupted instead of missing, so it stays pickable and the
 // picker shows why it failed.
-async function skipBadZipTrack(item, track, reason, depth, fadeInMs, fadeOutMs, corruptErr) {
+async function skipBadZipTrack(item, track, reason, depth, fadeInMs, fadeOutMs, corruptErr, gen) {
     if (corruptErr) {
         await markTrackCorrupted(track, corruptErr);
         setStatus(reason + ' Marked corrupted in the library.');
@@ -2872,6 +2872,17 @@ async function skipBadZipTrack(item, track, reason, depth, fadeInMs, fadeOutMs, 
         bumpCatalogVersion();
         markBackupDirty();
         setStatus(reason + ' Marked missing.');
+    }
+    // Load ownership (Ken v3.9.67 review P1 #5, reproduced in
+    // tests/load-ownership.test.js): the library write above is
+    // an await, and a different load may have started during it.
+    // That load owns the stage and the queue now, so a superseded
+    // skip must not advance the queue past it. The mark itself
+    // (corrupted / missing) still stands: it is a fact about the
+    // track, not about the queue.
+    if (typeof gen === 'number' && gen !== loadGeneration) {
+        loadLog('load superseded', 'a newer load replaced this one before the queue could advance past the bad zip');
+        return false;
     }
     const nextId = state.queue.nextPlayableId(item.queueId);
     if (!nextId || (depth || 0) >= 50) {
@@ -3003,6 +3014,24 @@ function fillerLog(event, detail) {
 // reads as karaoke-busy to the filler auto-start gates.
 const inflightLoads = new Map();
 let loadGeneration = 0;
+// Load ownership (Ken v3.9.67 review P1 #5, reproduced in
+// tests/load-ownership.test.js): the generation that currently
+// owns the busy marker (state.loadingQueueId). A load may only
+// clear the marker while it is still the owner. On the same
+// queue row a superseded load and the current load share the
+// queue id, so comparing queue ids alone let the old load's
+// late cleanup clear the new load's marker.
+let loadingOwnerGen = 0;
+function ownLoadingQueue(gen, queueId) {
+    state.loadingQueueId = queueId;
+    loadingOwnerGen = gen;
+}
+function releaseLoadingQueue(gen, queueId) {
+    if (loadingOwnerGen === gen && state.loadingQueueId === queueId) {
+        state.loadingQueueId = null;
+        loadingOwnerGen = 0;
+    }
+}
 async function loadTrack(item, autoplay, depth, fadeInMs, fadeOutMs) {
     // PR 3: an unattached row is not loadable. Every load path
     // (row Play, Next, auto-advance, loadNowPlaying) funnels
@@ -3016,15 +3045,28 @@ async function loadTrack(item, autoplay, depth, fadeInMs, fadeOutMs) {
     // pre-load: the ending it was timed for is not happening.
     cancelFillerPreload('new track load');
     const key = item && item.queueId ? item.queueId + '|' + (item.trackId || '') : null;
-    if (key && inflightLoads.has(key)) return inflightLoads.get(key);
+    if (key) {
+        const inFlight = inflightLoads.get(key);
+        // Dedupe only against the CURRENT attempt (Ken v3.9.67
+        // review P1 #5, reproduced): an in-flight load that a
+        // newer load has already superseded will drop its result
+        // at the generation guard, so reusing its promise for a
+        // fresh press (A -> B -> A on one row) would lose the
+        // press entirely. A stale entry falls through and the
+        // press starts a load of its own, replacing the entry.
+        if (inFlight && inFlight.gen === loadGeneration) return inFlight.promise;
+    }
     const gen = ++loadGeneration;
-    if (key && String(item.queueId).indexOf('filler-') !== 0) state.loadingQueueId = item.queueId;
+    if (key && String(item.queueId).indexOf('filler-') !== 0) ownLoadingQueue(gen, item.queueId);
     const p = loadTrackLoad(item, autoplay, depth, fadeInMs, fadeOutMs, gen);
-    if (key) inflightLoads.set(key, p);
+    if (key) inflightLoads.set(key, { promise: p, gen });
     try { return await p; }
     finally {
-        if (key && inflightLoads.get(key) === p) inflightLoads.delete(key);
-        if (key && state.loadingQueueId === item.queueId && !state.current) state.loadingQueueId = null;
+        if (key) {
+            const entry = inflightLoads.get(key);
+            if (entry && entry.promise === p) inflightLoads.delete(key);
+        }
+        if (key && !state.current) releaseLoadingQueue(gen, item.queueId);
     }
 }
 
@@ -3055,10 +3097,13 @@ async function loadTrackLoad(item, autoplay, depth, fadeInMs, fadeOutMs, gen) {
     if (!isFillerItem && nextPrefetch && nextPrefetch.queueId !== item.queueId) {
         invalidateNextPrefetch('a different track was cued');
     }
-    state.loadingQueueId = item.queueId;
+    // Only the current attempt asserts the busy marker here: a
+    // load superseded during the filler fade-out above must not
+    // steal the marker from the load that replaced it.
+    if (gen === loadGeneration) ownLoadingQueue(gen, item.queueId);
     const track = state.libraryById.get(item.trackId);
     if (!track || track.missing) {
-        state.loadingQueueId = null;
+        releaseLoadingQueue(gen, item.queueId);
         setStatus(track ? 'That file is missing from the drive. Re-import the folder or pick another song.'
             : 'Track not found in the library.');
         return false;
@@ -3131,17 +3176,17 @@ async function loadTrackLoad(item, autoplay, depth, fadeInMs, fadeOutMs, gen) {
                     // instead of skipping the queue past the track
                     // a newer load is putting on stage.
                     if (gen !== loadGeneration) {
-                        if (state.loadingQueueId === item.queueId) state.loadingQueueId = null;
+                        releaseLoadingQueue(gen, item.queueId);
                         return false;
                     }
                     // v3.9.57: this is the corruption case, so
                     // the skip below marks the track corrupted,
                     // not missing (skipBadZipTrack marks it
                     // from the error passed at the tail).
-                    state.loadingQueueId = null;
+                    releaseLoadingQueue(gen, item.queueId);
                     return await skipBadZipTrack(item, track,
                         'Could not open the zip for ' + label + ': ' +
-                        (e && e.message ? e.message : String(e)), depth, fadeInMs, fadeOutMs, e);
+                        (e && e.message ? e.message : String(e)), depth, fadeInMs, fadeOutMs, e, gen);
                 }
                 let audioEntry = track.audioEntry ? zip.file(track.audioEntry) : null;
                 let cdgEntry = track.graphicsEntry ? zip.file(track.graphicsEntry) : null;
@@ -3186,12 +3231,12 @@ async function loadTrackLoad(item, autoplay, depth, fadeInMs, fadeOutMs, gen) {
                     // v3.9.57: same superseded-load guard as the
                     // unreadable-zip path above.
                     if (gen !== loadGeneration) {
-                        if (state.loadingQueueId === item.queueId) state.loadingQueueId = null;
+                        releaseLoadingQueue(gen, item.queueId);
                         return false;
                     }
-                    state.loadingQueueId = null;
+                    releaseLoadingQueue(gen, item.queueId);
                     return await skipBadZipTrack(item, track,
-                        'That zip has no mp3+cdg pair inside: ' + label + '.', depth, fadeInMs, fadeOutMs);
+                        'That zip has no mp3+cdg pair inside: ' + label + '.', depth, fadeInMs, fadeOutMs, undefined, gen);
                 }
                 // v3.9.43: inflate each entry ONCE. JSZip's async()
                 // re-inflates on every call, so the old code inflated
@@ -3226,13 +3271,13 @@ async function loadTrackLoad(item, autoplay, depth, fadeInMs, fadeOutMs, gen) {
                         // generation guard runs first here.
                         if (gen !== loadGeneration) {
                             await markTrackCorrupted(track, e);
-                            if (state.loadingQueueId === item.queueId) state.loadingQueueId = null;
+                            releaseLoadingQueue(gen, item.queueId);
                             return false;
                         }
-                        state.loadingQueueId = null;
+                        releaseLoadingQueue(gen, item.queueId);
                         return await skipBadZipTrack(item, track,
                             'Could not read the zip entries for ' + label + ': ' +
-                            (e && e.message ? e.message : String(e)), depth, fadeInMs, fadeOutMs, e);
+                            (e && e.message ? e.message : String(e)), depth, fadeInMs, fadeOutMs, e, gen);
                     }
                     loadLog('inflate end', 'audio ' + audioBuf.byteLength + ' bytes, cdg ' + cdgBuf.byteLength + ' bytes');
                 }
@@ -3328,7 +3373,7 @@ async function loadTrackLoad(item, autoplay, depth, fadeInMs, fadeOutMs, gen) {
             }
         }
     } catch (e) {
-        state.loadingQueueId = null;
+        releaseLoadingQueue(gen, item.queueId);
         loadLog('load failed', e && e.message ? e.message : String(e));
         setStatus('Could not load track: ' + e.message);
         return false;
@@ -3338,7 +3383,7 @@ async function loadTrackLoad(item, autoplay, depth, fadeInMs, fadeOutMs, gen) {
     // a different singer): drop the result instead of stomping
     // the track that load is putting on stage.
     if (gen !== loadGeneration) {
-        if (state.loadingQueueId === item.queueId) state.loadingQueueId = null;
+        releaseLoadingQueue(gen, item.queueId);
         loadLog('load superseded', 'a newer load replaced this one before it finished');
         return false;
     }
