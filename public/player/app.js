@@ -893,9 +893,9 @@ function takeFillerPreload() {
     return p;
 }
 
-async function firePreloadedFiller(p, fadeMs, startGen) {
-    if (p.kind === 'spotify') return fireSpotifyFiller(p.spotify, fadeMs, startGen);
-    return playFillerFile(p.local.file, fadeMs, p.local.buffer, startGen);
+async function firePreloadedFiller(p, fadeMs, forLoadWindow, startGen) {
+    if (p.kind === 'spotify') return fireSpotifyFiller(p.spotify, fadeMs, forLoadWindow, startGen);
+    return playFillerFile(p.local.file, fadeMs, p.local.buffer, forLoadWindow, startGen);
 }
 
 function currentPosition() {
@@ -2044,7 +2044,7 @@ async function onFillerDeckEnded(deck) {
 // The deck entry is never in the queue and never marked sung.
 // preDecoded (the filler pre-load) supplies the
 // already-decoded buffer and skips the read + decode here.
-async function playFillerFile(file, fadeMs, preDecoded, startGen) {
+async function playFillerFile(file, fadeMs, preDecoded, forLoadWindow, startGen) {
     let audioBuf;
     try {
         ensureFillerAudio();
@@ -2070,7 +2070,9 @@ async function playFillerFile(file, fadeMs, preDecoded, startGen) {
     // one exception is the track the silence onset is ending
     // (onsetFire): the deck start is supposed to land while
     // that track is still on stage, on the filler's own path.
-    if ((state.current && !state.current.onsetFire) || state.loadingQueueId) return false;
+    // Dec 6, 2026: the load-window start (forLoadWindow) is the
+    // second exception, as at startFillerTrack's gates.
+    if ((state.current && !state.current.onsetFire) || (state.loadingQueueId && !forLoadWindow)) return false;
     const label = file.name.replace(/\.[^.]+$/, '');
     startFillerDeck(file, audioBuf, fadeMs);
     $('nowLine').textContent = label;
@@ -2870,7 +2872,7 @@ async function markTrackCorrupted(track, err) {
 // a corrupt zip (see markTrackCorrupted): the track is marked
 // corrupted instead of missing, so it stays pickable and the
 // picker shows why it failed.
-async function skipBadZipTrack(item, track, reason, depth, fadeInMs, fadeOutMs, corruptErr) {
+async function skipBadZipTrack(item, track, reason, depth, fadeInMs, fadeOutMs, corruptErr, gen) {
     if (corruptErr) {
         await markTrackCorrupted(track, corruptErr);
         setStatus(reason + ' Marked corrupted in the library.');
@@ -2882,6 +2884,17 @@ async function skipBadZipTrack(item, track, reason, depth, fadeInMs, fadeOutMs, 
         bumpCatalogVersion();
         markBackupDirty();
         setStatus(reason + ' Marked missing.');
+    }
+    // Load ownership (Ken v3.9.67 review P1 #5, reproduced in
+    // tests/load-ownership.test.js): the library write above is
+    // an await, and a different load may have started during it.
+    // That load owns the stage and the queue now, so a superseded
+    // skip must not advance the queue past it. The mark itself
+    // (corrupted / missing) still stands: it is a fact about the
+    // track, not about the queue.
+    if (typeof gen === 'number' && gen !== loadGeneration) {
+        loadLog('load superseded', 'a newer load replaced this one before the queue could advance past the bad zip');
+        return false;
     }
     const nextId = state.queue.nextPlayableId(item.queueId);
     if (!nextId || (depth || 0) >= 50) {
@@ -2956,6 +2969,10 @@ function loadLog(event, detail) {
 //   filler mode armed       source=<who asked>; filler=<kind>
 //   filler stop requested   reason=<why>; filler=<kind playing>
 //   filler stopped          reason=<why>; filler=<kind stopped>
+//   filler stop deferred    (a loadLog line, not a filler line: a
+//                           singer track is loading over a playing
+//                           filler; the stop runs when the track
+//                           takes the stage, not at load start)
 //   filler stop skipped     reason=fade-out superseded by a
 //                           newer action; filler=<kind>
 //   filler track changed    filler=spotify; track=<label>;
@@ -3034,6 +3051,24 @@ function fillerLog(event, detail) {
 // reads as karaoke-busy to the filler auto-start gates.
 const inflightLoads = new Map();
 let loadGeneration = 0;
+// Load ownership (Ken v3.9.67 review P1 #5, reproduced in
+// tests/load-ownership.test.js): the generation that currently
+// owns the busy marker (state.loadingQueueId). A load may only
+// clear the marker while it is still the owner. On the same
+// queue row a superseded load and the current load share the
+// queue id, so comparing queue ids alone let the old load's
+// late cleanup clear the new load's marker.
+let loadingOwnerGen = 0;
+function ownLoadingQueue(gen, queueId) {
+    state.loadingQueueId = queueId;
+    loadingOwnerGen = gen;
+}
+function releaseLoadingQueue(gen, queueId) {
+    if (loadingOwnerGen === gen && state.loadingQueueId === queueId) {
+        state.loadingQueueId = null;
+        loadingOwnerGen = 0;
+    }
+}
 async function loadTrack(item, autoplay, depth, fadeInMs, fadeOutMs) {
     // PR 3: an unattached row is not loadable. Every load path
     // (row Play, Next, auto-advance, loadNowPlaying) funnels
@@ -3045,17 +3080,42 @@ async function loadTrack(item, autoplay, depth, fadeInMs, fadeOutMs) {
     // Loading a track (Play for another singer, a change of
     // file, the next-singer advance) cancels a staged filler
     // pre-load: the ending it was timed for is not happening.
-    cancelFillerPreload('new track load');
+    // Dec 6, 2026: one exception. A pre-load staged for the
+    // track still on stage is kept: that track's ending IS
+    // still happening, and if it ends during this load, the
+    // track-end path fires the staged filler for the load
+    // window (see onTrackEnded), so the gap the load creates
+    // is filled instead of silent. A slot staged for any other
+    // track is stale for this load and drops as before; a kept
+    // slot the ending never consumes is dropped at this
+    // load's commit point instead (see loadTrackLoad).
+    if (!fillerPreload || !state.current || !state.current.item ||
+        fillerPreload.queueId !== state.current.item.queueId) {
+        cancelFillerPreload('new track load');
+    }
     const key = item && item.queueId ? item.queueId + '|' + (item.trackId || '') : null;
-    if (key && inflightLoads.has(key)) return inflightLoads.get(key);
+    if (key) {
+        const inFlight = inflightLoads.get(key);
+        // Dedupe only against the CURRENT attempt (Ken v3.9.67
+        // review P1 #5, reproduced): an in-flight load that a
+        // newer load has already superseded will drop its result
+        // at the generation guard, so reusing its promise for a
+        // fresh press (A -> B -> A on one row) would lose the
+        // press entirely. A stale entry falls through and the
+        // press starts a load of its own, replacing the entry.
+        if (inFlight && inFlight.gen === loadGeneration) return inFlight.promise;
+    }
     const gen = ++loadGeneration;
-    if (key && String(item.queueId).indexOf('filler-') !== 0) state.loadingQueueId = item.queueId;
+    if (key && String(item.queueId).indexOf('filler-') !== 0) ownLoadingQueue(gen, item.queueId);
     const p = loadTrackLoad(item, autoplay, depth, fadeInMs, fadeOutMs, gen);
-    if (key) inflightLoads.set(key, p);
+    if (key) inflightLoads.set(key, { promise: p, gen });
     try { return await p; }
     finally {
-        if (key && inflightLoads.get(key) === p) inflightLoads.delete(key);
-        if (key && state.loadingQueueId === item.queueId && !state.current) state.loadingQueueId = null;
+        if (key) {
+            const entry = inflightLoads.get(key);
+            if (entry && entry.promise === p) inflightLoads.delete(key);
+        }
+        if (key && !state.current) releaseLoadingQueue(gen, item.queueId);
     }
 }
 
@@ -3072,18 +3132,28 @@ async function loadTrackLoad(item, autoplay, depth, fadeInMs, fadeOutMs, gen) {
     // fadeInMs (v3.9.27) fades the incoming track in over that
     // long when it follows another song; a host-started load
     // passes none and starts at full volume.
+    // Dec 6, 2026: the fade-out and the cancelFade no longer run
+    // here at load start; both moved to the commit point below,
+    // just before finishLoad. At load start they silenced the
+    // filler for the whole load window (a cold drive read runs
+    // 6-40 s) even though the cued track only takes the stage
+    // at finishLoad, and a cue whose load then failed had
+    // killed the music for nothing (Bruce's v3.9.63 live test:
+    // the filler died when the next track was cued, ahead of
+    // the load's own stop, and a cue at the transition left the
+    // gap silent). Now the filler plays through the load, the
+    // stop lands exactly when the cued track takes the stage,
+    // and a load that fails or is superseded never touches the
+    // filler. cancelFade moved with the stop: at load start it
+    // would supersede the filler's own background fade-in ramp
+    // and leave the filler ducked at a partial level for the
+    // whole window. A load that starts over a playing filler
+    // logs the deferral, so the diagnostics show the filler was
+    // deliberately left playing.
     const isFillerItem = String(item.queueId || '').indexOf('filler-') === 0;
     if (!isFillerItem && (state.spotifyFillerPlaying || isFillerCurrent())) {
-        fillerStopReason = 'track load (a singer track is loading)';
-        fillerLog('stop requested', 'reason=track load (a singer track is loading); filler=' + fillerPlayingKindForLog());
-        // A stage takeover also invalidates any filler start
-        // still in flight: it must not land after this stop
-        // (the bump sits inside the stop block so it travels
-        // with it wherever the stop runs).
-        fillerStartGen++;
-        await fadeOutFiller(fadeOutMs || CROSSFADE_MS);
+        loadLog('filler stop deferred', 'a singer track is loading; the playing filler keeps playing until the track takes the stage; filler=' + fillerPlayingKindForLog());
     }
-    if (!isFillerItem) cancelFade();
     // v3.9.56: a load of any other karaoke track abandons the
     // next-track prefetch: it was keyed to the previously
     // playing track's successor, and the track being cued now
@@ -3091,10 +3161,13 @@ async function loadTrackLoad(item, autoplay, depth, fadeInMs, fadeOutMs, gen) {
     if (!isFillerItem && nextPrefetch && nextPrefetch.queueId !== item.queueId) {
         invalidateNextPrefetch('a different track was cued');
     }
-    state.loadingQueueId = item.queueId;
+    // Only the current attempt asserts the busy marker here: a
+    // load superseded during the filler fade-out above must not
+    // steal the marker from the load that replaced it.
+    if (gen === loadGeneration) ownLoadingQueue(gen, item.queueId);
     const track = state.libraryById.get(item.trackId);
     if (!track || track.missing) {
-        state.loadingQueueId = null;
+        releaseLoadingQueue(gen, item.queueId);
         setStatus(track ? 'That file is missing from the drive. Re-import the folder or pick another song.'
             : 'Track not found in the library.');
         return false;
@@ -3167,17 +3240,17 @@ async function loadTrackLoad(item, autoplay, depth, fadeInMs, fadeOutMs, gen) {
                     // instead of skipping the queue past the track
                     // a newer load is putting on stage.
                     if (gen !== loadGeneration) {
-                        if (state.loadingQueueId === item.queueId) state.loadingQueueId = null;
+                        releaseLoadingQueue(gen, item.queueId);
                         return false;
                     }
                     // v3.9.57: this is the corruption case, so
                     // the skip below marks the track corrupted,
                     // not missing (skipBadZipTrack marks it
                     // from the error passed at the tail).
-                    state.loadingQueueId = null;
+                    releaseLoadingQueue(gen, item.queueId);
                     return await skipBadZipTrack(item, track,
                         'Could not open the zip for ' + label + ': ' +
-                        (e && e.message ? e.message : String(e)), depth, fadeInMs, fadeOutMs, e);
+                        (e && e.message ? e.message : String(e)), depth, fadeInMs, fadeOutMs, e, gen);
                 }
                 let audioEntry = track.audioEntry ? zip.file(track.audioEntry) : null;
                 let cdgEntry = track.graphicsEntry ? zip.file(track.graphicsEntry) : null;
@@ -3222,12 +3295,12 @@ async function loadTrackLoad(item, autoplay, depth, fadeInMs, fadeOutMs, gen) {
                     // v3.9.57: same superseded-load guard as the
                     // unreadable-zip path above.
                     if (gen !== loadGeneration) {
-                        if (state.loadingQueueId === item.queueId) state.loadingQueueId = null;
+                        releaseLoadingQueue(gen, item.queueId);
                         return false;
                     }
-                    state.loadingQueueId = null;
+                    releaseLoadingQueue(gen, item.queueId);
                     return await skipBadZipTrack(item, track,
-                        'That zip has no mp3+cdg pair inside: ' + label + '.', depth, fadeInMs, fadeOutMs);
+                        'That zip has no mp3+cdg pair inside: ' + label + '.', depth, fadeInMs, fadeOutMs, undefined, gen);
                 }
                 // v3.9.43: inflate each entry ONCE. JSZip's async()
                 // re-inflates on every call, so the old code inflated
@@ -3262,13 +3335,13 @@ async function loadTrackLoad(item, autoplay, depth, fadeInMs, fadeOutMs, gen) {
                         // generation guard runs first here.
                         if (gen !== loadGeneration) {
                             await markTrackCorrupted(track, e);
-                            if (state.loadingQueueId === item.queueId) state.loadingQueueId = null;
+                            releaseLoadingQueue(gen, item.queueId);
                             return false;
                         }
-                        state.loadingQueueId = null;
+                        releaseLoadingQueue(gen, item.queueId);
                         return await skipBadZipTrack(item, track,
                             'Could not read the zip entries for ' + label + ': ' +
-                            (e && e.message ? e.message : String(e)), depth, fadeInMs, fadeOutMs, e);
+                            (e && e.message ? e.message : String(e)), depth, fadeInMs, fadeOutMs, e, gen);
                     }
                     loadLog('inflate end', 'audio ' + audioBuf.byteLength + ' bytes, cdg ' + cdgBuf.byteLength + ' bytes');
                 }
@@ -3364,7 +3437,7 @@ async function loadTrackLoad(item, autoplay, depth, fadeInMs, fadeOutMs, gen) {
             }
         }
     } catch (e) {
-        state.loadingQueueId = null;
+        releaseLoadingQueue(gen, item.queueId);
         loadLog('load failed', e && e.message ? e.message : String(e));
         setStatus('Could not load track: ' + e.message);
         return false;
@@ -3374,7 +3447,7 @@ async function loadTrackLoad(item, autoplay, depth, fadeInMs, fadeOutMs, gen) {
     // a different singer): drop the result instead of stomping
     // the track that load is putting on stage.
     if (gen !== loadGeneration) {
-        if (state.loadingQueueId === item.queueId) state.loadingQueueId = null;
+        releaseLoadingQueue(gen, item.queueId);
         loadLog('load superseded', 'a newer load replaced this one before it finished');
         return false;
     }
@@ -3385,6 +3458,32 @@ async function loadTrackLoad(item, autoplay, depth, fadeInMs, fadeOutMs, gen) {
     // to show. Say so (and tell the singer display via cdgEmpty)
     // instead of playing the music against a silent black screen.
     if (current.kind === 'cdg' && current.cdgData) checkCdgData(current);
+    // Dec 6, 2026: the commit point. The load is known-good
+    // and this track is about to take the stage, so the filler
+    // stop that used to run at load start runs here (see the
+    // note at the top of this function): fade the playing
+    // filler out over fadeOutMs, then cancel any fade still
+    // running so the incoming track starts at full gain. A
+    // pre-load slot the ending track never consumed is stale
+    // now (the stage is being taken) and drops here. A load
+    // that failed above, or was superseded at the generation
+    // check, returned before this point and never touched the
+    // filler.
+    if (!isFillerItem) {
+        cancelFillerPreload('new track load');
+        // A stage takeover also invalidates any filler start
+        // still in flight: it must not land after the cued
+        // track takes the stage. The bump sits with the stop
+        // it belongs to: at load start in the old shape, here
+        // at the commit point since the stop moved here.
+        fillerStartGen++;
+        if (state.spotifyFillerPlaying || isFillerCurrent()) {
+            fillerStopReason = 'track load (a singer track is loading)';
+            fillerLog('stop requested', 'reason=track load (a singer track is loading); filler=' + fillerPlayingKindForLog());
+            await fadeOutFiller(fadeOutMs || CROSSFADE_MS);
+        }
+        cancelFade();
+    }
     // v3.9.27: a song that follows another song fades in over
     // CROSSFADE_MS instead of cutting in at full volume. The
     // level drops to 0 before playback starts so the ramp is the
@@ -3571,6 +3670,51 @@ async function recordKnownDuration(trackId, seconds) {
 // records and resolving files from the drive); it is no
 // longer a picker data source except as the logged fallback
 // when the server search cannot be reached.
+// --- library convergence: adopt server-published records ------
+// Ken v3.9.67 P1 #2: a Creator save publishes its record to the
+// server library file only, so an already-open player (whose
+// local library is what playback lookups and the full backup
+// snapshot are built from) never saw it, and its next snapshot
+// erased it server-side. The server now stamps and queues such
+// records (pendingLibraryUpserts); they arrive here through
+// the inbox poll (and as preservedTracks on a backup push),
+// and adopting one means: the record lands in state.library /
+// libraryById and in IndexedDB, so it can be found, attached,
+// and played with no reload, and the backup is marked dirty
+// so the player's next snapshot carries the record itself.
+// Returns the ids to ack: every record handed in is acked,
+// adopted or already-current, so delivery never repeats.
+// A record whose stamp already matches the local copy is
+// current; anything else (new id, newer stamp) replaces it.
+async function adoptLibraryUpserts(records) {
+    const ids = [];
+    if (!Array.isArray(records) || !records.length) return ids;
+    let changed = 0;
+    for (const raw of records) {
+        if (!raw || !raw.id) continue;
+        ids.push(String(raw.id));
+        const rec = sanitiseTrack(Object.assign({}, raw));
+        const existing = state.libraryById ? state.libraryById.get(rec.id) : null;
+        if (existing && existing.serverUpsertedAt && rec.serverUpsertedAt &&
+            String(existing.serverUpsertedAt) === String(rec.serverUpsertedAt)) continue;
+        if (existing) {
+            const at = state.library.indexOf(existing);
+            if (at >= 0) state.library[at] = rec; else state.library.push(rec);
+        } else {
+            state.library.push(rec);
+        }
+        changed++;
+        try { await DB.putTrack(rec); } catch (e) {}
+        loadLog('library upsert adopted', (rec.artist ? rec.artist + ' - ' : '') + (rec.title || String(rec.id)));
+    }
+    if (changed) {
+        indexLibrary();
+        bumpCatalogVersion();
+        markBackupDirty();
+    }
+    return ids;
+}
+
 async function pushTrackToServer(track) {
     try {
         if (!track || !track.id) return;
@@ -4299,10 +4443,51 @@ async function onTrackEnded() {
         // not cue a second load here. The in-flight load
         // finishes and plays on its own.
         if (state.loadingQueueId) {
+            // Dec 6, 2026: the load owns the stage when it LANDS,
+            // but the gap until then is this track's gap, and a
+            // cold drive read can run 6-40 s. When the filler
+            // would have started at this track end absent the
+            // load (Auto start on, the mode on or a source
+            // configured; the latch was just cleared above, as at
+            // any karaoke track end), start it for the load
+            // window under startFillerTrack's load-window
+            // exception, which lifts only the load-in-flight
+            // gates for this one start: the load's commit point
+            // fades the filler as the cued track takes the stage
+            // (see loadTrackLoad). Before this, a cue landing in
+            // a song's final seconds blocked the silence onset
+            // (a load in flight) and this branch alike, so no
+            // filler ever started for that transition and the
+            // whole load window was silent (Bruce's v3.9.63 live
+            // test, transition 2). state.current clears first,
+            // exactly as in the ordinary song-end start below, so
+            // every stage gate still sees a free stage. A failed
+            // start gets the ordinary branch's one retry; a
+            // second failure leaves the window silent, as before,
+            // rather than advancing the queue over a configured
+            // filler.
+            if (autoMusicOn() && (state.filler || fillerConfigured())) {
+                fillerStartSource = 'auto-start (song ended, cue load in flight)';
+                await armFillerMode();
+                state.current = null;
+                let started = await startFillerTrack(CROSSFADE_MS, true);
+                if (!started && fillerConfigured()) {
+                    fillerLog('start retry', 'reason=the load-window start failed once; source=auto-start (song ended, cue load in flight); filler=' + fillerKindForLog());
+                    started = await startFillerTrack(CROSSFADE_MS, true);
+                    if (!started) {
+                        fillerLog('start skipped', 'reason=retry failed, leaving the load window silent rather than advancing the queue while filler is configured; source=auto-start (song ended, cue load in flight); filler=' + fillerKindForLog());
+                    }
+                }
+                fillerStartSource = '';
+                trackEnding = false;
+                broadcastQueue();
+                updatePlayButton();
+                return;
+            }
             state.current = null;
             trackEnding = false;
             broadcastQueue();
-            updatePlayBtn();
+            updatePlayButton();
             return;
         }
         // Auto music (v3.9.12): when it is on and filler mode is
@@ -5730,6 +5915,15 @@ function persistHistoryOutbox() {
 function enqueueHistoryEvent(evt) {
     if (!evt || !evt.queueId || !evt.body) return;
     if (!Array.isArray(state.historyOutbox)) state.historyOutbox = [];
+    // Every queued event carries its own identity, minted here
+    // and persisted with it, so the flush loop can acknowledge
+    // the SPECIFIC event a 200 answers (see flushHistoryOutbox).
+    // A newer mutation that replaces this event in the queue
+    // gets a fresh id, so the older event's ack can never be
+    // mistaken for the newer event's.
+    if (!evt.outboxId) {
+        evt.outboxId = 'h' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 10);
+    }
     // Events belong to one queue item, and a queue item is the
     // queueId AND its singer: queueIds are reused once an item
     // leaves the queue, so coalescing by the id alone could let
@@ -5810,9 +6004,22 @@ async function flushHistoryOutbox() {
                 scheduleHistoryRetry();
                 return;
             }
-            state.historyOutbox.shift();
-            historyRetryMs = 0;
-            persistHistoryOutbox();
+            // Acknowledge the SPECIFIC event that was sent, not
+            // whatever sits at the head now (v3.9.67 Buddy review
+            // P1 #4). While this POST was in flight, a newer
+            // mutation for the same item could replace the head
+            // in place (attach / track-changed) or filter it out
+            // and push itself (manual delete); an unconditional
+            // shift() here dropped that newer event without ever
+            // sending it. If the sent event is no longer queued,
+            // it was superseded: ack nothing, and the loop goes
+            // on to send the newer event still at the head.
+            const ackIdx = state.historyOutbox.findIndex(e => e === evt || (evt.outboxId && e && e.outboxId === evt.outboxId));
+            if (ackIdx >= 0) {
+                state.historyOutbox.splice(ackIdx, 1);
+                historyRetryMs = 0;
+                persistHistoryOutbox();
+            }
         }
     } finally {
         historyFlushRunning = false;
@@ -6446,7 +6653,16 @@ async function fadeOutFillerInner(ms) {
 // fadeMs (v3.9.27) is the fade-in length: FADE_MS for a plain
 // start from silence, CROSSFADE_MS when this filler follows a
 // song that just ended.
-async function startFillerTrack(fadeMs) {
+// forLoadWindow (Dec 6, 2026) is the load-window exception:
+// the one start onTrackEnded makes when a song ends while the
+// host's cue load for the next singer is still in flight. That
+// start fills the gap the load creates, and the load's commit
+// point stops it when the cued track takes the stage, so the
+// load-in-flight gates below (and their twins in the Spotify
+// stage/fire and the local deck start) do not block it. Every
+// other caller leaves it off, and a load in flight blocks
+// those starts exactly as before.
+async function startFillerTrack(fadeMs, forLoadWindow) {
     fillerLog('start requested', 'source=' + fillerSourceForLog() +
         '; filler=' + fillerKindForLog() +
         '; mode=' + (state.filler ? 'on' : 'off') +
@@ -6464,7 +6680,11 @@ async function startFillerTrack(fadeMs) {
     // while that track plays out its last audible seconds, so
     // its still being loaded is the point, not a block. A load
     // in flight for the NEXT track still blocks, onset or not.
-    if ((state.current && !state.current.onsetFire) || state.loadingQueueId) {
+    // Dec 6, 2026: the load-window start (forLoadWindow, from
+    // onTrackEnded's cue-load branch) is the second exception,
+    // for the load that is cueing the NEXT singer after this
+    // song's end: that load is the reason the gap exists.
+    if ((state.current && !state.current.onsetFire) || (state.loadingQueueId && !forLoadWindow)) {
         fillerLog('start skipped', 'reason=karaoke track ' + (state.current ? 'loaded (' + ((state.current.item && state.current.item.title) || state.current.title || 'unknown title') + ')' : 'loading') + '; source=' + fillerSourceForLog() + '; filler=' + fillerKindForLog());
         return false;
     }
@@ -6489,11 +6709,11 @@ async function startFillerTrack(fadeMs) {
     // a fire that fails falls through to the cold start below.
     const preloaded = takeFillerPreload();
     if (preloaded) {
-        if (await firePreloadedFiller(preloaded, fadeMs, startGen)) return true;
+        if (await firePreloadedFiller(preloaded, fadeMs, forLoadWindow, startGen)) return true;
         fillerLog('start retry', 'reason=the pre-loaded filler failed to fire; falling back to a cold start; source=' + fillerSourceForLog() + '; filler=' + fillerKindForLog());
     }
     if ((state.settings && state.settings.fillerSource) === 'spotify') {
-        return startSpotifyFiller(fadeMs, startGen);
+        return startSpotifyFiller(fadeMs, forLoadWindow, startGen);
     }
     // v3.9.46: the folder handle may be stored but not attached
     // (its permission lapsed at load, or the attach failed
@@ -6526,7 +6746,10 @@ async function startFillerTrack(fadeMs) {
     // began must not land on top of the load that began
     // meanwhile. (The onset's ending track is excepted, as at
     // the first gate: the deck landing beside it is the
-    // overlap working as intended.)
+    // overlap working as intended. The load-window start is
+    // excepted the same way: the load it fills is the one in
+    // flight, and that load's commit point stops the filler
+    // when the cued track takes the stage.)
     // Dec 6, 2026: the generation is re-checked here too: a
     // stop or takeover that landed during the restore/pick
     // cancels the start before it reaches the decode.
@@ -6534,8 +6757,8 @@ async function startFillerTrack(fadeMs) {
         fillerLog('start cancelled', 'reason=a filler stop or stage takeover landed while this start was in flight; source=' + fillerSourceForLog() + '; filler=' + fillerKindForLog());
         return false;
     }
-    if ((state.current && !state.current.onsetFire) || state.loadingQueueId) return false;
-    return playFillerFile(file, fadeMs, undefined, startGen);
+    if ((state.current && !state.current.onsetFire) || (state.loadingQueueId && !forLoadWindow)) return false;
+    return playFillerFile(file, fadeMs, undefined, forLoadWindow, startGen);
 }
 
 // v3.9.36: the playback-controls Start/Stop filler button shows
@@ -7064,7 +7287,7 @@ function spotifyFillerStatus(text) {
 // stages; fireSpotifyFiller re-checks at the play call) and
 // the skip logs/statuses are suppressed (nothing was asked to
 // start yet; the pre-load logs its own cancellation).
-async function stageSpotifyFiller(forPreload, startGen) {
+async function stageSpotifyFiller(forPreload, forLoadWindow, startGen) {
     if (!state.spotifyTokens) {
         if (!forPreload) {
             fillerLog('start skipped', 'reason=not configured (Spotify account not linked); source=' + fillerSourceForLog() + '; filler=spotify');
@@ -7125,7 +7348,7 @@ async function stageSpotifyFiller(forPreload, startGen) {
         // these re-checks, as in startFillerTrack: the fire is
         // supposed to land beside it, on the filler's own path.
         if (!forPreload && startGen !== fillerStartGen) { fillerLog('start cancelled', 'reason=a filler stop or stage takeover landed while the start was staging; filler=spotify'); return null; }
-        if (!forPreload && ((state.current && !state.current.onsetFire) || state.loadingQueueId)) return null;
+        if (!forPreload && ((state.current && !state.current.onsetFire) || (state.loadingQueueId && !forLoadWindow))) return null;
         const playlistId = state.settings.spotifyPlaylistId || '';
         let label;
         let playSpec = null;
@@ -7160,7 +7383,7 @@ async function stageSpotifyFiller(forPreload, startGen) {
             // play call (skipped while staging a pre-load; the
             // fire re-checks).
             if (!forPreload && startGen !== fillerStartGen) { fillerLog('start cancelled', 'reason=a filler stop or stage takeover landed while the start was staging; filler=spotify'); return null; }
-            if (!forPreload && ((state.current && !state.current.onsetFire) || state.loadingQueueId)) return null;
+            if (!forPreload && ((state.current && !state.current.onsetFire) || (state.loadingQueueId && !forLoadWindow))) return null;
             if (playlistUris && playlistUris.length) {
                 playSpec = { uris: window.KaraokeSpotify.shuffleUris(playlistUris) };
             } else if (playlistUris) {
@@ -7179,7 +7402,7 @@ async function stageSpotifyFiller(forPreload, startGen) {
             // path above, before the play call (skipped while
             // staging a pre-load; the fire re-checks).
             if (!forPreload && startGen !== fillerStartGen) { fillerLog('start cancelled', 'reason=a filler stop or stage takeover landed while the start was staging; filler=spotify'); return null; }
-            if (!forPreload && ((state.current && !state.current.onsetFire) || state.loadingQueueId)) return null;
+            if (!forPreload && ((state.current && !state.current.onsetFire) || (state.loadingQueueId && !forLoadWindow))) return null;
             if (!uris.length) {
                 if (!forPreload) {
                     fillerLog('start skipped', 'reason=no Liked Songs found on this Spotify account; source=' + fillerSourceForLog() + '; filler=spotify');
@@ -7230,7 +7453,7 @@ async function stageSpotifyFiller(forPreload, startGen) {
 // that makes sound, which is why the pre-load stages
 // everything else ahead of time. The v3.9.57 land-time
 // re-check lives here now, at the play call itself.
-async function fireSpotifyFiller(staged, fadeMs, startGen) {
+async function fireSpotifyFiller(staged, fadeMs, forLoadWindow, startGen) {
     if (!staged) return false;
     const client = staged.client;
     const deviceId = staged.deviceId;
@@ -7246,7 +7469,10 @@ async function fireSpotifyFiller(staged, fadeMs, startGen) {
     // fire landing while that track plays out its last audible
     // seconds is the overlap working as intended. Any other
     // loaded track, and any load in flight, still block it.
-    if ((state.current && !state.current.onsetFire) || state.loadingQueueId) return false;
+    // Dec 6, 2026: the load-window start (forLoadWindow) is the
+    // one exception for a load in flight, as at the stage
+    // re-checks: the load it fills is the one in flight.
+    if ((state.current && !state.current.onsetFire) || (state.loadingQueueId && !forLoadWindow)) return false;
     // Fade in from silence once playback starts (v3.9.12).
     spotifyFadeLevel = 0;
     applySpotifyVolume();
@@ -7327,7 +7553,7 @@ async function fireSpotifyFiller(staged, fadeMs, startGen) {
     return true;
 }
 
-async function startSpotifyFiller(fadeMs, startGen) {
+async function startSpotifyFiller(fadeMs, forLoadWindow, startGen) {
     // Direct callers (the test API, the dashboard poll) may
     // not carry a generation: they belong to the current one.
     if (typeof startGen !== 'number') startGen = fillerStartGen;
@@ -7336,9 +7562,9 @@ async function startSpotifyFiller(fadeMs, startGen) {
         fillerStopReason = 'source switch (local filler gives way to Spotify filler)';
         await fadeOutFiller();
     }
-    const staged = await stageSpotifyFiller(false, startGen);
+    const staged = await stageSpotifyFiller(false, forLoadWindow, startGen);
     if (!staged) return false;
-    return fireSpotifyFiller(staged, fadeMs, startGen);
+    return fireSpotifyFiller(staged, fadeMs, forLoadWindow, startGen);
 }
 
 // v3.9.41: a manual Start Filler after a Stop replayed the track
@@ -7747,15 +7973,29 @@ async function initServerLink() {
             // sync body is built, so the sync carries the
             // adopted rows back instead of clobbering them.
             await adoptDirectInsertRows(link);
+            // Library convergence: adopt server-published
+            // records (Creator saves above all) BEFORE the
+            // commands apply and before this round's sync /
+            // backup snapshot is built, so a record published
+            // while this player was open (or while it was
+            // offline) is in the local library in this round.
+            const libraryUpsertIds = await adoptLibraryUpserts(inbox.libraryUpserts || []);
             const commandIds = await applyServerCommands(inbox.commands || []);
             const requestIds = await applyServerRequests(inbox.requests || []);
-            return { requestIds: requestIds, commandIds: commandIds };
+            return { requestIds: requestIds, commandIds: commandIds, libraryUpsertIds: libraryUpsertIds };
         },
         getCatalog: catalogForPush,
         onCatalogPushed: (version) => { state.catalogSyncedVersion = version; DB.setMeta('catalogSyncedVersion', version).catch(() => {}); },
         getBackup: backupForPush,
         onBackupProgress: (done, total) => { setBackupProgress(done, total); },
-        onBackupPushed: (version) => {
+        onBackupPushed: (version, preservedTracks) => {
+            // Library convergence: records the server
+            // preserved against this snapshot are adopted
+            // locally at once, so the next snapshot carries
+            // them from this player too.
+            if (Array.isArray(preservedTracks) && preservedTracks.length) {
+                adoptLibraryUpserts(preservedTracks).catch(() => {});
+            }
             if (version === state.backupVersion) state.backupDirty = false;
             DB.setMeta('backupPushedAt', new Date().toISOString()).catch(() => {});
             setBackupStatus(state.backupDirty ? 'Backup saved. Newer library changes are waiting to back up.' : 'Library backup saved to the server.');

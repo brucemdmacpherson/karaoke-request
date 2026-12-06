@@ -132,6 +132,7 @@
     // the same two variables, so the whole page tracks the size.
     // Runs wherever settings land: the settings broadcast and
     // the queue broadcast (which also carries settings).
+    var lastTickerSizeKey = null;
     function applyTickerSize() {
         if (!window.Ticker || !window.Ticker.sizeVars) return;
         var rootStyle = document.documentElement.style;
@@ -139,6 +140,14 @@
         var vars = window.Ticker.sizeVars(settings ? settings.tickerSize : undefined);
         rootStyle.setProperty('--ticker-bar-height', vars.barHeight);
         rootStyle.setProperty('--ticker-font-size', vars.fontSize);
+        // PR F rider 1: a size change changes the rendered unit
+        // width, so the repeat count computed at the old size is
+        // stale (200% -> 50% left a blank stretch). Invalidate
+        // the built strip so the next updateTicker rebuilds it
+        // at the new size; an unchanged size invalidates nothing.
+        var sizeKey = vars.barHeight + '|' + vars.fontSize;
+        if (lastTickerSizeKey !== null && sizeKey !== lastTickerSizeKey) invalidateTickerLayout();
+        lastTickerSizeKey = sizeKey;
     }
 
     function applySettings(s) {
@@ -434,6 +443,21 @@
     // every broadcast is what made the old ticker jump back to the
     // beginning instead of flowing through.
     var lastTickerUnit = null;
+    // PR F rider 1: animation-position preservation across a
+    // layout-only rebuild (same text, new size or bar width).
+    // invalidateTickerLayout stashes how far into the loop we
+    // were; the rebuild re-enters at that offset via a negative
+    // animation delay instead of snapping back to the start.
+    var tickerAnimStartedAt = 0;
+    var tickerAnimSeconds = 0;
+    var pendingTickerElapsed = null;
+    var lastTickerBarWidth = 0;
+    function invalidateTickerLayout() {
+        if (tickerAnimSeconds > 0 && tickerAnimStartedAt) {
+            pendingTickerElapsed = ((Date.now() - tickerAnimStartedAt) / 1000) % tickerAnimSeconds;
+        }
+        lastTickerUnit = null;
+    }
     function updateTicker() {
         var bar = $('tickerBar');
         var span = $('tickerText');
@@ -445,11 +469,16 @@
             bar.style.display = 'none';
             span.textContent = '';
             lastTickerUnit = null;
+            tickerAnimStartedAt = 0;
+            tickerAnimSeconds = 0;
+            pendingTickerElapsed = null;
             return;
         }
         bar.style.display = 'block';
         if (unit === lastTickerUnit) return;
         lastTickerUnit = unit;
+        var elapsed = pendingTickerElapsed || 0;
+        pendingTickerElapsed = null;
         // Seamless loop: fill the span with an even number of
         // identical copies of the unit, wide enough that two copies
         // cover the bar. The ticker-scroll keyframes move the span
@@ -457,13 +486,26 @@
         // so at the loop point the next copy sits exactly where the
         // last one was and the scroll flows on with no jump. A
         // short unit on a wide screen would otherwise leave a
-        // blank stretch of bar in every loop.
+        // blank stretch of bar in every loop. The count comes
+        // from the MEASURED unit width at the CURRENT size (lib
+        // copiesForWidth), so a rebuild after a size change spans
+        // the bar again.
         var copies = 2;
         span.textContent = unit + unit;
         var barWidth = bar.clientWidth || window.innerWidth || 0;
-        while (span.scrollWidth < barWidth * 2 && copies < 12) {
-            copies += 2;
-            span.textContent += unit + unit;
+        lastTickerBarWidth = barWidth;
+        if (window.Ticker && window.Ticker.copiesForWidth && span.scrollWidth) {
+            copies = window.Ticker.copiesForWidth(span.scrollWidth / 2, barWidth);
+            if (copies !== 2) {
+                var full = '';
+                for (var ci = 0; ci < copies; ci++) full += unit;
+                span.textContent = full;
+            }
+        } else {
+            while (span.scrollWidth < barWidth * 2 && copies < 12) {
+                copies += 2;
+                span.textContent += unit + unit;
+            }
         }
         // Speed scales with length: about 40 characters per second.
         var seconds = Math.max(15, Math.round(span.textContent.length / 40));
@@ -476,6 +518,28 @@
         void span.offsetWidth;
         span.style.animation = '';
         span.style.animationDuration = seconds + 's';
+        if (elapsed > 0) {
+            span.style.animationDelay = (-elapsed) + 's';
+            tickerAnimStartedAt = Date.now() - elapsed * 1000;
+        } else {
+            span.style.animationDelay = '0s';
+            tickerAnimStartedAt = Date.now();
+        }
+        tickerAnimSeconds = seconds;
+    }
+    // Viewport changes change the bar width (and, through the
+    // vh terms in the size variables, the rendered unit width),
+    // so a resize that actually moved the bar invalidates the
+    // strip and rebuilds it for the SAME text.
+    if (typeof window !== 'undefined' && window.addEventListener) {
+        window.addEventListener('resize', function () {
+            var bar = $('tickerBar');
+            var w = (bar && bar.clientWidth) || window.innerWidth || 0;
+            if (w && lastTickerBarWidth && w !== lastTickerBarWidth) {
+                invalidateTickerLayout();
+                updateTicker();
+            }
+        });
     }
 
     function applyQueue(msg) {

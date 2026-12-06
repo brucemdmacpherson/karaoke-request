@@ -1,4 +1,12 @@
-# Build the karaoke-request Docker image on every push to main.
+# Build the karaoke-request Docker image for a release.
+#
+# Runs only when dispatched: the Release workflow dispatches it after
+# pushing the version bump, so each release's image is built once,
+# from the bumped commit, under the new version. It deliberately does
+# NOT build on plain pushes to main: since releases are cut by the
+# Release workflow (PR #149), a merge push would otherwise emit an
+# artifact stamped with the previous version's number. Maintainers
+# can also dispatch it by hand from the Actions tab.
 #
 # Build-only by design (Bruce's call, 2026-12-05): the image is never pushed
 # to a registry. Instead each build is retained inside GitHub Actions as a
@@ -8,8 +16,6 @@
 name: Docker build
 
 on:
-  push:
-    branches: [main]
   workflow_dispatch:
 
 permissions:

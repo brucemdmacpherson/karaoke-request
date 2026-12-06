@@ -134,7 +134,7 @@ test('pick returns null when no folder is attached', async () => {
 });
 
 test('startFillerTrack retries the folder restore when a handle is stored but not attached', () => {
-    const m = APP_JS.match(/async function startFillerTrack\(fadeMs\) \{[\s\S]*?\n\}/);
+    const m = APP_JS.match(/async function startFillerTrack\(fadeMs, forLoadWindow\) \{[\s\S]*?\n\}/);
     assert.ok(m, 'expected to find startFillerTrack in app.js');
     const body = m[0];
     const retryAt = body.indexOf('await restoreFillerFolder();');
@@ -142,7 +142,7 @@ test('startFillerTrack retries the folder restore when a handle is stored but no
     assert.ok(retryAt !== -1, 'startFillerTrack must retry the folder restore');
     assert.ok(body.includes('if (!fillerFolderAttached && fillerHandle)'), 'the restore retry must only run when a handle is stored but not attached');
     assert.ok(pickAt !== -1 && retryAt < pickAt, 'the restore retry must run before the folder pick');
-    assert.ok(body.includes("return startSpotifyFiller(fadeMs, startGen);"), 'the Spotify path must be untouched by the retry (local folder only)');
+    assert.ok(body.includes("return startSpotifyFiller(fadeMs, forLoadWindow, startGen);"), 'the Spotify path must be untouched by the retry (local folder only)');
 });
 
 test('onTrackEnded shows why the filler did not start when no singer follows', () => {

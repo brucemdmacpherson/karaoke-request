@@ -83,9 +83,12 @@ function accelerateTimers(t, opts) {
         let d = ms;
         if (opts.long && ms >= 10000) d = 15;
         else if (opts.poll && ms === 100) d = 0;
-        const h = realSetTimeout(fn, d, ...args);
-        if (h && typeof h.unref === 'function') h.unref();
-        return h;
+        // Keep the handle REFERENCED (PR F rider 2): unref'ing the
+        // mocked watchdog timers let Node exit with the test's
+        // promise still pending, so Node 22 cancelled all 10
+        // self-heal tests. Referenced timers keep the event loop
+        // alive until the squashed watchdog actually fires.
+        return realSetTimeout(fn, d, ...args);
     };
     t.after(() => { global.setTimeout = realSetTimeout; });
 }
@@ -337,7 +340,7 @@ function makeHealHarness(behaviours, stateExtra) {
         extractBlock(APP_JS, 'function isSdkHealableError(e) {'),
         extractBlock(APP_JS, 'async function healSpotifySdk(err) {'),
         extractBlock(APP_JS, 'async function ensureSpotifyPlayer() {'),
-        extractBlock(APP_JS, 'async function stageSpotifyFiller(forPreload) {')
+        extractBlock(APP_JS, 'async function stageSpotifyFiller(forPreload, forLoadWindow, startGen) {')
     ];
     const ctx = vm.createContext({
         state,
@@ -357,8 +360,8 @@ function makeHealHarness(behaviours, stateExtra) {
     vm.runInContext(
         "let fillerStartSource = 'auto-start (song ended)';\n" +
         "let lastSpotifyFillerTrackUri = '';\n" +
-        'let spotifyHealAttempted = false;\n' + SRCS.join('\n') +
-        '\nthis.__stage = stageSpotifyFiller; this.__ensure = ensureSpotifyPlayer;' +
+        'let spotifyHealAttempted = false;\nlet fillerStartGen = 0;\n' + SRCS.join('\n') +
+        '\nthis.__stage = (forPreload, forLoadWindow, startGen) => stageSpotifyFiller(forPreload, forLoadWindow, typeof startGen === \'number\' ? startGen : fillerStartGen); this.__ensure = ensureSpotifyPlayer;' +
         '\nthis.__getHealFlag = () => spotifyHealAttempted;' +
         '\nthis.__setHealFlag = (v) => { spotifyHealAttempted = v; };', ctx);
     return { ctx, state, logs, statuses, wrappers, clientCalls, stage: ctx.__stage, ensure: ctx.__ensure };

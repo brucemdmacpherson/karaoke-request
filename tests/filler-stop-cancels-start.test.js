@@ -399,7 +399,7 @@ function makeSpotifyStopHarness() {
         extractFn(APP_JS, 'fillerLog', false, 'event, detail'),
         extractFn(APP_JS, 'setFiller', true, 'on'),
         extractBlock(APP_JS, 'function pauseSpotifyFiller() {'),
-        extractBlock(APP_JS, 'async function fireSpotifyFiller(staged, fadeMs, startGen) {'),
+        extractBlock(APP_JS, 'async function fireSpotifyFiller(staged, fadeMs, forLoadWindow, startGen) {'),
         'this.__set = setFiller;',
         'this.__fire = fireSpotifyFiller;',
         // The exact statement the stage-takeover stop blocks
@@ -413,7 +413,7 @@ function makeSpotifyStopHarness() {
     return {
         sandbox, logs, calls, staged,
         set: (on) => sandbox.__set(on),
-        fire: (gen) => sandbox.__fire(staged, 1000, gen),
+        fire: (gen) => sandbox.__fire(staged, 1000, false, gen),
         takeover: () => sandbox.__takeover(),
         releasePlay: () => { play._released = true; if (play._release) play._release(); }
     };
