@@ -536,8 +536,8 @@ let audioEndCheckTimer = null; // the hidden-tab interval, started once in init(
 // The audio end stored on a track's library record, in
 // seconds, or null when the record carries none. The record
 // field is audioEndMs (integer milliseconds, the durationMs
-// convention); audioEndManual marks a value the host typed
-// into the END readout, which detection must never replace.
+// convention); audioEndManual marks a value the host set
+// in the END readout, which detection must never replace.
 function trackStoredAudioEndSec(track) {
     if (!track) return null;
     const ms = Number(track.audioEndMs);
@@ -3607,23 +3607,26 @@ function applyAudioEndToCurrent(track) {
     drawWaveform();
 }
 
-// The host's own audio end for a track (the END readout
-// edit): an 'm:ss' or plain-seconds value the detector got
-// wrong, saved as audioEndMs and marked audioEndManual so
-// detection (and the stored value) never replaces it. An
-// EMPTY input clears instead: the stored value and the mark
-// come off the record, and the track returns to stored /
-// detected behavior (the live holder re-detects from its
-// decoded buffer on the spot). A value past the track's
+// The host's own audio end for a track (the END readout):
+// where the detector got it wrong, saved as audioEndMs and
+// marked audioEndManual so detection (and the stored value)
+// never replaces it. The input is either a typed 'm:ss' /
+// plain-seconds string (the programmatic path) or a NUMBER
+// of seconds from the END readout's click-and-drag control
+// (wireEndDrag), already clamped to the track by the drag
+// math. An EMPTY input clears instead: the stored value and
+// the mark come off the record, and the track returns to
+// stored / detected behavior (the live holder re-detects from
+// its decoded buffer on the spot). A value past the track's
 // known duration is refused, as is text the time parser
-// cannot read; both return false, which wireMetaEdit
-// surfaces on the status line and in Load Diagnostics.
+// cannot read; both return false, which the caller surfaces
+// on the status line and in Load Diagnostics.
 async function setManualAudioEnd(trackId, input) {
     const track = state.libraryById ? state.libraryById.get(trackId) : null;
     if (!track) return false;
     const label = (track.artist ? track.artist + ' - ' : '') + track.title;
     const raw = (input === null || input === undefined) ? '' : String(input).trim();
-    if (raw === '') {
+    if (raw === '' && typeof input !== 'number') {
         if (track.audioEndMs === undefined && !track.audioEndManual) return true;
         delete track.audioEndMs;
         delete track.audioEndManual;
@@ -3634,7 +3637,9 @@ async function setManualAudioEnd(trackId, input) {
         applyAudioEndToCurrent(track);
         return true;
     }
-    const sec = (Waveform && Waveform.parseTimeInput) ? Waveform.parseTimeInput(raw) : null;
+    const sec = (typeof input === 'number')
+        ? ((isFinite(input) && input > 0) ? input : null)
+        : ((Waveform && Waveform.parseTimeInput) ? Waveform.parseTimeInput(raw) : null);
     if (sec === null) return false;
     let duration = 0;
     if (state.current && state.current.trackId === trackId) duration = knownTrackDuration();
@@ -3651,6 +3656,15 @@ async function setManualAudioEnd(trackId, input) {
     loadLog('audio end set manually', 'audioEnd=' + sec.toFixed(2) + 's; track=' + label);
     applyAudioEndToCurrent(track);
     return true;
+}
+
+// Clear the host's manual audio end (the END drag's
+// double-click reset): the stored value and the manual mark
+// come off the record and detection decides again. The clear
+// branch of setManualAudioEnd does the work and logs
+// 'audio end cleared'.
+async function clearManualAudioEnd(trackId) {
+    return setManualAudioEnd(trackId, '');
 }
 
 function finishLoad(current, autoplay) {
@@ -7462,10 +7476,12 @@ async function initServerLink() {
 // This display never
 // estimates anything itself: it formats what the record
 // holds, and a record with nothing shows a dash. Clicking
-// the BPM, KEY or END value edits it (wireMetaEdit).
+// the BPM or KEY value edits it (wireMetaEdit); the END
+// value is a click-and-drag control (wireEndDrag).
 const waveformPeaksCache = new Map(); // trackId -> Float32Array peaks
 let waveformDrawnSig = '';             // last drawn signature (skip no-change redraws)
 let waveformScrubFraction = null;      // seek drag position, while state.seeking
+let endDrag = null;                    // END readout drag state (wireEndDrag), while dragging
 
 function prepareWaveform(current) {
     waveformDrawnSig = '';
@@ -7516,7 +7532,7 @@ function drawWaveform() {
     const sig = (peaks ? (c.trackId || 'local') + ':' + peaks.length : 'none') +
         '|' + Math.round(fraction * 2000) + '|' + Math.round(duration * 10) +
         '|' + w + 'x' + h + '|' + Math.round(pos * 10) +
-        '|' + (karaoke && c && typeof c.audioEndSec === 'number' ? Math.round(c.audioEndSec * 10) : 'noend');
+        '|' + (karaoke && c && typeof c.audioEndSec === 'number' ? Math.round(c.audioEndSec * 1000) : 'noend');
     if (sig === waveformDrawnSig && canvas.width === w && canvas.height === h) return;
     waveformDrawnSig = sig;
     if (canvas.width !== w) canvas.width = w;
@@ -7575,7 +7591,13 @@ function drawWaveform() {
         if (bpm) bpmText = bpm;
         const key = KeyName.keyName(track ? track.lyrxPitchKey : c.lyrxPitchKey);
         if (key) keyText = key;
-        if (typeof c.audioEndSec === 'number') endText = Waveform.formatTime(c.audioEndSec);
+        // While the END readout is being dragged the value
+        // moves in milliseconds, so the readout shows the
+        // precise m:ss.mmm form and the marker above tracks
+        // the drag live; idle it is the whole-second m:ss.
+        if (typeof c.audioEndSec === 'number') {
+            endText = endDrag ? Waveform.formatTimeMs(c.audioEndSec) : Waveform.formatTime(c.audioEndSec);
+        }
     }
     if ($('bpmLabel').textContent !== bpmText) $('bpmLabel').textContent = bpmText;
     if ($('keyLabel').textContent !== keyText) $('keyLabel').textContent = keyText;
@@ -7649,12 +7671,14 @@ function bindSetting(id, key, parse) {
     });
 }
 
-// Click-to-edit for the BPM, KEY and END values in the
+// Click-to-edit for the BPM and KEY values in the
 // TIME /
 // BPM / KEY / END row: clicking the value swaps it for a small
 // input; Enter or blur saves (through setManualBpm /
-// setManualKey / setManualAudioEnd, so the value lands on the track record as a
+// setManualKey, so the value lands on the track record as a
 // manual value detection never replaces), Escape cancels.
+// (END is not click-to-edit: it is a click-and-drag control,
+// wireEndDrag below.)
 // Only a loaded karaoke track can be edited. A save the
 // setter rejects (text that is not a usable value) is NOT
 // silent: it is logged and the status line says so, because
@@ -7714,10 +7738,101 @@ function wireMetaEdit(labelId, editId, commit, noun) {
     input.addEventListener('blur', () => { done(true); });
 }
 
+// The END readout is a click-and-drag control (Bruce,
+// Dec 6, 2026, replacing the typed edit): press on the value
+// and drag left/right; the audio end moves in milliseconds
+// behind the scenes (10 ms per pixel, 1 ms per pixel with
+// Shift) while the readout shows the precise m:ss.mmm and
+// the waveform's end marker tracks the drag live, so the
+// host places the end by watching the marker. On release the
+// value commits ONCE through setManualAudioEnd (the manual
+// mark, IndexedDB, the server write-through); a drag that
+// ends where it started writes nothing. Double-click resets
+// to detection (clearManualAudioEnd). The waveform itself is
+// untouched by this: waveform clicks and drags are seek only,
+// and the marker on it is a visual representation only,
+// never draggable. Only a loaded karaoke track can be
+// dragged; with nothing (or the filler) loaded the press is
+// refused in the log, never silently (the PR #124 lesson).
+function wireEndDrag() {
+    const label = $('endLabel');
+    if (!label || !Waveform || !Waveform.dragAudioEndSec) return;
+    label.addEventListener('pointerdown', (e) => {
+        const c = state.current;
+        if (!c || !c.trackId || isFillerCurrent()) {
+            loadLog('END edit unavailable', !c || !c.trackId
+                ? 'no karaoke track is loaded'
+                : 'the filler is on stage, not a karaoke track');
+            return;
+        }
+        const duration = knownTrackDuration();
+        if (!(duration > 0)) {
+            loadLog('END edit unavailable', 'the loaded track has no known duration to drag against');
+            return;
+        }
+        // Start from the current effective end: the holder's
+        // resolved value when there is one (manual, stored or
+        // freshly detected), else the track duration itself.
+        const startSec = (typeof c.audioEndSec === 'number' && isFinite(c.audioEndSec))
+            ? c.audioEndSec : duration;
+        endDrag = {
+            trackId: c.trackId, startX: (e && isFinite(e.clientX)) ? e.clientX : 0,
+            startSec: startSec, valueSec: startSec, duration: duration
+        };
+        try { label.setPointerCapture(e.pointerId); } catch (err) {}
+        if (e && e.preventDefault) e.preventDefault();
+        waveformDrawnSig = '';
+        drawWaveform(); // the readout switches to m:ss.mmm for the drag
+    });
+    label.addEventListener('pointermove', (e) => {
+        if (!endDrag) return;
+        const c = state.current;
+        if (!c || c.trackId !== endDrag.trackId) return;
+        const x = (e && isFinite(e.clientX)) ? e.clientX : endDrag.startX;
+        const sec = Waveform.dragAudioEndSec(endDrag.startSec, x - endDrag.startX,
+            endDrag.duration, !!(e && e.shiftKey));
+        endDrag.valueSec = sec;
+        // Live only: the holder (which the onset machinery
+        // reads) and the marker move with the drag; nothing
+        // persists until release.
+        c.audioEndSec = sec;
+        c.audioTailSec = Math.max(0, endDrag.duration - sec);
+        drawWaveform();
+    });
+    const finishEndDrag = async (commitIt) => {
+        if (!endDrag) return;
+        const drag = endDrag;
+        endDrag = null;
+        const track = state.libraryById ? state.libraryById.get(drag.trackId) : null;
+        if (commitIt && Math.round(drag.valueSec * 1000) !== Math.round(drag.startSec * 1000)) {
+            const savedOk = await setManualAudioEnd(drag.trackId, drag.valueSec);
+            if (!savedOk) {
+                loadLog('END drag rejected', 'audioEnd=' + drag.valueSec.toFixed(3) +
+                    's; track=' + (track ? ((track.artist ? track.artist + ' - ' : '') + track.title) : drag.trackId));
+                setStatus('That end position cannot be saved. The end has to be after the start of the track and no later than its end.');
+                if (track) applyAudioEndToCurrent(track); // the holder returns to the saved value
+            }
+        } else if (track) {
+            applyAudioEndToCurrent(track); // no net move (or a cancel): the holder returns to the record's value
+        }
+        waveformDrawnSig = '';
+        drawWaveform(); // the readout settles back to m:ss
+    };
+    label.addEventListener('pointerup', () => { finishEndDrag(true); });
+    label.addEventListener('pointercancel', () => { finishEndDrag(false); });
+    label.addEventListener('dblclick', async () => {
+        const c = state.current;
+        if (!c || !c.trackId || isFillerCurrent()) return;
+        await clearManualAudioEnd(c.trackId);
+        waveformDrawnSig = '';
+        drawWaveform();
+    });
+}
+
 function wireUI() {
     wireMetaEdit('bpmLabel', 'bpmEdit', (trackId, v) => setManualBpm(trackId, v), 'BPM');
     wireMetaEdit('keyLabel', 'keyEdit', (trackId, v) => setManualKey(trackId, v), 'KEY');
-    wireMetaEdit('endLabel', 'endEdit', (trackId, v) => setManualAudioEnd(trackId, v), 'END');
+    wireEndDrag();
     $('pickFolderBtn').addEventListener('click', async () => {
         if (await pickFolder()) {
             await restoreXmlHandle();
@@ -8617,7 +8732,7 @@ async function init() {
         saveSetting, setFillerStatus, fadeOutFiller, autoMusicOn,
         sync: { clampSyncMs, trackSyncOffsetMs, systemSyncOffsetMs, effectiveSyncOffsetMs, graphicsPositionSeconds, updateSyncUI, setTrackSyncOffsetMs, setSystemSyncOffsetMs, sanitiseTrack, baseOffsetMs: LYRICS_BASE_OFFSET_MS },
         // Tempo + key auto-detection (lib/analysis.js).
-        analysis: { analyse: (buf) => AnalysisLib ? AnalysisLib.analyse(buf) : null, maybeAnalyseTrack, setManualBpm, setManualKey, setManualAudioEnd, trackHasBpm, trackHasKey },
+        analysis: { analyse: (buf) => AnalysisLib ? AnalysisLib.analyse(buf) : null, maybeAnalyseTrack, setManualBpm, setManualKey, setManualAudioEnd, clearManualAudioEnd, trackHasBpm, trackHasKey },
         isFillerCurrent, onTrackEnded, karaokeSongPlaying,
         // v3.9.29: silence / dead-air cutover.
         checkSilenceCutover, onSilenceCutover, fillerLooksStartable,

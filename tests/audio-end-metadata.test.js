@@ -1,8 +1,8 @@
 // Stored audio end (Bruce, Dec 6, 2026): the audio end the
 // player detects from the decoded buffer (lib/audioend.js)
 // is saved onto the track's library record (audioEndMs, with
-// audioEndManual marking a value the host typed into the new
-// END readout in the TIME / BPM / KEY row), so a song that
+// audioEndManual marking a value the host set with the END
+// readout in the TIME / BPM / KEY row), so a song that
 // gets used a lot never needs re-detecting. Three linked
 // behaviors are covered here:
 //
@@ -19,14 +19,19 @@
 //      of the waveform width, full height, in its own colour,
 //      and the END readout shows the effective end in the
 //      whole-second m:ss style of TIME.
-//   3. The manual override: the END click-to-edit field sets
-//      audioEndMs + audioEndManual, the live holder and the
-//      silence-onset timing move with it, detection never
-//      overwrites it, it survives a reload from the library
-//      store and a LYRX re-import, clearing the field returns
-//      the track to detection, and junk / out-of-range /
-//      no-change edits behave like the BPM and KEY editors
-//      (PR #124: a rejection is surfaced, never silent).
+//   3. The manual override: the END readout is a
+//      click-and-drag control (10 ms per pixel, 1 ms with
+//      Shift; the waveform marker and the precise m:ss.mmm
+//      readout track the drag live, persistence happens once
+//      on release). A committed drag sets audioEndMs +
+//      audioEndManual, the live holder and the silence-onset
+//      timing move with it, detection never overwrites it,
+//      it survives a reload from the library store and a
+//      LYRX re-import, a double-click on the readout returns
+//      the track to detection, and a zero-net drag, an
+//      unloaded press, and junk / out-of-range values at the
+//      setter behave sanely (PR #124: a rejection is
+//      surfaced, never silent).
 //
 // The harness merges the manual-key-entry one (event-capable
 // fake DOM driving the real editors) with the audio-end one
@@ -326,14 +331,25 @@ function stopLink(engine) {
     try { if (engine.state.link) engine.state.link.stop(); } catch (e) {}
 }
 
-// Drive the real END editor: click the readout, type, and
-// leave by Enter or by blur, like the host would.
-async function editEnd(ctx, typed, viaEnter) {
-    ctx.els.endLabel.__fire('click');
-    assert.notStrictEqual(ctx.els.endEdit.style.display, 'none', 'the END editor opened');
-    ctx.els.endEdit.value = typed;
-    if (viaEnter) ctx.els.endEdit.__fire('keydown', { key: 'Enter', preventDefault: () => {} });
-    else ctx.els.endEdit.__fire('blur');
+// Drive the real END drag control: press on the readout,
+// move by dx pixels (optionally with Shift for the fine
+// rate), and release, like the host would. Separate steps
+// are available to tests that assert mid-drag state.
+const END_DRAG_START_X = 200;
+function endPointerDown(ctx, x) {
+    ctx.els.endLabel.__fire('pointerdown', { clientX: x === undefined ? END_DRAG_START_X : x, pointerId: 1, preventDefault: () => {} });
+}
+function endPointerMove(ctx, x, shiftKey) {
+    ctx.els.endLabel.__fire('pointermove', { clientX: x, pointerId: 1, shiftKey: !!shiftKey });
+}
+function endPointerUp(ctx) {
+    ctx.els.endLabel.__fire('pointerup', { pointerId: 1 });
+}
+async function dragEnd(ctx, dx, opts) {
+    const o = opts || {};
+    endPointerDown(ctx);
+    if (dx) endPointerMove(ctx, END_DRAG_START_X + dx, o.shiftKey);
+    endPointerUp(ctx);
     await sleep(30);
 }
 
@@ -380,6 +396,30 @@ test('waveform audioEndMarkerX places the marker at the end fraction of the widt
     assert.strictEqual(markerX(NaN, 10, 800), -1);
     assert.strictEqual(markerX(6, 0, 800), -1);
     assert.strictEqual(markerX(6, 10, 0), -1);
+});
+
+test('waveform dragAudioEndSec moves the end in milliseconds and clamps to the track', () => {
+    const drag = Waveform.dragAudioEndSec;
+    assert.strictEqual(typeof drag, 'function');
+    assert.strictEqual(Waveform.DRAG_MS_PER_PX, 10, 'the standard rate is 10 ms per pixel');
+    assert.strictEqual(Waveform.DRAG_FINE_MS_PER_PX, 1, 'the Shift rate is 1 ms per pixel');
+    assert.strictEqual(drag(6, 30, 10, false), 6.3, '30 px right at 10 ms/px is +0.300 s');
+    assert.strictEqual(drag(6, -100, 10, false), 5, '100 px left is -1.000 s');
+    assert.strictEqual(drag(6, 1, 10, false), 6.01, 'one pixel is a full 10 ms step');
+    assert.strictEqual(drag(6, 100, 10, true), 6.1, 'Shift drags at 1 ms/px: 100 px is +0.100 s');
+    assert.strictEqual(drag(6, -10000, 10, false), 0, 'the drag clamps at the track start');
+    assert.strictEqual(drag(6, 10000, 10, false), 10, 'the drag clamps at the track duration');
+    assert.strictEqual(drag(6, 10000, 0, false), 106, 'an unknown duration clamps only at zero');
+    assert.strictEqual(drag(6, 0, 10, false), 6, 'no travel, no change');
+});
+
+test('waveform formatTimeMs shows the precise m:ss.mmm the END drag displays', () => {
+    const fmt = Waveform.formatTimeMs;
+    assert.strictEqual(typeof fmt, 'function');
+    assert.strictEqual(fmt(6.3), '0:06.300');
+    assert.strictEqual(fmt(257.123), '4:17.123');
+    assert.strictEqual(fmt(5), '0:05.000');
+    assert.strictEqual(fmt(0), '0:00.000');
 });
 
 // --- persistence: detection saves, the stored value is used ------------------
@@ -469,10 +509,11 @@ test('player: the waveform draws the audio-end marker at the end fraction, full 
         const track = trackShape();
         await seedAndLoad(ctx, track);
         calls.length = 0;
-        // Force a redraw through the END editor's Escape path
-        // (cancel resets the draw signature and redraws).
-        ctx.els.endLabel.__fire('click');
-        ctx.els.endEdit.__fire('keydown', { key: 'Escape', preventDefault: () => {} });
+        // Force a redraw: pressing on the END readout starts
+        // a drag, which redraws with the marker in place (the
+        // release is a zero-net drag and writes nothing).
+        endPointerDown(ctx);
+        endPointerUp(ctx);
         const marker = calls.find(c2 => c2.fillStyle === '#ff5252');
         assert.ok(marker, 'a marker bar was drawn in the marker colour');
         assert.ok(Math.abs(marker.x - 480) <= 2, 'the marker sits at 60% of the 800px waveform, got x=' + marker.x);
@@ -482,24 +523,104 @@ test('player: the waveform draws the audio-end marker at the end fraction, full 
     } finally { stopLink(ctx.engine); }
 });
 
-// --- the manual override ------------------------------------------------------
-
-test('player: a manual END edit saves, marks, updates the live holder and the readout', async () => {
+test('player: the waveform end marker is not draggable; waveform drags still seek only', async () => {
     decodeTotalSec = 10; decodeAudibleSec = 6;
     const ctx = await loadEngine();
     try {
         const track = trackShape();
         await seedAndLoad(ctx, track);
-        await editEnd(ctx, '0:05', true);
-        assert.strictEqual(track.audioEndMs, 5000, 'the typed end is on the record');
+        const detectedMs = track.audioEndMs;
+        const waveEl = ctx.sandbox.document.getElementById('waveform');
+        // Press right on the marker's x (480 of 800) and drag:
+        // the waveform's own contract is seek, and it must not
+        // touch the audio end.
+        waveEl.__fire('pointerdown', { clientX: 480, pointerId: 7, preventDefault: () => {} });
+        assert.strictEqual(ctx.engine.state.seeking, true, 'the waveform press starts a seek');
+        waveEl.__fire('pointermove', { clientX: 240, pointerId: 7 });
+        waveEl.__fire('pointerup', { pointerId: 7 });
+        await sleep(30);
+        assert.strictEqual(ctx.engine.state.seeking, false, 'the seek finished on release');
+        assert.strictEqual(track.audioEndMs, detectedMs, 'the audio end did not move with the waveform drag');
+        assert.ok(!track.audioEndManual, 'no manual mark from a waveform drag');
+        assert.ok(!logHas(ctx, 'audio end set manually'), 'nothing about the drag was saved as an end edit');
+        assert.ok(Math.abs(ctx.engine.state.current.audioEndSec - 6) < 0.06, 'the holder end is still the detected one');
+    } finally { stopLink(ctx.engine); }
+});
+
+// --- the manual override ------------------------------------------------------
+
+test('player: a committed END drag saves, marks, updates the live holder and the readout', async () => {
+    decodeTotalSec = 10; decodeAudibleSec = 6;
+    const ctx = await loadEngine();
+    try {
+        const track = trackShape();
+        await seedAndLoad(ctx, track);
+        await dragEnd(ctx, -100); // 100 px left at 10 ms/px: 6s -> 5s
+        assert.strictEqual(track.audioEndMs, 5000, 'the dragged end is on the record');
         assert.strictEqual(track.audioEndManual, true, 'and marked manual');
         const stored = ctx.db.__tracks.find(t => t.id === 't1');
-        assert.strictEqual(stored.audioEndMs, 5000, 'the edit reached the library store');
+        assert.strictEqual(stored.audioEndMs, 5000, 'the drag reached the library store');
         assert.strictEqual(stored.audioEndManual, true);
-        assert.strictEqual(ctx.engine.state.current.audioEndSec, 5, 'the live holder moved to the manual end');
+        assert.strictEqual(ctx.engine.state.current.audioEndSec, 5, 'the live holder moved to the dragged end');
         assert.strictEqual(ctx.engine.state.current.audioTailSec, 5, 'the tail is the rest of the track');
-        assert.strictEqual(ctx.els.endLabel.textContent, '0:05', 'the readout shows the manual end');
-        assert.ok(logHas(ctx, 'audio end set manually'), 'the manual save is logged');
+        assert.strictEqual(ctx.els.endLabel.textContent, '0:05', 'the readout settles back to m:ss showing the dragged end');
+        assert.ok(logHas(ctx, 'audio end set manually'), 'the drag save is logged');
+    } finally { stopLink(ctx.engine); }
+});
+
+test('player: during an END drag the marker and precise readout move live, and nothing persists until release', async () => {
+    decodeTotalSec = 10; decodeAudibleSec = 6;
+    const ctx = await loadEngine();
+    try {
+        const calls = [];
+        const recorder = {
+            fillStyle: '', strokeStyle: '', lineWidth: 1, font: '', textBaseline: '',
+            clearRect() {}, fillText() {}, drawImage() {}, beginPath() {}, fill() {},
+            fillRect(x, y, w, h) { calls.push({ fillStyle: this.fillStyle, x, y, w, h }); }
+        };
+        const waveEl = ctx.sandbox.document.getElementById('waveform');
+        waveEl.getContext = () => recorder;
+        const track = trackShape();
+        await seedAndLoad(ctx, track);
+        const detectedMs = track.audioEndMs;
+        const putsBefore = ctx.putCount();
+        endPointerDown(ctx);
+        endPointerMove(ctx, END_DRAG_START_X + 30); // +30 px: 6s -> 6.3s
+        assert.strictEqual(ctx.engine.state.current.audioEndSec, 6.3, 'the live holder follows the drag');
+        assert.strictEqual(ctx.els.endLabel.textContent, '0:06.300', 'the readout shows the precise m:ss.mmm mid-drag');
+        const marker = calls.filter(c2 => c2.fillStyle === '#ff5252').pop();
+        assert.ok(marker, 'the marker redrew during the drag');
+        assert.ok(Math.abs(marker.x - 504) <= 2, 'the marker tracks the drag: 6.3s of 10s is x=504, got x=' + marker.x);
+        assert.strictEqual(track.audioEndMs, detectedMs, 'the record is untouched mid-drag');
+        assert.strictEqual(ctx.putCount(), putsBefore, 'nothing was written mid-drag');
+        endPointerUp(ctx);
+        await sleep(30);
+        assert.strictEqual(track.audioEndMs, 6300, 'the release committed the dragged value');
+        assert.strictEqual(track.audioEndManual, true);
+        assert.strictEqual(ctx.putCount(), putsBefore + 1, 'the commit wrote exactly once');
+        assert.strictEqual(ctx.els.endLabel.textContent, '0:06', 'the readout settles back to whole-second m:ss');
+    } finally { stopLink(ctx.engine); }
+});
+
+test('player: a Shift drag moves the end at the fine 1 ms rate, and the drag clamps at the track bounds', async () => {
+    decodeTotalSec = 10; decodeAudibleSec = 6;
+    const ctx = await loadEngine();
+    try {
+        const track = trackShape();
+        await seedAndLoad(ctx, track);
+        await dragEnd(ctx, 100, { shiftKey: true }); // +100 px at 1 ms/px: 6s -> 6.1s
+        assert.strictEqual(track.audioEndMs, 6100, 'the fine rate moved the end by 100 ms, got ' + track.audioEndMs);
+        await dragEnd(ctx, 100000); // far past the end of the track
+        assert.strictEqual(track.audioEndMs, 10000, 'the drag clamped at the track duration');
+        assert.strictEqual(ctx.engine.state.current.audioEndSec, 10);
+        // Dragging all the way to zero clamps the value at 0,
+        // which is no end at all: the commit is refused with
+        // the reason surfaced, and the saved end stands.
+        await dragEnd(ctx, -100000);
+        assert.strictEqual(track.audioEndMs, 10000, 'the saved end survived the refused zero commit');
+        assert.ok(logHas(ctx, 'END drag rejected'), 'the refusal is in Load Diagnostics');
+        assert.match(ctx.els.statusLine.textContent, /cannot be saved/, 'the reason is on the status line');
+        assert.strictEqual(ctx.engine.state.current.audioEndSec, 10, 'the holder returned to the saved end');
     } finally { stopLink(ctx.engine); }
 });
 
@@ -565,16 +686,18 @@ test('player: a manual end survives a reload from the library store', async () =
     } finally { stopLink(ctx.engine); }
 });
 
-test('player: clearing the END field removes the manual mark and returns the track to detection', async () => {
+test('player: double-clicking the END readout removes the manual mark and returns the track to detection', async () => {
     decodeTotalSec = 10; decodeAudibleSec = 6;
     const ctx = await loadEngine();
     try {
         const track = trackShape();
         await seedAndLoad(ctx, track);
-        await editEnd(ctx, '0:05', true);
+        await dragEnd(ctx, -100);
         assert.strictEqual(track.audioEndManual, true);
-        await editEnd(ctx, '', false);
-        assert.ok(logHas(ctx, 'audio end cleared'), 'the clear is logged');
+        assert.strictEqual(track.audioEndMs, 5000);
+        ctx.els.endLabel.__fire('dblclick');
+        await sleep(50);
+        assert.ok(logHas(ctx, 'audio end cleared'), 'the reset is logged');
         assert.ok(!track.audioEndManual, 'the manual mark is gone');
         assert.ok(Math.abs(track.audioEndMs - 6000) < 60,
             'the record holds the re-detected end again, got ' + track.audioEndMs);
@@ -584,29 +707,32 @@ test('player: clearing the END field removes the manual mark and returns the tra
     } finally { stopLink(ctx.engine); }
 });
 
-test('player: junk, mistyped and out-of-range END edits are rejected with the reason surfaced', async () => {
+test('player: pressing END with no track loaded is refused in the log, and the setter refuses junk values', async () => {
     decodeTotalSec = 10; decodeAudibleSec = 6;
     const ctx = await loadEngine();
     try {
+        // Nothing loaded: the press cannot start a drag, and
+        // the refusal is logged rather than silent.
+        endPointerDown(ctx);
+        assert.ok(logHas(ctx, 'END edit unavailable'), 'the unloaded press is logged as unavailable');
         const track = trackShape();
         await seedAndLoad(ctx, track);
         const detectedMs = track.audioEndMs;
+        // The programmatic setter behind the drag still
+        // refuses what it cannot save.
         for (const bad of ['abc', '4:60', '0:11', '-3']) {
-            const loggedBefore = ctx.engine.__logEntries().length;
-            await editEnd(ctx, bad, true);
+            assert.strictEqual(await ctx.engine.analysis.setManualAudioEnd('t1', bad), false,
+                'the setter refused ' + JSON.stringify(bad));
             assert.strictEqual(track.audioEndMs, detectedMs, 'the record is unchanged after ' + JSON.stringify(bad));
             assert.ok(!track.audioEndManual, 'no manual mark after ' + JSON.stringify(bad));
-            assert.match(ctx.els.statusLine.textContent, /not an end time I can save/,
-                'the reason is on the status line for ' + JSON.stringify(bad));
-            const fresh = ctx.engine.__logEntries().slice(loggedBefore);
-            assert.ok(fresh.some(e => e.event === 'END edit rejected'),
-                'the rejection is in Load Diagnostics for ' + JSON.stringify(bad));
-            assert.strictEqual(ctx.els.endLabel.textContent, '0:06', 'the readout still shows the real end');
         }
+        assert.strictEqual(await ctx.engine.analysis.setManualAudioEnd('t1', 0), false, 'a numeric zero is no end at all');
+        assert.strictEqual(track.audioEndMs, detectedMs);
+        assert.strictEqual(ctx.els.endLabel.textContent, '0:06', 'the readout still shows the real end');
     } finally { stopLink(ctx.engine); }
 });
 
-test('player: a no-change END blur rewrites nothing (stored precision and source kept)', async () => {
+test('player: a zero-net END drag rewrites nothing (stored precision and source kept)', async () => {
     decodeTotalSec = 10; decodeAudibleSec = 6;
     const ctx = await loadEngine();
     try {
@@ -614,13 +740,19 @@ test('player: a no-change END blur rewrites nothing (stored precision and source
         await seedAndLoad(ctx, track);
         const beforeMs = track.audioEndMs;
         const putsBefore = ctx.putCount();
-        ctx.els.endLabel.__fire('click');
-        assert.strictEqual(ctx.els.endEdit.value, '0:06', 'the editor opens on the displayed whole-second value');
-        ctx.els.endEdit.__fire('blur');
+        // Out and back to the exact start point: the drag
+        // happened, but nothing changed, so nothing may be
+        // written (a write would also stamp the value manual).
+        endPointerDown(ctx);
+        endPointerMove(ctx, END_DRAG_START_X + 60);
+        endPointerMove(ctx, END_DRAG_START_X);
+        endPointerUp(ctx);
         await sleep(30);
         assert.strictEqual(ctx.putCount(), putsBefore, 'nothing was written back');
         assert.strictEqual(track.audioEndMs, beforeMs, 'the full-precision stored value is untouched');
-        assert.ok(!track.audioEndManual, 'a no-change blur does not turn a detection into a manual value');
+        assert.ok(!track.audioEndManual, 'a zero-net drag does not turn a detection into a manual value');
+        assert.ok(Math.abs(ctx.engine.state.current.audioEndSec - 6) < 0.06, 'the holder is back on the detected end');
+        assert.strictEqual(ctx.els.endLabel.textContent, '0:06');
     } finally { stopLink(ctx.engine); }
 });
 
@@ -825,11 +957,13 @@ test('server: the stored audio end writes through and survives a full upload', a
 
 // --- wiring: the page and the engine carry the feature -------------------------
 
-test('the player page has the END readout and editor, and the engine logs the outcomes distinctly', () => {
+test('the player page has the END readout as a drag control, and the engine logs the outcomes distinctly', () => {
     const html = fs.readFileSync(path.join(ROOT, 'public/player/index.html'), 'utf8');
     assert.ok(html.includes('id="endLabel"'), 'the END readout is in the controls box');
-    assert.ok(html.includes('id="endEdit"'), 'the END editor input is in the controls box');
+    assert.ok(!html.includes('id="endEdit"'), 'the typed END editor is gone: END is drag-only');
     const app = fs.readFileSync(path.join(ROOT, 'public/player/app.js'), 'utf8');
+    assert.ok(app.includes('wireEndDrag'), 'the END drag control is wired');
+    assert.ok(app.includes('dragAudioEndSec'), 'the drag goes through the waveform lib drag math');
     assert.ok(app.includes('audio end from library'), 'the stored-value load is logged distinctly');
     assert.ok(app.includes('audio end set manually'), 'the manual save is logged');
     assert.ok(app.includes('audio end cleared'), 'the clear is logged');

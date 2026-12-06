@@ -183,6 +183,44 @@
         return null;
     }
 
+    // Precise time for the END drag (Bruce, Dec 6, 2026): while
+    // the host drags the END readout the value moves in
+    // milliseconds, so the field shows m:ss.mmm for the drag's
+    // duration and sub-second movement stays visible. Idle the
+    // readout is formatTime's whole-second m:ss, like TIME.
+    function formatTimeMs(sec) {
+        var s = Number(sec);
+        if (!isFinite(s) || s < 0) s = 0;
+        var totalMs = Math.round(s * 1000);
+        var m = Math.floor(totalMs / 60000);
+        var whole = Math.floor((totalMs - m * 60000) / 1000);
+        var ms = totalMs - m * 60000 - whole * 1000;
+        return String(m) + ':' + String(whole).padStart(2, '0') + '.' + String(ms).padStart(3, '0');
+    }
+
+    // END drag math (Bruce, Dec 6, 2026): dragging the END
+    // readout left/right moves the audio end by milliseconds
+    // behind the m:ss display: DRAG_MS_PER_PX per pixel of
+    // horizontal travel, DRAG_FINE_MS_PER_PX with Shift held.
+    // The result is rounded to whole milliseconds and clamped
+    // to [0, durationSec] (a duration of 0 or unknown clamps
+    // only at zero). Pure: the caller owns the live holder,
+    // the marker redraw, and the commit on release.
+    var DRAG_MS_PER_PX = 10;
+    var DRAG_FINE_MS_PER_PX = 1;
+    function dragAudioEndSec(startSec, deltaPx, durationSec, fine) {
+        var start = Number(startSec);
+        if (!isFinite(start) || start < 0) start = 0;
+        var dx = Number(deltaPx);
+        if (!isFinite(dx)) dx = 0;
+        var rate = (fine ? DRAG_FINE_MS_PER_PX : DRAG_MS_PER_PX) / 1000;
+        var v = start + dx * rate;
+        if (v < 0) v = 0;
+        var dur = Number(durationSec);
+        if (isFinite(dur) && dur > 0 && v > dur) v = dur;
+        return Math.round(v * 1000) / 1000;
+    }
+
     // The audio-end marker's x position in a waveform of
     // `widthPx` device pixels: the vertical bar the player
     // draws where the audible audio stops and the silent tail
@@ -228,6 +266,10 @@
         timeForFraction: timeForFraction,
         fractionForOffset: fractionForOffset,
         formatTime: formatTime,
+        formatTimeMs: formatTimeMs,
+        dragAudioEndSec: dragAudioEndSec,
+        DRAG_MS_PER_PX: DRAG_MS_PER_PX,
+        DRAG_FINE_MS_PER_PX: DRAG_FINE_MS_PER_PX,
         parseTimeInput: parseTimeInput,
         audioEndMarkerX: audioEndMarkerX,
         bpmLabel: bpmLabel

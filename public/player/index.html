@@ -355,15 +355,18 @@
                  click-to-edit) and END (the track's audio end:
                  where the audible audio stops and the silent
                  tail begins, from the stored detection on the
-                 track record or the host's click-to-edit
-                 correction; a marker on the waveform shows the
-                 same point). -->
+                 track record or the host's correction; END is
+                 a click-and-drag control, drag left or right
+                 to move the end in milliseconds while the
+                 marker on the waveform tracks it, double-click
+                 resets to the detected end; a marker on the
+                 waveform shows the same point). -->
             <canvas id="waveform" height="72"></canvas>
             <div class="wave-meta">
                 <span class="wave-meta-item">TIME <span id="timeLabel">00:00.0 / 00:00.0</span></span>
                 <span class="wave-meta-item">BPM <span id="bpmLabel" title="Click to set the BPM for this track">-</span><input id="bpmEdit" class="wave-meta-edit" type="text" inputmode="decimal" size="6" style="display:none" aria-label="BPM for this track"></span>
                 <span class="wave-meta-item">KEY <span id="keyLabel" title="Click to set the key for this track">-</span><input id="keyEdit" class="wave-meta-edit" type="text" size="4" style="display:none" aria-label="Key for this track"></span>
-                <span class="wave-meta-item">END <span id="endLabel" title="Click to set where this track's audio ends (the silent tail starts there)">-</span><input id="endEdit" class="wave-meta-edit" type="text" size="5" style="display:none" aria-label="Audio end for this track"></span>
+                <span class="wave-meta-item">END <span id="endLabel" title="Drag left or right to set where this track's audio ends (the silent tail starts there); double-click resets to the detected end">-</span></span>
             </div>
             <div class="controls">
                 <!-- v3.9.52: no Prev/Next buttons. They do not fit
