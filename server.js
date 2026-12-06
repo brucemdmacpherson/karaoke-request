@@ -42,6 +42,12 @@ const Songbook = require('./public/player/lib/songbook.js');
 // exactly where the player's queue lands when it applies the
 // same command (see withMirrorQueue below).
 const KaraokeQueue = require('./public/player/lib/queue.js');
+// Karaoke Creator shared logic (UMD, same pattern): YouTube
+// link parsing, metadata guesses, Genius response parsing and
+// lyrics extraction. The process boundaries (yt-dlp, Demucs)
+// and the Genius HTTP calls live further down, next to the
+// Creator endpoints that use them.
+const Creator = require('./public/player/lib/creator.js');
 
 const app = express();
 const port = Number(process.env.KARAOKE_PORT || 12345);
@@ -2166,6 +2172,13 @@ function cleanLibraryBackupRecord(t) {
     if (t.autoAnalysed) out.autoAnalysed = true;
     const analysisVer = Number(t.analysisVersion);
     if (isFinite(analysisVer) && analysisVer > 0) out.analysisVersion = Math.floor(analysisVer);
+    // Custom title card (Karaoke Creator): the host's own text
+    // for the singer display's song-title line, set in the
+    // Creator studio when the track was built. A plain string
+    // on the record, like the album; without this the server
+    // file would drop it on every upsert and the player would
+    // lose the card whenever it restored from this file.
+    if (t.titleCard) out.titleCard = String(t.titleCard).slice(0, 200);
     return out;
 }
 function cleanLibraryBackup(list) {
@@ -2727,6 +2740,464 @@ app.post('/api/admin/venues/:id/songbook/clear', requireAdmin, requireOwner, (re
     // does not leave a stale source file behind.
     try { fs.rmSync(path.join(playersRoot, String(found.venue.id), 'songbook.csv'), { force: true }); } catch (e) {}
     res.json({ success: true });
+});
+
+// Append ONE song to the venue's singer songbook (Karaoke
+// Creator + player Add to Karaoke Track DB): a track that was
+// just added to the library should be requestable by singers
+// right away, without the owner re-uploading the whole
+// curated CSV. The dedupe key is the songbook's own stable id
+// (folded artist+title), so re-saving the same song is a
+// no-op. When the venue's catalog is the library itself (no
+// curated songbook set), singers already reach every library
+// track, so there is nothing to append; the answer says so
+// instead of silently switching the venue to a one-song
+// songbook. The retained CSV gets the row too (RFC 4180
+// quoting), so a later re-parse of the file keeps the song.
+function csvQuoteField(s) {
+    const v = String(s ?? '');
+    return /[",\r\n]/.test(v) ? '"' + v.replace(/"/g, '""') + '"' : v;
+}
+function appendSongbookEntry(venue, artist, title) {
+    artist = String(artist || '').trim().slice(0, 200);
+    title = String(title || '').trim().slice(0, 200);
+    if (!artist || !title) return { ok: false, error: 'Artist and title are both required.' };
+    const current = loadPlayerCatalog(venue);
+    if (current.source !== 'songbook') {
+        return { ok: true, added: false, songbookSet: false, reason: 'library-catalog' };
+    }
+    const id = Songbook.songbookId(artist, title);
+    if (current.catalog.some(c => c.trackId === id)) {
+        return { ok: true, added: false, songbookSet: true, reason: 'duplicate', id };
+    }
+    const catalog = current.catalog.concat([{ trackId: id, artist, title, key: '', genre: '' }]);
+    savePlayerCatalog(venue, Date.now(), cleanPlayerCatalog(catalog), 'songbook', catalog.length);
+    try {
+        const csvFile = path.join(playersRoot, String(venue.id), 'songbook.csv');
+        let prefix = '';
+        if (fs.existsSync(csvFile)) {
+            const existing = fs.readFileSync(csvFile, 'utf8');
+            if (existing && !/\r?\n$/.test(existing)) prefix = '\n';
+        } else {
+            prefix = 'Artist,Title\n';
+        }
+        fs.appendFileSync(csvFile, prefix + csvQuoteField(artist) + ',' + csvQuoteField(title) + '\n');
+    } catch (e) {}
+    return { ok: true, added: true, songbookSet: true, id, count: catalog.length };
+}
+app.post('/api/admin/venues/:id/songbook/append', requireAdmin, (req, res) => {
+    const found = ownPlayerVenue(req, res);
+    if (!found) return;
+    const body = req.body || {};
+    const out = appendSongbookEntry(found.venue, body.artist, body.title);
+    if (!out.ok) return res.status(400).json({ error: out.error });
+    res.json(Object.assign({ success: true }, out));
+});
+
+// === KARAOKE CREATOR (Dec 6, 2026) ===
+// The Creator studio (dashboard, any admin role) builds a
+// karaoke track from a YouTube link: the server extracts the
+// audio, a button press runs stem separation (quality over
+// speed), lyrics come from a Genius search as PLAIN text
+// (there is no pre-synced lyrics step), and the studio
+// tap-syncs them into an LRC. All heavy work is a job: the
+// studio polls the job while the tools run.
+//
+// Process boundaries, all configurable so deployments and
+// tests can point them elsewhere:
+//   KARAOKE_CREATOR_YTDLP     extractor binary (default yt-dlp)
+//   KARAOKE_CREATOR_SEPARATOR separator binary (default demucs)
+//   KARAOKE_CREATOR_SEPARATOR_MODEL (default htdemucs)
+//   KARAOKE_CREATOR_FFMPEG    frame sampler (default ffmpeg)
+//   KARAOKE_CREATOR_TESSERACT OCR binary (default tesseract)
+//   GENIUS_ACCESS_TOKEN       Genius API token (lyrics search
+//                             answers configured:false without)
+//   KARAOKE_GENIUS_API_BASE   Genius API base (tests)
+// A missing binary is a clear job error naming the tool,
+// never a silent failure.
+const { spawn } = require('child_process');
+const CREATOR_YTDLP = process.env.KARAOKE_CREATOR_YTDLP || 'yt-dlp';
+const CREATOR_SEPARATOR = process.env.KARAOKE_CREATOR_SEPARATOR || 'demucs';
+const CREATOR_SEPARATOR_MODEL = process.env.KARAOKE_CREATOR_SEPARATOR_MODEL || 'htdemucs';
+const CREATOR_FFMPEG = process.env.KARAOKE_CREATOR_FFMPEG || 'ffmpeg';
+const CREATOR_TESSERACT = process.env.KARAOKE_CREATOR_TESSERACT || 'tesseract';
+const CREATOR_STEP_TIMEOUT_MS = 30 * 60 * 1000;
+// Jobs live in memory; their files live under the venue's
+// player data (players/<venueId>/creator-jobs/<jobId>/),
+// the same never-committed runtime area as the rest of the
+// per-venue state.
+const creatorJobs = new Map(); // jobId -> job
+function creatorJobDir(venueId, jobId) {
+    return path.join(playersRoot, String(venueId), 'creator-jobs', jobId);
+}
+function creatorJobView(job) {
+    return {
+        id: job.id,
+        venueId: job.venueId,
+        url: job.url,
+        videoId: job.videoId,
+        status: job.status,
+        step: job.step || '',
+        error: job.error || null,
+        artist: job.artist || '',
+        title: job.title || '',
+        hasSource: !!job.sourceFile,
+        hasVideo: !!job.videoFile,
+        hasInstrumental: !!job.instrumentalFile,
+        vocalSkipped: !!job.vocalSkipped,
+        createdAt: job.createdAt
+    };
+}
+function findCreatorJob(req, res, found) {
+    const job = creatorJobs.get(String(req.params.jobId));
+    if (!job || String(job.venueId) !== String(found.venue.id)) {
+        res.status(404).json({ error: 'Creator job not found' });
+        return null;
+    }
+    return job;
+}
+// Run one external tool for a job step. Resolves with
+// { stdout, stderr } on exit 0; rejects with an Error whose
+// message names the tool when it is missing (ENOENT), times
+// out, or exits non-zero (with the tail of its stderr, which
+// is where these tools explain themselves).
+function runCreatorTool(job, label, bin, args, timeoutMs) {
+    return new Promise((resolve, reject) => {
+        let child;
+        try {
+            child = spawn(bin, args, { windowsHide: true });
+        } catch (e) {
+            reject(new Error(label + ' could not be started: ' + e.message));
+            return;
+        }
+        let stdout = '', stderr = '', settled = false;
+        const timer = setTimeout(() => {
+            if (settled) return;
+            settled = true;
+            try { child.kill('SIGKILL'); } catch (e) {}
+            reject(new Error(label + ' timed out after ' + Math.round((timeoutMs || CREATOR_STEP_TIMEOUT_MS) / 60000) + ' minutes.'));
+        }, timeoutMs || CREATOR_STEP_TIMEOUT_MS);
+        child.stdout.on('data', d => { stdout += d; if (stdout.length > 4 * 1024 * 1024) stdout = stdout.slice(-4 * 1024 * 1024); });
+        child.stderr.on('data', d => { stderr += d; if (stderr.length > 64 * 1024) stderr = stderr.slice(-64 * 1024); });
+        child.on('error', err => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            if (err && err.code === 'ENOENT') {
+                reject(new Error(label + ' is not installed on the server (' + bin + ' not found). Install it or point the Creator configuration at the right binary.'));
+            } else {
+                reject(new Error(label + ' could not be started: ' + (err && err.message ? err.message : err)));
+            }
+        });
+        child.on('close', code => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            if (code === 0) { resolve({ stdout, stderr }); return; }
+            const tail = stderr.trim().split('\n').slice(-3).join(' ').slice(0, 400);
+            reject(new Error(label + ' failed (exit ' + code + ')' + (tail ? ': ' + tail : '')));
+        });
+    });
+}
+// Extraction: yt-dlp downloads the video and extracts an
+// MP3. --keep-video stays on: the video auto-sync step
+// samples frames from the same download later, and a
+// karaoke source's audio may be used as-is. The JSON line
+// yt-dlp prints carries the video title and uploader the
+// studio prefills from.
+async function runCreatorExtraction(job) {
+    const dir = creatorJobDir(job.venueId, job.id);
+    const out = await runCreatorTool(job, 'yt-dlp', CREATOR_YTDLP, [
+        '-x', '--audio-format', 'mp3', '--keep-video', '--no-playlist',
+        '--print-json', '-o', path.join(dir, 'source.%(ext)s'), job.url
+    ]);
+    let meta = null;
+    for (const line of out.stdout.split('\n')) {
+        const t = line.trim();
+        if (!t.startsWith('{')) continue;
+        try { meta = JSON.parse(t); } catch (e) {}
+    }
+    const files = fs.readdirSync(dir);
+    const mp3 = files.find(f => /^source\..+\.mp3$/i.test(f)) || files.find(f => f.toLowerCase() === 'source.mp3');
+    if (!mp3) throw new Error('yt-dlp finished but produced no audio file.');
+    job.sourceFile = mp3;
+    const video = files.find(f => /^source\./i.test(f) && !/\.mp3$/i.test(f) && !/\.(json|part|ytdl|webp|jpg|png)$/i.test(f));
+    if (video) job.videoFile = video;
+    if (meta) {
+        const guess = Creator.guessArtistTitle(meta.title || '', meta.uploader || meta.channel || '');
+        job.artist = guess.artist;
+        job.title = guess.title;
+        job.videoTitle = String(meta.title || '').slice(0, 300);
+    }
+}
+// Separation: Demucs two-stems (vocals / no_vocals), the
+// best-quality stock model by default. Output lands at
+// stems/<model>/<source base>/no_vocals.mp3.
+async function runCreatorSeparation(job) {
+    const dir = creatorJobDir(job.venueId, job.id);
+    const src = path.join(dir, job.sourceFile);
+    await runCreatorTool(job, 'Demucs', CREATOR_SEPARATOR, [
+        '--two-stems=vocals', '-n', CREATOR_SEPARATOR_MODEL, '--mp3',
+        '-o', path.join(dir, 'stems'), src
+    ]);
+    const base = job.sourceFile.replace(/\.[^.]+$/, '');
+    const candidate = path.join(dir, 'stems', CREATOR_SEPARATOR_MODEL, base, 'no_vocals.mp3');
+    if (!fs.existsSync(candidate)) throw new Error('Demucs finished but produced no instrumental file.');
+    job.instrumentalFile = path.relative(dir, candidate);
+}
+// Run a job step in the background, landing the job in
+// 'error' with the tool's own message when it fails. The
+// studio polls GET job to watch the status move.
+function runCreatorStep(job, step, status, fn) {
+    job.step = step;
+    job.status = status;
+    job.error = null;
+    fn(job).then(() => {
+        job.step = '';
+        job.status = job.instrumentalFile ? 'instrumental-ready' : 'ready';
+    }).catch(e => {
+        job.step = '';
+        job.status = 'error';
+        job.error = e && e.message ? e.message : String(e);
+    });
+}
+app.post('/api/admin/venues/:id/creator/jobs', requireAdmin, (req, res) => {
+    const found = ownPlayerVenue(req, res);
+    if (!found) return;
+    const url = String((req.body && req.body.url) || '').trim();
+    const videoId = Creator.parseYouTubeId(url);
+    if (!videoId) return res.status(400).json({ error: 'That does not look like a YouTube link.' });
+    const job = {
+        id: 'cj-' + Date.now().toString(36) + '-' + crypto.randomBytes(3).toString('hex'),
+        venueId: found.venue.id,
+        url, videoId,
+        status: 'extracting', step: 'extract', error: null,
+        artist: '', title: '', videoTitle: '',
+        sourceFile: '', videoFile: '', instrumentalFile: '',
+        vocalSkipped: false,
+        createdAt: new Date().toISOString()
+    };
+    try {
+        fs.mkdirSync(creatorJobDir(job.venueId, job.id), { recursive: true });
+    } catch (e) {
+        return res.status(500).json({ error: 'Could not create the Creator job folder.' });
+    }
+    creatorJobs.set(job.id, job);
+    runCreatorStep(job, 'extract', 'extracting', runCreatorExtraction);
+    res.json({ success: true, job: creatorJobView(job) });
+});
+app.get('/api/admin/venues/:id/creator/jobs/:jobId', requireAdmin, (req, res) => {
+    const found = ownPlayerVenue(req, res);
+    if (!found) return;
+    const job = findCreatorJob(req, res, found);
+    if (!job) return;
+    res.json({ success: true, job: creatorJobView(job) });
+});
+app.post('/api/admin/venues/:id/creator/jobs/:jobId/remove-vocals', requireAdmin, (req, res) => {
+    const found = ownPlayerVenue(req, res);
+    if (!found) return;
+    const job = findCreatorJob(req, res, found);
+    if (!job) return;
+    if (!job.sourceFile) return res.status(400).json({ error: 'The audio has not been extracted yet.' });
+    if (job.step) return res.status(409).json({ error: 'A Creator step is already running for this job.' });
+    job.vocalSkipped = false;
+    runCreatorStep(job, 'separate', 'separating', runCreatorSeparation);
+    res.json({ success: true, job: creatorJobView(job) });
+});
+// Skip vocal removal: the source is already a karaoke track,
+// so the extracted audio IS the instrumental. The studio's
+// "Source is already a karaoke track" toggle lands here.
+app.post('/api/admin/venues/:id/creator/jobs/:jobId/skip-vocals', requireAdmin, (req, res) => {
+    const found = ownPlayerVenue(req, res);
+    if (!found) return;
+    const job = findCreatorJob(req, res, found);
+    if (!job) return;
+    if (!job.sourceFile) return res.status(400).json({ error: 'The audio has not been extracted yet.' });
+    if (job.step) return res.status(409).json({ error: 'A Creator step is already running for this job.' });
+    job.instrumentalFile = job.sourceFile;
+    job.vocalSkipped = true;
+    job.status = 'instrumental-ready';
+    job.error = null;
+    res.json({ success: true, job: creatorJobView(job) });
+});
+app.get('/api/admin/venues/:id/creator/jobs/:jobId/file/:kind', requireAdmin, (req, res) => {
+    const found = ownPlayerVenue(req, res);
+    if (!found) return;
+    const job = findCreatorJob(req, res, found);
+    if (!job) return;
+    const kind = String(req.params.kind || '');
+    const rel = kind === 'source' ? job.sourceFile : kind === 'instrumental' ? job.instrumentalFile : '';
+    if (!rel) return res.status(404).json({ error: 'That file is not ready yet.' });
+    const file = path.join(creatorJobDir(job.venueId, job.id), rel);
+    if (!fs.existsSync(file)) return res.status(404).json({ error: 'That file is not ready yet.' });
+    res.type('audio/mpeg');
+    res.sendFile(file);
+});
+app.delete('/api/admin/venues/:id/creator/jobs/:jobId', requireAdmin, (req, res) => {
+    const found = ownPlayerVenue(req, res);
+    if (!found) return;
+    const job = findCreatorJob(req, res, found);
+    if (!job) return;
+    creatorJobs.delete(job.id);
+    try { fs.rmSync(creatorJobDir(job.venueId, job.id), { recursive: true, force: true }); } catch (e) {}
+    res.json({ success: true });
+});
+// Genius lyrics: search answers candidates from the Genius
+// API; the lyrics endpoint fetches the picked song page and
+// extracts the plain lyrics (lib/creator.js). No token, no
+// search: the studio says so and falls back to pasting.
+function geniusConfigured() {
+    return !!process.env.GENIUS_ACCESS_TOKEN;
+}
+app.get('/api/admin/venues/:id/creator/genius/search', requireAdmin, async (req, res) => {
+    const found = ownPlayerVenue(req, res);
+    if (!found) return;
+    if (!geniusConfigured()) return res.json({ success: true, configured: false, results: [] });
+    const q = String(req.query.q || '').trim();
+    if (!q) return res.status(400).json({ error: 'A search query is required.' });
+    const base = process.env.KARAOKE_GENIUS_API_BASE || 'https://api.genius.com';
+    try {
+        const r = await fetch(base + '/search?q=' + encodeURIComponent(q), {
+            headers: { 'Authorization': 'Bearer ' + process.env.GENIUS_ACCESS_TOKEN }
+        });
+        if (!r.ok) return res.status(502).json({ error: 'Genius search failed (' + r.status + '). Paste the lyrics instead.' });
+        const json = await r.json();
+        res.json({ success: true, configured: true, results: Creator.parseGeniusSearch(json) });
+    } catch (e) {
+        res.status(502).json({ error: 'Genius search could not be reached. Paste the lyrics instead.' });
+    }
+});
+app.post('/api/admin/venues/:id/creator/genius/lyrics', requireAdmin, async (req, res) => {
+    const found = ownPlayerVenue(req, res);
+    if (!found) return;
+    const url = String((req.body && req.body.url) || '').trim();
+    // The allowlist is Genius itself, plus the configured API
+    // base's origin when one is set (deployments fronting the
+    // API, and the test suite's fake Genius, serve the song
+    // pages from that same origin).
+    const apiBase = process.env.KARAOKE_GENIUS_API_BASE || '';
+    const baseAllowed = !!apiBase && url.startsWith(apiBase.replace(/\/+$/, '') + '/');
+    if (!Creator.isGeniusSongUrl(url) && !baseAllowed) return res.status(400).json({ error: 'That is not a Genius song page link.' });
+    try {
+        const r = await fetch(url, { headers: { 'User-Agent': 'Mozilla/5.0 (karaoke-request Creator)' } });
+        if (!r.ok) return res.status(502).json({ error: 'The Genius page could not be loaded (' + r.status + '). Paste the lyrics instead.' });
+        const html = await r.text();
+        const lyrics = Creator.extractGeniusLyrics(html);
+        if (!lyrics) return res.status(502).json({ error: 'No lyrics were found on that Genius page (the song may be instrumental or not transcribed yet). Paste the lyrics instead.' });
+        res.json({ success: true, lyrics });
+    } catch (e) {
+        res.status(502).json({ error: 'The Genius page could not be reached. Paste the lyrics instead.' });
+    }
+});
+// The lyrics import chain (Bruce amendment, Dec 6 2026):
+// the import must NOT depend on a Genius token existing.
+// Sources run in order and the first usable lyrics win:
+//   1. Genius API (only when GENIUS_ACCESS_TOKEN is set):
+//      search, then extract from the top hit's song page.
+//   2. Token-free web search (the default): DuckDuckGo's
+//      HTML endpoint for "<artist> <title> lyrics", known
+//      lyrics pages preferred, up to three candidates
+//      fetched and extracted before giving up. Genius pages
+//      are directly fetchable once the URL is known, token
+//      or not, so this often lands on Genius anyway.
+//   3. lyrics.ovh, the no-key API, by artist/title.
+// Every source failing answers 502 with what was tried; the
+// studio then falls back to pasting, so the flow never
+// dead-ends on a missing token and no setup is required.
+// KARAOKE_LYRICS_SEARCH_BASE / KARAOKE_LYRICS_OVH_BASE
+// override the endpoints (deployments and tests).
+function lyricsFetchOpts(headers) {
+    const opts = { headers: headers || {} };
+    try { opts.signal = AbortSignal.timeout(15000); } catch (e) {}
+    return opts;
+}
+async function fetchLyricsText(url, headers) {
+    try {
+        const r = await fetch(url, lyricsFetchOpts(headers));
+        if (!r.ok) return '';
+        return await r.text();
+    } catch (e) {
+        return '';
+    }
+}
+async function fetchLyricsChain(artist, title) {
+    const tried = [];
+    const q = (artist + ' ' + title).trim();
+    const ua = { 'User-Agent': 'Mozilla/5.0 (karaoke-request Creator)' };
+    if (geniusConfigured()) {
+        tried.push('genius-api');
+        try {
+            const base = process.env.KARAOKE_GENIUS_API_BASE || 'https://api.genius.com';
+            const r = await fetch(base + '/search?q=' + encodeURIComponent(q),
+                lyricsFetchOpts({ 'Authorization': 'Bearer ' + process.env.GENIUS_ACCESS_TOKEN }));
+            if (r.ok) {
+                const results = Creator.parseGeniusSearch(await r.json());
+                if (results.length) {
+                    const html = await fetchLyricsText(results[0].url, ua);
+                    const lyrics = html ? Creator.extractLyricsFromPage(html) : '';
+                    if (Creator.lyricsUsable(lyrics)) {
+                        return { lyrics, source: 'genius-api', sourceUrl: results[0].url, tried };
+                    }
+                }
+            }
+        } catch (e) {}
+    }
+    tried.push('web-search');
+    try {
+        const searchBase = process.env.KARAOKE_LYRICS_SEARCH_BASE || 'https://html.duckduckgo.com/html/';
+        const html = await fetchLyricsText(searchBase + '?q=' + encodeURIComponent(q + ' lyrics'), ua);
+        if (html) {
+            let searchOrigin = '';
+            try { searchOrigin = new URL(searchBase).origin; } catch (e) {}
+            const ranked = Creator.rankLyricsCandidates(Creator.parseSearchResults(html));
+            // Only known lyrics hosts are fetched, plus (when
+            // a custom search base is configured) pages on
+            // that base's own origin: the server must not
+            // become a general fetcher for arbitrary results.
+            const allowed = ranked.filter(u => Creator.isLyricsHostUrl(u) || (searchOrigin && u.startsWith(searchOrigin + '/')));
+            let fetched = 0;
+            for (const u of allowed) {
+                if (fetched >= 3) break;
+                fetched++;
+                const page = await fetchLyricsText(u, ua);
+                if (!page) continue;
+                const lyrics = Creator.extractLyricsFromPage(page);
+                if (Creator.lyricsUsable(lyrics)) {
+                    let host = u;
+                    try { host = new URL(u).hostname; } catch (e) {}
+                    return { lyrics, source: 'web:' + host, sourceUrl: u, tried };
+                }
+            }
+        }
+    } catch (e) {}
+    tried.push('lyrics.ovh');
+    try {
+        const ovhBase = process.env.KARAOKE_LYRICS_OVH_BASE || 'https://api.lyrics.ovh';
+        const r = await fetch(ovhBase + '/v1/' + encodeURIComponent(artist) + '/' + encodeURIComponent(title), lyricsFetchOpts(ua));
+        if (r.ok) {
+            const j = await r.json();
+            const lyrics = String((j && j.lyrics) || '').trim();
+            if (Creator.lyricsUsable(lyrics)) {
+                return { lyrics, source: 'lyrics.ovh', sourceUrl: '', tried };
+            }
+        }
+    } catch (e) {}
+    return { lyrics: '', source: '', sourceUrl: '', tried };
+}
+app.post('/api/admin/venues/:id/creator/lyrics/fetch', requireAdmin, async (req, res) => {
+    const found = ownPlayerVenue(req, res);
+    if (!found) return;
+    const artist = String((req.body && req.body.artist) || '').trim().slice(0, 200);
+    const title = String((req.body && req.body.title) || '').trim().slice(0, 200);
+    if (!artist && !title) return res.status(400).json({ error: 'Artist and title are needed to search for lyrics.' });
+    const out = await fetchLyricsChain(artist, title);
+    if (!out.lyrics) {
+        return res.status(502).json({
+            error: 'The lyrics could not be fetched from any source. Paste them in instead.',
+            tried: out.tried
+        });
+    }
+    res.json({ success: true, lyrics: out.lyrics, source: out.source, sourceUrl: out.sourceUrl, tried: out.tried });
 });
 
 // Chunked library-backup upload, same pattern as the catalog.
