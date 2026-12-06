@@ -3863,18 +3863,20 @@ function knownTrackDuration() {
 // The length the 90% auto-mark measures against, in
 // seconds: the loaded track's effective audio end when one
 // has been resolved onto the holder (see the note above),
-// otherwise the known duration, and 0 when neither is
-// known. A resolved end that overruns the known duration
-// is stale (the file under the record changed; noteAudioEnd
-// treats an overrunning stored value the same way for the
-// onset), so clamp it to the duration: the mark must never
-// land past the end of the file.
-function autoMarkBasisSeconds() {
-    const duration = knownTrackDuration();
+// otherwise the known duration it is given. A resolved end
+// that overruns the duration is stale (the file under the
+// record changed; noteAudioEnd treats an overrunning
+// stored value the same way for the onset), so clamp it
+// to the duration: the mark must never land past the end
+// of the file. The caller has already established the
+// duration is known (an end only ever resolves for a
+// track whose buffer gave a duration too), so the result
+// is always a real length, never a guess.
+function autoMarkBasisSeconds(duration) {
     const c = state.current;
     const end = (c && typeof c.audioEndSec === 'number' && isFinite(c.audioEndSec) && c.audioEndSec > 0)
         ? c.audioEndSec : 0;
-    if (end > 0) return duration > 0 ? Math.min(end, duration) : end;
+    if (end > 0) return Math.min(end, duration);
     return duration;
 }
 
@@ -3893,8 +3895,9 @@ function autoMarkSungAt90() {
     const c = state.current;
     if (!c || !state.playing || isFillerCurrent()) return;
     if (!c.item || !c.item.queueId || c.autoSung) return;
-    const basis = autoMarkBasisSeconds();
-    if (!basis) return;
+    const duration = knownTrackDuration();
+    if (!duration) return;
+    const basis = autoMarkBasisSeconds(duration);
     if (trackPositionSeconds() < basis * AUTO_SUNG_FRACTION) return;
     c.autoSung = true;
     const res = state.queue.markSung(c.item.queueId);
