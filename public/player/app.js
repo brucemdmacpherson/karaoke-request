@@ -72,6 +72,7 @@ const state = {
     spotifyFillerPlaying: false,  // a Spotify track is the current filler
     spotifyPauseIntentional: false, // the pause came from us (yield/stop), not the user/app
     spotifyLastTrackUri: '',  // current Spotify track, to spot track changes
+    spotifyPlayConfirmAt: 0,  // ms stamp of a filler fire awaiting its first playing state report (0 = none)
     spotifyFillerLabel: ''   // playlist/source name of the running Spotify filler; shown small under the now line while it plays
 };
 
@@ -191,7 +192,17 @@ const PLAY_FADE_MS = 1000;
 const FADE_STEP_MS = 50;
 let fadeLevel = 1;          // local gain multiplier, 0..1
 let spotifyFadeLevel = 1;   // Spotify volume multiplier, 0..1
-let fadeGen = 0;
+// One generation counter per ramp family (Dec 5, 2026): the
+// two used to share fadeGen, so a karaoke-side (local) fade
+// starting during a Spotify fade-in silently superseded the
+// Spotify ramp (rampTo returns false, the fire-and-forget
+// caller swallows it) and stranded the SDK volume at ~0 with
+// no log and no recovery: the filler had "started" and never
+// became audible. Separate counters keep each family's fades
+// its own; cancelFade still bumps both, because it restores
+// both levels to 1 outright.
+const fadeGen = { n: 0 };        // local audio ramps
+const spotifyFadeGen = { n: 0 }; // Spotify volume ramps
 
 function applyGain() {
     // v3.9.28: local filler plays through this gain too, but at
@@ -227,7 +238,8 @@ function applySpotifyVolume() {
 // Stop any fade in progress and restore full volume. Used when a
 // singer's song starts, so a stray fade can never duck it.
 function cancelFade() {
-    fadeGen++;
+    fadeGen.n++;
+    spotifyFadeGen.n++;
     fadeLevel = 1;
     spotifyFadeLevel = 1;
     applyGain();
@@ -248,29 +260,29 @@ function cancelFade() {
 // tick now jumps straight to the level its elapsed time calls
 // for, so the fade lands within one throttle interval of its
 // nominal length instead of stretching step by step.
-async function rampTo(get, set, target, ms) {
-    const gen = ++fadeGen;
+async function rampTo(get, set, target, ms, gen) {
+    const my = ++gen.n;
     const from = get();
     const dur = Math.max(1, ms || 0);
     const startedAt = Date.now();
     for (;;) {
-        if (gen !== fadeGen) return false;
+        if (my !== gen.n) return false;
         const p = Math.min(1, (Date.now() - startedAt) / dur);
         set(from + (target - from) * p);
         if (p >= 1) break;
         await new Promise(r => setTimeout(r, FADE_STEP_MS));
     }
-    if (gen !== fadeGen) return false;
+    if (my !== gen.n) return false;
     set(target);
     return true;
 }
 
 async function fadeLocalTo(target, ms) {
-    return rampTo(() => fadeLevel, v => { fadeLevel = v; applyGain(); }, target, ms);
+    return rampTo(() => fadeLevel, v => { fadeLevel = v; applyGain(); }, target, ms, fadeGen);
 }
 
 async function fadeSpotifyTo(target, ms) {
-    return rampTo(() => spotifyFadeLevel, v => { spotifyFadeLevel = v; applySpotifyVolume(); }, target, ms);
+    return rampTo(() => spotifyFadeLevel, v => { spotifyFadeLevel = v; applySpotifyVolume(); }, target, ms, spotifyFadeGen);
 }
 
 // --- silence / dead-air cutover (v3.9.29) ---------------------------------
@@ -5644,7 +5656,35 @@ function setNowSubLine(text) {
     sub.hidden = !text;
 }
 
+// The Spotify SDK device can only make sound once its
+// element has been activated (Spotify's activateElement(),
+// meant to be called from a user gesture; see lib/spotify.js).
+// The host runs the show from the dashboard, so this tab can
+// go a whole night without a gesture of its own, and an
+// unactivated filler element sits silent while Spotify's
+// servers report it playing (Bruce, Dec 5, 2026: the filler
+// "started" at the silence onset but the room heard nothing
+// until the karaoke track had fully ended). Arm activation
+// on every pointer/key press in this tab instead: the first
+// real interaction with the player activates the filler
+// element for the rest of the session, independent of the
+// karaoke track's lifecycle. Registered once; the handler
+// reads state.spotifyPlayer at press time, so presses before
+// the SDK connects are simply no-ops.
+let spotifyGestureArmed = false;
+function armSpotifyGestureActivation() {
+    if (spotifyGestureArmed) return;
+    if (typeof document === 'undefined' || !document.addEventListener) return;
+    spotifyGestureArmed = true;
+    const activate = () => {
+        if (state.spotifyPlayer && state.spotifyPlayer.activateElement) state.spotifyPlayer.activateElement();
+    };
+    document.addEventListener('pointerdown', activate);
+    document.addEventListener('keydown', activate);
+}
+
 async function ensureSpotifyPlayer() {
+    armSpotifyGestureActivation();
     if (state.spotifyPlayer && state.spotifyDeviceId) return state.spotifyDeviceId;
     const client = spotifyClient();
     const sdk = window.KaraokeSpotify.createSdkPlayer({
@@ -5834,6 +5874,22 @@ async function fireSpotifyFiller(staged, fadeMs) {
     state.spotifyFillerPlaying = true;
     state.spotifyPauseIntentional = false;
     state.spotifyLastTrackUri = '';
+    // Dec 5, 2026: the play call above is a cloud command, and
+    // the 'started' line below proves only that Spotify's API
+    // accepted it, not that this tab is making sound. Two
+    // things make the filler an independent audio path that
+    // does not wait on the karaoke track's lifecycle: kick
+    // this tab's device directly with the SDK's own resume()
+    // (its local start for the element in this tab), and arm
+    // the playing confirmation, so the first SDK state report
+    // that shows a track actually playing logs 'filler
+    // playing confirmed' (see onSpotifyPlayerState) and the
+    // diagnostics can tell command-accepted from really
+    // playing. The element activation that resume() needs is
+    // armed separately, on user gestures in this tab (see
+    // armSpotifyGestureActivation).
+    if (state.spotifyPlayer && state.spotifyPlayer.resume) state.spotifyPlayer.resume().catch(() => {});
+    state.spotifyPlayConfirmAt = Date.now();
     // Dec 5, 2026: remember the playlist/source name for the
     // small line under the now line; onSpotifyPlayerState puts
     // it there once the SDK reports the song actually playing.
@@ -5963,6 +6019,9 @@ function pauseSpotifyFiller() {
     const wasPlaying = state.spotifyFillerPlaying;
     state.spotifyPauseIntentional = true;
     state.spotifyFillerPlaying = false;
+    // A stopped filler never confirms: drop any armed playing
+    // confirmation so a later report cannot log a stale one.
+    state.spotifyPlayConfirmAt = 0;
     state.spotifyLastTrackUri = '';
     if (state.spotifyPlayer) state.spotifyPlayer.pause().catch(() => {});
     // Dec 5, 2026: while a song shows, the now line no longer
@@ -6007,6 +6066,23 @@ function onSpotifyPlayerState(s) {
     if (nowTrackLabel) {
         $('nowLine').textContent = nowTrackLabel;
         setNowSubLine(state.spotifyFillerLabel);
+    }
+    // Filler playing confirmation (Dec 5, 2026): a fire arms
+    // state.spotifyPlayConfirmAt; the first report after it
+    // that shows a track playing (not paused) is the proof
+    // the filler is actually sounding, as opposed to the
+    // 'filler started' line at fire time, which only proves
+    // Spotify accepted the play command. Logged once per
+    // start, with the report's own playback position, so a
+    // log can be read as: started at the fire, confirmed
+    // playing sinceFireMs later (or never, which is its own
+    // diagnosis). A paused report does not confirm and does
+    // not disarm: the start may still take effect.
+    if (state.spotifyPlayConfirmAt && !s.paused && track && uri) {
+        fillerLog('playing confirmed', 'filler=spotify; track=' + (nowTrackLabel || uri) +
+            '; position=' + (typeof s.position === 'number' ? (s.position / 1000).toFixed(1) : '?') + 's' +
+            '; sinceFireMs=' + (Date.now() - state.spotifyPlayConfirmAt));
+        state.spotifyPlayConfirmAt = 0;
     }
     if (uri && state.spotifyLastTrackUri && uri !== state.spotifyLastTrackUri) {
         state.spotifyLastTrackUri = uri;

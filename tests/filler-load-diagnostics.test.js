@@ -78,7 +78,8 @@ test('fillerLog prefixes every event with "filler " and goes through loadLog', (
 
 test('app.js logs every filler event kind at its decision points', () => {
     for (const ev of ['start requested', 'started', 'start skipped', 'start retry',
-        'mode armed', 'stop requested', 'stopped', 'stop skipped', 'track changed', 'error']) {
+        'mode armed', 'stop requested', 'stopped', 'stop skipped', 'track changed', 'error',
+        'playing confirmed']) {
         assert.ok(APP_JS.includes("fillerLog('" + ev + "'"), 'app.js must log "filler ' + ev + '"');
     }
     // The started / track-changed identities for Spotify.
