@@ -444,6 +444,11 @@ sudo ./install.sh rollback        # undo the last update
   limiting, and every fix): see AUDIT.md in this package. A second
   look at that audit, with items it does not cover yet, is in
   [docs/audit-review.md](docs/audit-review.md).
+- Instance-specific values (this install's public hostname, the
+  Spotify redirect URI, payment/tip handles, tokens) live in local
+  config only: the server `.env` and per-venue settings. They are
+  never hardcoded in committed files; committed files carry
+  placeholders (for example `.env.example`) only.
 - The app serves its own pages with a Content-Security-Policy
   (`default-src 'self'`; inline scripts and styles are still allowed
   because the pages use them). Tailwind and the QR library are

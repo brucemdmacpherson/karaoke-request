@@ -246,6 +246,13 @@
             setLinkStatus('Enter your Spotify Client ID in the player settings first (player page, Spotify section).');
             return;
         }
+        // The redirect URI is server instance config (see the
+        // player's link flow); init() loads it into the lib. With
+        // none configured the login cannot work, so say so here.
+        if (!Spotify.getRedirectUri()) {
+            setLinkStatus('Spotify is not configured on this server. Set SPOTIFY_REDIRECT_URI in the server .env to the exact redirect URI registered in your Spotify developer app, then reload this page.');
+            return;
+        }
         var verifier = Spotify.generateVerifier();
         var stateParam = Spotify.generateState();
         var challenge;
@@ -914,6 +921,16 @@
 
     // --- init ---------------------------------------------------------
     async function init() {
+        // The Spotify redirect URI is server instance config
+        // (SPOTIFY_REDIRECT_URI in the server .env), served by
+        // GET /api/config like the player page does.
+        try {
+            var cfgRes = await fetch('/api/config');
+            if (cfgRes.ok) {
+                var cfg = await cfgRes.json();
+                if (cfg && cfg.spotifyRedirectUri) Spotify.setRedirectUri(cfg.spotifyRedirectUri);
+            }
+        } catch (e) { /* no config: the link flow says so when used */ }
         updateLinkUI();
         updateSdkUI();
         updatePlaybackUI();
