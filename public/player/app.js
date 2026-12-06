@@ -3603,6 +3603,20 @@ function restoreQueueSession() {
     }
 }
 
+// The dashboard queue mutations the server applies to the
+// shared queue file at command time (see the player-command
+// handler in server.js). When boot adoption takes the file's
+// queue, the file already reflects every one of these that is
+// still pending, so their ids are remembered here and the
+// first poll acks them WITHOUT applying them again: the
+// absolute ones (remove, edit, pause, ...) would only land on
+// the same values, but the relative ones (queue-move,
+// queue-move-boundary, rotation-next) would double-apply.
+// Playback commands and accept-request are never in this set:
+// they are not reflected in the file's queue and must apply.
+const QUEUE_MUTATING_COMMAND_TYPES = ['queue-remove', 'queue-mark-sung', 'queue-clear', 'queue-move', 'queue-move-to', 'queue-change-file', 'queue-move-boundary', 'queue-move-boundary-to', 'queue-edit', 'pause-singer', 'rotation-next', 'rotation-add'];
+const adoptedCommandIds = new Set();
+
 // Shared queue file (Bruce's architecture, Dec 5, 2026): the
 // queue lives in ONE server-side file (the venue's
 // player-state.json) that the dashboard and this player both
@@ -3616,9 +3630,11 @@ function restoreQueueSession() {
 // principle any player can run a show from the same file).
 // Adoption is wholesale (queue, sung list, rotation) because
 // the file is the single source of truth. The dashboard
-// commands still waiting in the file are delivered on the
-// first poll after this and apply as no-ops against the
-// adopted queue, so every effect lands exactly once. When
+// queue-mutating commands still waiting in the file are
+// delivered on the first poll after this and are acked
+// without being applied again (their effects are already in
+// the adopted queue; see adoptedCommandIds), so every effect
+// lands exactly once. When
 // the local copy is the freshest state there is (a reload
 // within one poll cycle of the operator's own last change,
 // before any sync carried it), it stands instead: the file
@@ -3652,7 +3668,7 @@ async function adoptServerQueueState(link) {
     // neither, the local copy is newer than the file and
     // stands.
     const pendingEdit = (Array.isArray(srv.pendingCommands) ? srv.pendingCommands : [])
-        .some(c => c && (c.type === 'queue-remove' || c.type === 'queue-mark-sung' || c.type === 'queue-clear'));
+        .some(c => c && QUEUE_MUTATING_COMMAND_TYPES.includes(c.type));
     const lastSeenMs = Date.parse(srv.lastSeen || '') || 0;
     if (!pendingEdit && lastSeenMs < queueSessionSavedAt) return false;
     // New ids minted after adoption must not collide with the
@@ -3672,6 +3688,17 @@ async function adoptServerQueueState(link) {
         counter
     });
     if (!adopted) return false;
+    // The adopted queue already reflects every queue-mutating
+    // command still pending in the file (the server applied
+    // them to the file at command time, atomically with
+    // queueing them, so a snapshot that lists a command also
+    // carries its effect). Remember their ids so the first
+    // poll acks them without re-applying (see
+    // applyServerCommands): a second application of a relative
+    // move or a rotation-next would move the show twice.
+    for (const c of (Array.isArray(srv.pendingCommands) ? srv.pendingCommands : [])) {
+        if (c && c.id && QUEUE_MUTATING_COMMAND_TYPES.includes(c.type)) adoptedCommandIds.add(String(c.id));
+    }
     saveQueueSession();
     refreshQueue();
     loadLog('server queue adopted', serverQueue.length + ' queued, ' + serverSung.length + ' sung; the shared queue file wins over the local session copy');
@@ -4640,6 +4667,15 @@ async function applyServerCommand(cmd) {
 async function applyServerCommands(commands) {
     const acked = [];
     for (const cmd of commands || []) {
+        // A command the boot adoption already reflected in
+        // the queue this tab adopted (see adoptServerQueueState)
+        // is acked without being applied again, so its effect
+        // lands exactly once.
+        if (cmd.id && adoptedCommandIds.has(String(cmd.id))) {
+            adoptedCommandIds.delete(String(cmd.id));
+            acked.push(String(cmd.id));
+            continue;
+        }
         await applyServerCommand(cmd);
         if (cmd.id) acked.push(String(cmd.id));
     }
