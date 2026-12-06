@@ -122,9 +122,29 @@
     }
 
     // --- overlays -----------------------------------------------------
+    // The ticker size slider (player settings, per venue): the
+    // setting is a percentage of the shared base definition in
+    // singer.html, and lib/ticker.js turns it into the two CSS
+    // variable values. Setting them as inline properties on the
+    // root element overrides the static :root defaults while
+    // keeping every consumer (bar height, text size and
+    // line-height, the content reserve, the status offset) on
+    // the same two variables, so the whole page tracks the size.
+    // Runs wherever settings land: the settings broadcast and
+    // the queue broadcast (which also carries settings).
+    function applyTickerSize() {
+        if (!window.Ticker || !window.Ticker.sizeVars) return;
+        var rootStyle = document.documentElement.style;
+        if (!rootStyle || typeof rootStyle.setProperty !== 'function') return;
+        var vars = window.Ticker.sizeVars(settings ? settings.tickerSize : undefined);
+        rootStyle.setProperty('--ticker-bar-height', vars.barHeight);
+        rootStyle.setProperty('--ticker-font-size', vars.fontSize);
+    }
+
     function applySettings(s) {
         if (!s) return;
         settings = s;
+        applyTickerSize();
         var bar = $('messageBar');
         var msg = [];
         if (s.showName) msg.push(s.showName);
@@ -466,6 +486,7 @@
         // message happened to follow. Apply them here, where the
         // next-singers list itself arrives.
         if (msg.settings) settings = msg.settings;
+        applyTickerSize();
         // v3.9.39: the operator's queue message carries idle:true
         // when nothing is playing (it always did; nobody read it).
         // Going idle here covers every path that clears the track

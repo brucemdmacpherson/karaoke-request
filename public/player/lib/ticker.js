@@ -72,5 +72,49 @@
         return parts.join(SMALL_GAP) + BIG_GAP;
     }
 
-    return { buildSegment: buildSegment, buildItems: buildItems, buildText: buildText };
+    // --- ticker size (the size slider in the player settings) ------
+    // The size is a percentage of the shared base definition in
+    // singer.html (PR #140): bar max(48px, 6vh), text max(24px,
+    // 3vh). The slider scales BOTH terms of both values by the
+    // same factor, so the vh scaling #140 added is preserved at
+    // every size: on a taller screen the ticker still grows with
+    // the viewport, just from a bigger base, and the bar and the
+    // text stay in their 2:1 proportion because one factor drives
+    // both. 100 is the default and reproduces the #140 rendering
+    // exactly, string for string.
+    var SIZE_MIN = 50;
+    var SIZE_MAX = 200;
+    var SIZE_DEFAULT = 100;
+    var BAR_PX = 48, BAR_VH = 6, FONT_PX = 24, FONT_VH = 3;
+
+    // The stored slider value, cleaned: a finite number rounded
+    // and clamped to the slider range; anything else is the
+    // default. null and '' need the explicit guard: Number(null)
+    // and Number('') are 0, which would clamp to the minimum
+    // instead of falling back to the default.
+    function clampSize(value) {
+        if (value === null || value === undefined || value === '') return SIZE_DEFAULT;
+        var n = Number(value);
+        if (!isFinite(n)) return SIZE_DEFAULT;
+        return Math.max(SIZE_MIN, Math.min(SIZE_MAX, Math.round(n)));
+    }
+
+    // The two CSS variable values for a slider percentage, e.g.
+    // sizeVars(150) -> { barHeight: 'max(72px, 9vh)',
+    // fontSize: 'max(36px, 4.5vh)' }. Numbers are rounded to two
+    // decimals so float noise (6 * 1.05) never leaks into the CSS.
+    function sizeVars(value) {
+        var f = clampSize(value) / 100;
+        var fmt = function (n) { return String(Math.round(n * 100) / 100); };
+        return {
+            barHeight: 'max(' + fmt(BAR_PX * f) + 'px, ' + fmt(BAR_VH * f) + 'vh)',
+            fontSize: 'max(' + fmt(FONT_PX * f) + 'px, ' + fmt(FONT_VH * f) + 'vh)'
+        };
+    }
+
+    return {
+        buildSegment: buildSegment, buildItems: buildItems, buildText: buildText,
+        SIZE_MIN: SIZE_MIN, SIZE_MAX: SIZE_MAX, SIZE_DEFAULT: SIZE_DEFAULT,
+        clampSize: clampSize, sizeVars: sizeVars
+    };
 });
