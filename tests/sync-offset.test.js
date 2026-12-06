@@ -1,5 +1,5 @@
 // Tests for audio/lyrics sync controls: per-track "Track sync"
-// and player-level "System sync" sliders (-300..+300 ms) that
+// and player-level "System sync" sliders (-3000..+3000 ms) that
 // shift the LYRICS/CDG graphics clock, never the audio.
 // Effective offset = track + system. Positive = graphics
 // rendered later, so the graphics position is the audio
@@ -29,11 +29,14 @@ const indexHtml = fs.readFileSync(path.join(PLAYER, 'index.html'), 'utf8');
 
 // --- pure logic -------------------------------------------------------------
 
-test('clampOffsetMs clamps to -300..+300 and defaults junk to 0', () => {
+test('clampOffsetMs clamps to -3000..+3000 and defaults junk to 0', () => {
     assert.equal(Sync.clampOffsetMs(0), 0);
     assert.equal(Sync.clampOffsetMs(120), 120);
-    assert.equal(Sync.clampOffsetMs(999), 300);
-    assert.equal(Sync.clampOffsetMs(-999), -300);
+    // Inside the widened range (beyond the old +-300), unchanged.
+    assert.equal(Sync.clampOffsetMs(999), 999);
+    assert.equal(Sync.clampOffsetMs(-2500), -2500);
+    assert.equal(Sync.clampOffsetMs(9999), 3000);
+    assert.equal(Sync.clampOffsetMs(-9999), -3000);
     assert.equal(Sync.clampOffsetMs('abc'), 0);
     assert.equal(Sync.clampOffsetMs(undefined), 0);
     assert.equal(Sync.clampOffsetMs(105.6), 106);
@@ -45,13 +48,18 @@ test('effective offset is the sum of track and system offsets', () => {
     assert.equal(Sync.effectiveOffsetMs(0, 0), 0);
     // Each side clamps to the slider range; the sum does not.
     assert.equal(Sync.effectiveOffsetMs(300, 300), 600);
-    assert.equal(Sync.effectiveOffsetMs(999, 0), 300);
+    assert.equal(Sync.effectiveOffsetMs(999, 0), 999);
+    assert.equal(Sync.effectiveOffsetMs(3000, 3000), 6000);
+    assert.equal(Sync.effectiveOffsetMs(9999, 0), 3000);
 });
 
 test('graphics render position uses the offset (positive = graphics later)', () => {
     assert.equal(Sync.graphicsPositionSeconds(10, 0), 10);
     assert.equal(Sync.graphicsPositionSeconds(10, 100), 9.9);
     assert.equal(Sync.graphicsPositionSeconds(10, -250), 10.25);
+    // Second-scale offsets (the reason for the widened range).
+    assert.equal(Sync.graphicsPositionSeconds(10, 2000), 8);
+    assert.equal(Sync.graphicsPositionSeconds(10, -2000), 12);
     // Never before the start of the file.
     assert.equal(Sync.graphicsPositionSeconds(0.05, 300), 0);
     assert.equal(Sync.graphicsPositionSeconds(10, NaN), 10);
@@ -87,7 +95,12 @@ test('offset persists per track through serialize/reload', () => {
     assert.equal(Sync.sliderValueForTrack(stored[1]), -80);
     assert.equal(Sync.sliderValueForTrack(stored[2]), 0);
     // Out-of-range stored values are normalised on serialize.
-    assert.equal(sanitiseTrack({ id: 'x', syncOffsetMs: 5000 }).syncOffsetMs, 300);
+    // A >300 ms offset (inside the widened range) persists
+    // unchanged, including a value saved under the old range;
+    // only beyond +-3000 is it normalised on serialize.
+    assert.equal(sanitiseTrack({ id: 'x', syncOffsetMs: 250 }).syncOffsetMs, 250);
+    assert.equal(sanitiseTrack({ id: 'x', syncOffsetMs: 2000 }).syncOffsetMs, 2000);
+    assert.equal(sanitiseTrack({ id: 'x', syncOffsetMs: 5000 }).syncOffsetMs, 3000);
 });
 
 test('backup path serializes through sanitiseTrack too', () => {
@@ -100,8 +113,8 @@ test('backup path serializes through sanitiseTrack too', () => {
 // --- slider wiring ------------------------------------------------------------
 
 test('sliders exist with the brief range, step, labels and readouts', () => {
-    assert.ok(indexHtml.includes('id="trackSyncSlider" min="-300" max="300" step="10"'), 'Track sync slider range/step');
-    assert.ok(indexHtml.includes('id="systemSyncSlider" min="-300" max="300" step="10"'), 'System sync slider range/step');
+    assert.ok(indexHtml.includes('id="trackSyncSlider" min="-3000" max="3000" step="10"'), 'Track sync slider range/step');
+    assert.ok(indexHtml.includes('id="systemSyncSlider" min="-3000" max="3000" step="10"'), 'System sync slider range/step');
     assert.ok(indexHtml.includes('Track sync'), 'Track sync label');
     assert.ok(indexHtml.includes('System sync'), 'System sync label');
     assert.ok(indexHtml.includes('id="trackSyncValue"'), 'track ms readout');

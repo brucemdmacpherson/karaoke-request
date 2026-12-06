@@ -2158,9 +2158,9 @@ function cleanLibraryBackupRecord(t) {
         out.audioEndManual = !!t.audioEndManual;
     }
     // Per-track sync offset, clamped to the slider range the
-    // player's lib/sync.js enforces (-300..+300 ms).
+    // player's lib/sync.js enforces (-3000..+3000 ms).
     const syncVal = Number(t.syncOffsetMs);
-    out.syncOffsetMs = isFinite(syncVal) ? Math.max(-300, Math.min(300, Math.round(syncVal))) : 0;
+    out.syncOffsetMs = isFinite(syncVal) ? Math.max(-3000, Math.min(3000, Math.round(syncVal))) : 0;
     // Analysis stamps (lib/analysis.js): the pass has run, and
     // which detector version ran it.
     if (t.autoAnalysed) out.autoAnalysed = true;

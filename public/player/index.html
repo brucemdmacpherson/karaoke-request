@@ -289,7 +289,7 @@
             <div id="nowLine">Nothing playing</div>
             <div id="nowSubLine" hidden></div>
             <div class="sync-controls">
-                <label>System sync <input type="range" id="systemSyncSlider" min="-300" max="300" step="10" value="0"> <span id="systemSyncValue" class="value">0 ms</span></label>
+                <label>System sync <input type="range" id="systemSyncSlider" min="-3000" max="3000" step="10" value="0"> <span id="systemSyncValue" class="value">0 ms</span></label>
                 <button id="systemSyncResetBtn" type="button">Reset to 0</button>
                 <span class="hint">Positive = graphics rendered later relative to audio.</span>
             </div>
@@ -391,7 +391,7 @@
                 <label title="Auto start: when on, filler music starts automatically after a karaoke song ends, and over a silent ending (no audio in the last ~20 seconds). It never starts a karaoke track."><input type="checkbox" id="autoMusicPlaybackChk"> Auto start</label>
             </div>
             <div class="sync-controls">
-                <label>Track sync <input type="range" id="trackSyncSlider" min="-300" max="300" step="10" value="0"> <span id="trackSyncValue" class="value">0 ms</span></label>
+                <label>Track sync <input type="range" id="trackSyncSlider" min="-3000" max="3000" step="10" value="0"> <span id="trackSyncValue" class="value">0 ms</span></label>
                 <button id="trackSyncResetBtn" type="button">Reset to 0</button>
                 <span class="hint">Saved on this track. Positive = graphics rendered later relative to audio.</span>
             </div>

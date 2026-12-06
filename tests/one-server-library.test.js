@@ -187,7 +187,7 @@ test('the cleaner preserves the corrupted mark, BPM and sync offset in the serve
     assert.equal(byId.a3.bpm, 100.96, 'the detected BPM survives the upload');
     assert.equal(byId.a3.autoAnalysed, true);
     assert.equal(byId.a3.analysisVersion, 2);
-    assert.equal(byId.s1.syncOffsetMs, 300, 'the sync offset survives, clamped to the slider range');
+    assert.equal(byId.s1.syncOffsetMs, 450, 'the sync offset survives unchanged (450 ms is inside the widened +-3000 slider range)');
 });
 
 // --- parity: server search vs lib/picker.js over the same fixture --------------
