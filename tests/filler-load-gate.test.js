@@ -12,6 +12,17 @@
 //       including a start that was fired earlier and lands late.
 //   (b) pressing Play while filler plays still stops the
 //       filler, and auto-start stays out of the whole load.
+// Dec 6, 2026 (the cue fix): (b)'s stop TIMING changed. The
+// load used to fade the filler at load start, so a cue
+// silenced the filler for the whole load window (6-40 s on a
+// cold drive) and a failed cue killed it for nothing. The
+// stop now runs at the load's commit point, when the cued
+// track takes the stage: test (b) below asserts the filler
+// keeps playing through the window and stops at the take.
+// The same fix changed the Part 2 in-flight rule: a track
+// ending while a cue load is in flight now starts the filler
+// FOR the load window (the commit point stops it at the
+// take), instead of leaving the transition silent.
 //   (c) a manual Stop filler latched nothing, so the PR #80
 //       arming paths restarted the filler on the same idle
 //       moment. A manual stop now latches until a karaoke
@@ -288,7 +299,7 @@ test('(a) Play with a slow load in flight: auto-start never fires and the track 
     assert.strictEqual(engine.isFillerCurrent(), false, 'the filler never played');
 });
 
-test('(b) filler playing + Play: the filler stops, the track loads and plays, auto-start stays out of the load', async () => {
+test('(b) filler playing + Play: the filler plays through the load and stops when the track takes the stage', async () => {
     const engine = await loadEngine();
     await attachFillerWithSong(engine);
     await engine.setFiller(true);
@@ -298,16 +309,20 @@ test('(b) filler playing + Play: the filler stops, the track loads and plays, au
     const item = seedTrack(engine, slow);
     const loadP = engine.loadTrack(item, true, 0, undefined, 60);
     await waitFor(() => slow.calls === 1, 'the karaoke drive read to start');
-    assert.strictEqual(engine.isFillerCurrent(), false, 'Play stopped the filler');
+    // Dec 6, 2026 (the cue fix): the load no longer stops the
+    // filler at load start. The filler plays through the load
+    // window; the stop lands at the commit point, when the
+    // cued track takes the stage (asserted after the release).
+    assert.strictEqual(engine.isFillerCurrent(), true, 'the filler keeps playing during the load window');
     assert.strictEqual(engine.state.current, null, 'the stage is empty while the track loads');
     assert.strictEqual(engine.karaokeBusy(), true, 'the load window is karaoke-busy');
     assert.strictEqual(await engine.startFillerTrack(), false, 'auto-start does not restart the filler during the load');
-    assert.strictEqual(engine.isFillerCurrent(), false, 'the filler stayed off during the load');
+    assert.strictEqual(engine.isFillerCurrent(), true, 'the filler stayed on during the load');
     slow.release();
     assert.strictEqual(await loadP, true, 'the load completes');
     assert.strictEqual(engine.state.current.trackId, 't1', 'the karaoke track reached the stage');
     assert.strictEqual(engine.state.playing, true, 'the karaoke track is playing');
-    assert.strictEqual(engine.isFillerCurrent(), false, 'the filler did not come back over the song');
+    assert.strictEqual(engine.isFillerCurrent(), false, 'the filler stopped at the stage take and did not come back over the song');
 });
 
 test('(d) repeated Play presses during one in-flight load produce a single load', async () => {
@@ -407,6 +422,7 @@ function makeEndEngine(opts) {
         broadcastState: () => {},
         broadcastQueue: () => {},
         updatePlayBtn: () => {},
+        updatePlayButton: () => {},
         startFillerTrack: async () => {
             calls.fillerStarts++;
             return o.fillerResults[Math.min(calls.fillerStarts - 1, o.fillerResults.length - 1)];
@@ -463,10 +479,25 @@ test('(c) a karaoke track ending clears the stop latch and auto-start fills the 
     assert.deepStrictEqual(e.calls.loadTrack, [], 'the queue did not advance');
 });
 
-test('(a) a track ending while the next load is already in flight starts neither filler nor a second load', async () => {
+test('(a) a track ending while the next load is in flight starts the filler for the load window, and cues no second load', async () => {
     const e = makeEndEngine({ loadingQueueId: 'q2', finishedQueueId: 'q1' });
     await e.end();
-    assert.strictEqual(e.calls.fillerStarts, 0, 'no filler start over the in-flight load');
+    // Dec 6, 2026 (the cue fix): the in-flight cue load owns
+    // the stage when it lands, but the gap until then is this
+    // track's gap, so the filler starts for the window (the
+    // load's commit point stops it at the take). Before this,
+    // the load blocked the start and the transition was
+    // silent for the whole load.
+    assert.strictEqual(e.calls.fillerStarts, 1, 'the filler started for the load window');
+    assert.deepStrictEqual(e.calls.loadTrack, [], 'no second load was cued');
+    assert.strictEqual(e.calls.loadNowPlaying, 0, 'the queue did not advance');
+    assert.strictEqual(e.sandbox.state.current, null, 'the finished track left the stage');
+});
+
+test('(a) a track ending while the next load is in flight, with Auto start off, starts no filler and cues no second load', async () => {
+    const e = makeEndEngine({ loadingQueueId: 'q2', finishedQueueId: 'q1', autoMusic: false });
+    await e.end();
+    assert.strictEqual(e.calls.fillerStarts, 0, 'no filler start with Auto start off');
     assert.deepStrictEqual(e.calls.loadTrack, [], 'no second load was cued');
     assert.strictEqual(e.calls.loadNowPlaying, 0, 'the queue did not advance');
     assert.strictEqual(e.sandbox.state.current, null, 'the finished track left the stage');

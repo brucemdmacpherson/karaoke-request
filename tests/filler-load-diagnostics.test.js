@@ -145,7 +145,7 @@ function makeStartHarness(o) {
         extractFunction(APP_JS, 'fillerSourceForLog', false),
         extractFunction(APP_JS, 'fillerLog', false, 'event, detail'),
         extractFunction(APP_JS, 'fillerConfigured', false),
-        extractFunction(APP_JS, 'startFillerTrack', true, 'fadeMs'),
+        extractFunction(APP_JS, 'startFillerTrack', true, 'fadeMs, forLoadWindow'),
         'this.__start = startFillerTrack;'
     ].join('\n');
     vm.runInContext(src, sandbox);
