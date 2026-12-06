@@ -39,7 +39,6 @@
 # ============================================================
 set -e
 
-VERSION="3.9.67"
 APP_DIR="${APP_DIR:-/opt/karaoke-system}"
 SRC_DIR="$(cd "$(dirname "$0")" && pwd)"
 BACKUP_ROOT="$APP_DIR/backups"
@@ -47,6 +46,12 @@ SERVICE_FILE="/etc/systemd/system/karaoke.service"
 
 # --- helpers ---
 die() { echo "❌ $*" >&2; exit 1; }
+
+# The version is single-sourced in package.json (the only
+# hand-maintained stamp); read it from there instead of carrying
+# a copy in this script, so a release never has to sync the two.
+VERSION="$(sed -n 's/^[[:space:]]*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$SRC_DIR/package.json" | head -n 1)"
+[ -n "$VERSION" ] || die "Could not read the version from $SRC_DIR/package.json"
 
 require_root() {
     if [ "$EUID" -ne 0 ]; then

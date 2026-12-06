@@ -55,7 +55,10 @@ const Creator = require('./public/player/lib/creator.js');
 
 const app = express();
 const port = Number(process.env.KARAOKE_PORT || 12345);
-const VERSION = '3.9.67';
+// The version is single-sourced in package.json (the only
+// hand-maintained stamp); the server reads it from there so a
+// release never has to sync copies across files.
+const VERSION = require('./package.json').version;
 
 // === CONFIGURATION (.ENV LOADER) ===
 const envPath = path.join(__dirname, '.env');
