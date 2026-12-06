@@ -21,11 +21,16 @@
 //     focuses/selects the search field on open (the
 //     dashboard doesn't).
 //
-// The dialog still searches the player's own live library
-// (the dashboard searches the server's backup of it): the
-// player is where the library lives, so the row set is the
-// same, fresher. Change-track semantics (applyChangeFile)
-// are untouched.
+// (Dec 5, 2026, later the same day: Bruce closed the
+// data-source split this file originally left in place. The
+// dialog no longer searches the player's own live library;
+// it queries the server's one library file through the same
+// library-search endpoint as the dashboard, so the rules in
+// lib/picker.js now serve as the executable statement of the
+// server's semantics and as the dialog's local fallback.
+// tests/one-server-library.test.js pins the server endpoint
+// and lib/picker.js to identical rows over the same fixture.)
+// Change-track semantics (applyChangeFile) are untouched.
 // Run with: npm test
 'use strict';
 const test = require('node:test');

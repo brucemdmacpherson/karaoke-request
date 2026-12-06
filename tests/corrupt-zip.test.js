@@ -246,6 +246,11 @@ function makeWarmEngine(opts) {
         // irrelevant to the corruption determinations here and
         // is stubbed out like the other environment pieces.
         maybeAnalyseTrack: () => {},
+        // markTrackCorrupted now also writes the mark through
+        // to the server library file (one server library file);
+        // the write-through is covered by
+        // tests/one-server-library.test.js and stubbed here.
+        pushTrackToServer: () => {},
         // v3.9.60: buildWarmCache paces its phases while a
         // karaoke track is on stage; nothing is on stage in
         // this engine, so the pacing is a no-op here.

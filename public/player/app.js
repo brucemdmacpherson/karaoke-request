@@ -772,6 +772,7 @@ async function setTrackSyncOffsetMs(ms) {
     track.syncOffsetMs = v;
     c.syncOffsetMs = v;
     try { await DB.putTrack(sanitiseTrack(track)); } catch (e) {}
+    pushTrackToServer(track);
     markBackupDirty();
     updateSyncUI();
     broadcastState();
@@ -2026,6 +2027,7 @@ async function reviveViaBasenameIndex(missingTracks) {
             if (!rec.missing) {
                 revived++;
                 try { await DB.putTrack(sanitiseTrack(rec)); } catch (e) {}
+                pushTrackToServer(rec);
             }
         } catch (e) {}
     }
@@ -2303,6 +2305,7 @@ async function markTrackCorrupted(track, err) {
     track.corrupted = { at: new Date().toISOString(), reason: String(reason).slice(0, 200) };
     track.zipUnverified = false;
     try { await DB.putTrack(sanitiseTrack(track)); } catch (e) {}
+    pushTrackToServer(track);
     bumpCatalogVersion();
     markBackupDirty();
     loadLog('track marked corrupted', (track.artist ? track.artist + ' - ' : '') + track.title + ': ' + track.corrupted.reason);
@@ -2328,6 +2331,7 @@ async function skipBadZipTrack(item, track, reason, depth, fadeInMs, fadeOutMs, 
         track.missing = true;
         track.zipUnverified = false;
         try { await DB.putTrack(sanitiseTrack(track)); } catch (e) {}
+        pushTrackToServer(track);
         bumpCatalogVersion();
         markBackupDirty();
         setStatus(reason + ' Marked missing.');
@@ -2958,6 +2962,41 @@ async function recordKnownDuration(trackId, seconds) {
     } catch (e) {}
 }
 
+// --- one server library file: write-through -------------------
+// Dec 5, 2026 (Bruce): the dashboard picker and the player's
+// change-track picker both read ONE library file on the server
+// (players/<venueId>/library-backup.json, searched through the
+// server's library-search endpoint). Two independent databases
+// do not make sense to him: a track changed on one side must
+// show that change when it is picked on the other. The full
+// backup upload is a 373k-record chunked transfer that is
+// deferred while a song plays, so an edit made here mid-show
+// used to reach the server file only whenever that push next
+// ran. Instead, every library change that affects what the
+// pickers show (Edit Track, manual or detected BPM/Key, the
+// corrupted mark, an added track, a revived file) now writes
+// the one changed record through immediately with this
+// helper, the same fire-and-forget shape as the duration
+// report above. A failed write-through is logged, never
+// thrown: the record is already saved in IndexedDB and marked
+// for the backup push, so the next full upload reconciles
+// the server file. IndexedDB keeps its playback role (loading
+// records and resolving files from the drive); it is no
+// longer a picker data source except as the logged fallback
+// when the server search cannot be reached.
+async function pushTrackToServer(track) {
+    try {
+        if (!track || !track.id) return;
+        if (!state.link || typeof state.link.pushTrack !== 'function') return;
+        const res = await state.link.pushTrack(sanitiseTrack(track));
+        if (!res || !res.ok) {
+            loadLog('library write-through failed', (track.artist ? track.artist + ' - ' : '') +
+                (track.title || String(track.id)) + ': ' + ((res && res.error) || 'no answer') +
+                '; the backup push will reconcile');
+        }
+    } catch (e) {}
+}
+
 // --- tempo + key auto-detection (lib/analysis.js) -------------
 // Bruce (Dec 5, 2026): "Are we able to build our own BPM
 // detector and then save it to the database?" No library
@@ -3067,6 +3106,7 @@ function maybeAnalyseTrack(track, audioBuffer) {
             track.autoAnalysed = true;
             track.analysisVersion = ANALYSIS_DETECTOR_VERSION;
             try { await DB.putTrack(sanitiseTrack(track)); } catch (e) {}
+            pushTrackToServer(track);
             if (changed) {
                 markBackupDirty();
                 // If this track is on stage, its row values
@@ -3099,6 +3139,7 @@ async function setManualBpm(trackId, value) {
     track.bpm = Math.round(n * 100) / 100;
     track.bpmManual = true;
     try { await DB.putTrack(sanitiseTrack(track)); } catch (e) {}
+    pushTrackToServer(track);
     markBackupDirty();
     loadLog('bpm set manually', 'bpm=' + track.bpm.toFixed(2) + '; track=' +
         (track.artist ? track.artist + ' - ' : '') + track.title);
@@ -3119,6 +3160,7 @@ async function setManualKey(trackId, input) {
     if (!track || !v) return false;
     track.lyrxPitchKey = v;
     try { await DB.putTrack(sanitiseTrack(track)); } catch (e) {}
+    pushTrackToServer(track);
     markBackupDirty();
     loadLog('key set manually', 'key=' + (KeyName ? KeyName.keyName(v) : v) + '; track=' +
         (track.artist ? track.artist + ' - ' : '') + track.title);
@@ -3963,6 +4005,7 @@ async function saveEdit() {
         setStatus('Could not save the edit.');
         return;
     }
+    pushTrackToServer(track);
     // v3.9.52: mid-song, the heavy push (catalog rebuild, library
     // backup upload) waits until the song finishes so playback
     // does not stutter; the edit itself is already saved above.
@@ -4176,6 +4219,7 @@ async function commitAddTracks() {
             track.missing = true;
         }
         try { await DB.putTrack(sanitiseTrack(track)); } catch (e) { continue; }
+        pushTrackToServer(track);
         state.library.push(track);
         added++;
     }
@@ -4956,8 +5000,11 @@ async function handleAcceptRequest(cmd) {
 // file" on a queued song asked the DASHBOARD to open its track
 // picker (the requestChangeFile round trip through the server
 // and the link channel); Bruce works in the player, so the
-// dialog opens in this window instead, over the player's own
-// library, and the pick applies at once. The dashboard can
+// dialog opens in this window instead, and the pick applies
+// at once. (Dec 5, 2026: the dialog's data source is the
+// server's one library file now, not the player's own copy;
+// see the searching note above startChangeFileServerSearch.)
+// The dashboard can
 // still send a queue-change-file command (its own picker, e.g.
 // when the host is working in the dashboard), and
 // applyServerCommand still handles it. The search prefill is
@@ -5000,13 +5047,35 @@ function openChangeFileDialog(item) {
 // exactly as before. A generation counter supersedes an
 // in-flight throttled scan whenever a newer search starts, so
 // stale results never paint over fresher ones.
+//
+// Dec 5, 2026 (one server library file): the local scan is no
+// longer this dialog's data source at all. Bruce's ruling is
+// that both pickers read ONE library file on the server, so
+// the dialog now asks the server's library-search endpoint,
+// the exact request the dashboard picker makes, and paints
+// the rows it returns: a track changed on either side is in
+// that file (player edits write through per record, see
+// pushTrackToServer) and shows in both pickers at once. The
+// search is a server round-trip, so there is no 373k-record
+// scan on this thread in any state, playing or idle, and the
+// v3.9.60 throttling requirement is satisfied by there being
+// no local scan to throttle; the status line shows
+// "Searching..." while the request is out. The local library
+// survives as the fallback for that search only when the
+// server cannot be reached (or has no library file for the
+// venue yet): the fallback is logged to Load Diagnostics so
+// the divergence is visible, and when it runs during
+// playback it still runs through the yielding chunked twins,
+// exactly as v3.9.60 built them.
 const CHANGE_FILE_SEARCH_CHUNK = 2000;
 let changeFileSearchGen = 0;
 let changeFileVisibleCache = null; // {library, tracks}
+let changeFileFallbackReason = '';
 
 // The dialog's searchable set (everything but audio-only
 // tracks), rebuilt only when the library array itself is
-// replaced, not on every keystroke.
+// replaced, not on every keystroke. Fallback searches only:
+// the server search filters on the server.
 function changeFileVisibleTracks() {
     if (changeFileVisibleCache && changeFileVisibleCache.library === state.library) {
         return changeFileVisibleCache.tracks;
@@ -5016,9 +5085,95 @@ function changeFileVisibleTracks() {
     return tracks;
 }
 
-function startChangeFileThrottledSearch(query) {
+// One library-search row from the server, in the track shape
+// the results table and applyChangeFile read. The row's field
+// names are the endpoint's (trackId, album, key, timeMs);
+// everything else lines up with a library record. A row whose
+// track is not in the local library (added on another machine,
+// not yet restored here) still picks fine: applyChangeFile
+// only needs the id, artist, title and kind, and the load
+// path resolves the rest when the song is played.
+function pickerRowToTrack(row) {
+    return {
+        id: row.trackId,
+        artist: row.artist || '',
+        title: row.title || '',
+        lyrxAlbum: row.album || '',
+        lyrxPitchKey: (row.key === undefined || row.key === null) ? '' : row.key,
+        durationMs: (typeof row.timeMs === 'number') ? row.timeMs : -1,
+        kind: row.kind || '',
+        corrupted: row.corrupted ? { reason: row.corruptedReason || '' } : undefined
+    };
+}
+
+// The primary search: the server's library-search, the same
+// request the dashboard picker makes (free text in q, or the
+// exact versions of the queued song when the field is empty,
+// current track pinned first). The generation counter
+// supersedes a slow answer whenever a newer search starts, so
+// stale rows never paint over fresher ones.
+function startChangeFileServerSearch(query) {
     const gen = ++changeFileSearchGen;
     const item = changeFileItem;
+    $('changeFileStatus').textContent = 'Searching...';
+    let qs;
+    if (query) {
+        qs = 'q=' + encodeURIComponent(query);
+    } else {
+        qs = 'mode=versions&artist=' + encodeURIComponent(item ? item.artist || '' : '') +
+            '&title=' + encodeURIComponent(item ? item.title || '' : '');
+        if (item && item.trackId) qs += '&trackId=' + encodeURIComponent(item.trackId);
+    }
+    const url = '/api/admin/venues/' + encodeURIComponent(state.venueId) + '/library-search?' + qs;
+    state.link.adminFetch(url).then(res => {
+        if (gen !== changeFileSearchGen) return;
+        const data = res && res.data;
+        if (res && res.status === 200 && data && data.backup) {
+            changeFileFallbackReason = '';
+            renderChangeFileList((data.items || []).map(pickerRowToTrack));
+            return;
+        }
+        const reason = (!res || res.status === 0 || !data) ? 'the server did not answer'
+            : (data.backup === false ? 'the server has no library file for this venue yet'
+            : 'the server search failed (HTTP ' + res.status + ')');
+        changeFileLocalFallback(query, gen, reason);
+    }).catch(() => {
+        if (gen !== changeFileSearchGen) return;
+        changeFileLocalFallback(query, gen, 'the server did not answer');
+    });
+}
+
+// The server search could not serve this query, so this one
+// search runs against the player's local library copy. The
+// fallback is logged once per distinct reason (Load
+// Diagnostics is the record that the rows on screen may be
+// stale), then the local search itself follows the playback
+// rule: yielded slices while a track is on stage, synchronous
+// when idle.
+function changeFileLocalFallback(query, gen, reason) {
+    if (reason !== changeFileFallbackReason) {
+        changeFileFallbackReason = reason;
+        loadLog('picker search fell back to local library', reason +
+            '; showing the player copy for this search, which may be stale');
+    }
+    changeFileLocalSearch(query, gen);
+}
+
+// A search of the local library copy under an existing
+// generation: the fallback path, and (when the player has no
+// server link at all) the only path. While a karaoke track
+// is on stage the scan runs through the chunked twins in
+// lib/picker.js in small yielding slices; when nothing is
+// playing it runs synchronously at full speed.
+function changeFileLocalSearch(query, gen) {
+    const item = changeFileItem;
+    if (!karaokeBusy()) {
+        const results = query
+            ? Picker.search(state.library, query)
+            : (item ? Picker.versions(state.library, item.artist || '', item.title || '', item.trackId || '') : []);
+        if (gen === changeFileSearchGen) renderChangeFileList(results);
+        return;
+    }
     $('changeFileStatus').textContent = 'Searching...';
     const opts = {
         chunkSize: CHANGE_FILE_SEARCH_CHUNK,
@@ -5038,6 +5193,11 @@ function startChangeFileThrottledSearch(query) {
             $('changeFileStatus').textContent = 'Search failed. Try different words.';
         }
     });
+}
+
+function startChangeFileThrottledSearch(query) {
+    const gen = ++changeFileSearchGen;
+    changeFileLocalSearch(query, gen);
 }
 
 // Dec 5, 2026: the results render as a TABLE in the admin
@@ -5060,28 +5220,38 @@ function startChangeFileThrottledSearch(query) {
 // 50 rows, and the time cell rounds like the dashboard's
 // fmtPickerTime. The empty state is the dashboard's in-table
 // row, and there is no result-count line, as in the
-// dashboard. The dialog searches the player's own live
-// library rather than the server's backup of it: the player
-// is where the library lives, and the backup is made from
-// it, so the rows are the same set, fresher.
+// dashboard. (Dec 5, 2026, later the same day: Bruce closed
+// the data-source split this paragraph used to defend. The
+// dialog searched the player's own live library then; it now
+// searches the server's one library file through the same
+// library-search endpoint as the dashboard, so both pickers
+// return the same rows from the same data at the same
+// moment. The local library is the logged fallback only, see
+// the searching note above startChangeFileServerSearch.)
 //
 // The optional `precomputed` argument carries the results of
-// a throttled chunked scan (see startChangeFileThrottledSearch):
-// while a karaoke track is on stage, a call without results
-// hands the scan to that scanner instead of blocking the
-// render loop, and the scanner calls back in with the array.
+// an asynchronous search (the server round-trip, or a
+// throttled chunked scan of the local fallback): a call
+// without results starts the search and returns, and the
+// search calls back in with the array when it lands.
 function renderChangeFileList(precomputed) {
     const item = changeFileItem;
     const query = $('changeFileSearch').value.trim();
     const versionsView = !query;
     if (!Array.isArray(precomputed)) {
-        // No results in hand: while a karaoke track is on
-        // stage, hand the scan to the throttled scanner and
-        // return; it calls back into this function with the
-        // results when the scan completes. (The debounced
-        // input listener passes no argument, so it takes this
-        // path too.) Otherwise supersede any in-flight
-        // throttled scan and search synchronously.
+        // No results in hand: ask the server's library file
+        // first, the one file both pickers read. With no
+        // server link at all, the local copy is the only
+        // source: while a karaoke track is on stage the scan
+        // goes to the throttled scanner, which calls back in
+        // with the results; otherwise supersede any in-flight
+        // scan and search synchronously. (The debounced input
+        // listener passes no argument, so it takes this path
+        // too.)
+        if (state.link && typeof state.link.adminFetch === 'function' && state.venueId) {
+            startChangeFileServerSearch(query);
+            return;
+        }
         if (karaokeBusy()) { startChangeFileThrottledSearch(query); return; }
         changeFileSearchGen++;
     }

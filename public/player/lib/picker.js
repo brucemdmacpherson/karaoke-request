@@ -23,6 +23,16 @@
 // exactly the server's `playable` rule (and the same rule the
 // player's catalog uses). A corrupt zip stays listed and
 // pickable; it is badged, not blocked (v3.9.57).
+//
+// Dec 5, 2026 (one server library file): the dialog now asks
+// the server's library-search endpoint directly, the same
+// request the dashboard picker makes, so this module is no
+// longer the dialog's primary engine. It remains the
+// executable statement of the matching rules (the parity
+// tests pin the server endpoint and this module to identical
+// rows over the same fixture) and the engine of the dialog's
+// local fallback search, used for one search only when the
+// server cannot be reached.
 (function (root, factory) {
     if (typeof module !== 'undefined' && module.exports) module.exports = factory();
     else root.KaraokePicker = factory();

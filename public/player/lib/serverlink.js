@@ -283,6 +283,33 @@
             return { ok: true, updated: !!data.updated, durationMs: data.durationMs };
         }
 
+        // Dec 5, 2026 (one server library file): write ONE
+        // changed track record through to the server's library
+        // file, so an edit made in the player (Edit Track, a
+        // BPM/Key save, a corrupted mark, an added track) is in
+        // the file the dashboard picker searches, and in the
+        // player's own picker the next time it opens, without
+        // waiting for the deferred full backup upload. Returns
+        // {ok, created} or {ok:false, error}; it never throws,
+        // so a failed write-through never blocks the edit — the
+        // record is already saved locally and the next full
+        // backup upload reconciles the server file.
+        async function pushTrack(track) {
+            var res;
+            try {
+                res = await adminFetch(venuePath('/player-backup-track'), {
+                    method: 'POST',
+                    body: JSON.stringify({ track: track || null })
+                });
+            } catch (e) {
+                return { ok: false, error: e && e.message ? e.message : String(e) };
+            }
+            if (res.status === 401) return { ok: false, error: 'unauthorized' };
+            if (res.status !== 200) return { ok: false, error: (res.data && res.data.error) || res.error || 'track update failed' };
+            var data = res.data || {};
+            return { ok: true, created: !!data.created };
+        }
+
         // Bulk transfers run in the background so show commands can
         // still wake the poll while a catalog or backup chunk is pending.
         async function pushPendingUploads() {
@@ -397,6 +424,7 @@
             pushCatalogNow: pushCatalog,
             pushBackupNow: pushBackup,
             pushDuration: pushDuration,
+            pushTrack: pushTrack,
             fetchBackup: fetchBackup,
             adminFetch: adminFetch
         };
