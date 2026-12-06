@@ -946,6 +946,13 @@
                 <button id="creatorPreviewSourceBtn" onclick="creatorLoadAudio('source')" disabled class="bg-gray-200 hover:bg-gray-300 disabled:opacity-40 px-3 py-2 rounded-lg font-semibold text-sm">Preview source</button>
                 <button id="creatorPreviewInstBtn" onclick="creatorLoadAudio('instrumental')" disabled class="bg-gray-200 hover:bg-gray-300 disabled:opacity-40 px-3 py-2 rounded-lg font-semibold text-sm">Preview instrumental</button>
             </div>
+            <label class="flex items-center gap-2 text-sm mb-1 cursor-pointer">
+                <input type="checkbox" id="creatorKaraokeToggle" onchange="creatorKaraokeToggleChanged()" class="w-4 h-4">
+                <span>Source is already a karaoke track <span class="text-gray-500">(skip vocal removal, and auto-sync from the on-screen lyrics)</span></span>
+            </label>
+            <div class="flex flex-wrap gap-2 items-center mb-1">
+                <button id="creatorSkipBtn" onclick="creatorSkipVocals()" disabled class="hidden bg-gray-200 hover:bg-gray-300 disabled:opacity-40 px-3 py-2 rounded-lg font-semibold text-sm">Use extracted audio as the instrumental</button>
+            </div>
             <audio id="creatorAudio" controls class="w-full mb-4" preload="metadata"></audio>
 
             <label class="block text-sm font-semibold mb-1">4. Lyrics</label>
@@ -964,6 +971,7 @@
             <p class="text-sm text-gray-500 mb-1">Play the instrumental, then tap (or press Space) as each line starts. Undo fixes a bad tap; Restart clears every stamp.</p>
             <div class="flex flex-wrap gap-2 items-center mb-1">
                 <button onclick="creatorStartTap()" class="bg-gray-200 hover:bg-gray-300 px-3 py-2 rounded-lg font-semibold text-sm">Start tap sync</button>
+                <button id="creatorAutoSyncBtn" onclick="creatorAutoSync()" class="hidden bg-indigo-600 hover:bg-indigo-500 text-white px-3 py-2 rounded-lg font-semibold text-sm">Auto-sync from video</button>
                 <button id="creatorTapBtn" onclick="creatorTapNow()" disabled class="bg-rose-600 hover:bg-rose-500 disabled:opacity-40 text-white px-6 py-2 rounded-lg font-bold text-sm">TAP</button>
                 <button onclick="creatorUndoTap()" class="bg-gray-200 hover:bg-gray-300 px-3 py-2 rounded-lg font-semibold text-sm">Undo</button>
                 <button onclick="creatorRestartTap()" class="bg-gray-200 hover:bg-gray-300 px-3 py-2 rounded-lg font-semibold text-sm">Restart</button>
@@ -988,7 +996,7 @@
     // public/player/lib/creator.js (loaded in the head): link
     // parsing, the tap-sync session and the LRC builder live
     // there so they are unit-tested; this block is the wiring.
-    const creatorState = { jobId: null, poll: null, session: null, audioKind: '', saved: false, metaTouched: false };
+    const creatorState = { jobId: null, poll: null, session: null, audioKind: '', saved: false, metaTouched: false, uncertain: new Set(), autoSyncConsumed: true, autoSyncLyrics: '' };
     function creatorVenuePath(suffix) {
         return '/api/admin/venues/' + encodeURIComponent(currentActiveVenueData.id) + '/' + suffix;
     }
@@ -1025,6 +1033,12 @@
         document.getElementById('creatorPreviewInstBtn').disabled = true;
         document.getElementById('creatorSaveBtn').disabled = true;
         document.getElementById('creatorTapBtn').disabled = true;
+        document.getElementById('creatorKaraokeToggle').checked = false;
+        document.getElementById('creatorSkipBtn').classList.add('hidden');
+        document.getElementById('creatorAutoSyncBtn').classList.add('hidden');
+        creatorState.uncertain = new Set();
+        creatorState.autoSyncConsumed = true;
+        creatorState.autoSyncLyrics = '';
         const audio = document.getElementById('creatorAudio');
         audio.removeAttribute('src'); audio.load();
         creatorSetStatus('');
@@ -1070,7 +1084,9 @@
         }
         if (job.step === 'extract' || job.status === 'extracting') { creatorSetStatus('Extracting the audio on the server...'); return; }
         if (job.step === 'separate' || job.status === 'separating') { creatorSetStatus('Removing the vocals on the server. This is the slow step (quality model).'); return; }
+        if (job.step === 'autosync' || job.status === 'autosyncing') { creatorSetStatus('Reading the on-screen lyrics off the video (frame sampling + OCR)...'); return; }
         creatorStopPoll();
+        if (job.autoSync && !creatorState.autoSyncConsumed) creatorConsumeAutoSync(job.autoSync);
         if (!creatorState.metaTouched) {
             document.getElementById('creatorArtist').value = job.artist || '';
             document.getElementById('creatorTitle').value = job.title || '';
@@ -1082,6 +1098,7 @@
         document.getElementById('creatorPreviewSourceBtn').disabled = !job.hasSource;
         document.getElementById('creatorPreviewInstBtn').disabled = !job.hasInstrumental;
         document.getElementById('creatorSaveBtn').disabled = !job.hasInstrumental;
+        document.getElementById('creatorSkipBtn').disabled = !job.hasSource;
         if (job.hasInstrumental) {
             creatorSetStatus('Instrumental ready. Import the lyrics, tap sync, and save.');
             creatorLoadAudio('instrumental');
@@ -1097,6 +1114,55 @@
         const data = await res.json().catch(() => ({}));
         if (!res.ok) { creatorSetStatus(data.error || 'Vocal removal could not be started.', true); return; }
         creatorPollStart();
+    }
+    function creatorKaraokeToggleChanged() {
+        const on = document.getElementById('creatorKaraokeToggle').checked;
+        document.getElementById('creatorSkipBtn').classList.toggle('hidden', !on);
+        document.getElementById('creatorAutoSyncBtn').classList.toggle('hidden', !on);
+    }
+    async function creatorSkipVocals() {
+        if (!creatorState.jobId) return;
+        const res = await adminFetch(creatorVenuePath('creator/jobs/' + encodeURIComponent(creatorState.jobId) + '/skip-vocals'), { method: 'POST' });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) { creatorSetStatus(data.error || 'Skip could not be applied.', true); return; }
+        creatorSetStatus('Using the extracted audio as the instrumental. Import the lyrics, then auto-sync or tap sync.');
+        creatorPollStart();
+    }
+    async function creatorAutoSync() {
+        if (!creatorState.jobId) { creatorSetStatus('Extract a track first.', true); return; }
+        const lyrics = document.getElementById('creatorLyrics').value;
+        if (!lyrics.trim()) { creatorSetStatus('Import or paste the lyrics first: auto-sync times the known lines, it does not read the words off the screen.', true); return; }
+        creatorState.autoSyncLyrics = lyrics;
+        creatorState.autoSyncConsumed = false;
+        const res = await adminFetch(creatorVenuePath('creator/jobs/' + encodeURIComponent(creatorState.jobId) + '/auto-sync'), {
+            method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ lyrics })
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) { creatorState.autoSyncConsumed = true; creatorSetStatus(data.error || 'Auto-sync could not be started.', true); return; }
+        creatorPollStart();
+    }
+    // Load a finished auto-sync draft into the tap editor:
+    // the session is rebuilt from the exact lyrics the server
+    // matched against, the matched stamps land on their
+    // lines, and lines the video never showed confidently
+    // are flagged (the ⚠ rows) for the host to tap by hand.
+    function creatorConsumeAutoSync(autoSync) {
+        creatorState.autoSyncConsumed = true;
+        if (!autoSync.usable) {
+            creatorSetStatus('Auto-sync could not read enough lyric lines off the video. Tap sync is unchanged, nothing was lost.', true);
+            return;
+        }
+        const session = KaraokeCreator.createTapSession(creatorState.autoSyncLyrics || document.getElementById('creatorLyrics').value);
+        Object.keys(autoSync.stamps || {}).forEach(k => { session.stamps[k] = autoSync.stamps[k]; });
+        creatorState.session = session;
+        creatorState.uncertain = new Set(autoSync.unmatchedLines || []);
+        document.getElementById('creatorTapBtn').disabled = false;
+        creatorRenderTap();
+        creatorRefreshLrc();
+        const extra = (autoSync.unmatchedOcr && autoSync.unmatchedOcr.length)
+            ? ' ' + autoSync.unmatchedOcr.length + ' on-screen line(s) could not be matched to the lyrics and were ignored.'
+            : '';
+        creatorSetStatus('Auto-sync draft loaded: ' + autoSync.matched.length + ' lines timed from the video. Lines marked ⚠ were not found on screen; play through and tap those by hand, then save.' + extra);
     }
     async function creatorLoadAudio(kind) {
         if (!creatorState.jobId) return;
@@ -1164,6 +1230,7 @@
         const text = document.getElementById('creatorLyrics').value;
         if (!text.trim()) { creatorSetStatus('Import or paste the lyrics first.', true); return; }
         creatorState.session = KaraokeCreator.createTapSession(text);
+        creatorState.uncertain = new Set();
         document.getElementById('creatorTapBtn').disabled = false;
         creatorRenderTap();
         creatorRefreshLrc();
@@ -1174,6 +1241,7 @@
         const audio = document.getElementById('creatorAudio');
         const idx = KaraokeCreator.tap(s, audio.currentTime || 0);
         if (idx < 0) return;
+        creatorState.uncertain.delete(idx);
         creatorRenderTap();
         creatorRefreshLrc();
     }
@@ -1187,6 +1255,7 @@
     function creatorRestartTap() {
         if (!creatorState.session) return;
         creatorState.session = KaraokeCreator.createTapSession(document.getElementById('creatorLyrics').value);
+        creatorState.uncertain = new Set();
         creatorRenderTap();
         creatorRefreshLrc();
     }
@@ -1198,7 +1267,8 @@
         box.innerHTML = s.lines.map((line, i) => {
             const stamp = s.stamps[i] === null ? '' : KaraokeCreator.formatLrcTime(s.stamps[i]);
             const cls = i === next ? 'bg-rose-100 font-bold' : (s.stamps[i] === null ? 'text-gray-400' : '');
-            return '<div class="px-1 ' + cls + '">' + (stamp ? stamp + ' ' : '') + escapeHTML(line || ' ') + '</div>';
+            const flag = creatorState.uncertain.has(i) ? ' ⚠' : '';
+            return '<div class="px-1 ' + cls + '">' + (stamp ? stamp + ' ' : '') + escapeHTML(line || ' ') + flag + '</div>';
         }).join('');
         const p = KaraokeCreator.tapProgress(s);
         document.getElementById('creatorTapProgress').textContent = p.stamped + ' of ' + p.total + ' lines stamped';
