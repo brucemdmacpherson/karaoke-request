@@ -1,5 +1,7 @@
 ## Unreleased
 
+- **Stale remembered track IDs no longer fake an attach (Ken's v3.9.67 review, P1 #3).** PR #146 healed history entries whose file path still resolves, but a remembered pick carrying only a stale track ID (an ID naming nothing in the venue's current library) was still returned as if attached, so the row looked attached until Play failed on an ID nothing could load. When the venue has a library, remembered IDs are now validated against it: a stale ID falls through to file-path resolution, then to a unique exact library match, and only when every step fails does the row land unattached, carrying the #146 `attachError` diagnostic naming the stale reference and the reason. Path-only healing is preserved, and venues with no library are unchanged (the remembered ID is trusted as before). Fixture note: `tests/direct-insert.test.js` now seeds its remembered-pick track (`lyrx:rem`) plus a second version of the same song in its fixture library, so test (b) still proves the remembered pick itself wins rather than being rescued by the unique-match fallback.
+
 # Karaoke Request System v3.9.68 - Changes (2026-12-06)
 
 Change record: `2026-12-06 | Release | GitHub Actions | workflow | v3.9.68: Version single-sourced in package.json (PR #148); Releases are cut by a workflow, not a bump PR (PR #149).`
