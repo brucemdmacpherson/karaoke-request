@@ -2173,6 +2173,37 @@ async function importXml() {
         // track, edited or not (they are not XML data).
         const prevAny = state.libraryById ? state.libraryById.get(rec.id) : null;
         if (prevAny && prevAny.syncOffsetMs) rec.syncOffsetMs = clampSyncMs(prevAny.syncOffsetMs);
+        // The player's own values survive a re-import too.
+        // The import rebuilds every record from the XML and
+        // replaces the whole library with the result, so
+        // anything the XML does not carry would be silently
+        // wiped: a host-typed key (keyManual) must win over
+        // the XML pitch_key (Bop To The Top's XML key is
+        // blank: the host's typed key was the only one it
+        // would ever have, and a re-import erased it), a
+        // host-typed BPM likewise, and detected BPM/key
+        // values plus the analysis stamps carry so a
+        // re-import neither loses the detector's work nor
+        // re-runs it over the whole library. An imported
+        // pitch_key still wins over a merely detected key:
+        // when LYRX itself gains a key, the import is the
+        // authority for that field.
+        if (prevAny) {
+            if (prevAny.keyManual && trackHasKey(prevAny)) {
+                rec.lyrxPitchKey = prevAny.lyrxPitchKey;
+                rec.keyManual = true;
+            } else if (!trackHasKey(rec) && trackHasKey(prevAny)) {
+                rec.lyrxPitchKey = prevAny.lyrxPitchKey;
+                if (prevAny.keyManual) rec.keyManual = true;
+            }
+            if (trackHasBpm(prevAny)) {
+                rec.bpm = prevAny.bpm;
+                rec.bpmManual = !!prevAny.bpmManual;
+            }
+            if (prevAny.autoAnalysed) rec.autoAnalysed = true;
+            const prevVer = Number(prevAny.analysisVersion);
+            if (isFinite(prevVer) && prevVer > 0) rec.analysisVersion = Math.floor(prevVer);
+        }
         if (rec.ostatus === '1') {
             // KCP streaming track: no local file by definition.
             rec.missing = true;
@@ -2315,6 +2346,18 @@ function sanitiseTrack(rec) {
     const analysisVer = Number(rec ? rec.analysisVersion : NaN);
     if (isFinite(analysisVer) && analysisVer > 0) out.analysisVersion = Math.floor(analysisVer);
     else delete out.analysisVersion;
+    // A host-typed key (the KEY row edit) is marked keyManual,
+    // the key's mirror of bpmManual: the mark is what tells
+    // the LYRX re-import merge that this pitch_key is the
+    // host's own value and must win over the XML's, and what
+    // tells detection to leave the field alone even if the
+    // value itself is ever lost. The mark only rides a record
+    // that actually carries a key; a mark with no key is
+    // dropped here so it can never strand a blank field
+    // against the detector.
+    const keyVal = Number(rec ? rec.lyrxPitchKey : NaN);
+    if (rec && rec.keyManual && isFinite(keyVal) && keyVal >= 1 && keyVal <= 12) out.keyManual = true;
+    else delete out.keyManual;
     return out;
 }
 
@@ -2664,6 +2707,12 @@ function loadLog(event, detail) {
 //                           itself a new track, so local filler
 //                           logs each file as "filler started")
 //   filler error            filler=<kind>; error=<what went wrong>
+//   filler sdk heal start   reason=<typed SDK failure code>;
+//                           source=<who asked>
+//   filler sdk heal ok      stagingMs=<ms the rebuild took>
+//   filler sdk heal failed  error=<what the rebuild hit>
+//   filler sdk not ready    device dropped, will reconnect on
+//                           next start; device=<spotify device id>
 //
 // Sources: auto-start (song ended / filler track ended / boot
 // resume / silence cutover), manual (the player's Start/Stop
@@ -3332,8 +3381,9 @@ function maybeAnalyseTrack(track, audioBuffer) {
                     '; confidence=' + result.bpm.confidence.toFixed(2) + '; track=' + label);
             }
             let keyMissLogged = false;
-            if (result && result.key && !trackHasKey(track)) {
+            if (result && result.key && !trackHasKey(track) && !track.keyManual) {
                 track.lyrxPitchKey = result.key.key;
+                track.keyManual = false;
                 changed = true;
                 loadLog('key detected', 'key=' + (KeyName ? KeyName.keyName(result.key.key) : result.key.key) +
                     '; confidence=' + result.key.confidence.toFixed(2) + '; track=' + label);
@@ -3404,13 +3454,16 @@ async function setManualBpm(trackId, value) {
 
 // The host's own key for a track (same row edit): a note
 // name ('Bb', 'F#') or a number 1-12, saved into the same
-// lyrxPitchKey field the import uses. Detection only fills
-// blanks, so a manual key is never replaced.
+// lyrxPitchKey field the import uses. The value is marked
+// keyManual: detection only fills blanks, and the re-import
+// merge treats a marked key as the host's own, so neither
+// ever replaces it.
 async function setManualKey(trackId, input) {
     const track = state.libraryById ? state.libraryById.get(trackId) : null;
     const v = (KeyName && KeyName.parseKeyInput) ? KeyName.parseKeyInput(input) : null;
     if (!track || !v) return false;
     track.lyrxPitchKey = v;
+    track.keyManual = true;
     try { await DB.putTrack(sanitiseTrack(track)); } catch (e) {}
     pushTrackToServer(track);
     markBackupDirty();
@@ -3621,6 +3674,22 @@ function autoMarkSungAt90() {
     c.autoSung = true;
     const res = state.queue.markSung(c.item.queueId);
     if (!res) return; // already sung (the dashboard beat us to it)
+    // The performance counts (Bruce, Dec 5, 2026): report it,
+    // so a later replay of this same queue item adds to the
+    // singer's history count instead of only ever counting the
+    // attach. Once per stage occupancy: perfCounted lives on
+    // the track object, which a fresh load replaces, and the
+    // track-end path below defers to this emit (its markSung
+    // finds the item already sung). A play that is stopped and
+    // restarted before 90% emits nothing here or anywhere: it
+    // is the same performance, and only its finish counts.
+    if (!c.perfCounted) {
+        c.perfCounted = true;
+        // Guarded: the diagnostics/test harnesses that drive
+        // this function in isolation do not all provide the
+        // history sender; in the player it is always defined.
+        if (typeof sendHistoryEvent === 'function') sendHistoryEvent('performed', c.item, null);
+    }
     saveQueueSession();
     refreshQueue();
     // Push the mark to the server at once instead of waiting
@@ -3759,6 +3828,24 @@ async function onTrackEnded() {
     }
     if (finished.item && finished.item.queueId) {
         const res = state.queue.markSung(finished.item.queueId);
+        // The performance counts (Bruce, Dec 5, 2026): the
+        // track reached its end on stage, so report it, once
+        // for this stage occupancy. When markSung finds the
+        // item already sung (res === null), the 90% auto-mark
+        // got there first during this same play and already
+        // reported the performance (perfCounted is on the track
+        // object both paths share), or the host marked it sung
+        // from the dashboard before it ever reached the
+        // player's sung bar, which reports nothing. A load that
+        // fails, a seek, and a stopped-and-restarted play never
+        // reach this line for the unfinished attempt, so none
+        // of them can inflate the count.
+        if (res && !finished.perfCounted) {
+            finished.perfCounted = true;
+            // Guarded for the same reason as the 90% auto-mark:
+            // isolated harnesses may not provide the sender.
+            if (typeof sendHistoryEvent === 'function') sendHistoryEvent('performed', finished.item, null);
+        }
         saveQueueSession();
         refreshQueue();
         // v3.9.57: a karaoke track ending is the genuine new idle
@@ -5074,6 +5161,15 @@ function setPendingReason(requestId, reason) {
 // item's initials exactly as entered by the singer or the host;
 // the player never derives them from the name.
 //
+// Dec 5, 2026: performances count too. The attach counts the
+// performance the item was queued for; when the SAME queue
+// item is performed again (a replay, an encore, a later
+// session), the player sends a 'performed' event at the moment
+// the performance finishes by the player's own sung rule (the
+// track end in onTrackEnded, or the 90% auto-mark), and the
+// server adds it to the entry's count. See recordPerformance
+// in server.js for the counting and dedupe rules.
+//
 // v3.9.57: the send is NOT fire-and-forget any more. Up to
 // v3.9.56 sendHistoryEvent made one POST and swallowed every
 // failure, and it silently dropped the event when the link or
@@ -5102,21 +5198,41 @@ function persistHistoryOutbox() {
 function enqueueHistoryEvent(evt) {
     if (!evt || !evt.queueId || !evt.body) return;
     if (!Array.isArray(state.historyOutbox)) state.historyOutbox = [];
+    // Events belong to one queue item, and a queue item is the
+    // queueId AND its singer: queueIds are reused once an item
+    // leaves the queue, so coalescing by the id alone could let
+    // one singer's pending delete swallow a different singer's
+    // attach for a reused id, or a retried attach replace a
+    // different singer's event. The server scopes its history
+    // upserts the same way (see recordAttachedHistory in
+    // server.js).
+    const keyOf = (e) => String((e.body && e.body.name) || '').trim().toLowerCase() + '|' + String((e.body && e.body.initials) || '').trim().toLowerCase();
+    const sameItem = (e) => e.queueId === evt.queueId && keyOf(e) === keyOf(evt);
     if (evt.type === 'manual-delete') {
-        // A manual delete is terminal for the item: an attach or
-        // track change still waiting for it must never land
-        // after the delete (the server tombstones the queueId
-        // too), so the delete replaces everything queued for it.
-        state.historyOutbox = state.historyOutbox.filter(e => e.queueId !== evt.queueId);
+        // A manual delete is terminal for the item: an attach, a
+        // track change, or a performance report still waiting
+        // for it must never land after the delete (the server
+        // tombstones the queueId too), so the delete replaces
+        // everything queued for the same item.
+        state.historyOutbox = state.historyOutbox.filter(e => !sameItem(e));
+        state.historyOutbox.push(evt);
+    } else if (evt.type === 'performed') {
+        // A performance report is never coalesced: each one is
+        // a distinct performance carrying its own
+        // performanceId (the server dedupes a re-send of the
+        // same event), and a later attach must not replace it
+        // in place. A pending manual delete for the item
+        // swallows it, as for an attach.
+        if (state.historyOutbox.some(e => e.type === 'manual-delete' && sameItem(e))) return;
         state.historyOutbox.push(evt);
     } else {
-        // A pending manual-delete for the item swallows a later
+        // A pending manual delete for the item swallows a later
         // attach outright. Otherwise the newest attach /
-        // track-changed replaces a pending one in place (the
-        // server upserts by queueId, so only the latest state
-        // of the item matters).
-        if (state.historyOutbox.some(e => e.queueId === evt.queueId && e.type === 'manual-delete')) return;
-        const idx = state.historyOutbox.findIndex(e => e.queueId === evt.queueId);
+        // track-changed replaces a pending one for the same
+        // item in place (the server upserts, so only the latest
+        // state of the item matters).
+        if (state.historyOutbox.some(e => e.type === 'manual-delete' && sameItem(e))) return;
+        const idx = state.historyOutbox.findIndex(e => (e.type === 'attach' || e.type === 'track-changed') && sameItem(e));
         if (idx >= 0) state.historyOutbox[idx] = evt;
         else state.historyOutbox.push(evt);
     }
@@ -5131,6 +5247,13 @@ function scheduleHistoryRetry() {
         historyFlushTimer = null;
         flushHistoryOutbox();
     }, historyRetryMs);
+    // A background retry must never be the thing keeping a
+    // host process alive on its own. In the browser setTimeout
+    // returns a number and this is a no-op; under Node (the
+    // test harnesses run this file in a vm) the timer object
+    // gets unref'd so a drained test can exit while a retry
+    // is still pending.
+    if (historyFlushTimer && typeof historyFlushTimer.unref === 'function') historyFlushTimer.unref();
 }
 
 async function flushHistoryOutbox() {
@@ -5181,21 +5304,30 @@ async function restoreHistoryOutbox() {
 function sendHistoryEvent(type, item, track) {
     if (!item || !item.queueId) return;
     const p = (typeof item.pitch === 'number' && !isNaN(item.pitch)) ? Math.max(-5, Math.min(5, item.pitch)) : 0;
+    const body = {
+        type,
+        queueId: item.queueId,
+        name: item.singer || '',
+        initials: item.initials || '',
+        artist: item.artist || '',
+        title: item.title || '',
+        pitch: p,
+        singers: item.singers || 1,
+        trackId: item.trackId || null,
+        filePath: track ? (track.lyrxPath || '') : ''
+    };
+    if (type === 'performed') {
+        // One id per performance, minted at this single emit
+        // and carried in the outbox body, so every retry of
+        // this event (including after a tab reload) reports
+        // the SAME performance and the server counts it once;
+        // the next performance of the item mints a fresh id.
+        body.performanceId = item.queueId + '@' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8);
+    }
     enqueueHistoryEvent({
         type,
         queueId: item.queueId,
-        body: {
-            type,
-            queueId: item.queueId,
-            name: item.singer || '',
-            initials: item.initials || '',
-            artist: item.artist || '',
-            title: item.title || '',
-            pitch: p,
-            singers: item.singers || 1,
-            trackId: item.trackId || null,
-            filePath: track ? (track.lyrxPath || '') : ''
-        }
+        body
     });
 }
 
@@ -5966,6 +6098,12 @@ async function setFiller(on) {
         // v3.9.57: turning the filler on by hand is a fresh
         // instruction: it clears the manual-stop latch.
         state.fillerStopLatch = false;
+        // Dec 5, 2026: a fresh manual start (this button or
+        // the dashboard command, which routes through here)
+        // also re-arms the one automatic SDK heal, so a host
+        // who asks again after a failed heal gets the heal
+        // with the new start.
+        spotifyHealAttempted = false;
         // If a filler track is fading out (a recent Stop), wait
         // for it to finish, then start; otherwise the mode is on
         // but nothing plays.
@@ -6291,6 +6429,66 @@ function armSpotifyGestureActivation() {
     document.addEventListener('keydown', activate);
 }
 
+// Dec 5, 2026: the SDK self-heal guard. A filler start
+// whose staging fails with the SDK load/connect class gets
+// ONE automatic heal (see healSpotifySdk) per start chain;
+// this flag is what makes it one. It resets when a connect
+// succeeds (a later, separate wedge may heal again) and on
+// a fresh manual start (setFiller(true): the host asking
+// again is a new instruction). The song-end handler's own
+// single retry re-enters the start with the flag still set
+// after a failed heal, so it can never stack a second heal
+// on top of the first.
+let spotifyHealAttempted = false;
+
+// The healable failure class: the typed errors the wrapper
+// (lib/spotify.js) puts on SDK script-load and connect
+// failures. Everything else (not linked, not Premium, an
+// empty playlist, a Web API error, a token rejection) keeps
+// today's behaviour and never heals; authentication errors
+// reach the app as SDK events through onError, not as
+// connect() rejections, so they never classify as healable
+// either.
+function isSdkHealableError(e) {
+    return !!(e && typeof e.code === 'string' && e.code.indexOf('SDK_') === 0);
+}
+
+// Dec 5, 2026: rebuild the Spotify SDK from scratch after
+// a load/connect failure: disconnect the failed wrapper
+// (so its half-built Player cannot leak another "Karaoke
+// Player Filler" Connect device), drop the app-side player
+// and device id, and connect again through the normal
+// path. The wrapper's fresh script load is a genuinely
+// new fetch now (the failed script element was removed),
+// which is the one condition a plain retry never changed
+// in Bruce's Dec 5 test: three identical timeouts, dead
+// air, only a tab reload recovered. Tokens are untouched:
+// the rebuild rides the client's ensureToken() exactly
+// like any connect, and a heal failure never clears them.
+// Returns true when the rebuilt player is ready.
+async function healSpotifySdk(err) {
+    const startedAt = Date.now();
+    fillerLog('sdk heal start', 'reason=' + (err && err.code ? err.code : 'SDK_ERROR') + '; source=' + fillerSourceForLog());
+    const stale = state.spotifyPlayer;
+    state.spotifyPlayer = null;
+    state.spotifyDeviceId = null;
+    if (stale) {
+        try { await stale.disconnect(); } catch (e) {}
+    }
+    try {
+        const deviceId = await ensureSpotifyPlayer();
+        if (!deviceId) {
+            fillerLog('sdk heal failed', 'error=Spotify player is not ready yet');
+            return false;
+        }
+        fillerLog('sdk heal ok', 'stagingMs=' + (Date.now() - startedAt));
+        return true;
+    } catch (e) {
+        fillerLog('sdk heal failed', 'error=' + (e && e.message ? e.message : e));
+        return false;
+    }
+}
+
 async function ensureSpotifyPlayer() {
     armSpotifyGestureActivation();
     if (state.spotifyPlayer && state.spotifyDeviceId) return state.spotifyDeviceId;
@@ -6302,11 +6500,34 @@ async function ensureSpotifyPlayer() {
         },
         volume: state.volume,
         onReady: (deviceId) => { state.spotifyDeviceId = deviceId; },
+        onNotReady: (droppedId) => {
+            // Dec 5, 2026: the SDK dropped the device. The
+            // wrapper nulled only its own internal id, so
+            // without this the fast path above kept handing
+            // out the dead state.spotifyDeviceId forever and
+            // no start ever reconnected. Clear the app-side
+            // pair (only when the dropped id is the one the
+            // state holds; a stale wrapper's late event must
+            // not clear a newer connection) and log it, so
+            // the next start reconnects through the normal
+            // path.
+            if (!droppedId || (state.spotifyDeviceId && state.spotifyDeviceId !== droppedId)) return;
+            const stale = state.spotifyPlayer;
+            state.spotifyPlayer = null;
+            state.spotifyDeviceId = null;
+            if (stale) {
+                try { stale.disconnect(); } catch (e) {}
+            }
+            fillerLog('sdk not ready', 'device dropped, will reconnect on next start; device=' + droppedId);
+        },
         onStateChange: onSpotifyPlayerState,
         onError: (msg) => { spotifySetStatus('Spotify player: ' + msg); }
     });
     const deviceId = await sdk.connect();
     state.spotifyPlayer = sdk;
+    // A successful connect re-arms the one automatic heal
+    // for the next separate failure (see spotifyHealAttempted).
+    spotifyHealAttempted = false;
     return deviceId;
 }
 
@@ -6362,7 +6583,12 @@ async function stageSpotifyFiller(forPreload) {
     // start has taken effect.
     const prevUri = lastSpotifyFillerTrackUri;
     const client = spotifyClient();
-    try {
+    // Dec 5, 2026: the staging body runs through this inner
+    // function so a failed attempt can be re-run once after
+    // an SDK heal (see the catch below), with every gate and
+    // land-time re-check applying to the healed attempt
+    // exactly as to the first.
+    const attemptStage = async () => {
         const deviceId = await ensureSpotifyPlayer();
         if (!deviceId) {
             if (!forPreload) {
@@ -6451,7 +6677,31 @@ async function stageSpotifyFiller(forPreload) {
             label = 'Liked Songs';
         }
         return { client, deviceId, prevUri, playSpec, label, playlistId };
+    };
+    try {
+        return await attemptStage();
     } catch (e) {
+        // Dec 5, 2026: ONE automatic heal for the SDK
+        // load/connect failure class, then a hard stop. The
+        // heal rebuilds the SDK from scratch (the one thing
+        // a plain retry never changed in Bruce's Dec 5 test)
+        // and the healed attempt re-runs the whole staging
+        // body, so the land-time re-checks above remain the
+        // last word before any play call: a karaoke load
+        // that began during the heal still abandons the
+        // start at the re-check, and a pre-load whose slot
+        // was cancelled meanwhile is dropped by the caller's
+        // slot checks as usual. A second failure of any kind
+        // falls through to the ordinary error path below,
+        // exactly as today: the start returns null and the
+        // callers produce their usual skipped / dead-air
+        // lines. The heal never touches the stop latch.
+        if (isSdkHealableError(e) && !spotifyHealAttempted) {
+            spotifyHealAttempted = true;
+            if (await healSpotifySdk(e)) {
+                try { return await attemptStage(); } catch (e2) { e = e2; }
+            }
+        }
         if (!forPreload) {
             fillerLog('error', 'filler=spotify; error=' + (e && e.message ? e.message : e));
             spotifyFillerStatus('Spotify filler could not start: ' + (e && e.message ? e.message : e));
@@ -7199,8 +7449,13 @@ function bindSetting(id, key, parse) {
 // input; Enter or blur saves (through setManualBpm /
 // setManualKey, so the value lands on the track record as a
 // manual value detection never replaces), Escape cancels.
-// Only a loaded karaoke track can be edited.
-function wireMetaEdit(labelId, editId, commit) {
+// Only a loaded karaoke track can be edited. A save the
+// setter rejects (text that is not a usable value) is NOT
+// silent: it is logged and the status line says so, because
+// a refusal the host cannot see reads as "it refused to
+// save" with nothing to go on (Bruce, Dec 5, 2026: a typed
+// key for Bop To The Top vanished with no trace in the log).
+function wireMetaEdit(labelId, editId, commit, noun) {
     const label = $(labelId);
     const input = $(editId);
     if (!label || !input) return;
@@ -7212,7 +7467,12 @@ function wireMetaEdit(labelId, editId, commit) {
     let openedWith = null;
     label.addEventListener('click', () => {
         const c = state.current;
-        if (!c || !c.trackId || isFillerCurrent()) return;
+        if (!c || !c.trackId || isFillerCurrent()) {
+            loadLog(noun + ' edit unavailable', !c || !c.trackId
+                ? 'no karaoke track is loaded'
+                : 'the filler is on stage, not a karaoke track');
+            return;
+        }
         input.value = (label.textContent && label.textContent !== '-') ? label.textContent : '';
         openedWith = input.value;
         label.style.display = 'none';
@@ -7226,7 +7486,16 @@ function wireMetaEdit(labelId, editId, commit) {
         const value = input.value;
         input.style.display = 'none';
         label.style.display = '';
-        if (save && c && c.trackId && value.trim() !== (openedWith || '').trim()) await commit(c.trackId, value);
+        if (save && c && c.trackId && value.trim() !== (openedWith || '').trim()) {
+            const savedOk = await commit(c.trackId, value);
+            if (!savedOk) {
+                loadLog(noun + ' edit rejected', 'input=' + JSON.stringify(value) +
+                    '; track=' + ((c.artist ? c.artist + ' - ' : '') + (c.title || c.trackId)));
+                setStatus(noun === 'KEY'
+                    ? '"' + value + '" is not a key I can save. Use a note name (Eb, F#) or a number 1-12.'
+                    : '"' + value + '" is not a BPM I can save. Use a number between 20 and 400.');
+            }
+        }
         waveformDrawnSig = '';
         drawWaveform();
     };
@@ -7238,8 +7507,8 @@ function wireMetaEdit(labelId, editId, commit) {
 }
 
 function wireUI() {
-    wireMetaEdit('bpmLabel', 'bpmEdit', (trackId, v) => setManualBpm(trackId, v));
-    wireMetaEdit('keyLabel', 'keyEdit', (trackId, v) => setManualKey(trackId, v));
+    wireMetaEdit('bpmLabel', 'bpmEdit', (trackId, v) => setManualBpm(trackId, v), 'BPM');
+    wireMetaEdit('keyLabel', 'keyEdit', (trackId, v) => setManualKey(trackId, v), 'KEY');
     $('pickFolderBtn').addEventListener('click', async () => {
         if (await pickFolder()) {
             await restoreXmlHandle();

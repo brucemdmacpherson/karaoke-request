@@ -959,24 +959,89 @@ function recordSungHistory(h, item, venue) {
 // written when a track is ATTACHED to a queue item (the host
 // accepts a request and picks the track, or adds a track from
 // the library for a singer), not when the song is sung. The
-// entry is keyed to the queue item (venueId + queueId), so a
-// later track change updates the SAME entry and a manual queue
-// delete removes exactly that entry; an item that leaves the
-// queue any other way (sung, rotation rollover, whole-queue
-// clear) keeps its entry. Initials are stored exactly as they
-// ride the queue item (entered by the singer or the host);
-// they are never derived from the name here. The upsert makes
-// a repeated attach event for the same queue item harmless:
-// it can never create a duplicate entry.
+// entry is keyed to the queue item, so a later track change
+// updates the SAME entry and a manual queue delete removes
+// exactly that entry; an item that leaves the queue any other
+// way (sung, rotation rollover, whole-queue clear) keeps its
+// entry. Initials are stored exactly as they ride the queue
+// item (entered by the singer or the host); they are never
+// derived from the name here. The upsert makes a repeated
+// attach event for the same queue item harmless: it can never
+// create a duplicate entry.
+//
+// Identity rule (Dec 5, 2026): a queue item is identified by
+// venueId + queueId + singer + song, NOT by the queueId alone.
+// QueueIds are minted by a per-queue counter and ARE reused:
+// once an item has left the queue and the sung list, a later
+// item (another singer, another night) can mint the same id.
+// Keying the upsert on the id alone let a reused id find the
+// previous item's entry and rewrite its song in place while
+// keeping the previous singer's name on it: Jordan's Bop To
+// The Top landed in Becky's history that way, and Jordan got
+// no entry at all (Bruce's live tests, Dec 5, 2026). So an
+// attach that finds an entry under its queueId only updates it
+// when the singer AND the song also match (a track change
+// keeps both: the new version's title is the same song modulo
+// version tags, see sameSongTitle). Otherwise the id was
+// reused: the old entry is detached (its queueId is dropped,
+// so it stands as that singer's own plain history record and
+// can never be rewritten or removed by the new item's events)
+// and a fresh entry is created for the item the event actually
+// describes. A detached entry remembers the id it lost
+// (formerQueueId): a late retry of the ORIGINAL item's attach
+// (the outbox re-sending after a reload) re-keys its own entry
+// instead of creating a second one, so two items that held
+// the same id in overlapping windows still leave exactly one
+// entry each. Every write stamps updatedAt, which is what the
+// remembered pick reads as "the pick the host last settled
+// on" (see rememberedPickFor).
 function recordAttachedHistory(h, ev, venue) {
     const queueId = String(ev.queueId || '').slice(0, 100);
     if (!queueId) return null;
-    const existing = h.history.find(e => e && e.queueId === queueId && String(e.venueId) === String(venue.id));
+    const key = singerKey(ev.name, ev.initials);
+    const held = h.history.find(e => e && e.queueId === queueId && String(e.venueId) === String(venue.id));
+    // The detach below guards a queueId CLAIM. What
+    // "belongs to this item" means depends on the event:
+    //   - attach: singer AND song must match. Anything else
+    //     means the id was reused and the held entry is a
+    //     previous item's, not this item's to rewrite.
+    //   - track-changed: the item's own instruction to
+    //     re-point its entry (the dashboard change-file
+    //     mirror op lands here too). A change-file never
+    //     changes the singer, so a SINGER match is enough
+    //     and the rewrite further down follows the entry in
+    //     place, even across a song change; a singer
+    //     mismatch means the id has moved on to another
+    //     singer's item and the entry is not this item's.
+    if (held) {
+        const singerMatch = singerKey(held.name, held.initials) === key;
+        const follows = ev.type === 'track-changed'
+            ? singerMatch
+            : singerMatch && sameSongTitle(held.title, ev.title);
+        if (!follows) {
+            held.formerQueueId = queueId;
+            delete held.queueId;
+        }
+    }
+    let existing = h.history.find(e => e && e.queueId === queueId && String(e.venueId) === String(venue.id));
+    if (!existing) {
+        const detached = h.history
+            .filter(e => e && !e.queueId && e.formerQueueId === queueId && String(e.venueId) === String(venue.id) && singerKey(e.name, e.initials) === key && sameSongTitle(e.title, ev.title))
+            .sort((a, b) => String(b.updatedAt || b.sungAt || '').localeCompare(String(a.updatedAt || a.sungAt || '')))[0];
+        if (detached) {
+            detached.queueId = queueId;
+            delete detached.formerQueueId;
+            existing = detached;
+        }
+    }
     if (existing) {
-        // Track change (or a repeated attach): follow the item's
-        // current track. sungAt stays the attach time. A new
+        // Track change (or a repeated attach) for the SAME
+        // item: follow the item's current track and singer
+        // spelling. sungAt stays the attach time. A new
         // trackId drops the old file path unless the event
         // carries the new one, so the pair never disagrees.
+        existing.name = String(ev.name || '').slice(0, 60);
+        existing.initials = String(ev.initials || '').slice(0, 20);
         existing.artist = String(ev.artist || '').slice(0, 200);
         existing.title = String(ev.title || '').slice(0, 200);
         if (ev.trackId) {
@@ -984,6 +1049,7 @@ function recordAttachedHistory(h, ev, venue) {
             if (ev.filePath) existing.filePath = String(ev.filePath).slice(0, 500);
             else delete existing.filePath;
         }
+        existing.updatedAt = new Date().toISOString();
         saveHost(h.accountId);
         return existing;
     }
@@ -997,11 +1063,71 @@ function recordAttachedHistory(h, ev, venue) {
         venueId: venue.id,
         venueName: venue.name,
         sungAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
         queueId
     };
     if (ev.trackId) entry.trackId = String(ev.trackId).slice(0, 100);
     if (ev.filePath) entry.filePath = String(ev.filePath).slice(0, 500);
     h.history.push(entry);
+    saveHost(h.accountId);
+    return entry;
+}
+// Performance counting (Bruce's decision, Dec 5, 2026): a
+// re-sing counts. The attach writes the entry, and its base
+// count of 1 stands for the performance the item was queued
+// for; each LATER performance of the same queue item (a replay
+// from the sung list, an encore, the same item played again in
+// a later session) arrives as a 'performed' event from the
+// player and adds one to the entry's plays (the history views
+// sum plays per entry; see /api/history). The player sends a
+// performed event only when the item actually reached the
+// stage and finished by the player's own sung rule (the track
+// end, or the 90% auto-mark), never for a load that failed or
+// a play that was stopped and restarted, and each performance
+// carries a unique performanceId so a re-send of the same
+// event (the outbox retrying after a reload) can never count
+// it twice. The first performed event for an entry only claims
+// the base count (the attach already counted that
+// performance); later ones increment. The track the
+// performance actually used is the truth, so it follows onto
+// the entry (and onto the remembered pick) like a track
+// change. An entry the attach never created (its event was
+// lost outright, and the item is no longer in the queue for
+// the sync backfill) is created from the performed event
+// itself, so the performance is not lost; the endpoint
+// refuses that creation for a tombstoned queueId, where a
+// manual delete already landed.
+function recordPerformance(h, ev, venue) {
+    const queueId = String(ev.queueId || '').slice(0, 100);
+    if (!queueId) return null;
+    const key = singerKey(ev.name, ev.initials);
+    const entry = h.history.find(e => e && e.queueId === queueId && String(e.venueId) === String(venue.id) && singerKey(e.name, e.initials) === key);
+    if (!entry) {
+        const created = recordAttachedHistory(h, ev, venue);
+        if (!created) return null;
+        const pid = String(ev.performanceId || '').slice(0, 120);
+        created.performanceIds = pid ? [pid] : [];
+        created.sungAt = new Date().toISOString();
+        created.updatedAt = created.sungAt;
+        saveHost(h.accountId);
+        return created;
+    }
+    const pid = String(ev.performanceId || '').slice(0, 120);
+    if (!Array.isArray(entry.performanceIds)) entry.performanceIds = [];
+    if (pid && entry.performanceIds.includes(pid)) return entry;
+    if (entry.performanceIds.length === 0) {
+        if (pid) entry.performanceIds.push(pid);
+    } else {
+        entry.plays = Math.max(1, parseInt(entry.plays, 10) || 1) + 1;
+        if (pid) entry.performanceIds.push(pid);
+    }
+    if (entry.performanceIds.length > 25) entry.performanceIds = entry.performanceIds.slice(-25);
+    if (ev.trackId) {
+        entry.trackId = String(ev.trackId).slice(0, 100);
+        if (ev.filePath) entry.filePath = String(ev.filePath).slice(0, 500);
+    }
+    entry.sungAt = new Date().toISOString();
+    entry.updatedAt = entry.sungAt;
     saveHost(h.accountId);
     return entry;
 }
@@ -1037,11 +1163,26 @@ function noteManualDeleteTombstone(state, queueId) {
 // The manual-delete counterpart: drop the history entry keyed
 // to one queue item (this venue only). Entries recorded any
 // other way carry no queueId and are never touched by this.
-function removeAttachedHistory(h, queueId, venue) {
+// When the caller knows the deleted item's singer (the
+// player-history event body, the dashboard remove's mirror
+// item), the removal is scoped to that singer, so deleting an
+// item whose queueId was reused can never remove the previous
+// item's entry (see the identity rule in
+// recordAttachedHistory); it also reaches the item's entry
+// when a reuse race already detached it (formerQueueId).
+// Without a singer, the queueId alone decides, as it always
+// has.
+function removeAttachedHistory(h, queueId, venue, singer) {
     const qid = String(queueId || '').slice(0, 100);
     if (!qid) return 0;
+    const key = singer && String(singer.name || '').trim() ? singerKey(singer.name, singer.initials) : null;
     const before = h.history.length;
-    h.history = h.history.filter(e => !(e && e.queueId === qid && String(e.venueId) === String(venue.id)));
+    h.history = h.history.filter(e => {
+        if (!e || String(e.venueId) !== String(venue.id)) return true;
+        if (e.queueId === qid && (!key || singerKey(e.name, e.initials) === key)) return false;
+        if (key && e.formerQueueId === qid && singerKey(e.name, e.initials) === key) return false;
+        return true;
+    });
     const removed = before - h.history.length;
     if (removed) saveHost(h.accountId);
     return removed;
@@ -1851,6 +1992,12 @@ function cleanLibraryBackupRecord(t) {
         out.bpm = Math.round(bpmVal * 100) / 100;
         out.bpmManual = !!t.bpmManual;
     }
+    // A host-typed key (keyManual, the key's mirror of
+    // bpmManual): the mark must survive the server file, or a
+    // player that restores its library from this file loses
+    // the one fact that makes the re-import merge protect
+    // the typed key against the XML pitch_key.
+    if (t.keyManual) out.keyManual = true;
     // Per-track sync offset, clamped to the slider range the
     // player's lib/sync.js enforces (-300..+300 ms).
     const syncVal = Number(t.syncOffsetMs);
@@ -2084,14 +2231,19 @@ app.post('/api/admin/venues/:id/player-sync', requireAdmin, (req, res) => {
     // still records nothing, and a queueId the host manually
     // deleted is tombstoned (see manualDeleteTombstones) so a
     // sync already in flight at delete time cannot resurrect
-    // its entry.
+    // its entry. The "already has an entry" test is scoped to
+    // the item's singer as well as its queueId: queueIds are
+    // reused, and an entry another singer holds under the same
+    // id is not this item's entry (recordAttachedHistory
+    // detaches it and creates this item's own when the backfill
+    // lands).
     {
         const tombstones = manualDeleteTombstones(state);
         state.deletedQueueIds = tombstones;
         const tombstoned = new Set(tombstones.map(d => String(d.queueId)));
         for (const q of state.queue) {
             if (!q.queueId || !q.trackId || tombstoned.has(q.queueId)) continue;
-            const exists = found.h.history.some(e => e && e.queueId === q.queueId && String(e.venueId) === String(venue.id));
+            const exists = found.h.history.some(e => e && e.queueId === q.queueId && String(e.venueId) === String(venue.id) && singerKey(e.name, e.initials) === singerKey(q.singer, q.initials));
             if (exists) continue;
             recordAttachedHistory(found.h, {
                 queueId: q.queueId,
@@ -2198,11 +2350,12 @@ app.get('/api/admin/venues/:id/player-inbox', requireAdmin, (req, res) => {
 // v3.9.11: remembered pick. When the host Accepts a pending
 // request, the player asks whether this singer sang this song
 // before and, if so, which exact karaoke file the host picked
-// for them. The most recent history entry with a trackId wins;
-// the player then adds that track with one click and no version
-// dialog. An entry without a trackId (sung before the file was
-// recorded, or from the local queue) is skipped, and a singer
-// with no matching entry gets { found: false }.
+// for them. The history entry with the most recent activity
+// wins (see rememberedPickFor); the player then adds that
+// track with one click and no version dialog. An entry without
+// a trackId (sung before the file was recorded, or from the
+// local queue) is skipped, and a singer with no matching entry
+// gets { found: false }.
 app.get('/api/admin/venues/:id/remembered-pick', requireAdmin, (req, res) => {
     const found = ownPlayerVenue(req, res);
     if (!found) return;
@@ -2698,10 +2851,25 @@ function acceptRequestCommandFor(item, requestId) {
 // it, so a history add the dashboard did not attach a track to
 // still reuses the exact file the singer sang last time.
 // Returns the history entry, or null when no entry carries a track.
+//
+// "Most recent" is by last ACTIVITY on the entry (updatedAt,
+// which every attach / track change / performance stamps; the
+// attach time for an entry never touched again), not by where
+// the entry sits in the history array. Entries are per queue
+// item and are updated in place, so array order is creation
+// order: when Bruce changed DJ Bruce's Walking In Memphis to
+// SC8397-02, the change updated the entry of the item he
+// changed, but a later-created entry for the same song still
+// carried the older pick and won an array-order scan, so the
+// next add offered the wrong disc again and he had to re-link
+// it by hand (Dec 5, 2026). The pick the host last settled on
+// is the remembered one.
 function rememberedPickFor(h, name, initials, artist, title) {
     const nameLower = String(name || '').trim().toLowerCase();
     const initialsUpper = String(initials || '').trim().toUpperCase();
     const hist = h.history || [];
+    let best = null;
+    let bestStamp = '';
     for (let i = hist.length - 1; i >= 0; i--) {
         const x = hist[i];
         if (!x || !x.trackId) continue;
@@ -2709,9 +2877,10 @@ function rememberedPickFor(h, name, initials, artist, title) {
         if (initialsUpper && x.initials && String(x.initials).toUpperCase() !== initialsUpper) continue;
         if (foldText(x.artist) !== foldText(artist)) continue;
         if (!sameSongTitle(x.title, title)) continue;
-        return x;
+        const stamp = String(x.updatedAt || x.sungAt || '');
+        if (!best || stamp >= bestStamp) { best = x; bestStamp = stamp; }
     }
-    return null;
+    return best;
 }
 
 // v3.9.42: route one queue item to the browser player. The item
@@ -3047,6 +3216,7 @@ app.post('/api/admin/venues/:id/player-command', requireAdmin, (req, res) => {
     // applying the queued clear to its own queue, so its
     // syncs agree with the file.
     if (type === 'queue-remove') {
+        const removedItem = state.queue.find(q => String(q.queueId) === command.queueId);
         state.queue = state.queue.filter(q => String(q.queueId) !== command.queueId);
         // A dashboard delete is a manual delete, exactly as if
         // the player had reported it: the item's attach-based
@@ -3059,7 +3229,7 @@ app.post('/api/admin/venues/:id/player-command', requireAdmin, (req, res) => {
         // session the returning player's restored queue does
         // not even contain the item, and its remove handler
         // sends no event at all).
-        removeAttachedHistory(found.h, command.queueId, found.venue);
+        removeAttachedHistory(found.h, command.queueId, found.venue, removedItem ? { name: removedItem.singer, initials: removedItem.initials } : null);
         noteManualDeleteTombstone(state, command.queueId);
     } else if (type === 'queue-mark-sung') {
         const idx = state.queue.findIndex(q => String(q.queueId) === command.queueId);
@@ -3158,9 +3328,9 @@ app.post('/api/admin/venues/:id/player-command', requireAdmin, (req, res) => {
             // The history entry follows the new track at
             // command time too, through the same upsert the
             // player's track-changed event lands on
-            // (recordAttachedHistory keys on venueId +
-            // queueId and rewrites artist/title/trackId in
-            // place), so History shows the dashboard's pick
+            // (recordAttachedHistory with type 'track-changed'
+            // rewrites the item's own entry in place), so
+            // History shows the dashboard's pick
             // with no player connected. When the returning
             // player applies the command and sends its own
             // track-changed event, the upsert rewrites the
@@ -3174,6 +3344,7 @@ app.post('/api/admin/venues/:id/player-command', requireAdmin, (req, res) => {
             // restores the new track's path when it lands.
             recordAttachedHistory(found.h, {
                 queueId: item.queueId,
+                type: 'track-changed',
                 name: item.singer,
                 initials: item.initials,
                 artist: item.artist,
@@ -3249,13 +3420,15 @@ app.post('/api/admin/venues/:id/inbox/:requestId/accept', requireAdmin, (req, re
 // Attach-based singer history events from the browser player.
 // The player sends one event when a track is attached to a
 // queue item (accept + picker pick, or a library add), one when
-// the item's track changes, and one when the item is manually
-// deleted from the queue. Events are imperative and keyed by
-// queueId (recordAttachedHistory upserts), so a re-sent attach
-// cannot duplicate an entry, and an organic clear (sung,
-// rotation rollover, whole-queue clear) sends nothing and the
-// entry stays. Initials arrive exactly as entered and are
-// stored unchanged; nothing here derives them from the name.
+// the item's track changes, one when the item is manually
+// deleted from the queue, and one when the item is performed
+// (a re-sing of the same item counts; see recordPerformance).
+// Events are imperative and keyed by queueId + singer
+// (recordAttachedHistory upserts), so a re-sent attach cannot
+// duplicate an entry, and an organic clear (sung, rotation
+// rollover, whole-queue clear) sends nothing and the entry
+// stays. Initials arrive exactly as entered and are stored
+// unchanged; nothing here derives them from the name.
 app.post('/api/admin/venues/:id/player-history', requireAdmin, (req, res) => {
     const found = ownPlayerVenue(req, res);
     if (!found) return;
@@ -3265,7 +3438,7 @@ app.post('/api/admin/venues/:id/player-history', requireAdmin, (req, res) => {
     const queueId = String(body.queueId || '').slice(0, 100);
     if (!queueId) return res.status(400).json({ error: 'queueId is required' });
     if (type === 'manual-delete') {
-        const removed = removeAttachedHistory(h, queueId, venue);
+        const removed = removeAttachedHistory(h, queueId, venue, { name: body.name, initials: body.initials });
         // Tombstone the queueId in the player state, so a
         // player-sync that was already in flight when this
         // delete landed (and still carries the item in its
@@ -3291,6 +3464,7 @@ app.post('/api/admin/venues/:id/player-history', requireAdmin, (req, res) => {
         const clamped = !isNaN(pitchNum) ? Math.max(-5, Math.min(5, pitchNum)) : 0;
         const entry = recordAttachedHistory(h, {
             queueId,
+            type,
             name: body.name,
             initials: body.initials,
             artist: body.artist,
@@ -3301,6 +3475,34 @@ app.post('/api/admin/venues/:id/player-history', requireAdmin, (req, res) => {
             filePath: body.filePath || null
         }, venue);
         return res.json({ success: true, recorded: !!entry });
+    }
+    if (type === 'performed') {
+        // A performance of the item (see recordPerformance). A
+        // queueId a manual delete already tombstoned must not
+        // be resurrected by a late performance report: the
+        // delete removed the entry on purpose, and the outbox
+        // drops a still-queued performed event when the delete
+        // is queued, so one landing here raced the delete from
+        // an already-sent flush.
+        const ps = loadPlayerState(venue);
+        if (manualDeleteTombstones(ps).some(d => String(d.queueId) === queueId)) {
+            return res.json({ success: true, recorded: false });
+        }
+        const pitchNum = (typeof body.pitch === 'number' && !isNaN(body.pitch)) ? body.pitch : parseInt(body.pitch, 10);
+        const clamped = !isNaN(pitchNum) ? Math.max(-5, Math.min(5, pitchNum)) : 0;
+        const entry = recordPerformance(h, {
+            queueId,
+            name: body.name,
+            initials: body.initials,
+            artist: body.artist,
+            title: body.title,
+            pitch: clamped > 0 ? '+' + clamped : String(clamped),
+            singers: body.singers,
+            trackId: body.trackId || null,
+            filePath: body.filePath || null,
+            performanceId: body.performanceId || ''
+        }, venue);
+        return res.json({ success: true, recorded: !!entry, plays: entry ? Math.max(1, parseInt(entry.plays, 10) || 1) : 0 });
     }
     return res.status(400).json({ error: 'Unknown history event type' });
 });
@@ -4325,12 +4527,17 @@ app.get('/api/history', requireAdmin, (req, res) => {
             };
         }
         const song = bySinger[key].songs[songKey];
-        song.totalCount++;
+        // An attach-based entry counts its performances: the
+        // base performance plus every re-sing of the same queue
+        // item (entry.plays, see recordPerformance). Entries
+        // recorded any other way carry no plays and count once.
+        const plays = Math.max(1, parseInt(h.plays, 10) || 1);
+        song.totalCount += plays;
         if (!song.venues[h.venueName]) song.venues[h.venueName] = 0;
-        song.venues[h.venueName]++;
+        song.venues[h.venueName] += plays;
         const pitchKey = h.pitch || '0';
         if (!song.pitches[pitchKey]) song.pitches[pitchKey] = 0;
-        song.pitches[pitchKey]++;
+        song.pitches[pitchKey] += plays;
         if (h.sungAt < song.firstSung) song.firstSung = h.sungAt;
         if (h.sungAt > song.lastSung) {
             song.lastSung = h.sungAt;
@@ -4383,7 +4590,7 @@ app.get('/api/my-history', (req, res) => {
             };
         }
         const s = songs[key];
-        s.totalCount++;
+        s.totalCount += Math.max(1, parseInt(h.plays, 10) || 1);
         if (h.sungAt > s.lastSung) {
             s.lastSung = h.sungAt;
             s.lastPitch = h.pitch || '0';
@@ -4431,6 +4638,33 @@ app.post('/api/history/delete-singer', requireAdmin, (req, res) => {
     const hiddenBefore = h.state.hiddenSingers.length;
     h.state.hiddenSingers = h.state.hiddenSingers.filter(k => k !== key);
     if (removed > 0 || h.state.hiddenSingers.length !== hiddenBefore) saveHost(h.accountId);
+    res.json({ success: true, removed });
+});
+
+// Delete ONE song from one singer's history (admin only). A song
+// row in the history views aggregates every entry for that singer
+// (name + initials, the singerKey the views group by) with the
+// same artist + title (the song grouping GET /api/history uses),
+// so deleting the song removes all of its entries at once: a song
+// sung 3x is one row with a count of 3, and the whole row goes.
+// Scoped strictly to that singer and that song in the host's own
+// history store (history.json, via saveHost), so the deletion
+// persists across reloads and devices. The singer's other songs,
+// other singers, the queue, and tonight's sung list are untouched,
+// and the singer's hidden-from-public flag stays as it is. A song
+// that is not in the singer's history removes nothing and still
+// succeeds, so a stale panel can safely re-send the delete.
+app.post('/api/history/delete-song', requireAdmin, (req, res) => {
+    const h = req.hostEntry;
+    const { name, initials, artist, title } = req.body || {};
+    if (!name || !initials || !artist || !title) return res.status(400).json({ error: 'Name, initials, artist, and title are required.' });
+    const key = singerKey(name, initials);
+    const before = h.history.length;
+    h.history = h.history.filter(x => !(singerKey(x.name, x.initials) === key
+        && String(x.artist ?? '') === String(artist)
+        && String(x.title ?? '') === String(title)));
+    const removed = before - h.history.length;
+    if (removed > 0) saveHost(h.accountId);
     res.json({ success: true, removed });
 });
 

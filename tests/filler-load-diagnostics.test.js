@@ -10,7 +10,10 @@
 //   filler start skipped (with the gate reason) /
 //   filler start retry / filler mode armed /
 //   filler stop requested / filler stopped / filler stop skipped /
-//   filler track changed / filler error
+//   filler track changed / filler error /
+//   filler playing confirmed / filler sdk heal start /
+//   filler sdk heal ok / filler sdk heal failed /
+//   filler sdk not ready (the Dec 5, 2026 SDK self-heal)
 //
 // These tests run the real extracted functions (startFillerTrack,
 // setFiller, fadeOutFillerInner, onTrackEnded) in vm sandboxes
@@ -79,7 +82,7 @@ test('fillerLog prefixes every event with "filler " and goes through loadLog', (
 test('app.js logs every filler event kind at its decision points', () => {
     for (const ev of ['start requested', 'started', 'start skipped', 'start retry',
         'mode armed', 'stop requested', 'stopped', 'stop skipped', 'track changed', 'error',
-        'playing confirmed']) {
+        'playing confirmed', 'sdk heal start', 'sdk heal ok', 'sdk heal failed', 'sdk not ready']) {
         assert.ok(APP_JS.includes("fillerLog('" + ev + "'"), 'app.js must log "filler ' + ev + '"');
     }
     // The started / track-changed identities for Spotify.
