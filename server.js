@@ -2331,6 +2331,7 @@ function cleanPlayerQueue(list) {
         // adopted it, so the flag clears there.
         singers: Math.max(1, Math.min(4, parseInt(q.singers, 10) || 1)),
         ...(q.note ? { note: String(q.note).slice(0, 200) } : {}),
+        ...(q.attachError ? { attachError: String(q.attachError).slice(0, 600) } : {}),
         ...(q.directInsert ? { directInsert: true } : {}),
         ...(q.addedAt ? { addedAt: String(q.addedAt).slice(0, 100) } : {}),
         // v3.9.17: the per-song pitch, so the dashboard mirror
@@ -3729,6 +3730,138 @@ app.get('/api/admin/venues/:id/library-search', requireAdmin, (req, res) => {
     return res.json({ total: lib.length, items: out.map(row), backup: true });
 });
 
+// --- Legacy history references --------------------------------
+// History entries written before the attach-based history
+// (v3.9.56) recorded a performance, not an attach: the sung
+// item's trackId and file path travelled onto the entry when
+// the build had them, but some entries carry the file path
+// ONLY (the reference is the path, no trackId), and an older
+// entry's trackId can be in a form the current library no
+// longer mints (the LYRX id used to come from the file name
+// when the XML carried no id attribute, and the reverse).
+// The remembered-pick lookup reads trackId alone, so those
+// entries silently stopped resolving even though they name
+// the exact file the singer sang from (Bruce's live report,
+// Dec 6, 2026: Becky's Shiny arrived unattached while
+// Jordan's Bop, recorded by the current build, attached).
+// The helpers below resolve a stored file path back to the
+// venue library's current track record, so the load-time
+// normalizer can upgrade old entries in place and the
+// insert-time resolution can use the path directly.
+function isPlayableLibraryTrack(t) {
+    return !!t && !t.missing && String(t.ostatus || '') !== '1' && String(t.kind || '') !== 'audio';
+}
+// Path indexes over the venue's server library file, built
+// once per library version (the cachedLibraryBackup cache
+// entry is keyed by the file's mtime, so the index rides it).
+function libraryPathIndex(venue) {
+    const cached = cachedLibraryBackup(venue);
+    if (!cached) return null;
+    if (cached.pathIndex) return cached.pathIndex;
+    const byPath = new Map();
+    const byBase = new Map();
+    for (const t of cached.library) {
+        const p = String((t && t.lyrxPath) || '');
+        if (!p) continue;
+        if (!byPath.has(p)) byPath.set(p, t);
+        const base = p.split(/[\\/]/).pop().toLowerCase();
+        if (!byBase.has(base)) byBase.set(base, []);
+        byBase.get(base).push(t);
+    }
+    cached.pathIndex = { byPath, byBase };
+    return cached.pathIndex;
+}
+// Resolve a stored file path to a library track: an exact
+// lyrxPath match, else a UNIQUE basename match (karaoke
+// files move between folders when a drive is reorganized;
+// two tracks sharing a basename is not a resolution, it is
+// a guess, so it returns null). Null when nothing matches.
+function libraryTrackByPath(venue, filePath) {
+    if (!venue || !filePath) return null;
+    const idx = libraryPathIndex(venue);
+    if (!idx) return null;
+    const p = String(filePath);
+    if (idx.byPath.has(p)) return idx.byPath.get(p);
+    const base = p.split(/[\\/]/).pop().toLowerCase();
+    const hits = idx.byBase.get(base) || [];
+    return hits.length === 1 ? hits[0] : null;
+}
+// Read-time upgrade of legacy history entries: for every
+// entry that carries a file path, when its trackId is
+// missing or names no track in the entry's venue library,
+// resolve the path and stamp the current trackId onto the
+// entry. Entries whose path resolves to nothing keep their
+// stored reference untouched (the insert-time path reports
+// those, see resolveAutoAttach). Returns true when any
+// entry changed (the caller saves).
+function normalizeHistoryEntries(state, history) {
+    if (!Array.isArray(history) || !history.length) return false;
+    const venues = (state && Array.isArray(state.venues)) ? state.venues : [];
+    let changed = false;
+    for (const e of history) {
+        if (!e || !e.filePath) continue;
+        const venue = venues.find(v => String(v.id) === String(e.venueId));
+        if (!venue) continue;
+        const cached = cachedLibraryBackup(venue);
+        if (!cached) continue;
+        if (e.trackId && cached.library.some(t => String(t.id || '') === String(e.trackId))) continue;
+        const track = libraryTrackByPath(venue, e.filePath);
+        if (track && track.id && String(track.id) !== String(e.trackId || '')) {
+            e.trackId = String(track.id).slice(0, 100);
+            changed = true;
+        }
+    }
+    return changed;
+}
+// Run the legacy upgrade once per host per server run, the
+// first time the history is read for an attach decision
+// (rememberedPickFor / rememberedFileRefFor are the choke
+// point every attach path passes through). It cannot run at
+// loadHost time: hosts are loaded during the startup venue
+// index rebuild, before the players/ paths and library
+// caches this reads exist. If no venue library is on disk
+// yet the pass stays unspent, so a later read (after the
+// player first uploads its library) still gets its chance;
+// the insert-time resolution covers the gap either way.
+function ensureHistoryNormalized(h) {
+    if (!h || h.historyNormalized) return;
+    const venues = (h.state && Array.isArray(h.state.venues)) ? h.state.venues : [];
+    const anyLibrary = venues.some(v => !!cachedLibraryBackup(v));
+    if (!anyLibrary) return;
+    if (normalizeHistoryEntries(h.state, h.history)) saveHost(h.accountId);
+    h.historyNormalized = true;
+}
+// The most recent history entry for one singer+song that
+// carries a FILE PATH reference (with or without a trackId),
+// for the insert-time resolution in resolveAutoAttach: the
+// path is the reference the older builds stored, and it can
+// still name the exact file when the entry's trackId is
+// absent or stale. Credit-tolerant in the same two tiers as
+// rememberedPickFor (exact artist credit first, then the
+// singer's own entry for the same title under any credit).
+function rememberedFileRefFor(h, name, initials, artist, title) {
+    ensureHistoryNormalized(h);
+    const nameLower = String(name || '').trim().toLowerCase();
+    const initialsUpper = String(initials || '').trim().toUpperCase();
+    const hist = h.history || [];
+    let best = null;
+    let bestStamp = '';
+    let bestTier = 2;
+    for (let i = hist.length - 1; i >= 0; i--) {
+        const x = hist[i];
+        if (!x || !x.filePath) continue;
+        if (String(x.name || '').trim().toLowerCase() !== nameLower) continue;
+        if (initialsUpper && x.initials && String(x.initials).toUpperCase() !== initialsUpper) continue;
+        if (!sameSongTitle(x.title, title)) continue;
+        const tier = foldText(x.artist) === foldText(artist) ? 1 : 2;
+        const stamp = String(x.updatedAt || x.sungAt || '');
+        if (!best || tier < bestTier || (tier === bestTier && stamp >= bestStamp)) {
+            best = x; bestStamp = stamp; bestTier = tier;
+        }
+    }
+    return best;
+}
+
 // v3.9.42: the most recent history entry with a trackId for one
 // singer+song (the v3.9.11 remembered pick). The /remembered-pick
 // endpoint and the add-from-history / send-to-player routes share
@@ -3749,20 +3882,37 @@ app.get('/api/admin/venues/:id/library-search', requireAdmin, (req, res) => {
 // it by hand (Dec 5, 2026). The pick the host last settled on
 // is the remembered one.
 function rememberedPickFor(h, name, initials, artist, title) {
+    ensureHistoryNormalized(h);
     const nameLower = String(name || '').trim().toLowerCase();
     const initialsUpper = String(initials || '').trim().toUpperCase();
     const hist = h.history || [];
     let best = null;
     let bestStamp = '';
+    let bestTier = 2;
     for (let i = hist.length - 1; i >= 0; i--) {
         const x = hist[i];
         if (!x || !x.trackId) continue;
         if (String(x.name || '').trim().toLowerCase() !== nameLower) continue;
         if (initialsUpper && x.initials && String(x.initials).toUpperCase() !== initialsUpper) continue;
-        if (foldText(x.artist) !== foldText(artist)) continue;
         if (!sameSongTitle(x.title, title)) continue;
+        // Tier 1 is the exact credit (folded artist equality),
+        // as always. Tier 2 is the Dec 6, 2026 fallback: an
+        // entry recorded from a PICKED track carries the
+        // TRACK's artist credit (the attach rewrites the queue
+        // item to the track's own artist/title), which can
+        // differ from the credit the song was requested under
+        // (the songbook's, or an older entry's), so the same
+        // singer's entry for the same title can sit under a
+        // different artist and the exact-credit scan walked
+        // straight past it (Becky's Shiny). The singer's own
+        // entry for the same title is still the file that
+        // singer sang this song from, so it is consulted when
+        // no exact-credit entry carries a track.
+        const tier = foldText(x.artist) === foldText(artist) ? 1 : 2;
         const stamp = String(x.updatedAt || x.sungAt || '');
-        if (!best || stamp >= bestStamp) { best = x; bestStamp = stamp; }
+        if (!best || tier < bestTier || (tier === bestTier && stamp >= bestStamp)) {
+            best = x; bestStamp = stamp; bestTier = tier;
+        }
     }
     return best;
 }
@@ -3814,12 +3964,20 @@ function uniqueLibraryMatch(venue, artist, title) {
 // add-from-history, send-to-player): (a) the request's own
 // catalog trackId (or a host's explicit pick, passed as
 // explicitTrackId), (b) the remembered pick (the exact file
-// this singer sang this song from last time), (c) a unique
-// exact library match. Returns { trackId, track, filePath }:
-// track is the server library record when the winner lives
-// there (its artist/title/kind/file path ride the queue
-// row), null for a catalog/remembered id the library file
-// does not carry; trackId null means insert unattached.
+// this singer sang this song from last time), (b2) the
+// remembered FILE PATH (a legacy entry whose only track
+// reference is the path, resolved against the library),
+// (c) a unique exact library match. Returns
+// { trackId, track, filePath, attachFailure }: track is the
+// server library record when the winner lives there (its
+// artist/title/kind/file path ride the queue row), null for
+// a catalog/remembered id the library file does not carry;
+// trackId null means insert unattached. attachFailure is set
+// when the singer's history DID intend a track (an entry
+// references a file) but that reference could not be
+// resolved to a playable library track, so the caller can
+// say why the row landed unattached instead of the failure
+// staying silent (Dec 6, 2026).
 function resolveAutoAttach(h, venue, item, explicitTrackId) {
     const libTrack = (trackId) => {
         if (!venue || !trackId) return null;
@@ -3830,19 +3988,60 @@ function resolveAutoAttach(h, venue, item, explicitTrackId) {
     const explicit = String(explicitTrackId || item.trackId || '').trim().slice(0, 100);
     if (explicit) {
         const track = libTrack(explicit);
-        return { trackId: explicit, track, filePath: track ? (track.lyrxPath || '') : '' };
+        return { trackId: explicit, track, filePath: track ? (track.lyrxPath || '') : '', attachFailure: null };
     }
     const pick = rememberedPickFor(h, item.name, item.initials, item.artist, item.title);
     if (pick && pick.trackId) {
         const trackId = String(pick.trackId).slice(0, 100);
         const track = libTrack(trackId);
-        return { trackId, track, filePath: track ? (track.lyrxPath || '') : (pick.filePath || '') };
+        if (track || !pick.filePath) {
+            return { trackId, track, filePath: track ? (track.lyrxPath || '') : (pick.filePath || ''), attachFailure: null };
+        }
+        // The pick's trackId names nothing in the current
+        // library (the id form drifted, see the legacy note
+        // above) but the SAME entry's file path still
+        // resolves: the path is the reference that survived,
+        // so the resolved track wins over the stale id.
+        const byPath = libraryTrackByPath(venue, pick.filePath);
+        if (byPath && byPath.id && isPlayableLibraryTrack(byPath)) {
+            return { trackId: String(byPath.id).slice(0, 100), track: byPath, filePath: byPath.lyrxPath || pick.filePath, attachFailure: null };
+        }
+        return { trackId, track: null, filePath: pick.filePath || '', attachFailure: null };
+    }
+    let attachFailure = null;
+    const fileRef = rememberedFileRefFor(h, item.name, item.initials, item.artist, item.title);
+    if (fileRef && fileRef.filePath) {
+        const track = libraryTrackByPath(venue, fileRef.filePath);
+        if (track && track.id && isPlayableLibraryTrack(track)) {
+            return { trackId: String(track.id).slice(0, 100), track, filePath: track.lyrxPath || fileRef.filePath, attachFailure: null };
+        }
+        attachFailure = {
+            ref: String(fileRef.filePath).slice(0, 500),
+            reason: track
+                ? 'that file is in the library but is missing or not a playable karaoke track'
+                : 'that file is not in the venue library'
+        };
     }
     const unique = uniqueLibraryMatch(venue, item.artist, item.title);
     if (unique && unique.id) {
-        return { trackId: String(unique.id).slice(0, 100), track: unique, filePath: unique.lyrxPath || '' };
+        return { trackId: String(unique.id).slice(0, 100), track: unique, filePath: unique.lyrxPath || '', attachFailure: null };
     }
-    return { trackId: null, track: null, filePath: '' };
+    return { trackId: null, track: null, filePath: '', attachFailure };
+}
+// The diagnostics line for an intended attach that could
+// not resolve (Dec 6, 2026): it names the song, the singer,
+// the track reference the history entry carries, and why it
+// failed, so the failure is visible in the server log and in
+// the player's Load Diagnostics (the row carries it as
+// attachError, and the player logs it when the row is
+// adopted) instead of the row just arriving unattached with
+// no trace anywhere.
+function attachFailureMessage(item, failure) {
+    const msg = 'No track attached for ' + (item.title || '') + ' (' + (item.name || '') + '): ' +
+        'the history entry references ' + failure.ref + ', but ' + failure.reason +
+        '. The row was queued unattached; pick a track to play it.';
+    console.log('[history-attach] ' + msg);
+    return msg;
 }
 // Direct insert into the shared player queue file (PR 1 of
 // the queue redesign): the ONLY way a new song reaches a
@@ -3884,6 +4083,9 @@ function directInsertPlayerQueue(h, venue, item) {
     added.singers = Math.max(1, Math.min(4, parseInt(item.singers, 10) || 1));
     added.directInsert = true;
     if (item.note) added.note = String(item.note).slice(0, 200);
+    if (!attach.trackId && attach.attachFailure) {
+        added.attachError = attachFailureMessage(item, attach.attachFailure);
+    }
     writeBackMirrorQueue(ps, kq);
     ps.updatedAt = new Date().toISOString();
     savePlayerState(ps);
@@ -3928,6 +4130,9 @@ function insertLocalQueue(h, venue, item) {
         timestamp: new Date(),
         trackId: attach.trackId
     };
+    if (!attach.trackId && attach.attachFailure) {
+        row.attachError = attachFailureMessage(item, attach.attachFailure);
+    }
     st.queue.push(row);
     sortQueueByRotation(h);
     if (attach.trackId && venue) {

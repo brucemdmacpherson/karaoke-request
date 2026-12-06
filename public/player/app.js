@@ -4486,6 +4486,11 @@ async function adoptServerQueueState(link) {
     saveQueueSession();
     refreshQueue();
     loadLog('server queue adopted', serverQueue.length + ' queued, ' + serverSung.length + ' sung; the shared queue file wins over the local session copy');
+    // Attach failures the server recorded on rows this
+    // adoption just brought in (see mergeDirectInsertRows).
+    for (const q of serverQueue) {
+        if (q && q.attachError) loadLog('attach unresolved', String(q.attachError));
+    }
     return true;
 }
 
@@ -4553,6 +4558,16 @@ function mergeDirectInsertRows(serverQueue) {
         local.counter = counter;
         if (!local.nowPlaying && local.queue.length) local.nowPlaying = local.queue[0].queueId;
         loadLog('direct-insert rows adopted', adopted.length + ' row(s) the server added directly joined the live queue in placed order');
+        // Dec 6, 2026: a row the server inserted unattached
+        // DESPITE the singer's history carrying a track
+        // reference carries the reason as attachError (the
+        // reference it could not resolve, and why). Log it
+        // here, where the row joins the show, so the failure
+        // is in Load Diagnostics instead of silent (Becky's
+        // Shiny arrived unattached with no trace anywhere).
+        for (const q of adopted) {
+            if (q.attachError) loadLog('attach unresolved', String(q.attachError));
+        }
     }
     return adopted;
 }
