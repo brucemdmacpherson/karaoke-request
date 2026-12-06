@@ -32,6 +32,16 @@
 //      unloaded press, and junk / out-of-range values at the
 //      setter behave sanely (PR #124: a rejection is
 //      surfaced, never silent).
+//   4. The auto-mark basis (Dec 6, 2026): the 90%
+//      auto-mark-Sung rule measures against the effective
+//      audio end above, not the full file duration, so a
+//      song with a long repetitive outro counts as sung
+//      once the host stops it past 90% of the audible part.
+//      With no audio end resolved it falls back to the file
+//      duration exactly as before, a manual END value moves
+//      the mark point with it, an end that overruns the
+//      duration is clamped to the duration, and with
+//      neither length known nothing is marked.
 //
 // The harness merges the manual-key-entry one (event-capable
 // fake DOM driving the real editors) with the audio-end one
@@ -969,4 +979,127 @@ test('the player page has the END readout as a drag control, and the engine logs
     assert.ok(app.includes('audio end cleared'), 'the clear is logged');
     const server = fs.readFileSync(path.join(ROOT, 'server.js'), 'utf8');
     assert.ok(server.includes('audioEndManual'), 'the server cleaner knows the manual mark');
+});
+
+// --- the auto-mark basis ------------------------------------------------------
+// The 90% auto-mark-Sung rule measures against the
+// effective audio end, not the file duration (Bruce,
+// Dec 6, 2026: singers finish during the long repetitive
+// outro and the host stops the track early). These drive
+// the real autoMarkSungAt90 through the playing seed: the
+// decode double makes a 300 s file whose audible audio
+// ends at 240 s, so the two bases land 54 s apart (216 s
+// against the end, 270 s against the file) and a position
+// between them separates the rules cleanly.
+
+test('player: the 90% auto-mark measures against the effective audio end, not the file length', async () => {
+    decodeTotalSec = 300; decodeAudibleSec = 240;
+    const ctx = await loadEngine();
+    try {
+        const track = trackShape({ durationMs: 300000 });
+        await seedPlaying(ctx, track);
+        const c = ctx.engine.state.current;
+        assert.ok(Math.abs(c.audioEndSec - 240) < 0.5, 'the effective end resolved to ~240s, got ' + c.audioEndSec);
+        // 210s: past neither mark point (216 audio-end, 270
+        // file). Nothing is marked.
+        ctx.engine.setFilterPositionForTest(210);
+        ctx.engine.autoMarkSungAt90();
+        assert.strictEqual((ctx.engine.state.queue.state.sung || []).length, 0, 'no mark at 210s');
+        // 220s: past 90% of the audio end (216) but well
+        // short of 90% of the file (270). The old rule would
+        // leave the song unmarked here; the new one marks.
+        ctx.engine.setFilterPositionForTest(220);
+        ctx.engine.autoMarkSungAt90();
+        assert.strictEqual((ctx.engine.state.queue.state.sung || []).length, 1,
+            'marked sung at 220s: 90% of the 240s audio end, not 90% of the 300s file');
+    } finally { stopLink(ctx.engine); }
+});
+
+test('player: with no audio end resolved, the auto-mark falls back to 90% of the file duration', async () => {
+    // An all-silence buffer: detection finds no audible
+    // audio and leaves the holder's end unset, while the
+    // duration is still known. That is the runtime state
+    // the fallback exists for (never detected, or a kind
+    // with no audio end concept).
+    decodeTotalSec = 300; decodeAudibleSec = 0;
+    const ctx = await loadEngine();
+    try {
+        const track = trackShape({ durationMs: 300000 });
+        await seedPlaying(ctx, track);
+        const c = ctx.engine.state.current;
+        assert.ok(typeof c.audioEndSec !== 'number', 'no audio end was resolved for the silent buffer');
+        // 260s: past 90% of where an end would sit if one
+        // were guessed, but short of 90% of the file (270).
+        ctx.engine.setFilterPositionForTest(260);
+        ctx.engine.autoMarkSungAt90();
+        assert.strictEqual((ctx.engine.state.queue.state.sung || []).length, 0, 'no mark at 260s on the fallback basis');
+        ctx.engine.setFilterPositionForTest(275);
+        ctx.engine.autoMarkSungAt90();
+        assert.strictEqual((ctx.engine.state.queue.state.sung || []).length, 1,
+            'marked at 275s: the old 90%-of-duration rule, preserved');
+    } finally { stopLink(ctx.engine); }
+});
+
+test('player: a manual END value moves the auto-mark point with it', async () => {
+    decodeTotalSec = 300; decodeAudibleSec = 240;
+    const ctx = await loadEngine();
+    try {
+        const track = trackShape({ durationMs: 300000 });
+        await seedPlaying(ctx, track);
+        const c = ctx.engine.state.current;
+        // 170s is short of both mark points in play below
+        // (216 detected, 180 manual): nothing marks.
+        ctx.engine.setFilterPositionForTest(170);
+        ctx.engine.autoMarkSungAt90();
+        assert.strictEqual((ctx.engine.state.queue.state.sung || []).length, 0, 'no mark at 170s');
+        // The host drags END to 200s: the mark point moves
+        // to 180s, so the same performance now counts once
+        // it passes that.
+        assert.strictEqual(await ctx.engine.analysis.setManualAudioEnd('t1', '3:20'), true);
+        assert.strictEqual(c.audioEndSec, 200, 'the playing holder carries the manual end');
+        ctx.engine.setFilterPositionForTest(190);
+        ctx.engine.autoMarkSungAt90();
+        assert.strictEqual((ctx.engine.state.queue.state.sung || []).length, 1,
+            'marked at 190s: past 90% of the manual 200s end, short of 90% of the detected 240s end');
+    } finally { stopLink(ctx.engine); }
+});
+
+test('player: an audio end that overruns the duration is clamped, so the mark never lands past the file end', async () => {
+    decodeTotalSec = 300; decodeAudibleSec = 240;
+    const ctx = await loadEngine();
+    try {
+        const track = trackShape({ durationMs: 300000 });
+        await seedPlaying(ctx, track);
+        const c = ctx.engine.state.current;
+        // A stale resolved end past the end of the file
+        // (the state a manual value from a longer pressing
+        // of the same record would leave): unclamped, the
+        // mark point would be 360s, beyond the file itself.
+        c.audioEndSec = 400;
+        ctx.engine.setFilterPositionForTest(280);
+        ctx.engine.autoMarkSungAt90();
+        assert.strictEqual((ctx.engine.state.queue.state.sung || []).length, 1,
+            'marked at 280s: the basis clamped to the 300s duration, mark point 270s');
+    } finally { stopLink(ctx.engine); }
+});
+
+test('player: with neither an audio end nor a duration known, the auto-mark marks nothing', async () => {
+    decodeTotalSec = 10; decodeAudibleSec = 6;
+    const ctx = await loadEngine();
+    try {
+        const track = trackShape();
+        await seedPlaying(ctx, track);
+        const c = ctx.engine.state.current;
+        // Strip both lengths the rule could measure against
+        // (the live-audio / metadata-not-loaded state): the
+        // decode double's buffer reports no duration, no end
+        // was resolved, and the engine duration is unset.
+        c.audioBuffer.duration = 0;
+        c.audioEndSec = undefined;
+        ctx.engine.state.duration = 0;
+        ctx.engine.state.position = 999;
+        ctx.engine.autoMarkSungAt90();
+        assert.strictEqual((ctx.engine.state.queue.state.sung || []).length, 0,
+            'no mark on a guess when neither length is known');
+    } finally { stopLink(ctx.engine); }
 });

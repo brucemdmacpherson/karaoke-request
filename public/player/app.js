@@ -3814,17 +3814,33 @@ function updateLyricsDisplay() {
     if (at.next) box.appendChild(mk(at.next.text, 'lrc-next'));
 }
 
-// --- auto-mark sung at 90% (v3.9.38) ---------------------------------------
+// --- auto-mark sung at 90% (v3.9.38; basis changed Dec 6, 2026) -----------
 // A song that plays 90% through counts as sung, even when the
 // host stops or skips it before the natural end, so the
 // dashboard stops offering its Sung button and the singer's
-// history records it. The rule is 90% of the track's known
-// duration: decoded audio (CDG/audio/video-with-audio) uses
-// the audio buffer, video played through its own audio uses
-// the video element, and a track whose duration is unknown
-// (live audio, metadata not loaded yet) is never marked on a
-// guess. Runs once per track (autoSung on the current track
-// object, which finishLoad replaces per track). The song keeps
+// history records it. The 90% is measured against the
+// track's effective AUDIO END (the audible length), not the
+// full file duration: some songs have long repetitive
+// outros (the "na na na" repeats) and the singer is done
+// well before the file ends, so the host stops those tracks
+// early, and a mark measured against the file length (which
+// also counts any silent tail) could sit past the point
+// where the singing actually finished (Bruce, Dec 6, 2026).
+// The audio end is the same value the silence-onset
+// machinery consumes for the loaded track (holder
+// .audioEndSec, resolved by noteAudioEnd: a manual END
+// value on the record first, then a stored detection, then
+// the value computed for this buffer). When no audio end
+// has been resolved (never detected, detection not run yet,
+// or a kind with no audio end concept, like video played
+// through its own audio), the rule falls back to the track's
+// known duration exactly as before: decoded audio
+// (CDG/audio/video-with-audio) uses the audio buffer, video
+// played through its own audio uses the video element, and
+// a track whose length is unknown either way (live audio,
+// metadata not loaded yet) is never marked on a guess. Runs
+// once per track (autoSung on the current track object,
+// which finishLoad replaces per track). The song keeps
 // playing to the end: markSung only moves it from the queue
 // to the sung list and advances nowPlaying, and onTrackEnded
 // then finds it already sung and loads the next singer (see
@@ -3844,6 +3860,24 @@ function knownTrackDuration() {
     return 0;
 }
 
+// The length the 90% auto-mark measures against, in
+// seconds: the loaded track's effective audio end when one
+// has been resolved onto the holder (see the note above),
+// otherwise the known duration, and 0 when neither is
+// known. A resolved end that overruns the known duration
+// is stale (the file under the record changed; noteAudioEnd
+// treats an overrunning stored value the same way for the
+// onset), so clamp it to the duration: the mark must never
+// land past the end of the file.
+function autoMarkBasisSeconds() {
+    const duration = knownTrackDuration();
+    const c = state.current;
+    const end = (c && typeof c.audioEndSec === 'number' && isFinite(c.audioEndSec) && c.audioEndSec > 0)
+        ? c.audioEndSec : 0;
+    if (end > 0) return duration > 0 ? Math.min(end, duration) : end;
+    return duration;
+}
+
 // The live playback position in seconds, from the clock that
 // actually advances for this track kind. Video played through
 // its own audio has no pipeline position (state.position only
@@ -3859,9 +3893,9 @@ function autoMarkSungAt90() {
     const c = state.current;
     if (!c || !state.playing || isFillerCurrent()) return;
     if (!c.item || !c.item.queueId || c.autoSung) return;
-    const duration = knownTrackDuration();
-    if (!duration) return;
-    if (trackPositionSeconds() < duration * AUTO_SUNG_FRACTION) return;
+    const basis = autoMarkBasisSeconds();
+    if (!basis) return;
+    if (trackPositionSeconds() < basis * AUTO_SUNG_FRACTION) return;
     c.autoSung = true;
     const res = state.queue.markSung(c.item.queueId);
     if (!res) return; // already sung (the dashboard beat us to it)
@@ -8738,6 +8772,9 @@ async function init() {
         checkSilenceCutover, onSilenceCutover, fillerLooksStartable,
         // Trailing-silence onset transition (lib/audioend.js).
         checkAudioEndOnset, noteAudioEnd,
+        // Auto-mark sung at 90% of the effective audio end
+        // (v3.9.38; audio-end basis Dec 6, 2026).
+        autoMarkSungAt90,
         // Filler pre-load (Dec 5, 2026).
         checkFillerPreload, cancelFillerPreload,
         getFillerPreload: () => fillerPreload,
