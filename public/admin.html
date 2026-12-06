@@ -1012,7 +1012,7 @@
     // public/player/lib/creator.js (loaded in the head): link
     // parsing, the tap-sync session and the LRC builder live
     // there so they are unit-tested; this block is the wiring.
-    const creatorState = { jobId: null, poll: null, session: null, audioKind: '', saved: false, metaTouched: false, uncertain: new Set(), autoSyncConsumed: true, autoSyncLyrics: '', capabilities: null };
+    const creatorState = { jobId: null, poll: null, session: null, audioKind: '', saved: false, metaTouched: false, uncertain: new Set(), autoSyncConsumed: true, autoSyncLyrics: '', capabilities: null, saving: false, saveId: null, saveKey: null };
     function creatorVenuePath(suffix) {
         return '/api/admin/venues/' + encodeURIComponent(currentActiveVenueData.id) + '/' + suffix;
     }
@@ -1081,6 +1081,7 @@
     function creatorResetStudio() {
         creatorStopPoll();
         creatorState.jobId = null; creatorState.session = null; creatorState.saved = false; creatorState.metaTouched = false;
+        creatorState.saving = false; creatorState.saveId = null; creatorState.saveKey = null;
         ['creatorUrl', 'creatorArtist', 'creatorTitle', 'creatorLyrics', 'creatorLrc', 'creatorTitleCard', 'creatorGeniusQuery'].forEach(id => { document.getElementById(id).value = ''; });
         document.getElementById('creatorGeniusResults').innerHTML = '';
         document.getElementById('creatorTapLines').innerHTML = '';
@@ -1359,6 +1360,22 @@
     });
     async function creatorSave() {
         const status = document.getElementById('creatorSaveStatus');
+        // Block concurrent saves: a second click while one is in
+        // flight must not write files or mint another record.
+        if (!window.KaraokeCreator || !KaraokeCreator.tryBeginCreatorSave(creatorState)) {
+            status.textContent = 'A save is already in progress. Wait for it to finish.';
+            return;
+        }
+        const saveBtn = document.getElementById('creatorSaveBtn');
+        if (saveBtn) saveBtn.disabled = true;
+        try {
+            await creatorSaveInner(status);
+        } finally {
+            KaraokeCreator.endCreatorSave(creatorState);
+            if (saveBtn) saveBtn.disabled = false;
+        }
+    }
+    async function creatorSaveInner(status) {
         const artist = document.getElementById('creatorArtist').value.trim();
         const title = document.getElementById('creatorTitle').value.trim();
         const lrc = document.getElementById('creatorLrc').value.trim();
@@ -1378,21 +1395,35 @@
             return;
         }
         const base = KaraokeCreator.trackFileBase(artist, title);
-        try {
-            const mp3Handle = await dir.getFileHandle(base + '.mp3', { create: true });
-            const w1 = await mp3Handle.createWritable();
-            await w1.write(mp3); await w1.close();
-            const lrcHandle = await dir.getFileHandle(base + '.lrc', { create: true });
-            const w2 = await lrcHandle.createWritable();
-            await w2.write(lrc + '\n'); await w2.close();
-        } catch (e) {
-            status.textContent = 'Writing to the drive folder failed: ' + e.message;
+        // Idempotent save identity, fixed BEFORE any write so
+        // every retry of this save (collision, failed write,
+        // failed publish) reuses the same single library ID.
+        const saveId = KaraokeCreator.resolveCreatorSaveId(creatorState, creatorState.jobId + '|' + base, () => 'local:' + Date.now().toString(36) + Math.random().toString(36).slice(2, 7));
+        // Collision check BEFORE writing anything, explicit host
+        // confirmation for any replacement, and no library record
+        // unless BOTH files landed (see writeCreatorTrackFiles).
+        const writeResult = await KaraokeCreator.writeCreatorTrackFiles(dir, base, mp3, lrc + '\n', {
+            mp3Name: base + '.mp3',
+            lrcName: base + '.lrc',
+            confirmReplace: (details) => window.confirm(
+                details.mp3Name + ' and/or ' + details.lrcName + ' already exist on the drive.\n\nReplace them with this new track? The existing files will be overwritten.')
+        });
+        if (writeResult.blocked) {
+            status.textContent = 'Save stopped: ' + base + '.mp3 / ' + base + '.lrc already exist on the drive and were NOT overwritten. Save again and confirm replacement if you really want to replace them.';
+            return;
+        }
+        if (writeResult.incomplete) {
+            status.textContent = writeResult.message + ' (' + ((writeResult.error && writeResult.error.message) || writeResult.error) + ') Check the drive and save again; the retry keeps the same library ID.';
+            return;
+        }
+        if (!writeResult.ok || !KaraokeCreator.shouldPublishCreatorSave(writeResult)) {
+            status.textContent = 'Writing to the drive folder failed: ' + ((writeResult.error && writeResult.error.message) || writeResult.error || 'unknown error') + ' Nothing was added to the library.';
             return;
         }
         const audio = document.getElementById('creatorAudio');
         const titleCard = document.getElementById('creatorTitleCard').value.trim();
         const record = {
-            id: 'local:' + Date.now().toString(36) + Math.random().toString(36).slice(2, 7),
+            id: saveId,
             lyrxId: '', artist, title, genre: '', notes: '', kind: 'audio', origin: 'added',
             lyrxAlbum: '', lyrxTrack: '', lyrxPath: '', lyrxPitchKey: '',
             durationMs: (creatorState.audioKind === 'instrumental' && isFinite(audio.duration) && audio.duration > 0) ? Math.round(audio.duration * 1000) : -1,

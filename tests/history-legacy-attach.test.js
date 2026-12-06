@@ -143,6 +143,18 @@ test.before(async () => {
         { name: 'Grace', initials: 'GR', artist: 'Moana', title: 'Shiny', ...V, sungAt: '2026-11-14T02:15:00.000Z', filePath: 'GONE-01 - Moana - Shiny.zip' },
         // Genuinely trackless: no trackId, no filePath.
         { name: 'Frank', initials: 'FR', artist: 'Moana', title: 'Shiny', ...V, sungAt: '2026-11-14T02:20:00.000Z' },
+        // Stale trackId ALONE (no file path to heal through):
+        // the id names nothing in the current library, but
+        // Bop has exactly one current version.
+        { name: 'Ingrid', initials: 'IN', artist: 'High School Musical', title: 'Bop To The Top', ...V, sungAt: '2026-11-14T02:25:00.000Z', trackId: 'lyrx:STALE-999' },
+        // Stale trackId AND a file path that is also gone,
+        // with a unique current match available (Bop again).
+        { name: 'Judy', initials: 'JU', artist: 'High School Musical', title: 'Bop To The Top', ...V, sungAt: '2026-11-14T02:30:00.000Z', trackId: 'lyrx:STALE-998', filePath: 'GONE-99 - High School Musical - Bop To The Top.zip' },
+        // Stale trackId AND a gone file, and NO unique
+        // current match (Shiny has two versions).
+        { name: 'Karen', initials: 'KA', artist: 'Moana', title: 'Shiny', ...V, sungAt: '2026-11-14T02:35:00.000Z', trackId: 'lyrx:STALE-997', filePath: 'GONE-02 - Moana - Shiny.zip' },
+        // Stale trackId alone and no unique match either.
+        { name: 'Lisa', initials: 'LI', artist: 'Moana', title: 'Shiny', ...V, sungAt: '2026-11-14T02:40:00.000Z', trackId: 'lyrx:STALE-996' },
         // Control: a current-shape attach entry (Jordan/Bop).
         { name: 'Jordan', initials: 'JV', artist: 'High School Musical', title: 'Bop To The Top', ...V, sungAt: '2026-12-05T02:00:00.000Z', updatedAt: '2026-12-05T02:00:00.000Z', queueId: 'q7', trackId: 'lyrx:2001', filePath: 'ZMP114-01 - High School Musical - Bop To The Top.zip' }
     ];
@@ -220,6 +232,52 @@ test('a genuinely trackless entry lands unattached with NO attach error', async 
     assert.ok(row);
     assert.equal(row.trackId, null);
     assert.ok(!row.attachError, 'nothing was intended, so nothing is reported as failed');
+});
+
+test('stale trackId alone falls through to the unique current match', async () => {
+    const r = await addFromHistory({ name: 'Ingrid', initials: 'IN', artist: 'High School Musical', title: 'Bop To The Top' });
+    assert.equal(r.status, 200, 'add: ' + JSON.stringify(r.data));
+    assert.equal(r.data.trackId, 'lyrx:2001', 'the stale id is not returned; the unique current match attaches');
+    const row = queueRow('Ingrid', 'Bop To The Top');
+    assert.ok(row, 'the row is in the shared queue file');
+    assert.equal(row.trackId, 'lyrx:2001');
+    assert.ok(!row.attachError, 'no attach error when a later resolution step succeeds');
+});
+
+test('stale trackId plus a missing file still attaches the unique current match', async () => {
+    const r = await addFromHistory({ name: 'Judy', initials: 'JU', artist: 'High School Musical', title: 'Bop To The Top' });
+    assert.equal(r.status, 200, 'add: ' + JSON.stringify(r.data));
+    assert.equal(r.data.trackId, 'lyrx:2001', 'path and id both dead, so the unique exact match wins');
+    const row = queueRow('Judy', 'Bop To The Top');
+    assert.ok(row, 'the row is in the shared queue file');
+    assert.equal(row.trackId, 'lyrx:2001');
+    assert.ok(!row.attachError, 'no attach error when a later resolution step succeeds');
+});
+
+test('stale trackId plus a missing file with NO match lands unattached WITH the reason', async () => {
+    const r = await addFromHistory({ name: 'Karen', initials: 'KA', artist: 'Moana', title: 'Shiny' });
+    assert.equal(r.status, 200, 'add: ' + JSON.stringify(r.data));
+    assert.equal(r.data.trackId, null, 'the stale id must not be queued as if attached');
+    const row = queueRow('Karen', 'Shiny');
+    assert.ok(row, 'the row is in the shared queue file');
+    assert.equal(row.trackId, null);
+    assert.ok(row.attachError, 'the failure is recorded on the row, not silent');
+    assert.match(row.attachError, /Shiny/);
+    assert.match(row.attachError, /Karen/);
+    assert.match(row.attachError, /lyrx:STALE-997/, 'the stale track reference is named');
+    assert.match(row.attachError, /not in the venue library/, 'the reason is named');
+});
+
+test('stale trackId alone with NO match lands unattached WITH the reason', async () => {
+    const r = await addFromHistory({ name: 'Lisa', initials: 'LI', artist: 'Moana', title: 'Shiny' });
+    assert.equal(r.status, 200, 'add: ' + JSON.stringify(r.data));
+    assert.equal(r.data.trackId, null, 'the stale id must not be queued as if attached');
+    const row = queueRow('Lisa', 'Shiny');
+    assert.ok(row, 'the row is in the shared queue file');
+    assert.equal(row.trackId, null);
+    assert.ok(row.attachError, 'the failure is recorded on the row, not silent');
+    assert.match(row.attachError, /lyrx:STALE-996/, 'the stale track reference is named');
+    assert.match(row.attachError, /not in the venue library/, 'the reason is named');
 });
 
 test('the player logs an adopted row\u2019s attachError in Load Diagnostics', async () => {
