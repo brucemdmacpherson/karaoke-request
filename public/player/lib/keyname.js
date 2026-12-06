@@ -34,8 +34,13 @@
 
     // The host's typed key (the TIME / BPM / KEY row edit) ->
     // the stored value: a number 1-12, or a note name in
-    // flats or sharps ('Bb', 'f#', 'G' ...). Null when the
-    // text is not a key, so a typo never writes to the record.
+    // flats or sharps ('Bb', 'f#', 'G' ...). A mode word a
+    // working KJ naturally adds ('Ebm', 'Eb min', 'Eb minor',
+    // 'C maj') still lands on the tonic: the stored value is
+    // a tonic pitch class only, with no major/minor in the
+    // display. Unicode accidentals ('E♭', 'F♯') are folded to
+    // their ASCII forms. Null when the text is not a key, so
+    // a typo never writes to the record.
     var PARSE = {
         a: 1, 'a#': 2, bb: 2, b: 3, c: 4, 'c#': 5, db: 5,
         d: 6, 'd#': 7, eb: 7, e: 8, f: 9, 'f#': 10, gb: 10,
@@ -44,13 +49,20 @@
 
     function parseKeyInput(text) {
         if (text === null || text === undefined) return null;
-        var s = String(text).trim().toLowerCase();
+        var s = String(text).trim().toLowerCase()
+            .replace(/♭/g, 'b').replace(/♯/g, '#').replace(/♮/g, '');
         if (!s) return null;
         if (/^\d+$/.test(s)) {
             var n = parseInt(s, 10);
             return (n >= 1 && n <= 12) ? n : null;
         }
-        return PARSE[s] || null;
+        if (PARSE[s]) return PARSE[s];
+        // Optional mode suffix: 'ebm', 'eb min', 'f# minor',
+        // 'c maj', 'c major'. Only stripped when what remains
+        // is a plain note name, so junk stays junk.
+        var m = s.match(/^([a-g][#b]?)\s*(minor|min|major|maj|m)$/);
+        if (m && PARSE[m[1]]) return PARSE[m[1]];
+        return null;
     }
 
     return { keyName: keyName, parseKeyInput: parseKeyInput, NAMES: NAMES };

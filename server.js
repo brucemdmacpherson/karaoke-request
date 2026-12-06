@@ -1851,6 +1851,12 @@ function cleanLibraryBackupRecord(t) {
         out.bpm = Math.round(bpmVal * 100) / 100;
         out.bpmManual = !!t.bpmManual;
     }
+    // A host-typed key (keyManual, the key's mirror of
+    // bpmManual): the mark must survive the server file, or a
+    // player that restores its library from this file loses
+    // the one fact that makes the re-import merge protect
+    // the typed key against the XML pitch_key.
+    if (t.keyManual) out.keyManual = true;
     // Per-track sync offset, clamped to the slider range the
     // player's lib/sync.js enforces (-300..+300 ms).
     const syncVal = Number(t.syncOffsetMs);

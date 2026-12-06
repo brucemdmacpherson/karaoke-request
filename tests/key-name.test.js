@@ -33,3 +33,36 @@ test('0, above 12, and non-numbers display blank', () => {
         assert.strictEqual(KeyName.keyName(v), '', JSON.stringify(v));
     }
 });
+
+test('parseKeyInput: note names in flats and sharps land on the chromatic numbers', () => {
+    const expected = {
+        A: 1, 'A#': 2, Bb: 2, B: 3, C: 4, 'C#': 5, Db: 5, D: 6,
+        'D#': 7, Eb: 7, E: 8, F: 9, 'F#': 10, Gb: 10, G: 11, 'G#': 12, Ab: 12
+    };
+    for (const [typed, stored] of Object.entries(expected)) {
+        assert.strictEqual(KeyName.parseKeyInput(typed), stored, typed);
+        assert.strictEqual(KeyName.parseKeyInput(typed.toLowerCase()), stored, typed.toLowerCase());
+        assert.strictEqual(KeyName.parseKeyInput(' ' + typed + ' '), stored, 'padded ' + typed);
+    }
+    for (let n = 1; n <= 12; n++) {
+        assert.strictEqual(KeyName.parseKeyInput(String(n)), n, 'numeric ' + n);
+    }
+});
+
+test('parseKeyInput: mode words and unicode accidentals still land on the tonic', () => {
+    assert.strictEqual(KeyName.parseKeyInput('Ebm'), 7);
+    assert.strictEqual(KeyName.parseKeyInput('Eb min'), 7);
+    assert.strictEqual(KeyName.parseKeyInput('Eb minor'), 7);
+    assert.strictEqual(KeyName.parseKeyInput('F#m'), 10);
+    assert.strictEqual(KeyName.parseKeyInput('Am'), 1);
+    assert.strictEqual(KeyName.parseKeyInput('C maj'), 4);
+    assert.strictEqual(KeyName.parseKeyInput('C major'), 4);
+    assert.strictEqual(KeyName.parseKeyInput('E♭'), 7);
+    assert.strictEqual(KeyName.parseKeyInput('F♯'), 10);
+});
+
+test('parseKeyInput: junk is rejected so a typo never writes', () => {
+    for (const v of ['H', '0', '13', '-1', '', '   ', 'xyz', 'minor', 'm', null, undefined]) {
+        assert.strictEqual(KeyName.parseKeyInput(v), null, JSON.stringify(v));
+    }
+});
