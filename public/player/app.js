@@ -2873,6 +2873,13 @@ function fillerLog(event, detail) {
 const inflightLoads = new Map();
 let loadGeneration = 0;
 async function loadTrack(item, autoplay, depth, fadeInMs, fadeOutMs) {
+    // PR 3: an unattached row is not loadable. Every load path
+    // (row Play, Next, auto-advance, loadNowPlaying) funnels
+    // through here, so this one guard holds the show with the
+    // 'No track attached' status instead of trying to resolve
+    // a missing track, and the row is never marked sung by a
+    // failed load.
+    if (typeof isUnattachedItem === 'function' && isUnattachedItem(item)) return holdUnattached(item);
     // Loading a track (Play for another singer, a change of
     // file, the next-singer advance) cancels a staged filler
     // pre-load: the ending it was timed for is not happening.
@@ -4076,6 +4083,24 @@ async function onTrackEnded() {
         }
         saveQueueSession();
         refreshQueue();
+        // PR 3: when the next row in line is unattached, the
+        // show holds on it: no filler starts over it, the queue
+        // does not auto-advance past it, and it is not marked
+        // sung. The host attaches a track (Play on the row
+        // opens the picker) or removes the row.
+        {
+            const frontItem = state.queue.state.queue.find(q => q.queueId === ((res && res.nowPlaying) || state.queue.state.nowPlaying))
+                || state.queue.state.queue.find(q => !q.paused);
+            if (typeof isUnattachedItem === 'function' && isUnattachedItem(frontItem)) {
+                state.current = null;
+                trackEnding = false;
+                holdUnattached(frontItem);
+                broadcastState();
+                broadcastQueue();
+                updatePlayBtn();
+                return;
+            }
+        }
         // v3.9.57: a karaoke track ending is the genuine new idle
         // moment, so a manual Stop filler from an earlier gap no
         // longer holds: clear the stop latch before the filler
@@ -4249,8 +4274,8 @@ function restoreQueueSession() {
 // absolute ones (remove, edit, pause, ...) would only land on
 // the same values, but the relative ones (queue-move,
 // queue-move-boundary, rotation-next) would double-apply.
-// Playback commands and accept-request are never in this set:
-// they are not reflected in the file's queue and must apply.
+// Playback commands are never in this set: they are not
+// reflected in the file's queue and must apply.
 const QUEUE_MUTATING_COMMAND_TYPES = ['queue-remove', 'queue-mark-sung', 'queue-clear', 'queue-move', 'queue-move-to', 'queue-change-file', 'queue-move-boundary', 'queue-move-boundary-to', 'queue-edit', 'pause-singer', 'rotation-next', 'rotation-add'];
 const adoptedCommandIds = new Set();
 
@@ -4342,6 +4367,97 @@ async function adoptServerQueueState(link) {
     return true;
 }
 
+// --- Unattached rows (PR 3 of the queue redesign) ---------------------------
+// A queue row may carry trackId null: the server inserted it
+// directly (a singer request, a dashboard add) and no track
+// was silently auto-attached. Such a row is in the queue for
+// real (it counts, it holds its rotation place), but it is
+// NOT loadable: nothing can play until the host attaches a
+// track from the player's track picker. Filler pseudo-items
+// (queueId 'filler-...') are not queue rows and never count
+// as unattached.
+function isUnattachedItem(item) {
+    return !!(item && !item.trackId && String(item.queueId || '').indexOf('filler-') !== 0);
+}
+
+// Hold the show on an unattached row that reached the front:
+// say so plainly on the status line and the now-playing line,
+// and load nothing. The row is never marked sung and never
+// skipped past by this hold; the host attaches a track (Play
+// on the row opens the picker) or removes the row.
+function holdUnattached(item) {
+    const label = 'No track attached' + (item && item.title ? ' for ' + item.title : '') +
+        (item && item.singer ? ' (' + item.singer + ')' : '') + '. Pick a track to play it.';
+    setStatus(label);
+    try { $('nowLine').textContent = 'No track attached'; } catch (e) {}
+    loadLog('unattached hold', label);
+    return false;
+}
+
+// Merge the server's direct-insert rows into the live queue,
+// in the order the server placed them. Mid-session twin of
+// adoptServerQueueState: the server writes new requests
+// straight into the shared queue file while this player is
+// running, and the server-side sync preserves a directInsert
+// row this player has not adopted yet, but preservation alone
+// leaves the row invisible here until a reload. This merge
+// runs on every link poll (see adoptDirectInsertRows), so a
+// row inserted mid-session appears in this queue in the same
+// poll round, at the index the server's own queue module
+// placed it (no placement is re-run here, so nothing is
+// reordered). Rows already queued or already sung are left
+// exactly as they are. Returns the adopted rows.
+function mergeDirectInsertRows(serverQueue) {
+    const adopted = [];
+    if (!Array.isArray(serverQueue) || !state.queue) return adopted;
+    const local = state.queue.state;
+    const have = new Set(local.queue.map(q => String(q.queueId)));
+    const sung = new Set((local.sung || []).map(q => String(q && q.queueId)));
+    serverQueue.forEach((row, idx) => {
+        if (!row || !row.directInsert || !row.queueId) return;
+        const id = String(row.queueId);
+        if (have.has(id) || sung.has(id)) return;
+        const copy = Object.assign({}, row);
+        local.queue.splice(Math.min(idx, local.queue.length), 0, copy);
+        have.add(id);
+        adopted.push(copy);
+    });
+    if (adopted.length) {
+        let counter = local.counter || 1;
+        for (const q of adopted) {
+            const m = /^q(\d+)$/.exec(String(q.queueId || ''));
+            if (m) counter = Math.max(counter, parseInt(m[1], 10) + 1);
+        }
+        local.counter = counter;
+        if (!local.nowPlaying && local.queue.length) local.nowPlaying = local.queue[0].queueId;
+        loadLog('direct-insert rows adopted', adopted.length + ' row(s) the server added directly joined the live queue in placed order');
+    }
+    return adopted;
+}
+
+// Fetch the shared queue file and adopt its direct-insert
+// rows into the live queue. Runs inside the link poll's inbox
+// step, BEFORE the commands are applied and before the sync
+// body is built, so the same round's sync already carries the
+// adopted rows (with their singers count) back to the server:
+// the sync therefore never clobbers a server-added row, it
+// confirms it, and the server clears the row's directInsert
+// flag once a sync carries it.
+async function adoptDirectInsertRows(link) {
+    if (!link || !state.venueId) return [];
+    let res;
+    try {
+        res = await link.adminFetch('/api/admin/venues/' + encodeURIComponent(state.venueId) + '/player', { method: 'GET' });
+    } catch (e) { return []; }
+    if (!res || res.status !== 200 || !res.data) return [];
+    const adopted = mergeDirectInsertRows(Array.isArray(res.data.queue) ? res.data.queue : []);
+    if (adopted.length) {
+        saveQueueSession();
+        refreshQueue();
+    }
+    return adopted;
+}
+
 function refreshQueue() {
     renderQueue();
     broadcastQueue();
@@ -4382,6 +4498,11 @@ function renderQueue() {
         const li = document.createElement('li');
         if (item.queueId === q.nowPlaying) li.className = 'playing';
         if (item.paused) li.className += ' paused';
+        // PR 3: an unattached row (trackId null) renders dark
+        // orange (the .unattached rule in style.css), so the
+        // host can see at a glance which queued songs still
+        // need a track picked. Attached rows are unchanged.
+        if (typeof isUnattachedItem === 'function' && isUnattachedItem(item)) li.className += ' unattached';
         // v3.9.17 queue mirror: drag-and-drop reorder, like the
         // dashboard's Tonight's Rotation. Drag a row onto another
         // row to move it there (crossing the divider changes its
@@ -4444,12 +4565,7 @@ function renderQueue() {
             return b;
         };
         li.appendChild(mkBtn('▶', 'Play', async () => {
-            state.queue.play(item.queueId);
-            saveQueueSession();
-            refreshQueue();
-            // v3.9.43: an explicit host Play: PLAY_FADE_MS, not
-            // the 6 s automatic crossfade.
-            await loadTrack(item, true, 0, undefined, PLAY_FADE_MS);
+            await playQueueItem(item);
         }));
         li.appendChild(mkBtn(item.paused ? '▶' : '⏸', item.paused ? 'Resume singer' : 'Pause singer', () => {
             state.queue.setPaused(item.queueId);
@@ -4502,6 +4618,25 @@ function renderQueue() {
     const inCurrent = q.queue.filter(item => (item.rotation || 1) === q.currentRotation).length;
     $('startNextBtn').style.display = q.queue.length ? '' : 'none';
     $('addRotationBtn').style.display = (!hasNext && inCurrent >= 2) ? '' : 'none';
+}
+
+// Play on a queue row. An unattached row has nothing to
+// load: Play opens the player's track picker for that row
+// instead, and picking a track there attaches it (see
+// applyChangeFile). An attached row plays as always
+// (v3.9.43: an explicit host Play uses PLAY_FADE_MS, not the
+// 6 s automatic crossfade).
+async function playQueueItem(item) {
+    if (!item) return false;
+    if (isUnattachedItem(item)) {
+        openChangeFileDialog(item);
+        return false;
+    }
+    state.queue.play(item.queueId);
+    saveQueueSession();
+    refreshQueue();
+    await loadTrack(item, true, 0, undefined, PLAY_FADE_MS);
+    return true;
 }
 
 // --- library UI ---------------------------------------------------------------
@@ -4909,6 +5044,7 @@ function syncBody() {
         queue: q.queue.map(item => ({
             queueId: item.queueId, trackId: item.trackId, artist: item.artist,
             title: item.title, singer: item.singer, initials: item.initials || '', kind: item.kind,
+            singers: item.singers || 1,
             rotation: item.rotation, paused: !!item.paused,
             pitch: (typeof item.pitch === 'number' && !isNaN(item.pitch)) ? item.pitch : 0
         })),
@@ -5096,8 +5232,6 @@ async function applyServerCommand(cmd) {
             await resumePlayback();
         } else if (cmd.type === 'set-pitch') {
             setPitch(cmd.semitones || 0);
-        } else if (cmd.type === 'accept-request') {
-            await handleAcceptRequest(cmd);
         } else if (cmd.type === 'rotation-next') {
             state.queue.rotationNext();
             saveQueueSession();
@@ -5322,60 +5456,15 @@ async function applyServerCommands(commands) {
     return acked;
 }
 
-// v3.9.11: pending singer requests are NO LONGER auto-added.
-// They wait in the server's pending list until the host Accepts
-// one (the accept-request command, which opens the version dialog
-// in this tab, or adds the remembered pick with one click) or
-// Dismisses it in the dashboard. This function stays so the poll
-// loop's shape and the test hook are unchanged; it acks nothing.
+// Singer requests no longer arrive here as a pending list:
+// the server direct-inserts them into the shared queue file
+// at submission (PR 1 of the queue redesign), and this player
+// adopts those rows on every poll (see adoptDirectInsertRows).
+// The inbox therefore carries no requests for the player; this
+// stub stays so the poll loop's shape and the test hook are
+// unchanged, and it acks nothing.
 async function applyServerRequests(requests) {
     return [];
-}
-
-// --- Host-picked song versions (v3.9.11) -------------------------------------
-// The host Accepts a pending request in the dashboard; the
-// accept-request command carries the request here, and this tab
-// owns the version choice. First the remembered pick: if this
-// singer sang this song before, the server says which exact file
-// the host picked then, and it is added with one click and no
-// dialog. Otherwise the version dialog opens here and the host
-// picks the file. The 5-song cap and duplicate guard are enforced
-// at pick time (the queue may have changed since the request
-// arrived); a blocked pick stays pending so the host can dismiss
-// it in the dashboard.
-function singerCapError(name, artist, title) {
-    const nameLower = String(name || '').trim().toLowerCase();
-    const mine = state.queue.state.queue.filter(q => String(q.singer || '').trim().toLowerCase() === nameLower);
-    if (mine.length >= 5) return (name || 'A singer') + ' already has 5 songs in the queue.';
-    if (mine.some(q => (q.artist || '').toLowerCase() === String(artist || '').toLowerCase() &&
-        (q.title || '').toLowerCase() === String(title || '').toLowerCase())) {
-        return (name || 'A singer') + ' already has ' + (title || '') + ' in the queue.';
-    }
-    return null;
-}
-
-// Tell the server a pending request was added (it leaves the
-// pending list).
-async function ackPendingRequest(requestId) {
-    if (!state.link || !state.venueId || !requestId) return false;
-    try {
-        const res = await state.link.adminFetch('/api/admin/venues/' + encodeURIComponent(state.venueId) + '/player-ack', {
-            method: 'POST', body: JSON.stringify({ requestIds: [String(requestId)], commandIds: [] })
-        });
-        return res.status === 200;
-    } catch (e) { return false; }
-}
-
-// Tell the server why an accepted request could not be added
-// (v3.9.13): no version in the library, the singer hit the cap,
-// a duplicate, a missing file. The reason shows on that request
-// in Needs Attention, so the host knows what is wrong with it.
-// Fire-and-forget: a failed report must never block the pick.
-function setPendingReason(requestId, reason) {
-    if (!state.link || !state.venueId || !requestId) return;
-    state.link.adminFetch('/api/admin/venues/' + encodeURIComponent(state.venueId) + '/player-request-reason', {
-        method: 'POST', body: JSON.stringify({ requestId: String(requestId), reason: String(reason || '') })
-    }).catch(() => {});
 }
 
 // --- Attach-based singer history --------------------------------------
@@ -5557,71 +5646,6 @@ function sendHistoryEvent(type, item, track) {
         queueId: item.queueId,
         body
     });
-}
-
-// --- Host-picked song versions (v3.9.17) -------------------------------------
-// The host picks the karaoke track in the ADMIN DASHBOARD now
-// (the track picker there searches the server's library), and the
-// accept-request command carries the picked trackId here. This
-// tab adds that exact track to its queue (with the singer's
-// pitch, under the same placement/rotation rules) and acks the
-// request. There is no version dialog in this tab any more. The
-// remembered pick is checked in the dashboard before the picker
-// opens, so this tab does not look it up. A blocked pick (cap,
-// duplicate) or a track that is gone/missing reports the reason
-// so the request shows in Needs Attention, and stays pending.
-async function handleAcceptRequest(cmd) {
-    const req = {
-        requestId: String(cmd.requestId || ''),
-        name: String(cmd.name || ''),
-        initials: String(cmd.initials || ''),
-        artist: String(cmd.artist || ''),
-        title: String(cmd.title || ''),
-        pitch: cmd.pitch !== undefined ? cmd.pitch : '0',
-        singers: cmd.singers || 1,
-        trackId: cmd.trackId || null
-    };
-    if (!req.requestId || !req.name || !req.artist || !req.title) {
-        setStatus('Accept: the request was missing its singer or song.');
-        return;
-    }
-    if (!req.trackId) {
-        // No track was attached in the dashboard (no version in
-        // the library). It stays pending with the reason, so the
-        // host sees it in Needs Attention and can retry or dismiss.
-        setPendingReason(req.requestId, 'No version in the library');
-        setStatus('No version of ' + req.title + ' in the library. The request stays in Needs Attention.');
-        return;
-    }
-    const track = state.libraryById.get(String(req.trackId));
-    if (!track || track.missing || track.ostatus === '1') {
-        setPendingReason(req.requestId, 'File missing from the drive');
-        setStatus('The picked file for ' + req.title + ' is missing from the drive. The request stays in Needs Attention.');
-        return;
-    }
-    const blocked = singerCapError(req.name, track.artist, track.title);
-    if (blocked) {
-        setPendingReason(req.requestId, blocked);
-        setStatus(blocked);
-        return;
-    }
-    const item = state.queue.add(track, req.name);
-    const pitch = parseInt(req.pitch, 10);
-    if (!isNaN(pitch)) item.pitch = Math.max(-5, Math.min(5, pitch));
-    // The request's initials stick to the queue item exactly as
-    // entered (they were dropped here before, and the server
-    // derived replacements from the name for the history). The
-    // picked track is already on the item (queue.add stores
-    // trackId) and rides the session save and the server sync.
-    item.initials = req.initials;
-    if (req.singers) item.singers = req.singers;
-    saveQueueSession();
-    refreshQueue();
-    // Attaching the picked track writes the history entry now,
-    // not when the song is sung.
-    sendHistoryEvent('attach', item, track);
-    await ackPendingRequest(req.requestId);
-    setStatus('Added ' + track.title + ' for ' + req.name + '.');
 }
 
 // --- Change file -------------------------------------------------------------
@@ -5898,12 +5922,11 @@ function renderChangeFileList(precomputed) {
         cell.textContent = 'No tracks match. Try different words, or dismiss the request.';
         row.appendChild(cell);
         list.appendChild(row);
-        // The dashboard's versions-empty status, minus its
-        // "send it to Needs Attention" clause: that button
-        // acts on an admin inbox request, and this dialog
-        // works on a song already in the queue, so there is
-        // nothing to send. The search view leaves the status
-        // blank, as the dashboard's search does.
+        // The dashboard's versions-empty status, in this
+        // dialog's own form: this dialog works on a song
+        // already in the queue, so there is nothing to send
+        // anywhere. The search view leaves the status blank,
+        // as the dashboard's search does.
         $('changeFileStatus').textContent = versionsView
             ? 'No version of this song is in the library. Try the search.'
             : '';
@@ -5950,13 +5973,21 @@ function applyChangeFile(track) {
     // while a singer is on stage (v3.9.60): the queue item
     // points at the new track and the history entry follows
     // it. Nothing is read, inflated, or decoded here.
+    // PR 3: a row with no track yet is being ATTACHED (its
+    // dark-orange unattached state clears below); a row that
+    // already had a track is a track change. The history
+    // event matches: 'attach' creates the entry for a first
+    // attach, 'track-changed' follows an existing one (both
+    // upsert server-side, keyed by queueId, the same shape
+    // the dashboard's queue-change-file path produces).
+    const wasUnattached = (typeof isUnattachedItem === 'function') ? isUnattachedItem(item) : !item.trackId;
     item.trackId = track.id;
     item.artist = track.artist;
     item.title = track.title;
     item.kind = track.kind;
-    // The history entry follows the item's new track (the server
-    // updates the same entry, keyed by queueId).
-    sendHistoryEvent('track-changed', item, track);
+    if (wasUnattached) sendHistoryEvent('attach', item, track);
+    else sendHistoryEvent('track-changed', item, track);
+    if (typeof saveQueueSession === 'function') saveQueueSession();
     renderQueue();
     syncNow();
     // If the edited item is the one on stage, the attach is
@@ -7426,6 +7457,12 @@ async function initServerLink() {
             // flag, so the player learns a songbook was set or
             // cleared on every poll.
             if (inbox && typeof inbox.songbookSet === 'boolean') updateServerSongbookSet(inbox.songbookSet);
+            // PR 3: adopt the rows the server direct-inserted
+            // into the shared queue file since the last poll,
+            // BEFORE the commands apply and before this round's
+            // sync body is built, so the sync carries the
+            // adopted rows back instead of clobbering them.
+            await adoptDirectInsertRows(link);
             const commandIds = await applyServerCommands(inbox.commands || []);
             const requestIds = await applyServerRequests(inbox.requests || []);
             return { requestIds: requestIds, commandIds: commandIds };
@@ -7665,6 +7702,7 @@ async function loadNowPlaying(autoplay, fadeInMs, fadeOutMs) {
     const item = q.queue.find(x => x.queueId === q.nowPlaying && !x.paused)
         || q.queue.find(x => !x.paused);
     if (!item) { setStatus('Queue is empty.'); return false; }
+    if (typeof isUnattachedItem === 'function' && isUnattachedItem(item)) return holdUnattached(item);
     if (q.nowPlaying !== item.queueId) {
         state.queue.play(item.queueId);
         saveQueueSession();
@@ -8353,6 +8391,9 @@ async function prefetchFirstTrack() {
     // warmed a track nobody was about to play and the real
     // first Play still loaded cold.
     const q = state.queue.state;
+    const head = q.queue.find(i => i.queueId === q.nowPlaying && !i.paused)
+        || q.queue.find(i => !i.paused);
+    if (typeof isUnattachedItem === 'function' && isUnattachedItem(head)) { loadLog('warm-up prefetch skipped', 'the first queued song has no track attached'); return; }
     const item = q.queue.find(i => i.queueId === q.nowPlaying && !i.paused && i.trackId)
         || q.queue.find(i => !i.paused && i.trackId);
     if (!item) { loadLog('warm-up prefetch skipped', 'no playable track in the queue'); return; }
@@ -8541,7 +8582,14 @@ function maybePrefetchNext() {
         }
         return;
     }
-    const item = nextSingers(10).find(i => i.trackId);
+    // PR 3: the prefetch aims at the NEXT row only. When that
+    // row is unattached it is not loadable, and the show will
+    // hold on it, so nothing behind it is prefetched either.
+    const item = nextSingers(10)[0] || null;
+    if (item && typeof isUnattachedItem === 'function' && isUnattachedItem(item)) {
+        if (nextPrefetch) invalidateNextPrefetch('the next row has no track attached');
+        return;
+    }
     if (!item) {
         if (nextPrefetch) invalidateNextPrefetch('nothing follows the playing track');
         return;
@@ -8757,10 +8805,8 @@ async function init() {
         warmUpPlayer, getWarmupInfo: () => warmupInfo, getWarmCache: () => warmCache,
         resolver: function () { return resolver; },
         initServerLink, applyServerCommands, applyServerRequests,
-        handleAcceptRequest, openChangeFileDialog, applyChangeFile, openEditSingerDialog, saveEditSinger,
-        ackPendingRequest,
-        setPendingReason,
-        singerCapError,
+        openChangeFileDialog, applyChangeFile, openEditSingerDialog, saveEditSinger,
+        isUnattachedItem, holdUnattached, mergeDirectInsertRows, adoptDirectInsertRows, playQueueItem,
         syncBody, catalogForPush, backupForPush, updateServerSongbookSet,
         setFiller, startFillerTrack, karaokeBusy, writeBackXml, restoreBackup,
         backupNow, resumePlayback, bumpCatalogVersion,
