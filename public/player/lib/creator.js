@@ -549,6 +549,26 @@
         return base || 'Untitled';
     }
 
+    // Creator capability summary (PR F rider 5): one plain
+    // line naming every tool as available or missing, plus a
+    // warning sentence when anything is missing, so the studio
+    // can show it BEFORE accepting work. Accepts the server
+    // report shape { tools: [{label, available}], ... }.
+    function capabilitySummary(cap) {
+        var tools = (cap && cap.tools) || [];
+        if (!tools.length) return 'Creator tools: status unknown.';
+        var parts = tools.map(function (t) {
+            return t.label + (t.available ? ' available' : ' MISSING');
+        });
+        var missing = tools.filter(function (t) { return !t.available; })
+            .map(function (t) { return t.label; });
+        var line = 'Creator tools: ' + parts.join(', ') + '.';
+        if (missing.length) {
+            line += ' Missing tools must be installed on the server before that step can run: ' + missing.join(', ') + '.';
+        }
+        return line;
+    }
+
     // --- Safe save (v3.9.67 review P1 #1) --------------------------------
     // The save identity, collision plan, concurrency guard and
     // the two-file write itself. Unlike the helpers above these
@@ -684,6 +704,7 @@
         formatLrcTime: formatLrcTime,
         buildLrc: buildLrc,
         trackFileBase: trackFileBase,
+        capabilitySummary: capabilitySummary,
         resolveCreatorSaveId: resolveCreatorSaveId,
         tryBeginCreatorSave: tryBeginCreatorSave,
         endCreatorSave: endCreatorSave,

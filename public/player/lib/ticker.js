@@ -112,9 +112,29 @@
         };
     }
 
+    // --- ticker repeat count (PR F rider 1) -----------------------
+    // The seamless loop moves the span -50%, so the span must hold
+    // an EVEN number of copies and span at least twice the bar
+    // width. The count depends on the RENDERED unit width, which
+    // changes with the ticker size and the viewport width even
+    // when the text itself is unchanged: shrinking 200% -> 50%
+    // quarters the unit width, so a count computed at 200% leaves
+    // the strip shorter than twice the bar and a blank stretch
+    // scrolls through. Pure math so it is unit-tested.
+    var COPIES_MAX = 12;
+    function copiesForWidth(unitWidth, barWidth) {
+        var u = Number(unitWidth) || 0;
+        var b = Number(barWidth) || 0;
+        if (u <= 0 || b <= 0) return 2;
+        var copies = 2;
+        while (copies * u < b * 2 && copies < COPIES_MAX) copies += 2;
+        return copies;
+    }
+
     return {
         buildSegment: buildSegment, buildItems: buildItems, buildText: buildText,
         SIZE_MIN: SIZE_MIN, SIZE_MAX: SIZE_MAX, SIZE_DEFAULT: SIZE_DEFAULT,
-        clampSize: clampSize, sizeVars: sizeVars
+        clampSize: clampSize, sizeVars: sizeVars,
+        COPIES_MAX: COPIES_MAX, copiesForWidth: copiesForWidth
     };
 });

@@ -2916,7 +2916,7 @@ app.post('/api/admin/venues/:id/songbook/append', requireAdmin, (req, res) => {
 //   KARAOKE_GENIUS_API_BASE   Genius API base (tests)
 // A missing binary is a clear job error naming the tool,
 // never a silent failure.
-const { spawn } = require('child_process');
+const { spawn, spawnSync } = require('child_process');
 const CREATOR_YTDLP = process.env.KARAOKE_CREATOR_YTDLP || 'yt-dlp';
 const CREATOR_SEPARATOR = process.env.KARAOKE_CREATOR_SEPARATOR || 'demucs';
 const CREATOR_SEPARATOR_MODEL = process.env.KARAOKE_CREATOR_SEPARATOR_MODEL || 'htdemucs';
@@ -2928,9 +2928,78 @@ const CREATOR_STEP_TIMEOUT_MS = 30 * 60 * 1000;
 // the same never-committed runtime area as the rest of the
 // per-venue state.
 const creatorJobs = new Map(); // jobId -> job
+// PR F rider 4: abandoned jobs expire. A job untouched for
+// this long is removed (files included); directories with no
+// live job entry at all (orphans left by a server restart,
+// when the in-memory map started empty) are swept on startup
+// and on the same periodic pass. Tests can shrink the TTL
+// through the environment.
+const CREATOR_JOB_TTL_MS = Number(process.env.KARAOKE_CREATOR_JOB_TTL_MS) > 0
+    ? Number(process.env.KARAOKE_CREATOR_JOB_TTL_MS) : 2 * 60 * 60 * 1000;
 function creatorJobDir(venueId, jobId) {
     return path.join(playersRoot, String(venueId), 'creator-jobs', jobId);
 }
+function removeCreatorJobDir(venueId, jobId) {
+    try { fs.rmSync(creatorJobDir(venueId, jobId), { recursive: true, force: true }); } catch (e) {}
+}
+// Cancel a job's running tool, if any. The child registers
+// itself on the job in runCreatorTool; killing it makes the
+// step reject as cancelled instead of writing into a folder
+// that is about to disappear.
+function cancelCreatorJob(job) {
+    if (!job) return;
+    job.cancelled = true;
+    const child = job.child;
+    job.child = null;
+    if (child) {
+        try { child.kill('SIGTERM'); } catch (e) {}
+        const t = setTimeout(() => { try { child.kill('SIGKILL'); } catch (e) {} }, 250);
+        if (t && typeof t.unref === 'function') t.unref();
+    }
+}
+function destroyCreatorJob(job) {
+    if (!job) return;
+    cancelCreatorJob(job);
+    creatorJobs.delete(job.id);
+    removeCreatorJobDir(job.venueId, job.id);
+}
+// Sweep job directories that have no live job entry. At
+// startup every directory on disk is such an orphan (the map
+// starts empty), so all of them go; on the periodic pass only
+// orphans older than the TTL go, so a directory a just-started
+// process is writing is not raced.
+function sweepOrphanCreatorJobDirs(all) {
+    let venues;
+    try { venues = fs.readdirSync(playersRoot, { withFileTypes: true }); } catch (e) { return; }
+    for (const v of venues) {
+        if (!v.isDirectory()) continue;
+        const jobsDir = path.join(playersRoot, v.name, 'creator-jobs');
+        let entries;
+        try { entries = fs.readdirSync(jobsDir, { withFileTypes: true }); } catch (e) { continue; }
+        for (const entry of entries) {
+            if (!entry.isDirectory()) continue;
+            if (creatorJobs.has(entry.name)) continue;
+            if (!all) {
+                let st;
+                try { st = fs.statSync(path.join(jobsDir, entry.name)); } catch (e) { continue; }
+                if (Date.now() - st.mtimeMs < CREATOR_JOB_TTL_MS) continue;
+            }
+            try { fs.rmSync(path.join(jobsDir, entry.name), { recursive: true, force: true }); } catch (e) {}
+        }
+    }
+}
+function expireCreatorJobs() {
+    const now = Date.now();
+    for (const job of Array.from(creatorJobs.values())) {
+        const touched = job.updatedAt || Date.parse(job.createdAt) || now;
+        if (now - touched > CREATOR_JOB_TTL_MS) destroyCreatorJob(job);
+    }
+    sweepOrphanCreatorJobDirs(false);
+}
+sweepOrphanCreatorJobDirs(true);
+const creatorExpiryTimer = setInterval(expireCreatorJobs,
+    Math.min(60 * 1000, Math.max(100, Math.floor(CREATOR_JOB_TTL_MS / 2))));
+if (creatorExpiryTimer && typeof creatorExpiryTimer.unref === 'function') creatorExpiryTimer.unref();
 function creatorJobView(job) {
     return {
         id: job.id,
@@ -2958,6 +3027,38 @@ function findCreatorJob(req, res, found) {
     }
     return job;
 }
+// --- Creator capability report (PR F rider 5) ---------------
+// The stock Docker image ships NONE of the Creator tools, yet
+// the studio used to accept work and fail at the first step.
+// This lightweight probe (spawn each configured binary with
+// --version; only a spawn failure such as ENOENT counts as
+// missing, a non-zero exit still proves the binary exists)
+// lets the studio show what is available BEFORE work starts.
+// Cached briefly: demucs --version imports Python modules and
+// is not free, and the answer does not change minute to minute.
+const CREATOR_TOOL_DEFS = [
+    { key: 'ytdlp', label: 'yt-dlp', bin: () => CREATOR_YTDLP, neededFor: 'audio extraction' },
+    { key: 'demucs', label: 'Demucs', bin: () => CREATOR_SEPARATOR, neededFor: 'vocal removal' },
+    { key: 'ffmpeg', label: 'ffmpeg', bin: () => CREATOR_FFMPEG, neededFor: 'video auto-sync frame sampling' },
+    { key: 'tesseract', label: 'Tesseract', bin: () => CREATOR_TESSERACT, neededFor: 'video auto-sync OCR' }
+];
+let creatorCapCache = null;
+function creatorCapabilities() {
+    if (creatorCapCache && Date.now() - creatorCapCache.at < 30 * 1000) return creatorCapCache.report;
+    const tools = CREATOR_TOOL_DEFS.map(d => {
+        const bin = d.bin();
+        let available = true, error = null;
+        try {
+            const r = spawnSync(bin, ['--version'], { timeout: 5000, windowsHide: true, stdio: 'ignore' });
+            if (r && r.error) { available = false; error = String(r.error.code || r.error.message || 'not found'); }
+        } catch (e) { available = false; error = String((e && e.code) || (e && e.message) || 'not found'); }
+        return { key: d.key, label: d.label, bin, available, neededFor: d.neededFor, error };
+    });
+    const missing = tools.filter(t => !t.available).map(t => t.label);
+    const report = { tools, ok: missing.length === 0, missing, checkedAt: new Date().toISOString() };
+    creatorCapCache = { at: Date.now(), report };
+    return report;
+}
 // Run one external tool for a job step. Resolves with
 // { stdout, stderr } on exit 0; rejects with an Error whose
 // message names the tool when it is missing (ENOENT), times
@@ -2972,6 +3073,7 @@ function runCreatorTool(job, label, bin, args, timeoutMs) {
             reject(new Error(label + ' could not be started: ' + e.message));
             return;
         }
+        if (job) { job.child = child; job.updatedAt = Date.now(); }
         let stdout = '', stderr = '', settled = false;
         const timer = setTimeout(() => {
             if (settled) return;
@@ -2984,7 +3086,9 @@ function runCreatorTool(job, label, bin, args, timeoutMs) {
         child.on('error', err => {
             if (settled) return;
             settled = true;
+            if (job && job.child === child) job.child = null;
             clearTimeout(timer);
+            if (job && job.cancelled) { reject(new Error(label + ' was cancelled.')); return; }
             if (err && err.code === 'ENOENT') {
                 reject(new Error(label + ' is not installed on the server (' + bin + ' not found). Install it or point the Creator configuration at the right binary.'));
             } else {
@@ -2994,7 +3098,9 @@ function runCreatorTool(job, label, bin, args, timeoutMs) {
         child.on('close', code => {
             if (settled) return;
             settled = true;
+            if (job && job.child === child) job.child = null;
             clearTimeout(timer);
+            if (job && job.cancelled) { reject(new Error(label + ' was cancelled.')); return; }
             if (code === 0) { resolve({ stdout, stderr }); return; }
             const tail = stderr.trim().split('\n').slice(-3).join(' ').slice(0, 400);
             reject(new Error(label + ' failed (exit ' + code + ')' + (tail ? ': ' + tail : '')));
@@ -3054,15 +3160,25 @@ function runCreatorStep(job, step, status, fn) {
     job.step = step;
     job.status = status;
     job.error = null;
+    job.updatedAt = Date.now();
     fn(job).then(() => {
+        job.updatedAt = Date.now();
+        if (job.cancelled) { job.step = ''; job.status = 'cancelled'; return; }
         job.step = '';
         job.status = job.instrumentalFile ? 'instrumental-ready' : 'ready';
     }).catch(e => {
+        job.updatedAt = Date.now();
+        if (job.cancelled) { job.step = ''; job.status = 'cancelled'; job.error = null; return; }
         job.step = '';
         job.status = 'error';
         job.error = e && e.message ? e.message : String(e);
     });
 }
+app.get('/api/admin/venues/:id/creator/capabilities', requireAdmin, (req, res) => {
+    const found = ownPlayerVenue(req, res);
+    if (!found) return;
+    res.json({ success: true, capabilities: creatorCapabilities() });
+});
 app.post('/api/admin/venues/:id/creator/jobs', requireAdmin, (req, res) => {
     const found = ownPlayerVenue(req, res);
     if (!found) return;
@@ -3077,6 +3193,7 @@ app.post('/api/admin/venues/:id/creator/jobs', requireAdmin, (req, res) => {
         artist: '', title: '', videoTitle: '',
         sourceFile: '', videoFile: '', instrumentalFile: '',
         vocalSkipped: false,
+        child: null, cancelled: false, updatedAt: Date.now(),
         createdAt: new Date().toISOString()
     };
     try {
@@ -3194,8 +3311,11 @@ app.delete('/api/admin/venues/:id/creator/jobs/:jobId', requireAdmin, (req, res)
     if (!found) return;
     const job = findCreatorJob(req, res, found);
     if (!job) return;
-    creatorJobs.delete(job.id);
-    try { fs.rmSync(creatorJobDir(job.venueId, job.id), { recursive: true, force: true }); } catch (e) {}
+    // PR F rider 4: deleting a job (including the studio
+    // closing mid-job) cancels its running tool first, so no
+    // orphaned yt-dlp/Demucs process keeps writing into a
+    // removed folder.
+    destroyCreatorJob(job);
     res.json({ success: true });
 });
 // Genius lyrics: search answers candidates from the Genius
