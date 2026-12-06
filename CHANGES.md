@@ -1,5 +1,7 @@
 ## Unreleased
 
+- **History outbox ack fix (Ken v3.9.67 review P1 #4).** While a history attach POST was in flight, a newer mutation for the same singer and item (a track change replacing the outbox head in place, or a manual delete filtering the head out and pushing itself) replaced the head; when the in-flight POST returned 200, the flush loop shifted whatever sat at the head, so the newer event was dropped without ever being sent and vanished from the persisted outbox too. Each outbox event now carries a persistent `outboxId` minted at enqueue time, and a 200 acknowledges only the specific event that was sent (matched by object identity or outboxId): a superseded event acks nothing, the newer event stays queued and persisted, is sent next, and survives a reload. New held-response tests pin the change-during-flight, delete-during-flight, and persisted-after-ack/reload cases, and fail on the unmodified code.
+
 # Karaoke Request System v3.9.68 - Changes (2026-12-06)
 
 Change record: `2026-12-06 | Release | GitHub Actions | workflow | v3.9.68: Version single-sourced in package.json (PR #148); Releases are cut by a workflow, not a bump PR (PR #149).`
