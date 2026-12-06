@@ -61,7 +61,7 @@ function extractBlock(src, startMarker) {
 const SRCS = [
     extractBlock(APP_JS, 'function spotifyTrackLabel(track) {'),
     extractBlock(APP_JS, 'function setNowSubLine(text) {'),
-    extractBlock(APP_JS, 'async function fireSpotifyFiller(staged, fadeMs) {'),
+    extractBlock(APP_JS, 'async function fireSpotifyFiller(staged, fadeMs, forLoadWindow) {'),
     extractBlock(APP_JS, 'function pauseSpotifyFiller() {'),
     extractBlock(APP_JS, 'function onSpotifyPlayerState(s) {')
 ];

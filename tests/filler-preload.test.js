@@ -415,8 +415,8 @@ test('a track with under 10 s of audible audio skips the pre-load stage', async 
 // --- Spotify staging: everything but the play call -----------------------------
 
 test('spotify staging runs every step except the play call; firing is the play call', async () => {
-    const stageSrc = APP_JS.match(/async function stageSpotifyFiller\(forPreload\) \{[\s\S]*?\n\}/);
-    const fireSrc = APP_JS.match(/async function fireSpotifyFiller\(staged, fadeMs\) \{[\s\S]*?\n\}/);
+    const stageSrc = APP_JS.match(/async function stageSpotifyFiller\(forPreload, forLoadWindow\) \{[\s\S]*?\n\}/);
+    const fireSrc = APP_JS.match(/async function fireSpotifyFiller\(staged, fadeMs, forLoadWindow\) \{[\s\S]*?\n\}/);
     assert.ok(stageSrc && fireSrc, 'stage/fire functions found in app.js');
     const calls = { transfer: [], playOn: [] };
     const client = {

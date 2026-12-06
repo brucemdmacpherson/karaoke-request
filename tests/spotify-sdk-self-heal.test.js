@@ -340,7 +340,7 @@ function makeHealHarness(behaviours, stateExtra) {
         extractBlock(APP_JS, 'function isSdkHealableError(e) {'),
         extractBlock(APP_JS, 'async function healSpotifySdk(err) {'),
         extractBlock(APP_JS, 'async function ensureSpotifyPlayer() {'),
-        extractBlock(APP_JS, 'async function stageSpotifyFiller(forPreload) {')
+        extractBlock(APP_JS, 'async function stageSpotifyFiller(forPreload, forLoadWindow) {')
     ];
     const ctx = vm.createContext({
         state,

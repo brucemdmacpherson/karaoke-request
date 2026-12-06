@@ -893,9 +893,9 @@ function takeFillerPreload() {
     return p;
 }
 
-async function firePreloadedFiller(p, fadeMs) {
-    if (p.kind === 'spotify') return fireSpotifyFiller(p.spotify, fadeMs);
-    return playFillerFile(p.local.file, fadeMs, p.local.buffer);
+async function firePreloadedFiller(p, fadeMs, forLoadWindow) {
+    if (p.kind === 'spotify') return fireSpotifyFiller(p.spotify, fadeMs, forLoadWindow);
+    return playFillerFile(p.local.file, fadeMs, p.local.buffer, forLoadWindow);
 }
 
 function currentPosition() {
@@ -2044,7 +2044,7 @@ async function onFillerDeckEnded(deck) {
 // The deck entry is never in the queue and never marked sung.
 // preDecoded (the filler pre-load) supplies the
 // already-decoded buffer and skips the read + decode here.
-async function playFillerFile(file, fadeMs, preDecoded) {
+async function playFillerFile(file, fadeMs, preDecoded, forLoadWindow) {
     let audioBuf;
     try {
         ensureFillerAudio();
@@ -2060,7 +2060,9 @@ async function playFillerFile(file, fadeMs, preDecoded) {
     // one exception is the track the silence onset is ending
     // (onsetFire): the deck start is supposed to land while
     // that track is still on stage, on the filler's own path.
-    if ((state.current && !state.current.onsetFire) || state.loadingQueueId) return false;
+    // Dec 6, 2026: the load-window start (forLoadWindow) is the
+    // second exception, as at startFillerTrack's gates.
+    if ((state.current && !state.current.onsetFire) || (state.loadingQueueId && !forLoadWindow)) return false;
     const label = file.name.replace(/\.[^.]+$/, '');
     startFillerDeck(file, audioBuf, fadeMs);
     $('nowLine').textContent = label;
@@ -2953,6 +2955,10 @@ function loadLog(event, detail) {
 //   filler mode armed       source=<who asked>; filler=<kind>
 //   filler stop requested   reason=<why>; filler=<kind playing>
 //   filler stopped          reason=<why>; filler=<kind stopped>
+//   filler stop deferred    (a loadLog line, not a filler line: a
+//                           singer track is loading over a playing
+//                           filler; the stop runs when the track
+//                           takes the stage, not at load start)
 //   filler stop skipped     reason=fade-out superseded by a
 //                           newer action; filler=<kind>
 //   filler track changed    filler=spotify; track=<label>;
@@ -3043,7 +3049,19 @@ async function loadTrack(item, autoplay, depth, fadeInMs, fadeOutMs) {
     // Loading a track (Play for another singer, a change of
     // file, the next-singer advance) cancels a staged filler
     // pre-load: the ending it was timed for is not happening.
-    cancelFillerPreload('new track load');
+    // Dec 6, 2026: one exception. A pre-load staged for the
+    // track still on stage is kept: that track's ending IS
+    // still happening, and if it ends during this load, the
+    // track-end path fires the staged filler for the load
+    // window (see onTrackEnded), so the gap the load creates
+    // is filled instead of silent. A slot staged for any other
+    // track is stale for this load and drops as before; a kept
+    // slot the ending never consumes is dropped at this
+    // load's commit point instead (see loadTrackLoad).
+    if (!fillerPreload || !state.current || !state.current.item ||
+        fillerPreload.queueId !== state.current.item.queueId) {
+        cancelFillerPreload('new track load');
+    }
     const key = item && item.queueId ? item.queueId + '|' + (item.trackId || '') : null;
     if (key) {
         const inFlight = inflightLoads.get(key);
@@ -3083,13 +3101,28 @@ async function loadTrackLoad(item, autoplay, depth, fadeInMs, fadeOutMs, gen) {
     // fadeInMs (v3.9.27) fades the incoming track in over that
     // long when it follows another song; a host-started load
     // passes none and starts at full volume.
+    // Dec 6, 2026: the fade-out and the cancelFade no longer run
+    // here at load start; both moved to the commit point below,
+    // just before finishLoad. At load start they silenced the
+    // filler for the whole load window (a cold drive read runs
+    // 6-40 s) even though the cued track only takes the stage
+    // at finishLoad, and a cue whose load then failed had
+    // killed the music for nothing (Bruce's v3.9.63 live test:
+    // the filler died when the next track was cued, ahead of
+    // the load's own stop, and a cue at the transition left the
+    // gap silent). Now the filler plays through the load, the
+    // stop lands exactly when the cued track takes the stage,
+    // and a load that fails or is superseded never touches the
+    // filler. cancelFade moved with the stop: at load start it
+    // would supersede the filler's own background fade-in ramp
+    // and leave the filler ducked at a partial level for the
+    // whole window. A load that starts over a playing filler
+    // logs the deferral, so the diagnostics show the filler was
+    // deliberately left playing.
     const isFillerItem = String(item.queueId || '').indexOf('filler-') === 0;
     if (!isFillerItem && (state.spotifyFillerPlaying || isFillerCurrent())) {
-        fillerStopReason = 'track load (a singer track is loading)';
-        fillerLog('stop requested', 'reason=track load (a singer track is loading); filler=' + fillerPlayingKindForLog());
-        await fadeOutFiller(fadeOutMs || CROSSFADE_MS);
+        loadLog('filler stop deferred', 'a singer track is loading; the playing filler keeps playing until the track takes the stage; filler=' + fillerPlayingKindForLog());
     }
-    if (!isFillerItem) cancelFade();
     // v3.9.56: a load of any other karaoke track abandons the
     // next-track prefetch: it was keyed to the previously
     // playing track's successor, and the track being cued now
@@ -3394,6 +3427,26 @@ async function loadTrackLoad(item, autoplay, depth, fadeInMs, fadeOutMs, gen) {
     // to show. Say so (and tell the singer display via cdgEmpty)
     // instead of playing the music against a silent black screen.
     if (current.kind === 'cdg' && current.cdgData) checkCdgData(current);
+    // Dec 6, 2026: the commit point. The load is known-good
+    // and this track is about to take the stage, so the filler
+    // stop that used to run at load start runs here (see the
+    // note at the top of this function): fade the playing
+    // filler out over fadeOutMs, then cancel any fade still
+    // running so the incoming track starts at full gain. A
+    // pre-load slot the ending track never consumed is stale
+    // now (the stage is being taken) and drops here. A load
+    // that failed above, or was superseded at the generation
+    // check, returned before this point and never touched the
+    // filler.
+    if (!isFillerItem) {
+        cancelFillerPreload('new track load');
+        if (state.spotifyFillerPlaying || isFillerCurrent()) {
+            fillerStopReason = 'track load (a singer track is loading)';
+            fillerLog('stop requested', 'reason=track load (a singer track is loading); filler=' + fillerPlayingKindForLog());
+            await fadeOutFiller(fadeOutMs || CROSSFADE_MS);
+        }
+        cancelFade();
+    }
     // v3.9.27: a song that follows another song fades in over
     // CROSSFADE_MS instead of cutting in at full volume. The
     // level drops to 0 before playback starts so the ramp is the
@@ -4353,10 +4406,51 @@ async function onTrackEnded() {
         // not cue a second load here. The in-flight load
         // finishes and plays on its own.
         if (state.loadingQueueId) {
+            // Dec 6, 2026: the load owns the stage when it LANDS,
+            // but the gap until then is this track's gap, and a
+            // cold drive read can run 6-40 s. When the filler
+            // would have started at this track end absent the
+            // load (Auto start on, the mode on or a source
+            // configured; the latch was just cleared above, as at
+            // any karaoke track end), start it for the load
+            // window under startFillerTrack's load-window
+            // exception, which lifts only the load-in-flight
+            // gates for this one start: the load's commit point
+            // fades the filler as the cued track takes the stage
+            // (see loadTrackLoad). Before this, a cue landing in
+            // a song's final seconds blocked the silence onset
+            // (a load in flight) and this branch alike, so no
+            // filler ever started for that transition and the
+            // whole load window was silent (Bruce's v3.9.63 live
+            // test, transition 2). state.current clears first,
+            // exactly as in the ordinary song-end start below, so
+            // every stage gate still sees a free stage. A failed
+            // start gets the ordinary branch's one retry; a
+            // second failure leaves the window silent, as before,
+            // rather than advancing the queue over a configured
+            // filler.
+            if (autoMusicOn() && (state.filler || fillerConfigured())) {
+                fillerStartSource = 'auto-start (song ended, cue load in flight)';
+                await armFillerMode();
+                state.current = null;
+                let started = await startFillerTrack(CROSSFADE_MS, true);
+                if (!started && fillerConfigured()) {
+                    fillerLog('start retry', 'reason=the load-window start failed once; source=auto-start (song ended, cue load in flight); filler=' + fillerKindForLog());
+                    started = await startFillerTrack(CROSSFADE_MS, true);
+                    if (!started) {
+                        fillerLog('start skipped', 'reason=retry failed, leaving the load window silent rather than advancing the queue while filler is configured; source=auto-start (song ended, cue load in flight); filler=' + fillerKindForLog());
+                    }
+                }
+                fillerStartSource = '';
+                trackEnding = false;
+                broadcastQueue();
+                updatePlayButton();
+                return;
+            }
             state.current = null;
             trackEnding = false;
             broadcastQueue();
-            updatePlayBtn();
+            updatePlayButton();
             return;
         }
         // Auto music (v3.9.12): when it is on and filler mode is
@@ -6522,7 +6616,16 @@ async function fadeOutFillerInner(ms) {
 // fadeMs (v3.9.27) is the fade-in length: FADE_MS for a plain
 // start from silence, CROSSFADE_MS when this filler follows a
 // song that just ended.
-async function startFillerTrack(fadeMs) {
+// forLoadWindow (Dec 6, 2026) is the load-window exception:
+// the one start onTrackEnded makes when a song ends while the
+// host's cue load for the next singer is still in flight. That
+// start fills the gap the load creates, and the load's commit
+// point stops it when the cued track takes the stage, so the
+// load-in-flight gates below (and their twins in the Spotify
+// stage/fire and the local deck start) do not block it. Every
+// other caller leaves it off, and a load in flight blocks
+// those starts exactly as before.
+async function startFillerTrack(fadeMs, forLoadWindow) {
     fillerLog('start requested', 'source=' + fillerSourceForLog() +
         '; filler=' + fillerKindForLog() +
         '; mode=' + (state.filler ? 'on' : 'off') +
@@ -6540,7 +6643,11 @@ async function startFillerTrack(fadeMs) {
     // while that track plays out its last audible seconds, so
     // its still being loaded is the point, not a block. A load
     // in flight for the NEXT track still blocks, onset or not.
-    if ((state.current && !state.current.onsetFire) || state.loadingQueueId) {
+    // Dec 6, 2026: the load-window start (forLoadWindow, from
+    // onTrackEnded's cue-load branch) is the second exception,
+    // for the load that is cueing the NEXT singer after this
+    // song's end: that load is the reason the gap exists.
+    if ((state.current && !state.current.onsetFire) || (state.loadingQueueId && !forLoadWindow)) {
         fillerLog('start skipped', 'reason=karaoke track ' + (state.current ? 'loaded (' + ((state.current.item && state.current.item.title) || state.current.title || 'unknown title') + ')' : 'loading') + '; source=' + fillerSourceForLog() + '; filler=' + fillerKindForLog());
         return false;
     }
@@ -6557,11 +6664,11 @@ async function startFillerTrack(fadeMs) {
     // a fire that fails falls through to the cold start below.
     const preloaded = takeFillerPreload();
     if (preloaded) {
-        if (await firePreloadedFiller(preloaded, fadeMs)) return true;
+        if (await firePreloadedFiller(preloaded, fadeMs, forLoadWindow)) return true;
         fillerLog('start retry', 'reason=the pre-loaded filler failed to fire; falling back to a cold start; source=' + fillerSourceForLog() + '; filler=' + fillerKindForLog());
     }
     if ((state.settings && state.settings.fillerSource) === 'spotify') {
-        return startSpotifyFiller(fadeMs);
+        return startSpotifyFiller(fadeMs, forLoadWindow);
     }
     // v3.9.46: the folder handle may be stored but not attached
     // (its permission lapsed at load, or the attach failed
@@ -6594,9 +6701,12 @@ async function startFillerTrack(fadeMs) {
     // began must not land on top of the load that began
     // meanwhile. (The onset's ending track is excepted, as at
     // the first gate: the deck landing beside it is the
-    // overlap working as intended.)
-    if ((state.current && !state.current.onsetFire) || state.loadingQueueId) return false;
-    return playFillerFile(file, fadeMs);
+    // overlap working as intended. The load-window start is
+    // excepted the same way: the load it fills is the one in
+    // flight, and that load's commit point stops the filler
+    // when the cued track takes the stage.)
+    if ((state.current && !state.current.onsetFire) || (state.loadingQueueId && !forLoadWindow)) return false;
+    return playFillerFile(file, fadeMs, undefined, forLoadWindow);
 }
 
 // v3.9.36: the playback-controls Start/Stop filler button shows
@@ -7121,7 +7231,7 @@ function spotifyFillerStatus(text) {
 // stages; fireSpotifyFiller re-checks at the play call) and
 // the skip logs/statuses are suppressed (nothing was asked to
 // start yet; the pre-load logs its own cancellation).
-async function stageSpotifyFiller(forPreload) {
+async function stageSpotifyFiller(forPreload, forLoadWindow) {
     if (!state.spotifyTokens) {
         if (!forPreload) {
             fillerLog('start skipped', 'reason=not configured (Spotify account not linked); source=' + fillerSourceForLog() + '; filler=spotify');
@@ -7181,7 +7291,7 @@ async function stageSpotifyFiller(forPreload) {
         // ending track (onsetFire) is excepted at every one of
         // these re-checks, as in startFillerTrack: the fire is
         // supposed to land beside it, on the filler's own path.
-        if (!forPreload && ((state.current && !state.current.onsetFire) || state.loadingQueueId)) return null;
+        if (!forPreload && ((state.current && !state.current.onsetFire) || (state.loadingQueueId && !forLoadWindow))) return null;
         const playlistId = state.settings.spotifyPlaylistId || '';
         let label;
         let playSpec = null;
@@ -7215,7 +7325,7 @@ async function stageSpotifyFiller(forPreload) {
             // slow window; same land-time re-check before the
             // play call (skipped while staging a pre-load; the
             // fire re-checks).
-            if (!forPreload && ((state.current && !state.current.onsetFire) || state.loadingQueueId)) return null;
+            if (!forPreload && ((state.current && !state.current.onsetFire) || (state.loadingQueueId && !forLoadWindow))) return null;
             if (playlistUris && playlistUris.length) {
                 playSpec = { uris: window.KaraokeSpotify.shuffleUris(playlistUris) };
             } else if (playlistUris) {
@@ -7233,7 +7343,7 @@ async function stageSpotifyFiller(forPreload) {
             // v3.9.57: same land-time re-check as the playlist
             // path above, before the play call (skipped while
             // staging a pre-load; the fire re-checks).
-            if (!forPreload && ((state.current && !state.current.onsetFire) || state.loadingQueueId)) return null;
+            if (!forPreload && ((state.current && !state.current.onsetFire) || (state.loadingQueueId && !forLoadWindow))) return null;
             if (!uris.length) {
                 if (!forPreload) {
                     fillerLog('start skipped', 'reason=no Liked Songs found on this Spotify account; source=' + fillerSourceForLog() + '; filler=spotify');
@@ -7284,7 +7394,7 @@ async function stageSpotifyFiller(forPreload) {
 // that makes sound, which is why the pre-load stages
 // everything else ahead of time. The v3.9.57 land-time
 // re-check lives here now, at the play call itself.
-async function fireSpotifyFiller(staged, fadeMs) {
+async function fireSpotifyFiller(staged, fadeMs, forLoadWindow) {
     if (!staged) return false;
     const client = staged.client;
     const deviceId = staged.deviceId;
@@ -7293,7 +7403,10 @@ async function fireSpotifyFiller(staged, fadeMs) {
     // fire landing while that track plays out its last audible
     // seconds is the overlap working as intended. Any other
     // loaded track, and any load in flight, still block it.
-    if ((state.current && !state.current.onsetFire) || state.loadingQueueId) return false;
+    // Dec 6, 2026: the load-window start (forLoadWindow) is the
+    // one exception for a load in flight, as at the stage
+    // re-checks: the load it fills is the one in flight.
+    if ((state.current && !state.current.onsetFire) || (state.loadingQueueId && !forLoadWindow)) return false;
     // Fade in from silence once playback starts (v3.9.12).
     spotifyFadeLevel = 0;
     applySpotifyVolume();
@@ -7359,15 +7472,15 @@ async function fireSpotifyFiller(staged, fadeMs) {
     return true;
 }
 
-async function startSpotifyFiller(fadeMs) {
+async function startSpotifyFiller(fadeMs, forLoadWindow) {
     // A local filler track gives way to the Spotify filler.
     if (isFillerCurrent()) {
         fillerStopReason = 'source switch (local filler gives way to Spotify filler)';
         await fadeOutFiller();
     }
-    const staged = await stageSpotifyFiller(false);
+    const staged = await stageSpotifyFiller(false, forLoadWindow);
     if (!staged) return false;
-    return fireSpotifyFiller(staged, fadeMs);
+    return fireSpotifyFiller(staged, fadeMs, forLoadWindow);
 }
 
 // v3.9.41: a manual Start Filler after a Stop replayed the track
