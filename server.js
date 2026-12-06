@@ -55,7 +55,7 @@ const Creator = require('./public/player/lib/creator.js');
 
 const app = express();
 const port = Number(process.env.KARAOKE_PORT || 12345);
-const VERSION = '3.9.65';
+const VERSION = '3.9.66';
 
 // === CONFIGURATION (.ENV LOADER) ===
 const envPath = path.join(__dirname, '.env');

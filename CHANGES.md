@@ -1,3 +1,11 @@
+# Karaoke Request System v3.9.66 - Changes (2026-12-06)
+
+Change record: `2026-12-06 | Buddy | Muse | Muse Spark | v3.9.66: instance-specific values move out of the committed code into local config, so the git tree carries placeholders only: the Spotify redirect URI comes from .env, and the tip handle is no longer baked into the singer pages.`
+
+## NEW in v3.9.66: instance values live in local config
+
+- **Instance values out of committed code (PR #143).** Per Bruce's convention, values that belong to one install no longer sit hardcoded in the repo. The Spotify redirect URI (previously the DDNS hostname baked into the player code) is read from server config via the SPOTIFY_REDIRECT_URI .env value, and the Tip the Host handle is no longer baked into the singer-facing pages; each instance supplies its own through local configuration. The committed tree carries placeholders only, which is the tree Bruce will make public. Behavior on a configured instance is unchanged.
+
 # Karaoke Request System v3.9.65 - Changes (2026-12-06)
 
 Change record: `2026-12-06 | Buddy | Muse | Muse Spark | v3.9.65: the Karaoke Creator lands: a Create Karaoke Track studio in the dashboard builds a karaoke track from a YouTube link (server-side extraction, a Remove Vocals button running best-quality stem separation, lyrics imported from a token-free Genius/web search chain, tap sync by default, a custom title card, saved to the drive, the library, and the singer songbook), video auto-sync drafts timing from an existing karaoke video's on-screen lyrics, tracks added through the player also land in the songbook, the singer-screen ticker scales to match the preview, and the server checks for newer versions and notifies the dashboard with a download link.`
