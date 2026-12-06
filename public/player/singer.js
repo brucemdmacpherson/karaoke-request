@@ -523,7 +523,7 @@
         cdgEmpty = !!msg.cdgEmpty;
         currentSinger = msg.singer ? msg.singer : '';
         $('singerName').textContent = currentSinger;
-        $('songTitle').textContent = (msg.artist ? msg.artist + ' - ' : '') + msg.title;
+        $('songTitle').textContent = msg.titleCard ? msg.titleCard : ((msg.artist ? msg.artist + ' - ' : '') + msg.title);
         decoder.reset();
         lastPacket = 0;
         cdgData = null;
