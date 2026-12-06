@@ -1505,11 +1505,20 @@
         function openSingerDetail(name, initials) {
             selectedSinger = historyData.find(s => s.name === name && s.initials === initials);
             if (!selectedSinger) return;
-            
+
             document.getElementById('singerDetailTitle').innerText = `${selectedSinger.name} (${selectedSinger.initials})`;
             document.getElementById('singerDetailSubtitle').innerText = `${selectedSinger.totalSongs} unique songs, ${selectedSinger.totalSings} total sings`;
             renderHideSingerBtn();
-            
+            renderSingerDetailList();
+
+            document.getElementById('singerDetailModal').classList.remove('hidden');
+        }
+
+        // One row per song in the selected singer's history, each
+        // with its Add to Queue button and (per-song delete) a
+        // Delete button that removes just that song's entry.
+        function renderSingerDetailList() {
+            if (!selectedSinger) return;
             const list = document.getElementById('singerDetailList');
             list.innerHTML = selectedSinger.songs.map(song => {
                 const venueList = Object.entries(song.venues).map(([venue, count]) => `${escapeHTML(venue)} (${count}x)`).join(', ');
@@ -1527,15 +1536,61 @@
                                 <div class="text-xs text-gray-400 mt-1">Sung ${song.totalCount}x &bull; ${venueList}</div>
                                 <div class="text-xs text-gray-400">${dateRange} &bull; ${pitchDisplay}${singersDisplay}</div>
                             </div>
-                            <button data-name="${escapeHTML(selectedSinger.name)}" data-initials="${escapeHTML(selectedSinger.initials)}" data-artist="${escapeHTML(song.artist)}" data-title="${escapeHTML(song.title)}" data-pitch="${escapeHTML(song.lastPitch || '0')}" data-singers="${song.lastSingers || 1}" onclick="addHistorySongToQueue(this.dataset.name, this.dataset.initials, this.dataset.artist, this.dataset.title, this.dataset.pitch, parseInt(this.dataset.singers) || 1)" class="px-3 py-2 bg-green-500 hover:bg-green-600 text-white rounded-lg text-sm font-bold shadow-sm whitespace-nowrap">
-                                + Add to Queue
-                            </button>
+                            <div class="flex flex-col gap-2">
+                                <button data-name="${escapeHTML(selectedSinger.name)}" data-initials="${escapeHTML(selectedSinger.initials)}" data-artist="${escapeHTML(song.artist)}" data-title="${escapeHTML(song.title)}" data-pitch="${escapeHTML(song.lastPitch || '0')}" data-singers="${song.lastSingers || 1}" onclick="addHistorySongToQueue(this.dataset.name, this.dataset.initials, this.dataset.artist, this.dataset.title, this.dataset.pitch, parseInt(this.dataset.singers) || 1)" class="px-3 py-2 bg-green-500 hover:bg-green-600 text-white rounded-lg text-sm font-bold shadow-sm whitespace-nowrap">
+                                    + Add to Queue
+                                </button>
+                                <button data-name="${escapeHTML(selectedSinger.name)}" data-initials="${escapeHTML(selectedSinger.initials)}" data-artist="${escapeHTML(song.artist)}" data-title="${escapeHTML(song.title)}" data-count="${song.totalCount || 1}" onclick="deleteHistorySong(this.dataset.name, this.dataset.initials, this.dataset.artist, this.dataset.title, parseInt(this.dataset.count) || 1)" class="px-3 py-2 bg-red-600 hover:bg-red-700 text-white rounded-lg text-sm font-bold shadow-sm whitespace-nowrap">
+                                    🗑️ Delete
+                                </button>
+                            </div>
                         </div>
                     </div>
                 `;
             }).join('');
-            
-            document.getElementById('singerDetailModal').classList.remove('hidden');
+        }
+
+        // Delete ONE song from the selected singer's history, the
+        // per-song counterpart to Delete history (which wipes the
+        // singer). The row aggregates every time the singer sang
+        // that artist + title, so when the count is above 1 the
+        // confirmation says plainly that the whole entry, all its
+        // sings, goes. The server removes only that singer's
+        // entries for that song; locally the row drops out, the
+        // singer's counts recompute, and the singers list behind
+        // re-renders. If it was the singer's last song, the singer
+        // leaves the list and this view closes, the same end state
+        // as deleting the whole history.
+        async function deleteHistorySong(name, initials, artist, title, count) {
+            const timesNote = count > 1 ? ` It was sung ${count} times; this removes the whole entry, all ${count} sings.` : '';
+            if (!confirm(`Remove "${title}" by ${artist} from ${name} (${initials})'s history?${timesNote} This cannot be undone.`)) return;
+            const res = await adminFetch('/api/history/delete-song', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ name, initials, artist, title })
+            });
+            if (!res.ok) {
+                const err = await res.json().catch(() => ({}));
+                return alert(err.error || 'Failed to delete the song.');
+            }
+            const singer = historyData.find(s => s.name === name && s.initials === initials);
+            if (singer) {
+                singer.songs = singer.songs.filter(sg => !(sg.artist === artist && sg.title === title));
+                singer.totalSongs = singer.songs.length;
+                singer.totalSings = singer.songs.reduce((sum, sg) => sum + sg.totalCount, 0);
+                if (singer.totalSongs === 0) {
+                    historyData = historyData.filter(s => s !== singer);
+                    selectedSinger = null;
+                    closeSingerDetailModal();
+                    filterHistorySingers();
+                    return;
+                }
+            }
+            if (selectedSinger) {
+                document.getElementById('singerDetailSubtitle').innerText = `${selectedSinger.totalSongs} unique songs, ${selectedSinger.totalSings} total sings`;
+                renderSingerDetailList();
+            }
+            filterHistorySingers();
         }
 
         function closeSingerDetailModal() { document.getElementById('singerDetailModal').classList.add('hidden'); }

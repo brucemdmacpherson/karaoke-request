@@ -4434,6 +4434,33 @@ app.post('/api/history/delete-singer', requireAdmin, (req, res) => {
     res.json({ success: true, removed });
 });
 
+// Delete ONE song from one singer's history (admin only). A song
+// row in the history views aggregates every entry for that singer
+// (name + initials, the singerKey the views group by) with the
+// same artist + title (the song grouping GET /api/history uses),
+// so deleting the song removes all of its entries at once: a song
+// sung 3x is one row with a count of 3, and the whole row goes.
+// Scoped strictly to that singer and that song in the host's own
+// history store (history.json, via saveHost), so the deletion
+// persists across reloads and devices. The singer's other songs,
+// other singers, the queue, and tonight's sung list are untouched,
+// and the singer's hidden-from-public flag stays as it is. A song
+// that is not in the singer's history removes nothing and still
+// succeeds, so a stale panel can safely re-send the delete.
+app.post('/api/history/delete-song', requireAdmin, (req, res) => {
+    const h = req.hostEntry;
+    const { name, initials, artist, title } = req.body || {};
+    if (!name || !initials || !artist || !title) return res.status(400).json({ error: 'Name, initials, artist, and title are required.' });
+    const key = singerKey(name, initials);
+    const before = h.history.length;
+    h.history = h.history.filter(x => !(singerKey(x.name, x.initials) === key
+        && String(x.artist ?? '') === String(artist)
+        && String(x.title ?? '') === String(title)));
+    const removed = before - h.history.length;
+    if (removed > 0) saveHost(h.accountId);
+    res.json({ success: true, removed });
+});
+
 // Current privacy settings, for the admin History modal.
 app.get('/api/history/settings', requireAdmin, (req, res) => {
     res.json({ publicHistoryEnabled: req.hostEntry.state.publicHistoryEnabled, hiddenSingers: req.hostEntry.state.hiddenSingers });
