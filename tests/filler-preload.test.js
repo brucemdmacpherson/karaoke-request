@@ -415,8 +415,8 @@ test('a track with under 10 s of audible audio skips the pre-load stage', async 
 // --- Spotify staging: everything but the play call -----------------------------
 
 test('spotify staging runs every step except the play call; firing is the play call', async () => {
-    const stageSrc = APP_JS.match(/async function stageSpotifyFiller\(forPreload, forLoadWindow\) \{[\s\S]*?\n\}/);
-    const fireSrc = APP_JS.match(/async function fireSpotifyFiller\(staged, fadeMs, forLoadWindow\) \{[\s\S]*?\n\}/);
+    const stageSrc = APP_JS.match(/async function stageSpotifyFiller\(forPreload, forLoadWindow, startGen\) \{[\s\S]*?\n\}/);
+    const fireSrc = APP_JS.match(/async function fireSpotifyFiller\(staged, fadeMs, forLoadWindow, startGen\) \{[\s\S]*?\n\}/);
     assert.ok(stageSrc && fireSrc, 'stage/fire functions found in app.js');
     const calls = { transfer: [], playOn: [] };
     const client = {
@@ -460,7 +460,7 @@ test('spotify staging runs every step except the play call; firing is the play c
     };
     sandbox.window.state = sandbox.state;
     vm.createContext(sandbox);
-    vm.runInContext(stageSrc[0] + '\n' + fireSrc[0] +
+    vm.runInContext('let fillerStartGen = 0;\n' + stageSrc[0] + '\n' + fireSrc[0] +
         '\nthis.__stage = stageSpotifyFiller; this.__fire = fireSpotifyFiller;', sandbox);
 
     const staged = await sandbox.__stage(true);
@@ -472,11 +472,11 @@ test('spotify staging runs every step except the play call; firing is the play c
 
     // A cold start while a track is loaded still refuses at
     // the land-time re-check (v3.9.57 behavior preserved).
-    assert.strictEqual(await sandbox.__stage(false), null, 'a non-preload stage refuses while a track is loaded');
+    assert.strictEqual(await sandbox.__stage(false, false, 0), null, 'a non-preload stage refuses while a track is loaded');
     assert.strictEqual(calls.playOn.length, 0, 'still no play call');
 
     sandbox.state.current = null; // the track ended: fire
-    assert.strictEqual(await sandbox.__fire(staged, 1000), true, 'the fire succeeds on an empty stage');
+    assert.strictEqual(await sandbox.__fire(staged, 1000, false, 0), true, 'the fire succeeds on an empty stage');
     assert.strictEqual(calls.playOn.length, 1, 'the fire is exactly the play call');
     assert.deepStrictEqual(calls.playOn[0][1], staged.playSpec, 'the fire plays the staged spec');
     assert.strictEqual(sandbox.state.spotifyFillerPlaying, true, 'the filler is marked playing');

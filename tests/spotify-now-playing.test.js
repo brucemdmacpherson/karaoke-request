@@ -61,7 +61,7 @@ function extractBlock(src, startMarker) {
 const SRCS = [
     extractBlock(APP_JS, 'function spotifyTrackLabel(track) {'),
     extractBlock(APP_JS, 'function setNowSubLine(text) {'),
-    extractBlock(APP_JS, 'async function fireSpotifyFiller(staged, fadeMs, forLoadWindow) {'),
+    extractBlock(APP_JS, 'async function fireSpotifyFiller(staged, fadeMs, forLoadWindow, startGen) {'),
     extractBlock(APP_JS, 'function pauseSpotifyFiller() {'),
     extractBlock(APP_JS, 'function onSpotifyPlayerState(s) {')
 ];
@@ -109,10 +109,10 @@ function makeHarness() {
         scheduleSpotifyResumeCheck: () => {},
         Promise
     });
-    vm.runInContext('let lastSpotifyFillerTrackUri = \'\';\nlet spotifyFadeLevel = 1;\n' + SRCS.join('\n'), ctx);
+    vm.runInContext('let lastSpotifyFillerTrackUri = \'\';\nlet spotifyFadeLevel = 1;\nlet fillerStartGen = 0;\n' + SRCS.join('\n'), ctx);
     return {
         els, state, calls,
-        fire: ctx.fireSpotifyFiller,
+        fire: (staged, fadeMs) => ctx.fireSpotifyFiller(staged, fadeMs, false, 0),
         onState: ctx.onSpotifyPlayerState,
         pause: ctx.pauseSpotifyFiller,
         staged: { client, deviceId: 'dev1', prevUri: '', playSpec: { uris: ['spotify:track:x'] }, label: 'Chill Mix', playlistId: 'pl1' }

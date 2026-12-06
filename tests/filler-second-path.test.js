@@ -469,7 +469,7 @@ test('when the deck file ends, the ordinary track-end flow restarts the filler o
 // --- 4. the Spotify fire at the onset (extraction) -----------------------------
 
 test('the spotify fire lands beside the ending track at the onset and logs its path', async () => {
-    const fireSrc = APP_JS.match(/async function fireSpotifyFiller\(staged, fadeMs, forLoadWindow\) \{[\s\S]*?\n\}/);
+    const fireSrc = APP_JS.match(/async function fireSpotifyFiller\(staged, fadeMs, forLoadWindow, startGen\) \{[\s\S]*?\n\}/);
     assert.ok(fireSrc, 'fire function found in app.js');
     const calls = { playOn: [] };
     const logs = [];
@@ -496,10 +496,10 @@ test('the spotify fire lands beside the ending track at the onset and logs its p
         $: () => ({ textContent: '' })
     };
     vm.createContext(sandbox);
-    vm.runInContext(fireSrc[0] + '\nthis.__fire = fireSpotifyFiller;', sandbox);
+    vm.runInContext('let fillerStartGen = 0;\n' + fireSrc[0] + '\nthis.__fire = fireSpotifyFiller;', sandbox);
     const staged = { client, deviceId: 'dev1', label: 'Liked Songs', playlistId: '', playSpec: { uris: ['spotify:track:a'] } };
 
-    assert.strictEqual(await sandbox.__fire(staged, 1000), true, 'the fire succeeds while the ending track is still loaded');
+    assert.strictEqual(await sandbox.__fire(staged, 1000, false, 0), true, 'the fire succeeds while the ending track is still loaded');
     assert.strictEqual(calls.playOn.length, 1, 'the play call landed during the overlap');
     assert.strictEqual(sandbox.state.spotifyFillerPlaying, true, 'the filler is marked playing');
     assert.ok(logs.some(l => l.event === 'started'), 'the start is logged');
@@ -510,7 +510,7 @@ test('the spotify fire lands beside the ending track at the onset and logs its p
     // the onset's ending track) still refuses, as before.
     sandbox.state.current = { item: { queueId: 'q2', title: 'Another Song' } };
     sandbox.state.spotifyFillerPlaying = false;
-    assert.strictEqual(await sandbox.__fire(staged, 1000), false, 'a fire beside an ordinary loaded track still refuses');
+    assert.strictEqual(await sandbox.__fire(staged, 1000, false, 0), false, 'a fire beside an ordinary loaded track still refuses');
     assert.strictEqual(calls.playOn.length, 1, 'no second play call');
 });
 
@@ -521,7 +521,7 @@ test('source pins: the karaoke gain carries no filler term and the filler load n
     assert.ok(gainSrc, 'applyGain found in app.js');
     assert.ok(!gainSrc[0].includes('isFillerCurrent'), 'applyGain no longer branches on the filler');
     assert.ok(!gainSrc[0].includes('fillerVolumeLevel'), 'applyGain no longer multiplies the filler volume in');
-    const playSrc = APP_JS.match(/async function playFillerFile\(file, fadeMs, preDecoded, forLoadWindow\) \{[\s\S]*?\n\}/);
+    const playSrc = APP_JS.match(/async function playFillerFile\(file, fadeMs, preDecoded, forLoadWindow, startGen\) \{[\s\S]*?\n\}/);
     assert.ok(playSrc, 'playFillerFile found in app.js');
     assert.ok(!playSrc[0].includes('finishLoad'), 'playFillerFile no longer loads the filler as a karaoke track');
     assert.ok(playSrc[0].includes('startFillerDeck'), 'playFillerFile starts the filler deck');
