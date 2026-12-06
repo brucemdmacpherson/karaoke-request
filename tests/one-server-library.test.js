@@ -238,16 +238,22 @@ test('write-through: a track added on the player side appears in the next search
     assert.equal(b.data.count, FIXTURE.length + 1, 'the file grew by exactly the added record');
 });
 
-test('a full backup upload still works after upserts and stays authoritative', async () => {
+test('a full backup upload still works after upserts and stays authoritative for snapshot records', async () => {
     const r = await api('POST', venuePath('player-backup'), {
         body: { chunk: 0, totalChunks: 1, libraryVersion: 2, library: FIXTURE }
     });
     assert.equal(r.status, 200, 're-upload: ' + JSON.stringify(r.data));
     const s = await search('q=waterloo');
     const row = s.data.items.find(i => i.trackId === 'a1');
-    assert.equal(row.title, 'Waterloo', 'the full upload reconciles the file wholesale, as the restore path expects');
-    const gone = await search('q=brand%20new');
-    assert.equal(gone.data.items.length, 0, 'a record the player no longer holds leaves the file on the next full upload');
+    assert.equal(row.title, 'Waterloo', 'for a record the snapshot carries, the snapshot wins, as the restore path expects');
+    // Library convergence (Ken v3.9.67 P1 #2, tests/library-convergence.test.js):
+    // n1 was published through the upsert endpoint, so it carries
+    // server-side provenance and a stale snapshot no longer erases
+    // it. Snapshot-origin records the snapshot drops still leave.
+    const kept = await search('q=brand%20new');
+    assert.deepEqual(kept.data.items.map(i => i.trackId), ['n1'],
+        'an upsert-published record survives a snapshot that does not carry it');
+    assert.equal(r.data.preserved, 1, 'the upload reports the preserved record');
 });
 
 // --- the link's pushTrack ------------------------------------------------------

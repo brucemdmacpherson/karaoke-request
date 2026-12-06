@@ -3580,6 +3580,51 @@ async function recordKnownDuration(trackId, seconds) {
 // records and resolving files from the drive); it is no
 // longer a picker data source except as the logged fallback
 // when the server search cannot be reached.
+// --- library convergence: adopt server-published records ------
+// Ken v3.9.67 P1 #2: a Creator save publishes its record to the
+// server library file only, so an already-open player (whose
+// local library is what playback lookups and the full backup
+// snapshot are built from) never saw it, and its next snapshot
+// erased it server-side. The server now stamps and queues such
+// records (pendingLibraryUpserts); they arrive here through
+// the inbox poll (and as preservedTracks on a backup push),
+// and adopting one means: the record lands in state.library /
+// libraryById and in IndexedDB, so it can be found, attached,
+// and played with no reload, and the backup is marked dirty
+// so the player's next snapshot carries the record itself.
+// Returns the ids to ack: every record handed in is acked,
+// adopted or already-current, so delivery never repeats.
+// A record whose stamp already matches the local copy is
+// current; anything else (new id, newer stamp) replaces it.
+async function adoptLibraryUpserts(records) {
+    const ids = [];
+    if (!Array.isArray(records) || !records.length) return ids;
+    let changed = 0;
+    for (const raw of records) {
+        if (!raw || !raw.id) continue;
+        ids.push(String(raw.id));
+        const rec = sanitiseTrack(Object.assign({}, raw));
+        const existing = state.libraryById ? state.libraryById.get(rec.id) : null;
+        if (existing && existing.serverUpsertedAt && rec.serverUpsertedAt &&
+            String(existing.serverUpsertedAt) === String(rec.serverUpsertedAt)) continue;
+        if (existing) {
+            const at = state.library.indexOf(existing);
+            if (at >= 0) state.library[at] = rec; else state.library.push(rec);
+        } else {
+            state.library.push(rec);
+        }
+        changed++;
+        try { await DB.putTrack(rec); } catch (e) {}
+        loadLog('library upsert adopted', (rec.artist ? rec.artist + ' - ' : '') + (rec.title || String(rec.id)));
+    }
+    if (changed) {
+        indexLibrary();
+        bumpCatalogVersion();
+        markBackupDirty();
+    }
+    return ids;
+}
+
 async function pushTrackToServer(track) {
     try {
         if (!track || !track.id) return;
@@ -5739,6 +5784,15 @@ function persistHistoryOutbox() {
 function enqueueHistoryEvent(evt) {
     if (!evt || !evt.queueId || !evt.body) return;
     if (!Array.isArray(state.historyOutbox)) state.historyOutbox = [];
+    // Every queued event carries its own identity, minted here
+    // and persisted with it, so the flush loop can acknowledge
+    // the SPECIFIC event a 200 answers (see flushHistoryOutbox).
+    // A newer mutation that replaces this event in the queue
+    // gets a fresh id, so the older event's ack can never be
+    // mistaken for the newer event's.
+    if (!evt.outboxId) {
+        evt.outboxId = 'h' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 10);
+    }
     // Events belong to one queue item, and a queue item is the
     // queueId AND its singer: queueIds are reused once an item
     // leaves the queue, so coalescing by the id alone could let
@@ -5819,9 +5873,22 @@ async function flushHistoryOutbox() {
                 scheduleHistoryRetry();
                 return;
             }
-            state.historyOutbox.shift();
-            historyRetryMs = 0;
-            persistHistoryOutbox();
+            // Acknowledge the SPECIFIC event that was sent, not
+            // whatever sits at the head now (v3.9.67 Buddy review
+            // P1 #4). While this POST was in flight, a newer
+            // mutation for the same item could replace the head
+            // in place (attach / track-changed) or filter it out
+            // and push itself (manual delete); an unconditional
+            // shift() here dropped that newer event without ever
+            // sending it. If the sent event is no longer queued,
+            // it was superseded: ack nothing, and the loop goes
+            // on to send the newer event still at the head.
+            const ackIdx = state.historyOutbox.findIndex(e => e === evt || (evt.outboxId && e && e.outboxId === evt.outboxId));
+            if (ackIdx >= 0) {
+                state.historyOutbox.splice(ackIdx, 1);
+                historyRetryMs = 0;
+                persistHistoryOutbox();
+            }
         }
     } finally {
         historyFlushRunning = false;
@@ -7706,15 +7773,29 @@ async function initServerLink() {
             // sync body is built, so the sync carries the
             // adopted rows back instead of clobbering them.
             await adoptDirectInsertRows(link);
+            // Library convergence: adopt server-published
+            // records (Creator saves above all) BEFORE the
+            // commands apply and before this round's sync /
+            // backup snapshot is built, so a record published
+            // while this player was open (or while it was
+            // offline) is in the local library in this round.
+            const libraryUpsertIds = await adoptLibraryUpserts(inbox.libraryUpserts || []);
             const commandIds = await applyServerCommands(inbox.commands || []);
             const requestIds = await applyServerRequests(inbox.requests || []);
-            return { requestIds: requestIds, commandIds: commandIds };
+            return { requestIds: requestIds, commandIds: commandIds, libraryUpsertIds: libraryUpsertIds };
         },
         getCatalog: catalogForPush,
         onCatalogPushed: (version) => { state.catalogSyncedVersion = version; DB.setMeta('catalogSyncedVersion', version).catch(() => {}); },
         getBackup: backupForPush,
         onBackupProgress: (done, total) => { setBackupProgress(done, total); },
-        onBackupPushed: (version) => {
+        onBackupPushed: (version, preservedTracks) => {
+            // Library convergence: records the server
+            // preserved against this snapshot are adopted
+            // locally at once, so the next snapshot carries
+            // them from this player too.
+            if (Array.isArray(preservedTracks) && preservedTracks.length) {
+                adoptLibraryUpserts(preservedTracks).catch(() => {});
+            }
             if (version === state.backupVersion) state.backupDirty = false;
             DB.setMeta('backupPushedAt', new Date().toISOString()).catch(() => {});
             setBackupStatus(state.backupDirty ? 'Backup saved. Newer library changes are waiting to back up.' : 'Library backup saved to the server.');

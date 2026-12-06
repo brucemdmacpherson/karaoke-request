@@ -83,9 +83,12 @@ function accelerateTimers(t, opts) {
         let d = ms;
         if (opts.long && ms >= 10000) d = 15;
         else if (opts.poll && ms === 100) d = 0;
-        const h = realSetTimeout(fn, d, ...args);
-        if (h && typeof h.unref === 'function') h.unref();
-        return h;
+        // Keep the handle REFERENCED (PR F rider 2): unref'ing the
+        // mocked watchdog timers let Node exit with the test's
+        // promise still pending, so Node 22 cancelled all 10
+        // self-heal tests. Referenced timers keep the event loop
+        // alive until the squashed watchdog actually fires.
+        return realSetTimeout(fn, d, ...args);
     };
     t.after(() => { global.setTimeout = realSetTimeout; });
 }

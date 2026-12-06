@@ -1,0 +1,79 @@
+# Cut a release by hand: bump the patch version, promote the
+# changelog, commit straight to main, and dispatch the Docker build.
+#
+# This replaces the old version-bump PR (Bruce's call, 2026-12-06).
+# The version is single-sourced in package.json (PR #148), and
+# feature PRs carry no version: they add their entry under
+# "## Unreleased" in CHANGES.md. Running this workflow is the whole
+# release: it refuses to run when the Unreleased section is missing
+# or empty, so no empty release can be cut. The push below is made
+# with GITHUB_TOKEN, which does not start new workflow runs, so the
+# Docker build is dispatched explicitly at the end (workflow_dispatch
+# is exempt from that rule) and the release's artifact is built once,
+# from the bumped commit, under the new version.
+name: Release
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out main
+        uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Refuse an empty release
+        run: node scripts/promote-changelog.mjs --check
+
+      - name: Bump the patch version
+        id: bump
+        run: |
+          npm version patch --no-git-tag-version
+          echo "version=$(node -p "require('./package.json').version")" >> "$GITHUB_OUTPUT"
+
+      - name: Promote the changelog
+        run: node scripts/promote-changelog.mjs --version "${{ steps.bump.outputs.version }}"
+
+      - name: Commit and push the release
+        env:
+          VERSION: ${{ steps.bump.outputs.version }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add package.json package-lock.json CHANGES.md
+          git commit -m "$(date +%F) | Release | GitHub Actions | workflow | v$VERSION"
+          git push origin main
+
+      - name: Dispatch the Docker build for the new version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run docker-build.yml --ref main
+
+      - name: Write the release summary
+        env:
+          VERSION: ${{ steps.bump.outputs.version }}
+        run: |
+          {
+            echo "## Release v$VERSION"
+            echo ""
+            echo "- Version bumped to $VERSION in package.json and package-lock.json"
+            echo "- CHANGES.md Unreleased entries promoted to the v$VERSION section"
+            echo "- Release commit pushed to main; Docker build dispatched"
+            echo "- Retained artifact: karaoke-request-$VERSION (saved image tar, kept 90 days)"
+          } >> "$GITHUB_STEP_SUMMARY"

@@ -211,6 +211,7 @@
             var field = kind === 'catalog' ? 'catalog' : 'library';
             var versionField = kind === 'catalog' ? 'catalogVersion' : 'libraryVersion';
             if (typeof onProgress === 'function') { try { onProgress(0, chunks.length); } catch (e) {} }
+            var lastData = null;
             for (var i = 0; i < chunks.length; i++) {
                 if (stopped) return { ok: false, error: 'link stopped' };
                 var body = { chunk: i, totalChunks: chunks.length };
@@ -221,9 +222,15 @@
                 if (res.status !== 200) {
                     return { ok: false, error: (res.data && res.data.error) || ('Chunk ' + (i + 1) + ' of ' + chunks.length + ' failed.') };
                 }
+                lastData = res.data || null;
                 if (typeof onProgress === 'function') { try { onProgress(i + 1, chunks.length); } catch (e) {} }
             }
-            return { ok: true, count: items.length };
+            // The final chunk's response is the assembled
+            // result: for a backup it carries the server-side
+            // records the snapshot did not contain and the
+            // server preserved (library convergence), so the
+            // caller can adopt them locally in the same round.
+            return { ok: true, count: items.length, data: lastData, preservedTracks: (lastData && lastData.preservedTracks) || [] };
         }
 
         async function pushCatalog() {
@@ -247,7 +254,7 @@
             backupInFlight = true;
             try {
                 var res = await pushChunked('backup', b.library || [], b.version || 0, onBackupProgress);
-                if (res.ok) onBackupPushed(b.version || 0);
+                if (res.ok) onBackupPushed(b.version || 0, res.preservedTracks || []);
                 return res;
             } finally {
                 backupInFlight = false;
@@ -370,10 +377,11 @@
                     var acked = await onInbox(inbox.data);
                     var reqIds = (acked && acked.requestIds) || [];
                     var cmdIds = (acked && acked.commandIds) || [];
-                    if (reqIds.length || cmdIds.length) {
+                    var libIds = (acked && acked.libraryUpsertIds) || [];
+                    if (reqIds.length || cmdIds.length || libIds.length) {
                         await adminFetch(venuePath('/player-ack'), {
                             method: 'POST',
-                            body: JSON.stringify({ requestIds: reqIds, commandIds: cmdIds })
+                            body: JSON.stringify({ requestIds: reqIds, commandIds: cmdIds, libraryUpsertIds: libIds })
                         });
                     }
                 } else if (inbox.status !== 200) {
