@@ -469,7 +469,7 @@ test('when the deck file ends, the ordinary track-end flow restarts the filler o
 // --- 4. the Spotify fire at the onset (extraction) -----------------------------
 
 test('the spotify fire lands beside the ending track at the onset and logs its path', async () => {
-    const fireSrc = APP_JS.match(/async function fireSpotifyFiller\(staged, fadeMs\) \{[\s\S]*?\n\}/);
+    const fireSrc = APP_JS.match(/async function fireSpotifyFiller\(staged, fadeMs, forLoadWindow\) \{[\s\S]*?\n\}/);
     assert.ok(fireSrc, 'fire function found in app.js');
     const calls = { playOn: [] };
     const logs = [];
@@ -521,7 +521,7 @@ test('source pins: the karaoke gain carries no filler term and the filler load n
     assert.ok(gainSrc, 'applyGain found in app.js');
     assert.ok(!gainSrc[0].includes('isFillerCurrent'), 'applyGain no longer branches on the filler');
     assert.ok(!gainSrc[0].includes('fillerVolumeLevel'), 'applyGain no longer multiplies the filler volume in');
-    const playSrc = APP_JS.match(/async function playFillerFile\(file, fadeMs, preDecoded\) \{[\s\S]*?\n\}/);
+    const playSrc = APP_JS.match(/async function playFillerFile\(file, fadeMs, preDecoded, forLoadWindow\) \{[\s\S]*?\n\}/);
     assert.ok(playSrc, 'playFillerFile found in app.js');
     assert.ok(!playSrc[0].includes('finishLoad'), 'playFillerFile no longer loads the filler as a karaoke track');
     assert.ok(playSrc[0].includes('startFillerDeck'), 'playFillerFile starts the filler deck');

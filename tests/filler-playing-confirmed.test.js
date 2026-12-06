@@ -111,7 +111,7 @@ function makeHarness() {
     const SRCS = [
         extractBlock(APP_JS, 'function spotifyTrackLabel(track) {'),
         extractBlock(APP_JS, 'function setNowSubLine(text) {'),
-        extractBlock(APP_JS, 'async function fireSpotifyFiller(staged, fadeMs) {'),
+        extractBlock(APP_JS, 'async function fireSpotifyFiller(staged, fadeMs, forLoadWindow) {'),
         extractBlock(APP_JS, 'function pauseSpotifyFiller() {'),
         extractBlock(APP_JS, 'function onSpotifyPlayerState(s) {')
     ];
@@ -166,7 +166,7 @@ test('the fire completes while a karaoke teardown is still in flight, kicks the 
     assert.ok(h.state.spotifyPlayConfirmAt > 0, 'the playing confirmation is armed');
     // Source pin: the fire body holds no karaoke teardown
     // calls at all, so nothing in it can wait on the track.
-    const fireSrc = extractBlock(APP_JS, 'async function fireSpotifyFiller(staged, fadeMs) {');
+    const fireSrc = extractBlock(APP_JS, 'async function fireSpotifyFiller(staged, fadeMs, forLoadWindow) {');
     for (const banned of ['stopPlayback', 'stopNode', 'loadTrack', 'onTrackEnded']) {
         assert.ok(!fireSrc.includes(banned), 'fireSpotifyFiller must not call ' + banned);
     }
@@ -324,7 +324,7 @@ test('the app arms Spotify activation on gestures in the player tab', () => {
     assert.ok(APP_JS.includes("document.addEventListener('keydown', activate)"), 'key presses activate');
     const ensureSrc = extractBlock(APP_JS, 'async function ensureSpotifyPlayer() {');
     assert.ok(ensureSrc.includes('armSpotifyGestureActivation();'), 'ensureSpotifyPlayer arms it');
-    const fireSrc = extractBlock(APP_JS, 'async function fireSpotifyFiller(staged, fadeMs) {');
+    const fireSrc = extractBlock(APP_JS, 'async function fireSpotifyFiller(staged, fadeMs, forLoadWindow) {');
     assert.ok(fireSrc.includes('state.spotifyPlayer.resume()'), 'the fire kicks the device with resume()');
     assert.ok(fireSrc.includes('state.spotifyPlayConfirmAt = Date.now();'), 'the fire arms the confirmation');
 });
