@@ -467,6 +467,25 @@
             return loadSdkShared();
         }
 
+        // The SDK's own activation call: Spotify documents
+        // activateElement() as the step that lets the device
+        // produce audible output under the browser's autoplay
+        // rules, and it is meant to be called from a user
+        // gesture. Without it the device can sit silent while
+        // Spotify's servers report it playing. The SDK may
+        // refuse (or return nothing) when no gesture is in
+        // flight; every failure is swallowed, activation is
+        // best-effort and retried on later gestures by the
+        // caller.
+        function tryActivate() {
+            try {
+                if (!player || !player.activateElement) return Promise.resolve();
+                var p = player.activateElement();
+                if (p && p.catch) p.catch(function () {});
+            } catch (e) { /* activation is best-effort */ }
+            return Promise.resolve();
+        }
+
         async function connect() {
             if (player && deviceId) return deviceId;
             await loadSdk();
@@ -496,6 +515,10 @@
                 await new Promise(function (r) { setTimeout(r, 100); });
             }
             if (!deviceId) throw new Error('Spotify player did not become ready.');
+            // Attempt activation as soon as the device exists;
+            // if the browser wants a real gesture first, the
+            // app re-attempts on pointer/key presses.
+            tryActivate();
             return deviceId;
         }
 
@@ -504,6 +527,7 @@
             getDeviceId: function () { return deviceId; },
             pause: function () { if (player) return player.pause().catch(function () {}); return Promise.resolve(); },
             resume: function () { if (player) return player.resume().catch(function () {}); return Promise.resolve(); },
+            activateElement: tryActivate,
             setVolume: function (v) { if (player) return player.setVolume(v).catch(function () {}); return Promise.resolve(); },
             // v3.9.33 (Spotify tester): read-only probes so the
             // tester can show the SDK's own volume and live
