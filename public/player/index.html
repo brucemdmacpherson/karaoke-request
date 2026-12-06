@@ -106,21 +106,42 @@
     #editSingerDialog input {
         width: 100%; background: #111; color: #eee; border: 1px solid #555;
         border-radius: 6px; padding: 8px 10px; font-size: 16px; margin-top: 4px;
+    }
     /* Change-file picker dialog (v3.9.52): the admin
        dashboard track picker's layout in the player's dark
-       theme (Dec 5, 2026 parity pass): one padded card whose
-       whole body scrolls, title and subtitle stacked at the
-       top, then the search, the table, the status line, a
-       footer close button and the hint, in the dashboard's
-       order. The card is the dashboard's max-w-3xl wide. */
+       theme. Dec 5, 2026 (styling pass): the rules from here
+       to the end of this stylesheet were dead from v3.9.52
+       until this fix, because the #editSingerDialog input
+       rule above never closed and the browser swallowed
+       every rule after it as one long bad declaration; the
+       dialog rendered with user-agent defaults (white card,
+       oversized title, no row dividers or hover, the text
+       cursor over rows). The closing brace above restores
+       them. This block gives the dialog the dashboard card's
+       design in the dark palette: 20px bold title, muted
+       subtitle, the dashboard's table proportions, hairlines
+       and cell grays, an indigo-family hover wash and the
+       pointer on pickable rows. The card is a flex column:
+       the head (title, subtitle, search) fixed at the top,
+       the results scrolling in the middle, the foot (status,
+       the "Not now" footer, the hint) stuck to the bottom,
+       however long the result list runs. The card is the
+       dashboard's max-w-3xl wide. */
     #changeFileDialog {
-        background: #1a1a1a; color: #eee; border: 1px solid #555;
+        background: #1a1a1a;
+        color: #eee; border: 1px solid #555;
         border-radius: 10px; padding: 0; width: min(768px, 96vw);
         max-height: 90vh;
     }
     #changeFileDialog::backdrop { background: rgba(0, 0, 0, 0.6); }
-    #changeFileDialog main { padding: 24px; overflow-y: auto; max-height: 90vh; box-sizing: border-box; }
-    #changeFileDialog h1 { font-size: 20px; margin: 0 0 4px; color: #ffd23f; }
+    /* padding and gap reset the operator page's own main
+       grid rules in style.css, which this main is not. */
+    #changeFileDialog main {
+        display: flex; flex-direction: column; padding: 0; gap: 0;
+        max-height: 90vh;
+    }
+    .change-file-head { flex: none; padding: 24px 24px 0; }
+    #changeFileDialog h1 { font-size: 20px; font-weight: 700; margin: 0 0 4px; color: #ffd23f; }
     #changeFileSub { font-size: 14px; color: #999; margin: 0 0 12px; }
     #changeFileDialog button {
         background: #2a2a2a; color: #eee; border: 1px solid #555; border-radius: 6px;
@@ -128,32 +149,57 @@
     }
     #changeFileSearch {
         width: 100%; background: #111; color: #eee; border: 1px solid #555;
-        border-radius: 6px; padding: 9px 11px; font-size: 16px; margin-bottom: 12px;
+        border-radius: 8px; padding: 8px 12px; font-size: 16px; margin-bottom: 12px;
     }
-    /* The dashboard picker's table layout in the player's
-       dark palette: muted column headers, hairline row
-       borders, a hover wash on pickable rows. The wrapper
-       scrolls horizontally only; the card body scrolls
-       vertically, like the dashboard card. */
-    .change-file-tablewrap { overflow-x: auto; }
-    .change-file-table { width: 100%; border-collapse: collapse; font-size: 14px; }
+    /* The results region: the only part of the card that
+       scrolls. It scrolls both ways (a narrow window can
+       still pan the table sideways), and the column headers
+       stick to its top while the rows move under them. */
+    .change-file-scroll {
+        flex: 1 1 auto; min-height: 0;
+        overflow-y: auto; overflow-x: auto;
+        padding: 0 24px;
+    }
+    /* The dashboard picker's table in the player's dark
+       palette: muted column headers, hairline row borders,
+       the dashboard's cell grays (album, key and time sit a
+       step dimmer than artist and title), a hover wash and
+       the pointer on pickable rows. The column widths are
+       the dashboard's natural proportions made explicit, so
+       Key and Time always keep their own room, and neither
+       of them wraps. border-collapse is separate with zero
+       spacing (the same hairlines) so the sticky headers
+       keep their border while scrolling. */
+    .change-file-table { width: 100%; border-collapse: separate; border-spacing: 0; font-size: 14px; }
     .change-file-table th {
         text-align: left; color: #999; font-weight: 600;
         padding: 8px 12px 8px 0; border-bottom: 1px solid #444;
+        position: sticky; top: 0; background: #1a1a1a; z-index: 1;
     }
     .change-file-table td { padding: 8px 12px 8px 0; border-bottom: 1px solid #2c2c2c; vertical-align: top; }
-    .change-file-table td:first-child { font-weight: 600; }
+    .change-file-table th:nth-child(1), .change-file-table td:nth-child(1) { width: 30%; }
+    .change-file-table th:nth-child(2), .change-file-table td:nth-child(2) { width: 30%; }
+    .change-file-table th:nth-child(3), .change-file-table td:nth-child(3) { width: 22%; }
+    .change-file-table th:nth-child(4), .change-file-table td:nth-child(4) { width: 8%; white-space: nowrap; }
+    .change-file-table th:nth-child(5), .change-file-table td:nth-child(5) { width: 10%; white-space: nowrap; padding-right: 0; }
+    .change-file-table td:first-child { font-weight: 500; }
+    .change-file-table td:nth-child(3),
+    .change-file-table td:nth-child(4),
+    .change-file-table td:nth-child(5) { color: #999; }
     .change-file-table td.change-file-empty {
         text-align: center; color: #888; font-weight: 400; padding: 16px 12px 16px 0;
     }
     .change-file-row { cursor: pointer; }
-    .change-file-row:hover { background: #26262e; }
-    /* The status line reserves its height even when empty,
-       like the dashboard's, so the footer does not jump. */
-    #changeFileStatus { min-height: 20px; }
+    .change-file-row:hover { background: #262640; }
+    /* The foot of the card: status, footer buttons and the
+       hint, always visible at the bottom of the dialog. The
+       status line reserves its height even when empty, like
+       the dashboard's, so the footer does not jump. */
+    .change-file-foot { flex: none; padding: 0 24px 24px; }
+    #changeFileStatus { min-height: 20px; font-size: 14px; font-weight: 600; color: #ffd23f; margin: 12px 0 0; }
     .change-file-footer { display: flex; gap: 12px; margin-top: 16px; }
     .change-file-footer button { flex: 1; padding: 10px 16px; font-weight: 600; }
-    .change-file-hint { font-size: 12px; color: #777; margin: 12px 0 0; }
+    .change-file-hint { font-size: 12px; color: #888; margin: 12px 0 0; }
     .corrupt-badge {
         background: #5a1f1f; color: #ff9c9c; border-radius: 4px;
         padding: 1px 6px; font-size: 12px; font-weight: 600; white-space: nowrap;
@@ -519,13 +565,21 @@
      dashboard-only pieces are still not copied: Send to
      Needs Attention and Dismiss request act on an admin
      inbox request, and this dialog only swaps the file of a
-     song already in the queue. -->
+     song already in the queue.
+     Dec 5, 2026 (styling pass): the card is three stacked
+     regions, the same layout the dashboard card uses: the
+     head (title, subtitle, search) fixed at the top, the
+     results scrolling in the middle (.change-file-scroll),
+     and the foot (status, the "Not now" footer, the hint)
+     stuck to the bottom, however long the list runs. -->
 <dialog id="changeFileDialog">
-    <main style="display:block">
-        <h1 id="changeFileTitle">Change file</h1>
-        <p id="changeFileSub"></p>
-        <input type="text" id="changeFileSearch" placeholder="Search the karaoke library..." autocomplete="off">
-        <div class="change-file-tablewrap">
+    <main>
+        <div class="change-file-head">
+            <h1 id="changeFileTitle">Change file</h1>
+            <p id="changeFileSub"></p>
+            <input type="text" id="changeFileSearch" placeholder="Search the karaoke library..." autocomplete="off">
+        </div>
+        <div class="change-file-scroll">
             <table class="change-file-table">
                 <thead>
                     <tr><th>Artist</th><th>Title</th><th>Album</th><th>Key</th><th>Time</th></tr>
@@ -533,11 +587,13 @@
                 <tbody id="changeFileList"></tbody>
             </table>
         </div>
-        <p class="hint" id="changeFileStatus"></p>
-        <div class="change-file-footer">
-            <button id="changeFileCloseBtn" type="button">Not now</button>
+        <div class="change-file-foot">
+            <p class="hint" id="changeFileStatus"></p>
+            <div class="change-file-footer">
+                <button id="changeFileCloseBtn" type="button">Not now</button>
+            </div>
+            <p class="change-file-hint">Tap a row to attach that track. Dismiss drops the request; Not now leaves it waiting for later.</p>
         </div>
-        <p class="change-file-hint">Tap a row to attach that track. Dismiss drops the request; Not now leaves it waiting for later.</p>
     </main>
 </dialog>
 <!-- v3.9.52: Add to Karaoke Track DB review dialog. Every parsed
