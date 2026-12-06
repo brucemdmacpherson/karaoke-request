@@ -28,6 +28,13 @@
 //      the first sync will establish the file.
 //   5. Wiring: initServerLink awaits the adoption BEFORE
 //      link.start(), and saveQueueSession stamps savedAt.
+//   6. Extension (all dashboard queue mutations apply to the
+//      file at command time): adoption records the pending
+//      queue-mutating command ids it already reflects, and
+//      applyServerCommands acks those WITHOUT applying them
+//      again (a relative move or rotation-next applied twice
+//      would move the show twice), while a command that was
+//      not in the adopted snapshot applies normally.
 // Run with: npm test
 'use strict';
 const test = require('node:test');
@@ -56,6 +63,13 @@ const item = (queueId, singer, title) => ({
 // Build a sandbox whose state.queue is a real queue restored
 // from `localData`, with a stub link answering the GET /player
 // call with `serverData`.
+function extractConst(src, name) {
+    const re = new RegExp('const ' + name + ' = [^;]*;');
+    const m = src.match(re);
+    assert.ok(m, 'expected to find const ' + name + ' in app.js');
+    return m[0];
+}
+
 function bootSandbox({ localData, localSavedAt, serverData }) {
     const queue = QueueLib.createQueue({ placement: 'bottom' });
     if (localData) queue.restore(localData);
@@ -69,6 +83,10 @@ function bootSandbox({ localData, localSavedAt, serverData }) {
         loadLog: (ev, detail) => { calls.logs.push(ev + ': ' + detail); }
     };
     vm.createContext(sandbox);
+    // adoptServerQueueState references the mutating-type list
+    // and the adopted-id set; declare the real ones.
+    vm.runInContext(extractConst(APP_JS, 'QUEUE_MUTATING_COMMAND_TYPES'), sandbox);
+    vm.runInContext(extractConst(APP_JS, 'adoptedCommandIds'), sandbox);
     vm.runInContext(extractFn(APP_JS, 'adoptServerQueueState', true), sandbox);
     const link = {
         adminFetch: async (p, init) => {
@@ -168,6 +186,55 @@ test('does not adopt before the shared file exists', async () => {
     const adopted = await sandbox.adoptServerQueueState(link);
     assert.equal(adopted, false, 'browserPlayer off means no shared file yet');
     assert.deepEqual(queue.state.queue.map(q => q.queueId), ['q1'], 'the local queue stands and will establish the file');
+});
+
+test('adoption records the pending mutations it already reflects, and the first poll acks them without re-applying', async () => {
+    const stale1 = item('q1', 'Will', 'Wreck Of The Edmund Fitzgerald');
+    const stale2 = item('q2', 'Jordan', 'Bop To The Top');
+    const stale3 = item('q3', 'Marc', 'Walking In Memphis');
+    // The file after the dashboard removed q1 and moved q3 up
+    // over q2 (both applied to the file at command time).
+    const moved3 = item('q3', 'Marc', 'Walking In Memphis');
+    const kept2 = item('q2', 'Jordan', 'Bop To The Top');
+    const { sandbox, queue, link } = bootSandbox({
+        localData: { queue: [stale1, stale2, stale3], sung: [], currentRotation: 1, counter: 4 },
+        localSavedAt: Date.parse('2026-12-05T20:00:00Z'),
+        serverData: {
+            browserPlayer: true,
+            queue: [moved3, kept2],
+            sung: [],
+            currentRotation: 1,
+            pitch: 0,
+            lastSeen: '2026-12-05T20:05:00.000Z',
+            pendingCommands: [
+                { id: 'cmd-a', type: 'queue-remove', queueId: 'q1' },
+                { id: 'cmd-b', type: 'queue-move', queueId: 'q3', direction: 'up' },
+                { id: 'cmd-c', type: 'next' }
+            ]
+        }
+    });
+    const adopted = await sandbox.adoptServerQueueState(link);
+    assert.equal(adopted, true, 'the file wins over the stale session copy');
+    assert.deepEqual(queue.state.queue.map(q => q.queueId), ['q3', 'q2'], 'the adopted queue already carries the remove and the move');
+    const noted = vm.runInContext('[...adoptedCommandIds].sort()', sandbox);
+    assert.deepEqual(noted, ['cmd-a', 'cmd-b'], 'both queue-mutating commands are noted as already reflected');
+    assert.ok(!noted.includes('cmd-c'), 'a playback command is never noted: it is not reflected in the queue and must still apply');
+
+    // The first poll delivers all three commands. A stub
+    // applyServerCommand records what actually gets applied.
+    const applied = [];
+    sandbox.applyServerCommand = async (cmd) => { applied.push(cmd.id); };
+    vm.runInContext(extractFn(APP_JS, 'applyServerCommands', true), sandbox);
+    const acked = await sandbox.applyServerCommands([
+        { id: 'cmd-a', type: 'queue-remove', queueId: 'q1' },
+        { id: 'cmd-b', type: 'queue-move', queueId: 'q3', direction: 'up' },
+        { id: 'cmd-c', type: 'next' },
+        { id: 'cmd-d', type: 'queue-move', queueId: 'q2', direction: 'down' }
+    ]);
+    assert.deepEqual(acked, ['cmd-a', 'cmd-b', 'cmd-c', 'cmd-d'], 'every command is acked, reflected or not');
+    assert.deepEqual(applied, ['cmd-c', 'cmd-d'], 'the reflected remove and move are NOT applied a second time; the playback command and a post-adoption move apply normally');
+    assert.deepEqual(queue.state.queue.map(q => q.queueId), ['q3', 'q2'], 'the queue order is untouched by the skipped move');
+    assert.deepEqual(vm.runInContext('[...adoptedCommandIds]', sandbox), [], 'noted ids are consumed as they are acked');
 });
 
 test('wiring: adoption runs before the link starts, and sessions are time-stamped', () => {
