@@ -1866,6 +1866,29 @@ function loadPlayerState(venue) {
     return defaultPlayerState(venue);
 }
 function savePlayerState(state) { saveJson(playerStateFile(state.venueId), state); }
+// Whether the browser player is on for a venue. The persisted
+// venue.browserPlayer flag is only a cache of this answer: a
+// player sync sets it, but the canonical record is the venue's
+// player-state.json, which the shared-queue work made the
+// single source of truth. If the flag was never set (or was
+// lost) while that file exists, the read paths derive "on"
+// from the file and heal the persisted flag so it sticks;
+// without that, the dashboard rendered the empty local queue
+// until a player happened to load and sync (Bruce's report,
+// Dec 5, 2026). An explicit player-disable wins over the
+// file: it records venue.browserPlayerDisabled, and only the
+// next player sync clears that (the state files intentionally
+// stay on disk while disabled). The file stays canonical;
+// this adds no second source of truth.
+function browserPlayerOn(venue, accountId) {
+    if (!venue) return false;
+    if (venue.browserPlayer) return true;
+    if (venue.browserPlayerDisabled) return false;
+    if (!fs.existsSync(playerStateFile(venue.id))) return false;
+    venue.browserPlayer = true;
+    if (accountId) saveHost(accountId);
+    return true;
+}
 function loadPlayerCatalog(venue) {
     const saved = loadJson(playerCatalogFile(venue.id), null);
     if (saved && typeof saved === 'object' && Array.isArray(saved.catalog)) {
@@ -2320,9 +2343,10 @@ app.post('/api/admin/venues/:id/player-sync', requireAdmin, (req, res) => {
     state.updatedAt = now;
     state.lastSeen = now;
     savePlayerState(state);
-    if (!venue.browserPlayer || venue.playerTokenHash) {
+    if (!venue.browserPlayer || venue.playerTokenHash || venue.browserPlayerDisabled) {
         venue.browserPlayer = true;
         delete venue.playerTokenHash;
+        delete venue.browserPlayerDisabled;
         saveHost(found.h.accountId);
     }
     // v3.9.17: tell the player whether a songbook catalog is set
@@ -2655,11 +2679,17 @@ function ownPlayerVenue(req, res) {
 // queueing player commands for it. The mirrored catalog and the
 // player state files stay on disk (the singer search falls back
 // to the shared library while no catalog is mirrored); opening
-// the player again and syncing turns it back on.
+// the player again and syncing turns it back on. The disable is
+// recorded as its own marker (browserPlayerDisabled) because
+// the read paths derive "on" from the state file's existence
+// (see browserPlayerOn): without the marker, a disabled venue
+// whose file is still on disk would read as on. The next sync
+// clears the marker.
 app.post('/api/admin/venues/:id/player-disable', requireAdmin, (req, res) => {
     const found = ownPlayerVenue(req, res);
     if (!found) return;
     found.venue.browserPlayer = false;
+    found.venue.browserPlayerDisabled = true;
     delete found.venue.playerTokenHash;
     saveHost(found.h.accountId);
     res.json({ success: true, browserPlayer: false });
@@ -2667,14 +2697,16 @@ app.post('/api/admin/venues/:id/player-disable', requireAdmin, (req, res) => {
 
 // The synced player state for one venue (empty defaults when the
 // player has never synced). `browserPlayer` is whether the browser
-// player is on for this venue; the player is "online" when it has
-// synced within the dashboard's offline window.
+// player is on for this venue (derived from the shared queue file
+// when the persisted flag is missing; see browserPlayerOn); the
+// player is "online" when it has synced within the dashboard's
+// offline window.
 app.get('/api/admin/venues/:id/player', requireAdmin, (req, res) => {
     const found = ownPlayerVenue(req, res);
     if (!found) return;
     const state = loadPlayerState(found.venue);
     res.json({
-        browserPlayer: !!found.venue.browserPlayer,
+        browserPlayer: browserPlayerOn(found.venue, found.h.accountId),
         lastSeen: state.lastSeen,
         queue: state.queue,
         nowPlaying: state.nowPlaying,
@@ -2971,7 +3003,7 @@ const PLAYER_COMMAND_TYPES = ['next', 'pause', 'resume', 'set-pitch', 'accept-re
 app.post('/api/admin/venues/:id/player-command', requireAdmin, (req, res) => {
     const found = ownPlayerVenue(req, res);
     if (!found) return;
-    if (!found.venue.browserPlayer) {
+    if (!browserPlayerOn(found.venue, found.h.accountId)) {
         return res.status(400).json({ error: 'The browser player is not on for this venue yet. Open the player from the Player panel and let it sync first.' });
     }
     const body = req.body || {};
@@ -4398,7 +4430,7 @@ app.get('/api/sung', requireAdmin, (req, res) => {
     const h = req.hostEntry;
     const local = Array.isArray(h.state.sung) ? h.state.sung : [];
     const venue = activeVenueOf(h);
-    if (!venue || !venue.browserPlayer) return res.json(local);
+    if (!browserPlayerOn(venue, h.accountId)) return res.json(local);
     const pstate = loadPlayerState(venue);
     const fromPlayer = (Array.isArray(pstate.sung) ? pstate.sung : [])
         .filter(x => x && typeof x === 'object' && x.queueId)

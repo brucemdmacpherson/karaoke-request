@@ -3646,12 +3646,26 @@
         async function fetchQueue() {
             let queue = [];
             let currentRotation = 1;
-            queueIsPlayerMirror = !!(playerPanelState && playerPanelState.browserPlayer);
-            if (queueIsPlayerMirror && currentActiveVenueData) {
-                // Fresh player queue: the 10 s player panel poll is
-                // too stale for drag-and-drop feedback.
-                const res = await adminFetch(`/api/admin/venues/${encodeURIComponent(currentActiveVenueData.id)}/player`);
-                const data = res.ok ? await res.json() : null;
+            // Ask the server about THIS venue directly instead of
+            // trusting the Player panel's poll state: the panel
+            // poll (10 s, and not loaded yet on the first render
+            // after picking a venue) used to decide mirror-vs-local,
+            // so Tonight's Rotation rendered the empty local queue
+            // until the panel happened to load, even when the
+            // shared queue file already held the night's singers
+            // (Bruce's report, Dec 5, 2026). The server's answer
+            // derives from that file, so it is right on the first
+            // render and on every refresh.
+            let playerData = null;
+            if (currentActiveVenueData) {
+                try {
+                    const res = await adminFetch(`/api/admin/venues/${encodeURIComponent(currentActiveVenueData.id)}/player`);
+                    playerData = res.ok ? await res.json() : null;
+                } catch (e) { playerData = null; }
+            }
+            queueIsPlayerMirror = !!(playerData && playerData.browserPlayer);
+            if (queueIsPlayerMirror) {
+                const data = playerData;
                 if (data) {
                     currentRotation = data.currentRotation || 1;
                     queue = (data.queue || []).map(q => ({
