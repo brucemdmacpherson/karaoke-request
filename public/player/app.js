@@ -2645,6 +2645,10 @@ function pausePlayback() {
 }
 
 function seekTo(t) {
+    // A seek aimed at a track that is fading out for a host
+    // Stop must not resurrect it: the fade's teardown owns
+    // the stage until it lands.
+    if (stopFadeInProgress) return;
     const c = state.current;
     if (!c) return;
     // A seek cancels a staged filler pre-load: the position
@@ -2668,6 +2672,90 @@ function seekTo(t) {
     updateProgress();
     updateLyricsDisplay();
     broadcastState();
+}
+
+// Host Stop fade (Bruce, Dec 6, 2026): pressing Stop on a
+// karaoke track cut it dead on the spot, which sounds abrupt
+// in the room, especially on the long repetitive outros he
+// stops early. A host Stop now ramps the track's gain to zero
+// over STOP_FADE_MS first, and only then runs the ordinary
+// stop teardown, unchanged. The fade lives in these wrappers,
+// NOT in stopPlayback itself: stopPlayback is also the
+// track-end flow's internal stop, and a natural end, the
+// silence-onset transition, and the filler paths must keep
+// their exact current behavior. Only host Stop entry points
+// come through here: the player's Stop button (both its
+// branches) and the dashboard commands that stop the song on
+// stage (queue-remove, queue-mark-sung, queue-clear, and the
+// player's own queue-row Remove).
+const STOP_FADE_MS = 2000;
+let stopFadeInProgress = false;
+let stopFadePromise = null;
+
+// Ramp the playing karaoke track to silence over
+// STOP_FADE_MS on the karaoke gain (fadeLocalTo: the karaoke
+// fade family, so the filler deck and the Spotify filler,
+// which have their own gains and fade counters, are never
+// ducked by a karaoke stop). Logs the fade to Load
+// Diagnostics. Resolves true when the ramp completed with
+// the same track still on stage and no track end in flight;
+// false when it never ran (nothing playing, or a filler on
+// stage) or was superseded (a newer load cancels every fade)
+// or the stage changed hands during the fade. While the
+// fade runs,
+// stopFadeInProgress makes the other transport entry points
+// (Play/Pause, seek, a dashboard Pause) leave the dying
+// track alone: nothing resurrects it, and its teardown runs
+// exactly once, from whichever flow owns it at the end.
+function runStopFade(c) {
+    if (stopFadePromise) return stopFadePromise;
+    if (!c || !state.playing || isFillerCurrent()) return Promise.resolve(false);
+    stopFadePromise = (async () => {
+        const label = (c.artist ? c.artist + ' - ' : '') + (c.title || '');
+        loadLog('stop fade start', label + '; fadeMs=' + STOP_FADE_MS);
+        stopFadeInProgress = true;
+        let done = false;
+        try {
+            done = await fadeLocalTo(0, STOP_FADE_MS);
+        } finally {
+            stopFadeInProgress = false;
+            stopFadePromise = null;
+        }
+        const completed = !!(done && state.current === c && !trackEnding);
+        loadLog('stop fade end', label + '; completed=' + (completed ? 'yes' : 'no'));
+        return completed;
+    })();
+    return stopFadePromise;
+}
+
+// The plain host Stop: fade, then stopPlayback exactly as
+// it ran before (the track stays loaded, reset to 0, stage
+// cleared), with the karaoke gain handed back at full for
+// the next Play. A second Stop during the fade joins the
+// in-flight one (stopFadeTeardownPromise) instead of
+// starting another: the teardown runs exactly once. When a
+// track end or a newer load took the stage during the fade,
+// that flow owns the teardown and this runs nothing more.
+// With nothing playing this is stopPlayback as-is: no fade,
+// no error.
+let stopFadeTeardownPromise = null;
+async function stopPlaybackWithFade() {
+    if (stopFadeTeardownPromise) return stopFadeTeardownPromise;
+    const c = state.current;
+    if (!c || trackEnding) { stopPlayback(); return; }
+    stopFadeTeardownPromise = (async () => {
+        await runStopFade(c);
+        if (state.current === c && !trackEnding) {
+            stopPlayback();
+            fadeLevel = 1;
+            applyGain();
+        }
+    })();
+    try {
+        await stopFadeTeardownPromise;
+    } finally {
+        stopFadeTeardownPromise = null;
+    }
 }
 
 function stopPlayback() {
@@ -4593,7 +4681,7 @@ function renderQueue() {
             saveQueueSession();
             refreshQueue();
         }));
-        li.appendChild(mkBtn('✕', 'Remove', () => {
+        li.appendChild(mkBtn('✕', 'Remove', async () => {
             const wasPlaying = state.queue.state.nowPlaying === item.queueId;
             state.queue.remove(item.queueId);
             // A manual delete takes the item's history entry
@@ -4602,7 +4690,9 @@ function renderQueue() {
             saveQueueSession();
             refreshQueue();
             if (wasPlaying) {
-                stopPlayback();
+                // Dec 6, 2026: removing the song on stage
+                // fades it out first, like the Stop button.
+                await stopPlaybackWithFade();
                 state.current = null;
                 $('nowLine').textContent = 'Nothing playing';
             }
@@ -5227,7 +5317,10 @@ async function applyServerCommand(cmd) {
             // crossfade an automatic transition uses.
             if (item) await loadTrack(item, true, 0, undefined, PLAY_FADE_MS);
         } else if (cmd.type === 'pause') {
-            pausePlayback();
+            // A dashboard Pause during a host Stop fade must
+            // not cut the dying track: the fade's teardown
+            // owns the stage until it lands.
+            if (!stopFadeInProgress) pausePlayback();
         } else if (cmd.type === 'resume') {
             await resumePlayback();
         } else if (cmd.type === 'set-pitch') {
@@ -5270,7 +5363,10 @@ async function applyServerCommand(cmd) {
             saveQueueSession();
             refreshQueue();
             if (wasPlaying) {
-                stopPlayback();
+                // Dec 6, 2026: stopping the song on stage from
+                // the dashboard fades it out first, like the
+                // player's own Stop.
+                await stopPlaybackWithFade();
                 state.current = null;
                 $('nowLine').textContent = 'Nothing playing';
             }
@@ -5285,8 +5381,10 @@ async function applyServerCommand(cmd) {
             refreshQueue();
             if (res && wasPlaying) {
                 // The song on stage was marked sung: stop it and
-                // let the host start the next one.
-                stopPlayback();
+                // let the host start the next one. Dec 6, 2026:
+                // the stop fades out first, like the player's
+                // own Stop.
+                await stopPlaybackWithFade();
                 state.current = null;
                 $('nowLine').textContent = 'Nothing playing';
             }
@@ -5345,13 +5443,14 @@ async function applyServerCommand(cmd) {
             }
         } else if (cmd.type === 'queue-clear') {
             // Dashboard Clear Rotation (v3.9.17 queue mirror).
-            // If a song is on stage, stop it.
+            // If a song is on stage, stop it (Dec 6, 2026: with
+            // the host Stop fade, like the player's own Stop).
             const wasPlaying = !!state.queue.state.nowPlaying;
             state.queue.clear();
             saveQueueSession();
             refreshQueue();
             if (wasPlaying) {
-                stopPlayback();
+                await stopPlaybackWithFade();
                 state.current = null;
                 $('nowLine').textContent = 'Nothing playing';
             }
@@ -8047,6 +8146,9 @@ function wireUI() {
         setStatus(res.ok ? 'Last singer moved to the next rotation.' : res.error);
     });
     $('playBtn').addEventListener('click', async () => {
+        // Play/Pause while a host Stop fade is running: leave
+        // the dying track alone; its teardown owns the stage.
+        if (stopFadeInProgress) return;
         if (!state.current) {
             // v3.9.43: an explicit host Play: PLAY_FADE_MS.
             await loadNowPlaying(true, undefined, PLAY_FADE_MS);
@@ -8068,12 +8170,19 @@ function wireUI() {
         // v3.9.56: the filler mode no longer gates this either:
         // Auto start plus a configured source is enough, and
         // onTrackEnded arms the mode on the way through.
+        // Dec 6, 2026: either way the track first fades out
+        // over STOP_FADE_MS (runStopFade): in the Auto start
+        // case the fade runs before onTrackEnded takes over,
+        // so the end flow itself is unchanged, and in the
+        // plain case stopPlaybackWithFade fades and then runs
+        // the ordinary stop teardown.
         if (state.current && !isFillerCurrent() &&
             autoMusicOn() && fillerConfigured()) {
+            await runStopFade(state.current);
             await onTrackEnded();
             return;
         }
-        stopPlayback();
+        await stopPlaybackWithFade();
     });
     // v3.9.52: the Prev/Next transport buttons are gone (they do
     // not fit the host's workflow). Play covers the job: with
@@ -8831,11 +8940,13 @@ async function init() {
         getAudioEndConstants: () => ({ minTailS: AUDIO_END_MIN_TAIL_S, thresholdDb: AudioEndLib ? AudioEndLib.THRESHOLD_DB : null, windowMs: AudioEndLib ? AudioEndLib.WINDOW_MS : null, fireLeadS: AudioEndLib ? AudioEndLib.FIRE_LEAD_S : null, preloadLeadS: AudioEndLib ? AudioEndLib.PRELOAD_LEAD_S : null }),
         // v3.9.52: Stop vs Pause on the singer display.
         stopPlayback, pausePlayback, isStageStopped: () => stageStopped,
+        // Dec 6, 2026: the host Stop fade wrapper.
+        stopPlaybackWithFade, runStopFade, isStopFading: () => stopFadeInProgress,
         getSilenceConstants: () => ({ minRemainingS: SILENCE_MIN_REMAINING_S, cutoverMs: SILENCE_CUTOVER_MS, rmsThreshold: SILENCE_RMS_THRESHOLD, checkMs: SILENCE_CHECK_MS }),
         // v3.9.43: the fade lengths, so a test can assert an
         // explicit Play uses the short fade while an automatic
         // transition keeps the crossfade.
-        getFadeConstants: () => ({ fadeMs: FADE_MS, crossfadeMs: CROSSFADE_MS, playFadeMs: PLAY_FADE_MS }),
+        getFadeConstants: () => ({ fadeMs: FADE_MS, crossfadeMs: CROSSFADE_MS, playFadeMs: PLAY_FADE_MS, stopFadeMs: STOP_FADE_MS }),
         // v3.9.52: Add to Karaoke Track DB.
         addTracks: { classifyAddFiles, beginAddTracks, commitAddTracks, commitAddAudio, getPending: () => ({ tracks: pendingAddTracks, audio: pendingAddAudio }) },
         setFillerFolderHandleForTest: function (handle, name) {
