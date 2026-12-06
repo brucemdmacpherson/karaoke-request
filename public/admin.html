@@ -940,7 +940,8 @@
                 <h2 class="text-xl font-bold">🎬 Create Karaoke Track</h2>
                 <button onclick="closeCreatorStudio()" class="text-gray-400 hover:text-gray-600 text-2xl leading-none px-1" title="Close">&times;</button>
             </div>
-            <p class="text-sm text-gray-500 mb-4">Paste a YouTube link. The server pulls the audio, you remove the vocals, import or paste the lyrics, tap along to sync them, and save. The finished track lands in this venue's library and singer songbook.</p>
+            <p class="text-sm text-gray-500 mb-2">Paste a YouTube link. The server pulls the audio, you remove the vocals, import or paste the lyrics, tap along to sync them, and save. The finished track lands in this venue's library and singer songbook.</p>
+            <p id="creatorCapabilities" class="text-sm text-gray-500 mb-4">Creator tools: checking the server...</p>
 
             <label class="block text-sm font-semibold mb-1">1. YouTube link</label>
             <div class="flex gap-2 mb-1">
@@ -1011,7 +1012,7 @@
     // public/player/lib/creator.js (loaded in the head): link
     // parsing, the tap-sync session and the LRC builder live
     // there so they are unit-tested; this block is the wiring.
-    const creatorState = { jobId: null, poll: null, session: null, audioKind: '', saved: false, metaTouched: false, uncertain: new Set(), autoSyncConsumed: true, autoSyncLyrics: '' };
+    const creatorState = { jobId: null, poll: null, session: null, audioKind: '', saved: false, metaTouched: false, uncertain: new Set(), autoSyncConsumed: true, autoSyncLyrics: '', capabilities: null, saving: false, saveId: null, saveKey: null };
     function creatorVenuePath(suffix) {
         return '/api/admin/venues/' + encodeURIComponent(currentActiveVenueData.id) + '/' + suffix;
     }
@@ -1023,20 +1024,64 @@
     function openCreatorStudio() {
         creatorResetStudio();
         document.getElementById('creatorModal').classList.remove('hidden');
+        // PR F rider 5: show which Creator tools the server
+        // actually has BEFORE any work is accepted (the stock
+        // Docker image ships none of them).
+        creatorLoadCapabilities();
+    }
+    // PR F riders 4+5: fetch and display the capability report.
+    async function creatorLoadCapabilities() {
+        const el = document.getElementById('creatorCapabilities');
+        if (!el) return null;
+        el.textContent = 'Creator tools: checking the server...';
+        el.className = 'text-sm text-gray-500 mb-4';
+        try {
+            const res = await adminFetch(creatorVenuePath('creator/capabilities'));
+            const data = await res.json().catch(() => ({}));
+            if (!res.ok || !data.capabilities) throw new Error('no report');
+            creatorState.capabilities = data.capabilities;
+            const cap = data.capabilities;
+            el.textContent = window.KaraokeCreator && KaraokeCreator.capabilitySummary
+                ? KaraokeCreator.capabilitySummary(cap)
+                : ('Creator tools: ' + (cap.tools || []).map(t => t.label + (t.available ? ' available' : ' MISSING')).join(', ') + '.');
+            el.className = 'text-sm mb-4 ' + (cap.ok ? 'text-gray-500' : 'text-red-600 font-semibold');
+            const yt = (cap.tools || []).find(t => t.key === 'ytdlp');
+            if (yt && !yt.available) document.getElementById('creatorExtractBtn').disabled = true;
+            return cap;
+        } catch (e) {
+            creatorState.capabilities = null;
+            el.textContent = 'Creator tools: the server capability check could not be read.';
+            el.className = 'text-sm text-gray-500 mb-4';
+            return null;
+        }
+    }
+    function creatorToolAvailable(key) {
+        const cap = creatorState.capabilities;
+        if (!cap || !cap.tools) return true;
+        const t = cap.tools.find(x => x.key === key);
+        return !t || !!t.available;
+    }
+    // PR F rider 4: deleting the server job cleans its working
+    // files and cancels any running tool. Used on studio close
+    // (saved or not: a completed save no longer needs the job's
+    // working files) and right after a successful save.
+    function creatorCleanupJob() {
+        if (!creatorState.jobId) return;
+        const id = creatorState.jobId;
+        creatorState.jobId = null;
+        adminFetch(creatorVenuePath('creator/jobs/' + encodeURIComponent(id)), { method: 'DELETE' }).catch(() => {});
     }
     function closeCreatorStudio() {
         creatorStopPoll();
         const audio = document.getElementById('creatorAudio');
         try { audio.pause(); } catch (e) {}
-        if (creatorState.jobId && !creatorState.saved) {
-            adminFetch(creatorVenuePath('creator/jobs/' + encodeURIComponent(creatorState.jobId)), { method: 'DELETE' }).catch(() => {});
-        }
-        creatorState.jobId = null;
+        creatorCleanupJob();
         document.getElementById('creatorModal').classList.add('hidden');
     }
     function creatorResetStudio() {
         creatorStopPoll();
         creatorState.jobId = null; creatorState.session = null; creatorState.saved = false; creatorState.metaTouched = false;
+        creatorState.saving = false; creatorState.saveId = null; creatorState.saveKey = null;
         ['creatorUrl', 'creatorArtist', 'creatorTitle', 'creatorLyrics', 'creatorLrc', 'creatorTitleCard', 'creatorGeniusQuery'].forEach(id => { document.getElementById(id).value = ''; });
         document.getElementById('creatorGeniusResults').innerHTML = '';
         document.getElementById('creatorTapLines').innerHTML = '';
@@ -1052,6 +1097,9 @@
         document.getElementById('creatorSkipBtn').classList.add('hidden');
         document.getElementById('creatorAutoSyncBtn').classList.add('hidden');
         creatorState.uncertain = new Set();
+        creatorState.capabilities = null;
+        document.getElementById('creatorExtractBtn').disabled = false;
+        document.getElementById('creatorCapabilities').textContent = 'Creator tools: checking the server...';
         creatorState.autoSyncConsumed = true;
         creatorState.autoSyncLyrics = '';
         const audio = document.getElementById('creatorAudio');
@@ -1065,6 +1113,10 @@
         if (creatorState.poll) { clearInterval(creatorState.poll); creatorState.poll = null; }
     }
     async function creatorExtract() {
+        if (!creatorToolAvailable('ytdlp')) {
+            creatorSetStatus('yt-dlp is missing on the server, so extraction cannot start. See the Creator tools line above.', true);
+            return;
+        }
         const url = document.getElementById('creatorUrl').value.trim();
         if (!window.KaraokeCreator || !KaraokeCreator.isYouTubeUrl(url)) {
             creatorSetStatus('That does not look like a YouTube link.', true);
@@ -1308,6 +1360,22 @@
     });
     async function creatorSave() {
         const status = document.getElementById('creatorSaveStatus');
+        // Block concurrent saves: a second click while one is in
+        // flight must not write files or mint another record.
+        if (!window.KaraokeCreator || !KaraokeCreator.tryBeginCreatorSave(creatorState)) {
+            status.textContent = 'A save is already in progress. Wait for it to finish.';
+            return;
+        }
+        const saveBtn = document.getElementById('creatorSaveBtn');
+        if (saveBtn) saveBtn.disabled = true;
+        try {
+            await creatorSaveInner(status);
+        } finally {
+            KaraokeCreator.endCreatorSave(creatorState);
+            if (saveBtn) saveBtn.disabled = false;
+        }
+    }
+    async function creatorSaveInner(status) {
         const artist = document.getElementById('creatorArtist').value.trim();
         const title = document.getElementById('creatorTitle').value.trim();
         const lrc = document.getElementById('creatorLrc').value.trim();
@@ -1327,21 +1395,35 @@
             return;
         }
         const base = KaraokeCreator.trackFileBase(artist, title);
-        try {
-            const mp3Handle = await dir.getFileHandle(base + '.mp3', { create: true });
-            const w1 = await mp3Handle.createWritable();
-            await w1.write(mp3); await w1.close();
-            const lrcHandle = await dir.getFileHandle(base + '.lrc', { create: true });
-            const w2 = await lrcHandle.createWritable();
-            await w2.write(lrc + '\n'); await w2.close();
-        } catch (e) {
-            status.textContent = 'Writing to the drive folder failed: ' + e.message;
+        // Idempotent save identity, fixed BEFORE any write so
+        // every retry of this save (collision, failed write,
+        // failed publish) reuses the same single library ID.
+        const saveId = KaraokeCreator.resolveCreatorSaveId(creatorState, creatorState.jobId + '|' + base, () => 'local:' + Date.now().toString(36) + Math.random().toString(36).slice(2, 7));
+        // Collision check BEFORE writing anything, explicit host
+        // confirmation for any replacement, and no library record
+        // unless BOTH files landed (see writeCreatorTrackFiles).
+        const writeResult = await KaraokeCreator.writeCreatorTrackFiles(dir, base, mp3, lrc + '\n', {
+            mp3Name: base + '.mp3',
+            lrcName: base + '.lrc',
+            confirmReplace: (details) => window.confirm(
+                details.mp3Name + ' and/or ' + details.lrcName + ' already exist on the drive.\n\nReplace them with this new track? The existing files will be overwritten.')
+        });
+        if (writeResult.blocked) {
+            status.textContent = 'Save stopped: ' + base + '.mp3 / ' + base + '.lrc already exist on the drive and were NOT overwritten. Save again and confirm replacement if you really want to replace them.';
+            return;
+        }
+        if (writeResult.incomplete) {
+            status.textContent = writeResult.message + ' (' + ((writeResult.error && writeResult.error.message) || writeResult.error) + ') Check the drive and save again; the retry keeps the same library ID.';
+            return;
+        }
+        if (!writeResult.ok || !KaraokeCreator.shouldPublishCreatorSave(writeResult)) {
+            status.textContent = 'Writing to the drive folder failed: ' + ((writeResult.error && writeResult.error.message) || writeResult.error || 'unknown error') + ' Nothing was added to the library.';
             return;
         }
         const audio = document.getElementById('creatorAudio');
         const titleCard = document.getElementById('creatorTitleCard').value.trim();
         const record = {
-            id: 'local:' + Date.now().toString(36) + Math.random().toString(36).slice(2, 7),
+            id: saveId,
             lyrxId: '', artist, title, genre: '', notes: '', kind: 'audio', origin: 'added',
             lyrxAlbum: '', lyrxTrack: '', lyrxPath: '', lyrxPitchKey: '',
             durationMs: (creatorState.audioKind === 'instrumental' && isFinite(audio.duration) && audio.duration > 0) ? Math.round(audio.duration * 1000) : -1,
@@ -1359,6 +1441,10 @@
             return;
         }
         creatorState.saved = true;
+        // PR F rider 4: the save is complete, so the job's
+        // server-side working files are cleaned up now instead
+        // of being left on disk.
+        creatorCleanupJob();
         const sb = await adminFetch(creatorVenuePath('songbook/append'), {
             method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ artist, title })
         });

@@ -1931,6 +1931,14 @@ function defaultPlayerState(venue) {
         // to unset (via the show-mode endpoint) re-arms it.
         showPromptLatched: false,
         queue: [],
+        // Library convergence (Ken v3.9.67 P1 #2): records
+        // upserted server-side through player-backup-track
+        // (the Creator publish path above all) that a linked
+        // player has not adopted yet. The inbox poll delivers
+        // them and player-ack removes them by id, exactly like
+        // pendingCommands; a player that is offline during a
+        // Creator save finds them waiting when it reconnects.
+        pendingLibraryUpserts: [],
         nowPlaying: null,
         pitch: 0,
         currentRotation: 1,
@@ -2059,7 +2067,8 @@ function loadPlayerState(venue) {
             queue: Array.isArray(saved.queue) ? saved.queue : [],
             sung: Array.isArray(saved.sung) ? saved.sung : [],
             pendingRequests: Array.isArray(saved.pendingRequests) ? saved.pendingRequests : [],
-            pendingCommands: Array.isArray(saved.pendingCommands) ? saved.pendingCommands : []
+            pendingCommands: Array.isArray(saved.pendingCommands) ? saved.pendingCommands : [],
+            pendingLibraryUpserts: Array.isArray(saved.pendingLibraryUpserts) ? saved.pendingLibraryUpserts : []
         };
         // First touch migrates the old pending flow away (see
         // migratePendingRequests) and persists the result, so
@@ -2279,7 +2288,29 @@ function cleanLibraryBackupRecord(t) {
     // file would drop it on every upsert and the player would
     // lose the card whenever it restored from this file.
     if (t.titleCard) out.titleCard = String(t.titleCard).slice(0, 200);
+    // Library convergence provenance (Ken v3.9.67 P1 #2): the
+    // stamp the per-track upsert endpoint puts on a record it
+    // publishes server-side. A full player snapshot that does
+    // not carry a stamped record must preserve it (the player
+    // snapshot is stale for that record, not a deletion), so
+    // the stamp has to survive this cleaner in both directions:
+    // in the server file, and in a snapshot from a player that
+    // adopted the record and carries the stamp back.
+    if (t.serverUpsertedAt) out.serverUpsertedAt = String(t.serverUpsertedAt).slice(0, 40);
     return out;
+}
+// Queue one server-upserted record for delivery to the linked
+// player through the inbox poll (see pendingLibraryUpserts in
+// defaultPlayerState). One entry per track id: a repeat upsert
+// replaces the queued copy, so the player always adopts the
+// newest published version.
+function queueLibraryUpsert(venue, record) {
+    const state = loadPlayerState(venue);
+    const list = Array.isArray(state.pendingLibraryUpserts) ? state.pendingLibraryUpserts : [];
+    const at = list.findIndex(r => r && String(r.id || '') === String(record.id || ''));
+    if (at >= 0) list[at] = record; else list.push(record);
+    state.pendingLibraryUpserts = list;
+    savePlayerState(state);
 }
 function cleanLibraryBackup(list) {
     if (!Array.isArray(list)) return [];
@@ -2685,7 +2716,15 @@ app.get('/api/admin/venues/:id/player-inbox', requireAdmin, (req, res) => {
     // v3.9.17: songbookSet rides along so the player learns it on
     // every poll (the sync response is not surfaced to the app).
     const { songbookSet, songbookCount } = playerCatalogMetadata(found.venue);
-    res.json({ requests: state.pendingRequests, commands: state.pendingCommands, songbookSet, songbookCount });
+    res.json({
+        requests: state.pendingRequests, commands: state.pendingCommands, songbookSet, songbookCount,
+        // Library convergence: server-published records this
+        // player has not adopted yet (see queueLibraryUpsert).
+        // They ride every poll until acked, so a player that
+        // was offline during a Creator save receives them on
+        // reconnect with no reload and no restore.
+        libraryUpserts: Array.isArray(state.pendingLibraryUpserts) ? state.pendingLibraryUpserts : []
+    });
 });
 
 // v3.9.11: remembered pick. When the host Accepts a pending
@@ -2728,8 +2767,12 @@ app.post('/api/admin/venues/:id/player-ack', requireAdmin, (req, res) => {
     const state = loadPlayerState(found.venue);
     const reqIds = new Set((Array.isArray(body.requestIds) ? body.requestIds : []).map(String));
     const cmdIds = new Set((Array.isArray(body.commandIds) ? body.commandIds : []).map(String));
+    const libIds = new Set((Array.isArray(body.libraryUpsertIds) ? body.libraryUpsertIds : []).map(String));
     state.pendingRequests = state.pendingRequests.filter(r => !reqIds.has(String(r.id)));
     state.pendingCommands = state.pendingCommands.filter(c => !cmdIds.has(String(c.id)));
+    if (libIds.size && Array.isArray(state.pendingLibraryUpserts)) {
+        state.pendingLibraryUpserts = state.pendingLibraryUpserts.filter(r => !libIds.has(String(r && r.id)));
+    }
     state.lastSeen = new Date().toISOString();
     stampPlayerHeartbeat(state);
     savePlayerState(state);
@@ -2916,7 +2959,7 @@ app.post('/api/admin/venues/:id/songbook/append', requireAdmin, (req, res) => {
 //   KARAOKE_GENIUS_API_BASE   Genius API base (tests)
 // A missing binary is a clear job error naming the tool,
 // never a silent failure.
-const { spawn } = require('child_process');
+const { spawn, spawnSync } = require('child_process');
 const CREATOR_YTDLP = process.env.KARAOKE_CREATOR_YTDLP || 'yt-dlp';
 const CREATOR_SEPARATOR = process.env.KARAOKE_CREATOR_SEPARATOR || 'demucs';
 const CREATOR_SEPARATOR_MODEL = process.env.KARAOKE_CREATOR_SEPARATOR_MODEL || 'htdemucs';
@@ -2928,9 +2971,78 @@ const CREATOR_STEP_TIMEOUT_MS = 30 * 60 * 1000;
 // the same never-committed runtime area as the rest of the
 // per-venue state.
 const creatorJobs = new Map(); // jobId -> job
+// PR F rider 4: abandoned jobs expire. A job untouched for
+// this long is removed (files included); directories with no
+// live job entry at all (orphans left by a server restart,
+// when the in-memory map started empty) are swept on startup
+// and on the same periodic pass. Tests can shrink the TTL
+// through the environment.
+const CREATOR_JOB_TTL_MS = Number(process.env.KARAOKE_CREATOR_JOB_TTL_MS) > 0
+    ? Number(process.env.KARAOKE_CREATOR_JOB_TTL_MS) : 2 * 60 * 60 * 1000;
 function creatorJobDir(venueId, jobId) {
     return path.join(playersRoot, String(venueId), 'creator-jobs', jobId);
 }
+function removeCreatorJobDir(venueId, jobId) {
+    try { fs.rmSync(creatorJobDir(venueId, jobId), { recursive: true, force: true }); } catch (e) {}
+}
+// Cancel a job's running tool, if any. The child registers
+// itself on the job in runCreatorTool; killing it makes the
+// step reject as cancelled instead of writing into a folder
+// that is about to disappear.
+function cancelCreatorJob(job) {
+    if (!job) return;
+    job.cancelled = true;
+    const child = job.child;
+    job.child = null;
+    if (child) {
+        try { child.kill('SIGTERM'); } catch (e) {}
+        const t = setTimeout(() => { try { child.kill('SIGKILL'); } catch (e) {} }, 250);
+        if (t && typeof t.unref === 'function') t.unref();
+    }
+}
+function destroyCreatorJob(job) {
+    if (!job) return;
+    cancelCreatorJob(job);
+    creatorJobs.delete(job.id);
+    removeCreatorJobDir(job.venueId, job.id);
+}
+// Sweep job directories that have no live job entry. At
+// startup every directory on disk is such an orphan (the map
+// starts empty), so all of them go; on the periodic pass only
+// orphans older than the TTL go, so a directory a just-started
+// process is writing is not raced.
+function sweepOrphanCreatorJobDirs(all) {
+    let venues;
+    try { venues = fs.readdirSync(playersRoot, { withFileTypes: true }); } catch (e) { return; }
+    for (const v of venues) {
+        if (!v.isDirectory()) continue;
+        const jobsDir = path.join(playersRoot, v.name, 'creator-jobs');
+        let entries;
+        try { entries = fs.readdirSync(jobsDir, { withFileTypes: true }); } catch (e) { continue; }
+        for (const entry of entries) {
+            if (!entry.isDirectory()) continue;
+            if (creatorJobs.has(entry.name)) continue;
+            if (!all) {
+                let st;
+                try { st = fs.statSync(path.join(jobsDir, entry.name)); } catch (e) { continue; }
+                if (Date.now() - st.mtimeMs < CREATOR_JOB_TTL_MS) continue;
+            }
+            try { fs.rmSync(path.join(jobsDir, entry.name), { recursive: true, force: true }); } catch (e) {}
+        }
+    }
+}
+function expireCreatorJobs() {
+    const now = Date.now();
+    for (const job of Array.from(creatorJobs.values())) {
+        const touched = job.updatedAt || Date.parse(job.createdAt) || now;
+        if (now - touched > CREATOR_JOB_TTL_MS) destroyCreatorJob(job);
+    }
+    sweepOrphanCreatorJobDirs(false);
+}
+sweepOrphanCreatorJobDirs(true);
+const creatorExpiryTimer = setInterval(expireCreatorJobs,
+    Math.min(60 * 1000, Math.max(100, Math.floor(CREATOR_JOB_TTL_MS / 2))));
+if (creatorExpiryTimer && typeof creatorExpiryTimer.unref === 'function') creatorExpiryTimer.unref();
 function creatorJobView(job) {
     return {
         id: job.id,
@@ -2958,6 +3070,38 @@ function findCreatorJob(req, res, found) {
     }
     return job;
 }
+// --- Creator capability report (PR F rider 5) ---------------
+// The stock Docker image ships NONE of the Creator tools, yet
+// the studio used to accept work and fail at the first step.
+// This lightweight probe (spawn each configured binary with
+// --version; only a spawn failure such as ENOENT counts as
+// missing, a non-zero exit still proves the binary exists)
+// lets the studio show what is available BEFORE work starts.
+// Cached briefly: demucs --version imports Python modules and
+// is not free, and the answer does not change minute to minute.
+const CREATOR_TOOL_DEFS = [
+    { key: 'ytdlp', label: 'yt-dlp', bin: () => CREATOR_YTDLP, neededFor: 'audio extraction' },
+    { key: 'demucs', label: 'Demucs', bin: () => CREATOR_SEPARATOR, neededFor: 'vocal removal' },
+    { key: 'ffmpeg', label: 'ffmpeg', bin: () => CREATOR_FFMPEG, neededFor: 'video auto-sync frame sampling' },
+    { key: 'tesseract', label: 'Tesseract', bin: () => CREATOR_TESSERACT, neededFor: 'video auto-sync OCR' }
+];
+let creatorCapCache = null;
+function creatorCapabilities() {
+    if (creatorCapCache && Date.now() - creatorCapCache.at < 30 * 1000) return creatorCapCache.report;
+    const tools = CREATOR_TOOL_DEFS.map(d => {
+        const bin = d.bin();
+        let available = true, error = null;
+        try {
+            const r = spawnSync(bin, ['--version'], { timeout: 5000, windowsHide: true, stdio: 'ignore' });
+            if (r && r.error) { available = false; error = String(r.error.code || r.error.message || 'not found'); }
+        } catch (e) { available = false; error = String((e && e.code) || (e && e.message) || 'not found'); }
+        return { key: d.key, label: d.label, bin, available, neededFor: d.neededFor, error };
+    });
+    const missing = tools.filter(t => !t.available).map(t => t.label);
+    const report = { tools, ok: missing.length === 0, missing, checkedAt: new Date().toISOString() };
+    creatorCapCache = { at: Date.now(), report };
+    return report;
+}
 // Run one external tool for a job step. Resolves with
 // { stdout, stderr } on exit 0; rejects with an Error whose
 // message names the tool when it is missing (ENOENT), times
@@ -2972,6 +3116,7 @@ function runCreatorTool(job, label, bin, args, timeoutMs) {
             reject(new Error(label + ' could not be started: ' + e.message));
             return;
         }
+        if (job) { job.child = child; job.updatedAt = Date.now(); }
         let stdout = '', stderr = '', settled = false;
         const timer = setTimeout(() => {
             if (settled) return;
@@ -2984,7 +3129,9 @@ function runCreatorTool(job, label, bin, args, timeoutMs) {
         child.on('error', err => {
             if (settled) return;
             settled = true;
+            if (job && job.child === child) job.child = null;
             clearTimeout(timer);
+            if (job && job.cancelled) { reject(new Error(label + ' was cancelled.')); return; }
             if (err && err.code === 'ENOENT') {
                 reject(new Error(label + ' is not installed on the server (' + bin + ' not found). Install it or point the Creator configuration at the right binary.'));
             } else {
@@ -2994,7 +3141,9 @@ function runCreatorTool(job, label, bin, args, timeoutMs) {
         child.on('close', code => {
             if (settled) return;
             settled = true;
+            if (job && job.child === child) job.child = null;
             clearTimeout(timer);
+            if (job && job.cancelled) { reject(new Error(label + ' was cancelled.')); return; }
             if (code === 0) { resolve({ stdout, stderr }); return; }
             const tail = stderr.trim().split('\n').slice(-3).join(' ').slice(0, 400);
             reject(new Error(label + ' failed (exit ' + code + ')' + (tail ? ': ' + tail : '')));
@@ -3054,15 +3203,25 @@ function runCreatorStep(job, step, status, fn) {
     job.step = step;
     job.status = status;
     job.error = null;
+    job.updatedAt = Date.now();
     fn(job).then(() => {
+        job.updatedAt = Date.now();
+        if (job.cancelled) { job.step = ''; job.status = 'cancelled'; return; }
         job.step = '';
         job.status = job.instrumentalFile ? 'instrumental-ready' : 'ready';
     }).catch(e => {
+        job.updatedAt = Date.now();
+        if (job.cancelled) { job.step = ''; job.status = 'cancelled'; job.error = null; return; }
         job.step = '';
         job.status = 'error';
         job.error = e && e.message ? e.message : String(e);
     });
 }
+app.get('/api/admin/venues/:id/creator/capabilities', requireAdmin, (req, res) => {
+    const found = ownPlayerVenue(req, res);
+    if (!found) return;
+    res.json({ success: true, capabilities: creatorCapabilities() });
+});
 app.post('/api/admin/venues/:id/creator/jobs', requireAdmin, (req, res) => {
     const found = ownPlayerVenue(req, res);
     if (!found) return;
@@ -3077,6 +3236,7 @@ app.post('/api/admin/venues/:id/creator/jobs', requireAdmin, (req, res) => {
         artist: '', title: '', videoTitle: '',
         sourceFile: '', videoFile: '', instrumentalFile: '',
         vocalSkipped: false,
+        child: null, cancelled: false, updatedAt: Date.now(),
         createdAt: new Date().toISOString()
     };
     try {
@@ -3194,8 +3354,11 @@ app.delete('/api/admin/venues/:id/creator/jobs/:jobId', requireAdmin, (req, res)
     if (!found) return;
     const job = findCreatorJob(req, res, found);
     if (!job) return;
-    creatorJobs.delete(job.id);
-    try { fs.rmSync(creatorJobDir(job.venueId, job.id), { recursive: true, force: true }); } catch (e) {}
+    // PR F rider 4: deleting a job (including the studio
+    // closing mid-job) cancels its running tool first, so no
+    // orphaned yt-dlp/Demucs process keeps writing into a
+    // removed folder.
+    destroyCreatorJob(job);
     res.json({ success: true });
 });
 // Genius lyrics: search answers candidates from the Genius
@@ -3396,6 +3559,39 @@ app.post('/api/admin/venues/:id/player-backup', requireAdmin, (req, res) => {
         }
     }
     const cleaned = cleanLibraryBackup(all);
+    // Library convergence (Ken v3.9.67 P1 #2): a full snapshot
+    // is the player's local library, which cannot contain a
+    // record published server-side after that player last
+    // adopted one (a Creator save while the player was already
+    // open, or while it was offline). Blindly replacing the
+    // server file with the snapshot erased such a record even
+    // though every write reported success, while its files and
+    // its songbook entry survived. So: a record in the current
+    // server file that carries the serverUpsertedAt provenance
+    // stamp and is ABSENT from the snapshot is preserved
+    // (appended, in server-file order). A record the snapshot
+    // does carry wins as-is, except that a stamped id keeps
+    // its stamp when the snapshot's copy has lost it (the
+    // player adopted the record before the stamp existed
+    // locally), so provenance is never lost going forward.
+    // Records that only ever lived in snapshots carry no
+    // stamp, so a snapshot that drops one still removes it:
+    // the snapshot stays authoritative for its own records.
+    const existing = loadPlayerBackup(found.venue);
+    const preserved = [];
+    if (existing && Array.isArray(existing.library)) {
+        const snapshotById = new Map(cleaned.map(t => [String(t.id || ''), t]));
+        for (const old of existing.library) {
+            if (!old || !old.serverUpsertedAt || !old.id) continue;
+            const inSnapshot = snapshotById.get(String(old.id));
+            if (inSnapshot) {
+                if (!inSnapshot.serverUpsertedAt) inSnapshot.serverUpsertedAt = old.serverUpsertedAt;
+            } else {
+                preserved.push(old);
+                cleaned.push(old);
+            }
+        }
+    }
     saveJson(playerBackupFile(found.venue.id), {
         venueId: found.venue.id,
         venueCode: found.venue.code || '',
@@ -3404,8 +3600,23 @@ app.post('/api/admin/venues/:id/player-backup', requireAdmin, (req, res) => {
         count: cleaned.length,
         library: cleaned
     });
+    // A snapshot that already carries a queued upsert's id has
+    // adopted that record (or a newer copy of it), so its
+    // pending delivery is done; preserved records stay queued
+    // until the player acks them through the inbox.
+    if (preserved.length || (existing && Array.isArray(existing.library))) {
+        const state = loadPlayerState(found.venue);
+        if (Array.isArray(state.pendingLibraryUpserts) && state.pendingLibraryUpserts.length) {
+            const preservedIds = new Set(preserved.map(t => String(t.id)));
+            const kept = state.pendingLibraryUpserts.filter(r => r && preservedIds.has(String(r.id || '')));
+            if (kept.length !== state.pendingLibraryUpserts.length) {
+                state.pendingLibraryUpserts = kept;
+                savePlayerState(state);
+            }
+        }
+    }
     try { fs.rmSync(dir, { recursive: true, force: true }); } catch (e) {}
-    res.json({ success: true, count: cleaned.length });
+    res.json({ success: true, count: cleaned.length, preserved: preserved.length, preservedTracks: preserved });
 });
 
 // v3.9.44: fill in one track's duration in the stored library
@@ -3476,6 +3687,14 @@ app.post('/api/admin/venues/:id/player-backup-track', requireAdmin, (req, res) =
     const saved = loadPlayerBackup(found.venue);
     if (!saved) return res.status(404).json({ error: 'No library backup yet for this venue.' });
     const record = cleanLibraryBackupRecord(raw);
+    // Library convergence provenance: every record published
+    // through this endpoint is stamped server-side, so a later
+    // full snapshot from a player that never saw it preserves
+    // it instead of erasing it (see the player-backup merge),
+    // and the record is queued for delivery to the linked
+    // player through its inbox poll, so an already-open player
+    // can find, attach, and play it without a reload.
+    record.serverUpsertedAt = new Date().toISOString();
     const at = saved.library.findIndex(t => String(t.id || '') === trackId);
     const created = at < 0;
     if (created) saved.library.push(record);
@@ -3483,6 +3702,7 @@ app.post('/api/admin/venues/:id/player-backup-track', requireAdmin, (req, res) =
     saved.updatedAt = new Date().toISOString();
     saved.count = saved.library.length;
     saveJson(playerBackupFile(found.venue.id), saved);
+    queueLibraryUpsert(found.venue, record);
     res.json({ success: true, created, count: saved.count });
 });
 
@@ -3980,7 +4200,13 @@ function uniqueLibraryMatch(venue, artist, title) {
 // references a file) but that reference could not be
 // resolved to a playable library track, so the caller can
 // say why the row landed unattached instead of the failure
-// staying silent (Dec 6, 2026).
+// staying silent (Dec 6, 2026). A remembered id is also
+// validated against the venue library when the venue has
+// one: a STALE id (in no current library record) no longer
+// short-circuits the order above; resolution continues
+// through the entry's file path and the unique exact match,
+// and only a total failure lands the row unattached with
+// the stale reference named in attachFailure.
 function resolveAutoAttach(h, venue, item, explicitTrackId) {
     const libTrack = (trackId) => {
         if (!venue || !trackId) return null;
@@ -3993,37 +4219,68 @@ function resolveAutoAttach(h, venue, item, explicitTrackId) {
         const track = libTrack(explicit);
         return { trackId: explicit, track, filePath: track ? (track.lyrxPath || '') : '', attachFailure: null };
     }
+    let attachFailure = null;
     const pick = rememberedPickFor(h, item.name, item.initials, item.artist, item.title);
     if (pick && pick.trackId) {
         const trackId = String(pick.trackId).slice(0, 100);
         const track = libTrack(trackId);
-        if (track || !pick.filePath) {
-            return { trackId, track, filePath: track ? (track.lyrxPath || '') : (pick.filePath || ''), attachFailure: null };
+        if (track) {
+            return { trackId, track, filePath: track.lyrxPath || '', attachFailure: null };
         }
-        // The pick's trackId names nothing in the current
-        // library (the id form drifted, see the legacy note
-        // above) but the SAME entry's file path still
-        // resolves: the path is the reference that survived,
-        // so the resolved track wins over the stale id.
-        const byPath = libraryTrackByPath(venue, pick.filePath);
-        if (byPath && byPath.id && isPlayableLibraryTrack(byPath)) {
-            return { trackId: String(byPath.id).slice(0, 100), track: byPath, filePath: byPath.lyrxPath || pick.filePath, attachFailure: null };
+        const hasLibrary = !!(venue && cachedLibraryBackup(venue));
+        if (!hasLibrary) {
+            // No venue library to validate the remembered id
+            // against: keep the pre-validation behaviour and
+            // trust the id, the way venues with no library
+            // backup on the server have always worked.
+            return { trackId, track: null, filePath: pick.filePath || '', attachFailure: null };
         }
-        return { trackId, track: null, filePath: pick.filePath || '', attachFailure: null };
+        // The venue HAS a library and the pick's trackId
+        // names nothing in it: the id is STALE (the id form
+        // drifted, see the legacy note above). Do not return
+        // it as if attached: the row would look attached
+        // until Play failed on an id nothing can load. Keep
+        // resolving instead. First the SAME entry's file
+        // path: when it still resolves, the path is the
+        // reference that survived, so the resolved track
+        // wins over the stale id.
+        if (pick.filePath) {
+            const byPath = libraryTrackByPath(venue, pick.filePath);
+            if (byPath && byPath.id && isPlayableLibraryTrack(byPath)) {
+                return { trackId: String(byPath.id).slice(0, 100), track: byPath, filePath: byPath.lyrxPath || pick.filePath, attachFailure: null };
+            }
+            attachFailure = {
+                ref: trackId + ' / ' + String(pick.filePath).slice(0, 400),
+                reason: byPath
+                    ? 'that file is in the library but is missing or not a playable karaoke track, and the remembered track is not in the venue library'
+                    : 'the remembered track is not in the venue library and that file is not in the venue library either'
+            };
+        } else {
+            attachFailure = {
+                ref: trackId,
+                reason: 'that track is not in the venue library'
+            };
+        }
+        // Fall through with attachFailure held: another
+        // entry's file path (below) or a unique exact match
+        // can still rescue the attach, and only when every
+        // step fails does the row land unattached, carrying
+        // this failure as its attachError diagnostic.
     }
-    let attachFailure = null;
     const fileRef = rememberedFileRefFor(h, item.name, item.initials, item.artist, item.title);
     if (fileRef && fileRef.filePath) {
         const track = libraryTrackByPath(venue, fileRef.filePath);
         if (track && track.id && isPlayableLibraryTrack(track)) {
             return { trackId: String(track.id).slice(0, 100), track, filePath: track.lyrxPath || fileRef.filePath, attachFailure: null };
         }
-        attachFailure = {
-            ref: String(fileRef.filePath).slice(0, 500),
-            reason: track
-                ? 'that file is in the library but is missing or not a playable karaoke track'
-                : 'that file is not in the venue library'
-        };
+        if (!attachFailure) {
+            attachFailure = {
+                ref: String(fileRef.filePath).slice(0, 500),
+                reason: track
+                    ? 'that file is in the library but is missing or not a playable karaoke track'
+                    : 'that file is not in the venue library'
+            };
+        }
     }
     const unique = uniqueLibraryMatch(venue, item.artist, item.title);
     if (unique && unique.id) {

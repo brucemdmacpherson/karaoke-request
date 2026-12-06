@@ -18,6 +18,8 @@ state.json
 history.json
 venues.json
 polls.json
+/players/
+/update-check.json
 hosts/
 uploads/
 backups/
