@@ -2862,7 +2862,7 @@ async function markTrackCorrupted(track, err) {
 // a corrupt zip (see markTrackCorrupted): the track is marked
 // corrupted instead of missing, so it stays pickable and the
 // picker shows why it failed.
-async function skipBadZipTrack(item, track, reason, depth, fadeInMs, fadeOutMs, corruptErr) {
+async function skipBadZipTrack(item, track, reason, depth, fadeInMs, fadeOutMs, corruptErr, gen) {
     if (corruptErr) {
         await markTrackCorrupted(track, corruptErr);
         setStatus(reason + ' Marked corrupted in the library.');
@@ -2874,6 +2874,17 @@ async function skipBadZipTrack(item, track, reason, depth, fadeInMs, fadeOutMs, 
         bumpCatalogVersion();
         markBackupDirty();
         setStatus(reason + ' Marked missing.');
+    }
+    // Load ownership (Ken v3.9.67 review P1 #5, reproduced in
+    // tests/load-ownership.test.js): the library write above is
+    // an await, and a different load may have started during it.
+    // That load owns the stage and the queue now, so a superseded
+    // skip must not advance the queue past it. The mark itself
+    // (corrupted / missing) still stands: it is a fact about the
+    // track, not about the queue.
+    if (typeof gen === 'number' && gen !== loadGeneration) {
+        loadLog('load superseded', 'a newer load replaced this one before the queue could advance past the bad zip');
+        return false;
     }
     const nextId = state.queue.nextPlayableId(item.queueId);
     if (!nextId || (depth || 0) >= 50) {
@@ -3009,6 +3020,24 @@ function fillerLog(event, detail) {
 // reads as karaoke-busy to the filler auto-start gates.
 const inflightLoads = new Map();
 let loadGeneration = 0;
+// Load ownership (Ken v3.9.67 review P1 #5, reproduced in
+// tests/load-ownership.test.js): the generation that currently
+// owns the busy marker (state.loadingQueueId). A load may only
+// clear the marker while it is still the owner. On the same
+// queue row a superseded load and the current load share the
+// queue id, so comparing queue ids alone let the old load's
+// late cleanup clear the new load's marker.
+let loadingOwnerGen = 0;
+function ownLoadingQueue(gen, queueId) {
+    state.loadingQueueId = queueId;
+    loadingOwnerGen = gen;
+}
+function releaseLoadingQueue(gen, queueId) {
+    if (loadingOwnerGen === gen && state.loadingQueueId === queueId) {
+        state.loadingQueueId = null;
+        loadingOwnerGen = 0;
+    }
+}
 async function loadTrack(item, autoplay, depth, fadeInMs, fadeOutMs) {
     // PR 3: an unattached row is not loadable. Every load path
     // (row Play, Next, auto-advance, loadNowPlaying) funnels
@@ -3034,15 +3063,28 @@ async function loadTrack(item, autoplay, depth, fadeInMs, fadeOutMs) {
         cancelFillerPreload('new track load');
     }
     const key = item && item.queueId ? item.queueId + '|' + (item.trackId || '') : null;
-    if (key && inflightLoads.has(key)) return inflightLoads.get(key);
+    if (key) {
+        const inFlight = inflightLoads.get(key);
+        // Dedupe only against the CURRENT attempt (Ken v3.9.67
+        // review P1 #5, reproduced): an in-flight load that a
+        // newer load has already superseded will drop its result
+        // at the generation guard, so reusing its promise for a
+        // fresh press (A -> B -> A on one row) would lose the
+        // press entirely. A stale entry falls through and the
+        // press starts a load of its own, replacing the entry.
+        if (inFlight && inFlight.gen === loadGeneration) return inFlight.promise;
+    }
     const gen = ++loadGeneration;
-    if (key && String(item.queueId).indexOf('filler-') !== 0) state.loadingQueueId = item.queueId;
+    if (key && String(item.queueId).indexOf('filler-') !== 0) ownLoadingQueue(gen, item.queueId);
     const p = loadTrackLoad(item, autoplay, depth, fadeInMs, fadeOutMs, gen);
-    if (key) inflightLoads.set(key, p);
+    if (key) inflightLoads.set(key, { promise: p, gen });
     try { return await p; }
     finally {
-        if (key && inflightLoads.get(key) === p) inflightLoads.delete(key);
-        if (key && state.loadingQueueId === item.queueId && !state.current) state.loadingQueueId = null;
+        if (key) {
+            const entry = inflightLoads.get(key);
+            if (entry && entry.promise === p) inflightLoads.delete(key);
+        }
+        if (key && !state.current) releaseLoadingQueue(gen, item.queueId);
     }
 }
 
@@ -3088,10 +3130,13 @@ async function loadTrackLoad(item, autoplay, depth, fadeInMs, fadeOutMs, gen) {
     if (!isFillerItem && nextPrefetch && nextPrefetch.queueId !== item.queueId) {
         invalidateNextPrefetch('a different track was cued');
     }
-    state.loadingQueueId = item.queueId;
+    // Only the current attempt asserts the busy marker here: a
+    // load superseded during the filler fade-out above must not
+    // steal the marker from the load that replaced it.
+    if (gen === loadGeneration) ownLoadingQueue(gen, item.queueId);
     const track = state.libraryById.get(item.trackId);
     if (!track || track.missing) {
-        state.loadingQueueId = null;
+        releaseLoadingQueue(gen, item.queueId);
         setStatus(track ? 'That file is missing from the drive. Re-import the folder or pick another song.'
             : 'Track not found in the library.');
         return false;
@@ -3164,17 +3209,17 @@ async function loadTrackLoad(item, autoplay, depth, fadeInMs, fadeOutMs, gen) {
                     // instead of skipping the queue past the track
                     // a newer load is putting on stage.
                     if (gen !== loadGeneration) {
-                        if (state.loadingQueueId === item.queueId) state.loadingQueueId = null;
+                        releaseLoadingQueue(gen, item.queueId);
                         return false;
                     }
                     // v3.9.57: this is the corruption case, so
                     // the skip below marks the track corrupted,
                     // not missing (skipBadZipTrack marks it
                     // from the error passed at the tail).
-                    state.loadingQueueId = null;
+                    releaseLoadingQueue(gen, item.queueId);
                     return await skipBadZipTrack(item, track,
                         'Could not open the zip for ' + label + ': ' +
-                        (e && e.message ? e.message : String(e)), depth, fadeInMs, fadeOutMs, e);
+                        (e && e.message ? e.message : String(e)), depth, fadeInMs, fadeOutMs, e, gen);
                 }
                 let audioEntry = track.audioEntry ? zip.file(track.audioEntry) : null;
                 let cdgEntry = track.graphicsEntry ? zip.file(track.graphicsEntry) : null;
@@ -3219,12 +3264,12 @@ async function loadTrackLoad(item, autoplay, depth, fadeInMs, fadeOutMs, gen) {
                     // v3.9.57: same superseded-load guard as the
                     // unreadable-zip path above.
                     if (gen !== loadGeneration) {
-                        if (state.loadingQueueId === item.queueId) state.loadingQueueId = null;
+                        releaseLoadingQueue(gen, item.queueId);
                         return false;
                     }
-                    state.loadingQueueId = null;
+                    releaseLoadingQueue(gen, item.queueId);
                     return await skipBadZipTrack(item, track,
-                        'That zip has no mp3+cdg pair inside: ' + label + '.', depth, fadeInMs, fadeOutMs);
+                        'That zip has no mp3+cdg pair inside: ' + label + '.', depth, fadeInMs, fadeOutMs, undefined, gen);
                 }
                 // v3.9.43: inflate each entry ONCE. JSZip's async()
                 // re-inflates on every call, so the old code inflated
@@ -3259,13 +3304,13 @@ async function loadTrackLoad(item, autoplay, depth, fadeInMs, fadeOutMs, gen) {
                         // generation guard runs first here.
                         if (gen !== loadGeneration) {
                             await markTrackCorrupted(track, e);
-                            if (state.loadingQueueId === item.queueId) state.loadingQueueId = null;
+                            releaseLoadingQueue(gen, item.queueId);
                             return false;
                         }
-                        state.loadingQueueId = null;
+                        releaseLoadingQueue(gen, item.queueId);
                         return await skipBadZipTrack(item, track,
                             'Could not read the zip entries for ' + label + ': ' +
-                            (e && e.message ? e.message : String(e)), depth, fadeInMs, fadeOutMs, e);
+                            (e && e.message ? e.message : String(e)), depth, fadeInMs, fadeOutMs, e, gen);
                     }
                     loadLog('inflate end', 'audio ' + audioBuf.byteLength + ' bytes, cdg ' + cdgBuf.byteLength + ' bytes');
                 }
@@ -3361,7 +3406,7 @@ async function loadTrackLoad(item, autoplay, depth, fadeInMs, fadeOutMs, gen) {
             }
         }
     } catch (e) {
-        state.loadingQueueId = null;
+        releaseLoadingQueue(gen, item.queueId);
         loadLog('load failed', e && e.message ? e.message : String(e));
         setStatus('Could not load track: ' + e.message);
         return false;
@@ -3371,7 +3416,7 @@ async function loadTrackLoad(item, autoplay, depth, fadeInMs, fadeOutMs, gen) {
     // a different singer): drop the result instead of stomping
     // the track that load is putting on stage.
     if (gen !== loadGeneration) {
-        if (state.loadingQueueId === item.queueId) state.loadingQueueId = null;
+        releaseLoadingQueue(gen, item.queueId);
         loadLog('load superseded', 'a newer load replaced this one before it finished');
         return false;
     }
@@ -3588,6 +3633,51 @@ async function recordKnownDuration(trackId, seconds) {
 // records and resolving files from the drive); it is no
 // longer a picker data source except as the logged fallback
 // when the server search cannot be reached.
+// --- library convergence: adopt server-published records ------
+// Ken v3.9.67 P1 #2: a Creator save publishes its record to the
+// server library file only, so an already-open player (whose
+// local library is what playback lookups and the full backup
+// snapshot are built from) never saw it, and its next snapshot
+// erased it server-side. The server now stamps and queues such
+// records (pendingLibraryUpserts); they arrive here through
+// the inbox poll (and as preservedTracks on a backup push),
+// and adopting one means: the record lands in state.library /
+// libraryById and in IndexedDB, so it can be found, attached,
+// and played with no reload, and the backup is marked dirty
+// so the player's next snapshot carries the record itself.
+// Returns the ids to ack: every record handed in is acked,
+// adopted or already-current, so delivery never repeats.
+// A record whose stamp already matches the local copy is
+// current; anything else (new id, newer stamp) replaces it.
+async function adoptLibraryUpserts(records) {
+    const ids = [];
+    if (!Array.isArray(records) || !records.length) return ids;
+    let changed = 0;
+    for (const raw of records) {
+        if (!raw || !raw.id) continue;
+        ids.push(String(raw.id));
+        const rec = sanitiseTrack(Object.assign({}, raw));
+        const existing = state.libraryById ? state.libraryById.get(rec.id) : null;
+        if (existing && existing.serverUpsertedAt && rec.serverUpsertedAt &&
+            String(existing.serverUpsertedAt) === String(rec.serverUpsertedAt)) continue;
+        if (existing) {
+            const at = state.library.indexOf(existing);
+            if (at >= 0) state.library[at] = rec; else state.library.push(rec);
+        } else {
+            state.library.push(rec);
+        }
+        changed++;
+        try { await DB.putTrack(rec); } catch (e) {}
+        loadLog('library upsert adopted', (rec.artist ? rec.artist + ' - ' : '') + (rec.title || String(rec.id)));
+    }
+    if (changed) {
+        indexLibrary();
+        bumpCatalogVersion();
+        markBackupDirty();
+    }
+    return ids;
+}
+
 async function pushTrackToServer(track) {
     try {
         if (!track || !track.id) return;
@@ -5788,6 +5878,15 @@ function persistHistoryOutbox() {
 function enqueueHistoryEvent(evt) {
     if (!evt || !evt.queueId || !evt.body) return;
     if (!Array.isArray(state.historyOutbox)) state.historyOutbox = [];
+    // Every queued event carries its own identity, minted here
+    // and persisted with it, so the flush loop can acknowledge
+    // the SPECIFIC event a 200 answers (see flushHistoryOutbox).
+    // A newer mutation that replaces this event in the queue
+    // gets a fresh id, so the older event's ack can never be
+    // mistaken for the newer event's.
+    if (!evt.outboxId) {
+        evt.outboxId = 'h' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 10);
+    }
     // Events belong to one queue item, and a queue item is the
     // queueId AND its singer: queueIds are reused once an item
     // leaves the queue, so coalescing by the id alone could let
@@ -5868,9 +5967,22 @@ async function flushHistoryOutbox() {
                 scheduleHistoryRetry();
                 return;
             }
-            state.historyOutbox.shift();
-            historyRetryMs = 0;
-            persistHistoryOutbox();
+            // Acknowledge the SPECIFIC event that was sent, not
+            // whatever sits at the head now (v3.9.67 Buddy review
+            // P1 #4). While this POST was in flight, a newer
+            // mutation for the same item could replace the head
+            // in place (attach / track-changed) or filter it out
+            // and push itself (manual delete); an unconditional
+            // shift() here dropped that newer event without ever
+            // sending it. If the sent event is no longer queued,
+            // it was superseded: ack nothing, and the loop goes
+            // on to send the newer event still at the head.
+            const ackIdx = state.historyOutbox.findIndex(e => e === evt || (evt.outboxId && e && e.outboxId === evt.outboxId));
+            if (ackIdx >= 0) {
+                state.historyOutbox.splice(ackIdx, 1);
+                historyRetryMs = 0;
+                persistHistoryOutbox();
+            }
         }
     } finally {
         historyFlushRunning = false;
@@ -7774,15 +7886,29 @@ async function initServerLink() {
             // sync body is built, so the sync carries the
             // adopted rows back instead of clobbering them.
             await adoptDirectInsertRows(link);
+            // Library convergence: adopt server-published
+            // records (Creator saves above all) BEFORE the
+            // commands apply and before this round's sync /
+            // backup snapshot is built, so a record published
+            // while this player was open (or while it was
+            // offline) is in the local library in this round.
+            const libraryUpsertIds = await adoptLibraryUpserts(inbox.libraryUpserts || []);
             const commandIds = await applyServerCommands(inbox.commands || []);
             const requestIds = await applyServerRequests(inbox.requests || []);
-            return { requestIds: requestIds, commandIds: commandIds };
+            return { requestIds: requestIds, commandIds: commandIds, libraryUpsertIds: libraryUpsertIds };
         },
         getCatalog: catalogForPush,
         onCatalogPushed: (version) => { state.catalogSyncedVersion = version; DB.setMeta('catalogSyncedVersion', version).catch(() => {}); },
         getBackup: backupForPush,
         onBackupProgress: (done, total) => { setBackupProgress(done, total); },
-        onBackupPushed: (version) => {
+        onBackupPushed: (version, preservedTracks) => {
+            // Library convergence: records the server
+            // preserved against this snapshot are adopted
+            // locally at once, so the next snapshot carries
+            // them from this player too.
+            if (Array.isArray(preservedTracks) && preservedTracks.length) {
+                adoptLibraryUpserts(preservedTracks).catch(() => {});
+            }
             if (version === state.backupVersion) state.backupDirty = false;
             DB.setMeta('backupPushedAt', new Date().toISOString()).catch(() => {});
             setBackupStatus(state.backupDirty ? 'Backup saved. Newer library changes are waiting to back up.' : 'Library backup saved to the server.');

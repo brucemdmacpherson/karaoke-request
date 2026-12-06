@@ -16,3 +16,5 @@ tests
 install.sh
 karaoke.nginx
 karaoke.service
+players
+update-check.json
