@@ -533,14 +533,94 @@ function onSilenceCutover(endWindow) {
 const AUDIO_END_MIN_TAIL_S = AudioEndLib ? AudioEndLib.MIN_TAIL_S : 1.0;
 let audioEndCheckTimer = null; // the hidden-tab interval, started once in init()
 
-// Compute a load's (or a warm cache entry's) audio end from
-// its decoded buffer, once, and log it in the diagnostics.
-// Stores audioEndSec / audioTailSec on the holder object.
+// The audio end stored on a track's library record, in
+// seconds, or null when the record carries none. The record
+// field is audioEndMs (integer milliseconds, the durationMs
+// convention); audioEndManual marks a value the host typed
+// into the END readout, which detection must never replace.
+function trackStoredAudioEndSec(track) {
+    if (!track) return null;
+    const ms = Number(track.audioEndMs);
+    if (!isFinite(ms) || ms <= 0) return null;
+    return ms / 1000;
+}
+
+// Save a freshly DETECTED audio end onto the track record
+// (Bruce, Dec 6, 2026: a song that gets used a lot should
+// not need its end detected again; it should already be
+// saved in the track's metadata). Same persistence shape as
+// the analysis pass: IndexedDB through sanitiseTrack, the
+// per-track write-through to the one server library file,
+// and the backup marked dirty so the next full upload
+// carries it too. Fire-and-forget and never throws: the
+// value is a cache of a computation, and a failed save only
+// means the next load detects again.
+function persistDetectedAudioEnd(track, audioEndSec) {
+    if (!track) return;
+    track.audioEndMs = Math.round(audioEndSec * 1000);
+    track.audioEndManual = false;
+    try {
+        const p = DB.putTrack(sanitiseTrack(track));
+        if (p && typeof p.catch === 'function') p.catch(() => {});
+    } catch (e) {}
+    pushTrackToServer(track);
+    markBackupDirty();
+}
+
+// Resolve a load's (or a warm cache entry's) audio end onto
+// the holder object as audioEndSec / audioTailSec, from the
+// first of these that answers:
+//   1. a MANUAL value on the track record (the host's END
+//      edit): it wins over everything, including a value
+//      this session already computed, so an edit made while
+//      the track sat in the warm cache is the number the
+//      onset machinery uses;
+//   2. the value already on the holder (computed by the
+//      prefetch that decoded this same buffer);
+//   3. a STORED detection on the record: applied as-is, no
+//      new scan of the buffer, logged as 'audio end from
+//      library' so the log shows the detection was skipped;
+//   4. a fresh detection from the decoded buffer, logged as
+//      'audio end detected' and then saved onto the record
+//      (persistDetectedAudioEnd) for every later load.
 // Undetermined (unreadable samples, or no audible audio in
-// the buffer) leaves the fields unset.
+// the buffer) leaves the fields unset. A stored value that
+// overruns this buffer's duration is stale (the file under
+// the record changed) and falls through to detection.
 function noteAudioEnd(holder, label) {
     if (!holder || !holder.audioBuffer || !AudioEndLib) return;
+    const holderIsFiller = !!(holder.item &&
+        String(holder.item.queueId || '').indexOf('filler-') === 0);
+    const track = (!holderIsFiller && holder.trackId && state.libraryById)
+        ? state.libraryById.get(holder.trackId) : null;
+    const durationSec = holder.audioBuffer.duration;
+    if (track && track.audioEndManual) {
+        const manualSec = trackStoredAudioEndSec(track);
+        if (manualSec !== null) {
+            if (holder.audioEndSec !== manualSec) {
+                holder.audioEndSec = manualSec;
+                holder.audioTailSec = Math.max(0, durationSec - manualSec);
+                loadLog('audio end from library',
+                    'audioEnd=' + manualSec.toFixed(2) + 's; duration=' + durationSec.toFixed(2) +
+                    's; tail=' + holder.audioTailSec.toFixed(2) + 's; source=manual (host-set in the END field); detection does not run' +
+                    (label ? '; track=' + label : ''));
+            }
+            return;
+        }
+    }
     if (typeof holder.audioEndSec === 'number') return;
+    if (track) {
+        const storedSec = trackStoredAudioEndSec(track);
+        if (storedSec !== null && storedSec <= durationSec + 0.05) {
+            holder.audioEndSec = storedSec;
+            holder.audioTailSec = Math.max(0, durationSec - storedSec);
+            loadLog('audio end from library',
+                'audioEnd=' + storedSec.toFixed(2) + 's; duration=' + durationSec.toFixed(2) +
+                's; tail=' + holder.audioTailSec.toFixed(2) + 's; source=stored detection; detection does not run again' +
+                (label ? '; track=' + label : ''));
+            return;
+        }
+    }
     let info = null;
     try { info = AudioEndLib.computeAudioEnd(holder.audioBuffer); } catch (e) { info = null; }
     if (!info) return;
@@ -552,6 +632,7 @@ function noteAudioEnd(holder, label) {
         (info.tailSec >= AUDIO_END_MIN_TAIL_S ? '' :
             '; tail is below the ' + AUDIO_END_MIN_TAIL_S.toFixed(2) + 's minimum, the onset transition stays off for this track') +
         (label ? '; track=' + label : ''));
+    if (track) persistDetectedAudioEnd(track, info.audioEndSec);
 }
 
 // One onset sample. Called from tick() (visible tab) and
@@ -2184,7 +2265,9 @@ async function importXml() {
         // host-typed BPM likewise, and detected BPM/key
         // values plus the analysis stamps carry so a
         // re-import neither loses the detector's work nor
-        // re-runs it over the whole library. An imported
+        // re-runs it over the whole library. The stored audio
+        // end (detected or host-typed) carries too: the XML
+        // has no field for it at all. An imported
         // pitch_key still wins over a merely detected key:
         // when LYRX itself gains a key, the import is the
         // authority for that field.
@@ -2199,6 +2282,17 @@ async function importXml() {
             if (trackHasBpm(prevAny)) {
                 rec.bpm = prevAny.bpm;
                 rec.bpmManual = !!prevAny.bpmManual;
+            }
+            // The stored audio end carries the same way: the
+            // XML carries no audio-end field at all, so the
+            // player's detected (or host-typed) value is the
+            // only one there is, and losing it on a re-import
+            // would send every much-used song back through
+            // detection. The manual mark carries with it.
+            const prevEndMs = Number(prevAny.audioEndMs);
+            if (isFinite(prevEndMs) && prevEndMs > 0) {
+                rec.audioEndMs = Math.round(prevEndMs);
+                rec.audioEndManual = !!prevAny.audioEndManual;
             }
             if (prevAny.autoAnalysed) rec.autoAnalysed = true;
             const prevVer = Number(prevAny.analysisVersion);
@@ -2358,6 +2452,23 @@ function sanitiseTrack(rec) {
     const keyVal = Number(rec ? rec.lyrxPitchKey : NaN);
     if (rec && rec.keyManual && isFinite(keyVal) && keyVal >= 1 && keyVal <= 12) out.keyManual = true;
     else delete out.keyManual;
+    // The stored audio end (lib/audioend.js detection, or
+    // the host's END readout edit): integer milliseconds,
+    // the durationMs convention. audioEndManual marks a
+    // host-typed value, the audio end's mirror of bpmManual:
+    // detection never replaces it, and the re-import merge
+    // carries it because the XML has no audio-end field at
+    // all. Like the key mark, the mark only rides a record
+    // that actually carries a value; a mark with no value is
+    // dropped here so it can never block a fresh detection.
+    const audioEndVal = Number(rec ? rec.audioEndMs : NaN);
+    if (isFinite(audioEndVal) && audioEndVal > 0) {
+        out.audioEndMs = Math.round(audioEndVal);
+        out.audioEndManual = !!(rec && rec.audioEndManual);
+    } else {
+        delete out.audioEndMs;
+        delete out.audioEndManual;
+    }
     return out;
 }
 
@@ -3473,6 +3584,72 @@ async function setManualKey(trackId, input) {
         waveformDrawnSig = '';
         drawWaveform();
     }
+    return true;
+}
+
+// Re-resolve the loaded track's audio end from its record
+// after an END edit (set or clear): the onset machinery reads
+// the current holder's audioEndSec / audioTailSec, so the
+// edit must land there too, not just on the record, or the
+// playing track would keep transitioning at the old point.
+// noteAudioEnd re-applies the record's value (manual, stored,
+// or a fresh detection of the buffer already decoded), and a
+// skip logged against the old point does not hold the new
+// one off.
+function applyAudioEndToCurrent(track) {
+    const c = state.current;
+    if (!c || !track || c.trackId !== track.id) return;
+    delete c.audioEndSec;
+    delete c.audioTailSec;
+    if (c.audioBuffer) noteAudioEnd(c, (c.artist ? c.artist + ' - ' : '') + c.title);
+    c.audioEndSkipLogged = false;
+    waveformDrawnSig = '';
+    drawWaveform();
+}
+
+// The host's own audio end for a track (the END readout
+// edit): an 'm:ss' or plain-seconds value the detector got
+// wrong, saved as audioEndMs and marked audioEndManual so
+// detection (and the stored value) never replaces it. An
+// EMPTY input clears instead: the stored value and the mark
+// come off the record, and the track returns to stored /
+// detected behavior (the live holder re-detects from its
+// decoded buffer on the spot). A value past the track's
+// known duration is refused, as is text the time parser
+// cannot read; both return false, which wireMetaEdit
+// surfaces on the status line and in Load Diagnostics.
+async function setManualAudioEnd(trackId, input) {
+    const track = state.libraryById ? state.libraryById.get(trackId) : null;
+    if (!track) return false;
+    const label = (track.artist ? track.artist + ' - ' : '') + track.title;
+    const raw = (input === null || input === undefined) ? '' : String(input).trim();
+    if (raw === '') {
+        if (track.audioEndMs === undefined && !track.audioEndManual) return true;
+        delete track.audioEndMs;
+        delete track.audioEndManual;
+        try { await DB.putTrack(sanitiseTrack(track)); } catch (e) {}
+        pushTrackToServer(track);
+        markBackupDirty();
+        loadLog('audio end cleared', 'the stored audio end was removed; detection decides again; track=' + label);
+        applyAudioEndToCurrent(track);
+        return true;
+    }
+    const sec = (Waveform && Waveform.parseTimeInput) ? Waveform.parseTimeInput(raw) : null;
+    if (sec === null) return false;
+    let duration = 0;
+    if (state.current && state.current.trackId === trackId) duration = knownTrackDuration();
+    if (!(duration > 0)) {
+        const dms = Number(track.durationMs);
+        if (isFinite(dms) && dms > 0) duration = dms / 1000;
+    }
+    if (duration > 0 && sec > duration) return false;
+    track.audioEndMs = Math.round(sec * 1000);
+    track.audioEndManual = true;
+    try { await DB.putTrack(sanitiseTrack(track)); } catch (e) {}
+    pushTrackToServer(track);
+    markBackupDirty();
+    loadLog('audio end set manually', 'audioEnd=' + sec.toFixed(2) + 's; track=' + label);
+    applyAudioEndToCurrent(track);
     return true;
 }
 
@@ -7267,18 +7444,25 @@ async function initServerLink() {
 // prefetch / warm-cache path hands finishLoad the same decoded
 // buffer, so a prefetched track costs one computation, at its
 // first load. Filler (a pseudo item) and idle get a neutral
-// flat waveform, never a stale track's peaks. Under the
-// waveform, the TIME / BPM / KEY row: TIME is the position
+// flat waveform, never a stale track's peaks. A vertical
+// marker on the waveform shows the track's audio end (where
+// the audible audio stops and the silent tail begins).
+// Under the
+// waveform, the TIME / BPM / KEY / END row: TIME is the position
 // (tenths) and duration, KEY is the stored pitch_key through
 // the settled flat mapping (lib/keyname.js), and BPM shows
 // the value the track record carries. No record carries one
 // from the import (the LYRX XML has no bpm field); the value
 // appears once the player's own detector (lib/analysis.js)
 // has estimated it from the decoded audio and saved it to the
-// record, or the host has typed one in. This display never
+// record, or the host has typed one in. END is the effective
+// audio end in the same whole-second style as TIME: the
+// value the silence-onset machinery will use, from the
+// record's stored detection or the host's own correction.
+// This display never
 // estimates anything itself: it formats what the record
 // holds, and a record with nothing shows a dash. Clicking
-// the BPM or KEY value edits it (wireMetaEdit).
+// the BPM, KEY or END value edits it (wireMetaEdit).
 const waveformPeaksCache = new Map(); // trackId -> Float32Array peaks
 let waveformDrawnSig = '';             // last drawn signature (skip no-change redraws)
 let waveformScrubFraction = null;      // seek drag position, while state.seeking
@@ -7331,7 +7515,8 @@ function drawWaveform() {
     const h = Math.max(1, Math.round((canvas.clientHeight || 72) * dpr));
     const sig = (peaks ? (c.trackId || 'local') + ':' + peaks.length : 'none') +
         '|' + Math.round(fraction * 2000) + '|' + Math.round(duration * 10) +
-        '|' + w + 'x' + h + '|' + Math.round(pos * 10);
+        '|' + w + 'x' + h + '|' + Math.round(pos * 10) +
+        '|' + (karaoke && c && typeof c.audioEndSec === 'number' ? Math.round(c.audioEndSec * 10) : 'noend');
     if (sig === waveformDrawnSig && canvas.width === w && canvas.height === h) return;
     waveformDrawnSig = sig;
     if (canvas.width !== w) canvas.width = w;
@@ -7362,19 +7547,39 @@ function drawWaveform() {
     drawBars('#7d7d7d', w);
     const playedX = Math.round(fraction * w);
     if (playedX > 0) drawBars('#ffd23f', playedX);
-    // TIME / BPM / KEY row under the waveform.
+    // The audio-end marker (Bruce, Dec 6, 2026): a vertical
+    // bar where the audible audio stops and the silent tail
+    // begins, so the end of the song and the tail the onset
+    // transition skips are visible at a glance. It tracks the
+    // effective audio end (manual, stored, or freshly
+    // detected: the current holder's audioEndSec, the same
+    // number the onset machinery consumes), drawn over the
+    // peaks in its own colour, distinct from the playhead
+    // highlight.
+    if (karaoke && c && typeof c.audioEndSec === 'number') {
+        const markerX = Waveform.audioEndMarkerX(c.audioEndSec, duration, w);
+        if (markerX >= 0) {
+            const markerW = Math.max(dpr, Math.round(2 * dpr));
+            const markerLeft = Math.max(0, Math.min(w - markerW, markerX - Math.floor(markerW / 2)));
+            ctx.fillStyle = '#ff5252';
+            ctx.fillRect(markerLeft, 0, markerW, h);
+        }
+    }
+    // TIME / BPM / KEY / END row under the waveform.
     const timeText = Waveform.formatTime(pos) + ' / ' + Waveform.formatTime(duration);
     if ($('timeLabel').textContent !== timeText) $('timeLabel').textContent = timeText;
-    let bpmText = '-', keyText = '-';
+    let bpmText = '-', keyText = '-', endText = '-';
     if (karaoke) {
         const track = c.trackId && state.libraryById ? state.libraryById.get(c.trackId) : null;
         const bpm = Waveform.bpmLabel(track || c);
         if (bpm) bpmText = bpm;
         const key = KeyName.keyName(track ? track.lyrxPitchKey : c.lyrxPitchKey);
         if (key) keyText = key;
+        if (typeof c.audioEndSec === 'number') endText = Waveform.formatTime(c.audioEndSec);
     }
     if ($('bpmLabel').textContent !== bpmText) $('bpmLabel').textContent = bpmText;
     if ($('keyLabel').textContent !== keyText) $('keyLabel').textContent = keyText;
+    if ($('endLabel').textContent !== endText) $('endLabel').textContent = endText;
 }
 
 // The pointer position on the waveform as a fraction along it.
@@ -7444,10 +7649,11 @@ function bindSetting(id, key, parse) {
     });
 }
 
-// Click-to-edit for the BPM and KEY values in the TIME /
-// BPM / KEY row: clicking the value swaps it for a small
+// Click-to-edit for the BPM, KEY and END values in the
+// TIME /
+// BPM / KEY / END row: clicking the value swaps it for a small
 // input; Enter or blur saves (through setManualBpm /
-// setManualKey, so the value lands on the track record as a
+// setManualKey / setManualAudioEnd, so the value lands on the track record as a
 // manual value detection never replaces), Escape cancels.
 // Only a loaded karaoke track can be edited. A save the
 // setter rejects (text that is not a usable value) is NOT
@@ -7493,7 +7699,9 @@ function wireMetaEdit(labelId, editId, commit, noun) {
                     '; track=' + ((c.artist ? c.artist + ' - ' : '') + (c.title || c.trackId)));
                 setStatus(noun === 'KEY'
                     ? '"' + value + '" is not a key I can save. Use a note name (Eb, F#) or a number 1-12.'
-                    : '"' + value + '" is not a BPM I can save. Use a number between 20 and 400.');
+                    : noun === 'END'
+                        ? '"' + value + '" is not an end time I can save. Use m:ss (like 4:17) or plain seconds, no later than the end of the track.'
+                        : '"' + value + '" is not a BPM I can save. Use a number between 20 and 400.');
             }
         }
         waveformDrawnSig = '';
@@ -7509,6 +7717,7 @@ function wireMetaEdit(labelId, editId, commit, noun) {
 function wireUI() {
     wireMetaEdit('bpmLabel', 'bpmEdit', (trackId, v) => setManualBpm(trackId, v), 'BPM');
     wireMetaEdit('keyLabel', 'keyEdit', (trackId, v) => setManualKey(trackId, v), 'KEY');
+    wireMetaEdit('endLabel', 'endEdit', (trackId, v) => setManualAudioEnd(trackId, v), 'END');
     $('pickFolderBtn').addEventListener('click', async () => {
         if (await pickFolder()) {
             await restoreXmlHandle();
@@ -8408,7 +8617,7 @@ async function init() {
         saveSetting, setFillerStatus, fadeOutFiller, autoMusicOn,
         sync: { clampSyncMs, trackSyncOffsetMs, systemSyncOffsetMs, effectiveSyncOffsetMs, graphicsPositionSeconds, updateSyncUI, setTrackSyncOffsetMs, setSystemSyncOffsetMs, sanitiseTrack, baseOffsetMs: LYRICS_BASE_OFFSET_MS },
         // Tempo + key auto-detection (lib/analysis.js).
-        analysis: { analyse: (buf) => AnalysisLib ? AnalysisLib.analyse(buf) : null, maybeAnalyseTrack, setManualBpm, setManualKey, trackHasBpm, trackHasKey },
+        analysis: { analyse: (buf) => AnalysisLib ? AnalysisLib.analyse(buf) : null, maybeAnalyseTrack, setManualBpm, setManualKey, setManualAudioEnd, trackHasBpm, trackHasKey },
         isFillerCurrent, onTrackEnded, karaokeSongPlaying,
         // v3.9.29: silence / dead-air cutover.
         checkSilenceCutover, onSilenceCutover, fillerLooksStartable,

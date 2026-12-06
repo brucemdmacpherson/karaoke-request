@@ -158,6 +158,48 @@
         return String(m) + ':' + String(whole).padStart(2, '0');
     }
 
+    // Parse a host-typed time for the END readout edit: the
+    // 'm:ss' shape formatTime produces ('4:17', '0:06', with
+    // an optional fractional part '4:17.5'), or plain seconds
+    // ('257', '257.5'). Returns seconds, or null for anything
+    // else (junk, a zero or negative value, a seconds part of
+    // 60 or more). The mirror of lib/keyname.js parseKeyInput:
+    // the setter in app.js decides what a parsed value may do
+    // (range against the track's duration); this only reads
+    // the text.
+    function parseTimeInput(input) {
+        if (input === null || input === undefined) return null;
+        var s = String(input).trim();
+        if (!s) return null;
+        var m = s.match(/^(\d+):([0-5]?\d(?:\.\d+)?)$/);
+        if (m) {
+            var v = Number(m[1]) * 60 + Number(m[2]);
+            return (isFinite(v) && v > 0) ? v : null;
+        }
+        if (/^\d+(?:\.\d+)?$/.test(s)) {
+            var plain = Number(s);
+            return (isFinite(plain) && plain > 0) ? plain : null;
+        }
+        return null;
+    }
+
+    // The audio-end marker's x position in a waveform of
+    // `widthPx` device pixels: the vertical bar the player
+    // draws where the audible audio stops and the silent tail
+    // begins (Bruce, Dec 6, 2026: "a | added to the waveform,
+    // identifying the track end position"). -1 when there is
+    // nothing to mark (no usable end, no duration, no width).
+    // An end at the very start draws nothing either; an end
+    // at the duration returns the full width and the caller
+    // clamps the bar inside the canvas.
+    function audioEndMarkerX(audioEndSec, durationSec, widthPx) {
+        var w = Number(widthPx);
+        if (!isFinite(w) || w <= 0) return -1;
+        var f = fractionForTime(audioEndSec, durationSec);
+        if (!(f > 0)) return -1;
+        return Math.round(f * w);
+    }
+
     // BPM display text: the value only when the track record
     // actually carries one (see the header note), shown as a
     // whole number (Bruce, Dec 5, 2026: drop the decimals;
@@ -186,6 +228,8 @@
         timeForFraction: timeForFraction,
         fractionForOffset: fractionForOffset,
         formatTime: formatTime,
+        parseTimeInput: parseTimeInput,
+        audioEndMarkerX: audioEndMarkerX,
         bpmLabel: bpmLabel
     };
 });
