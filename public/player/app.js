@@ -72,6 +72,7 @@ const state = {
     spotifyFillerPlaying: false,  // a Spotify track is the current filler
     spotifyPauseIntentional: false, // the pause came from us (yield/stop), not the user/app
     spotifyLastTrackUri: '',  // current Spotify track, to spot track changes
+    spotifyPlayConfirmAt: 0,  // ms stamp of a filler fire awaiting its first playing state report (0 = none)
     spotifyFillerLabel: ''   // playlist/source name of the running Spotify filler; shown small under the now line while it plays
 };
 
@@ -191,7 +192,17 @@ const PLAY_FADE_MS = 1000;
 const FADE_STEP_MS = 50;
 let fadeLevel = 1;          // local gain multiplier, 0..1
 let spotifyFadeLevel = 1;   // Spotify volume multiplier, 0..1
-let fadeGen = 0;
+// One generation counter per ramp family (Dec 5, 2026): the
+// two used to share fadeGen, so a karaoke-side (local) fade
+// starting during a Spotify fade-in silently superseded the
+// Spotify ramp (rampTo returns false, the fire-and-forget
+// caller swallows it) and stranded the SDK volume at ~0 with
+// no log and no recovery: the filler had "started" and never
+// became audible. Separate counters keep each family's fades
+// its own; cancelFade still bumps both, because it restores
+// both levels to 1 outright.
+const fadeGen = { n: 0 };        // local audio ramps
+const spotifyFadeGen = { n: 0 }; // Spotify volume ramps
 
 function applyGain() {
     // v3.9.28: local filler plays through this gain too, but at
@@ -227,7 +238,8 @@ function applySpotifyVolume() {
 // Stop any fade in progress and restore full volume. Used when a
 // singer's song starts, so a stray fade can never duck it.
 function cancelFade() {
-    fadeGen++;
+    fadeGen.n++;
+    spotifyFadeGen.n++;
     fadeLevel = 1;
     spotifyFadeLevel = 1;
     applyGain();
@@ -248,29 +260,29 @@ function cancelFade() {
 // tick now jumps straight to the level its elapsed time calls
 // for, so the fade lands within one throttle interval of its
 // nominal length instead of stretching step by step.
-async function rampTo(get, set, target, ms) {
-    const gen = ++fadeGen;
+async function rampTo(get, set, target, ms, gen) {
+    const my = ++gen.n;
     const from = get();
     const dur = Math.max(1, ms || 0);
     const startedAt = Date.now();
     for (;;) {
-        if (gen !== fadeGen) return false;
+        if (my !== gen.n) return false;
         const p = Math.min(1, (Date.now() - startedAt) / dur);
         set(from + (target - from) * p);
         if (p >= 1) break;
         await new Promise(r => setTimeout(r, FADE_STEP_MS));
     }
-    if (gen !== fadeGen) return false;
+    if (my !== gen.n) return false;
     set(target);
     return true;
 }
 
 async function fadeLocalTo(target, ms) {
-    return rampTo(() => fadeLevel, v => { fadeLevel = v; applyGain(); }, target, ms);
+    return rampTo(() => fadeLevel, v => { fadeLevel = v; applyGain(); }, target, ms, fadeGen);
 }
 
 async function fadeSpotifyTo(target, ms) {
-    return rampTo(() => spotifyFadeLevel, v => { spotifyFadeLevel = v; applySpotifyVolume(); }, target, ms);
+    return rampTo(() => spotifyFadeLevel, v => { spotifyFadeLevel = v; applySpotifyVolume(); }, target, ms, spotifyFadeGen);
 }
 
 // --- silence / dead-air cutover (v3.9.29) ---------------------------------
@@ -760,6 +772,7 @@ async function setTrackSyncOffsetMs(ms) {
     track.syncOffsetMs = v;
     c.syncOffsetMs = v;
     try { await DB.putTrack(sanitiseTrack(track)); } catch (e) {}
+    pushTrackToServer(track);
     markBackupDirty();
     updateSyncUI();
     broadcastState();
@@ -2014,6 +2027,7 @@ async function reviveViaBasenameIndex(missingTracks) {
             if (!rec.missing) {
                 revived++;
                 try { await DB.putTrack(sanitiseTrack(rec)); } catch (e) {}
+                pushTrackToServer(rec);
             }
         } catch (e) {}
     }
@@ -2291,6 +2305,7 @@ async function markTrackCorrupted(track, err) {
     track.corrupted = { at: new Date().toISOString(), reason: String(reason).slice(0, 200) };
     track.zipUnverified = false;
     try { await DB.putTrack(sanitiseTrack(track)); } catch (e) {}
+    pushTrackToServer(track);
     bumpCatalogVersion();
     markBackupDirty();
     loadLog('track marked corrupted', (track.artist ? track.artist + ' - ' : '') + track.title + ': ' + track.corrupted.reason);
@@ -2316,6 +2331,7 @@ async function skipBadZipTrack(item, track, reason, depth, fadeInMs, fadeOutMs, 
         track.missing = true;
         track.zipUnverified = false;
         try { await DB.putTrack(sanitiseTrack(track)); } catch (e) {}
+        pushTrackToServer(track);
         bumpCatalogVersion();
         markBackupDirty();
         setStatus(reason + ' Marked missing.');
@@ -2946,6 +2962,41 @@ async function recordKnownDuration(trackId, seconds) {
     } catch (e) {}
 }
 
+// --- one server library file: write-through -------------------
+// Dec 5, 2026 (Bruce): the dashboard picker and the player's
+// change-track picker both read ONE library file on the server
+// (players/<venueId>/library-backup.json, searched through the
+// server's library-search endpoint). Two independent databases
+// do not make sense to him: a track changed on one side must
+// show that change when it is picked on the other. The full
+// backup upload is a 373k-record chunked transfer that is
+// deferred while a song plays, so an edit made here mid-show
+// used to reach the server file only whenever that push next
+// ran. Instead, every library change that affects what the
+// pickers show (Edit Track, manual or detected BPM/Key, the
+// corrupted mark, an added track, a revived file) now writes
+// the one changed record through immediately with this
+// helper, the same fire-and-forget shape as the duration
+// report above. A failed write-through is logged, never
+// thrown: the record is already saved in IndexedDB and marked
+// for the backup push, so the next full upload reconciles
+// the server file. IndexedDB keeps its playback role (loading
+// records and resolving files from the drive); it is no
+// longer a picker data source except as the logged fallback
+// when the server search cannot be reached.
+async function pushTrackToServer(track) {
+    try {
+        if (!track || !track.id) return;
+        if (!state.link || typeof state.link.pushTrack !== 'function') return;
+        const res = await state.link.pushTrack(sanitiseTrack(track));
+        if (!res || !res.ok) {
+            loadLog('library write-through failed', (track.artist ? track.artist + ' - ' : '') +
+                (track.title || String(track.id)) + ': ' + ((res && res.error) || 'no answer') +
+                '; the backup push will reconcile');
+        }
+    } catch (e) {}
+}
+
 // --- tempo + key auto-detection (lib/analysis.js) -------------
 // Bruce (Dec 5, 2026): "Are we able to build our own BPM
 // detector and then save it to the database?" No library
@@ -3055,6 +3106,7 @@ function maybeAnalyseTrack(track, audioBuffer) {
             track.autoAnalysed = true;
             track.analysisVersion = ANALYSIS_DETECTOR_VERSION;
             try { await DB.putTrack(sanitiseTrack(track)); } catch (e) {}
+            pushTrackToServer(track);
             if (changed) {
                 markBackupDirty();
                 // If this track is on stage, its row values
@@ -3087,6 +3139,7 @@ async function setManualBpm(trackId, value) {
     track.bpm = Math.round(n * 100) / 100;
     track.bpmManual = true;
     try { await DB.putTrack(sanitiseTrack(track)); } catch (e) {}
+    pushTrackToServer(track);
     markBackupDirty();
     loadLog('bpm set manually', 'bpm=' + track.bpm.toFixed(2) + '; track=' +
         (track.artist ? track.artist + ' - ' : '') + track.title);
@@ -3107,6 +3160,7 @@ async function setManualKey(trackId, input) {
     if (!track || !v) return false;
     track.lyrxPitchKey = v;
     try { await DB.putTrack(sanitiseTrack(track)); } catch (e) {}
+    pushTrackToServer(track);
     markBackupDirty();
     loadLog('key set manually', 'key=' + (KeyName ? KeyName.keyName(v) : v) + '; track=' +
         (track.artist ? track.artist + ' - ' : '') + track.title);
@@ -3577,9 +3631,17 @@ async function onTrackEnded() {
 }
 
 // --- queue UI ---------------------------------------------------------------
+// When this tab last wrote its session copy of the queue
+// (stamped by saveQueueSession, read back by
+// restoreQueueSession). adoptServerQueueState compares it
+// against the shared server queue file's last-seen time to
+// tell whether the file moved after this copy was written.
+let queueSessionSavedAt = 0;
 function saveQueueSession() {
     try {
-        sessionStorage.setItem(SESSION_QUEUE_KEY, JSON.stringify(state.queue.serialize()));
+        const data = state.queue.serialize();
+        data.savedAt = Date.now();
+        sessionStorage.setItem(SESSION_QUEUE_KEY, JSON.stringify(data));
     } catch (e) {}
 }
 
@@ -3587,10 +3649,114 @@ function restoreQueueSession() {
     try {
         const raw = sessionStorage.getItem(SESSION_QUEUE_KEY);
         if (!raw) return false;
-        return state.queue.restore(JSON.parse(raw));
+        const data = JSON.parse(raw);
+        queueSessionSavedAt = (data && typeof data.savedAt === 'number') ? data.savedAt : 0;
+        return state.queue.restore(data);
     } catch (e) {
         return false;
     }
+}
+
+// The dashboard queue mutations the server applies to the
+// shared queue file at command time (see the player-command
+// handler in server.js). When boot adoption takes the file's
+// queue, the file already reflects every one of these that is
+// still pending, so their ids are remembered here and the
+// first poll acks them WITHOUT applying them again: the
+// absolute ones (remove, edit, pause, ...) would only land on
+// the same values, but the relative ones (queue-move,
+// queue-move-boundary, rotation-next) would double-apply.
+// Playback commands and accept-request are never in this set:
+// they are not reflected in the file's queue and must apply.
+const QUEUE_MUTATING_COMMAND_TYPES = ['queue-remove', 'queue-mark-sung', 'queue-clear', 'queue-move', 'queue-move-to', 'queue-change-file', 'queue-move-boundary', 'queue-move-boundary-to', 'queue-edit', 'pause-singer', 'rotation-next', 'rotation-add'];
+const adoptedCommandIds = new Set();
+
+// Shared queue file (Bruce's architecture, Dec 5, 2026): the
+// queue lives in ONE server-side file (the venue's
+// player-state.json) that the dashboard and this player both
+// reference. The dashboard edits that file directly and
+// renders from it; this player writes its own queue changes
+// through to it on every sync. On boot, then, the file wins
+// over this tab's sessionStorage copy whenever the file has
+// moved since that copy was written: the dashboard may have
+// removed or sung singers while no player was open, or
+// another player may have run the show in between (in
+// principle any player can run a show from the same file).
+// Adoption is wholesale (queue, sung list, rotation) because
+// the file is the single source of truth. The dashboard
+// queue-mutating commands still waiting in the file are
+// delivered on the first poll after this and are acked
+// without being applied again (their effects are already in
+// the adopted queue; see adoptedCommandIds), so every effect
+// lands exactly once. When
+// the local copy is the freshest state there is (a reload
+// within one poll cycle of the operator's own last change,
+// before any sync carried it), it stands instead: the file
+// has not moved since it was written.
+async function adoptServerQueueState(link) {
+    if (!link || !state.venueId) return false;
+    let res;
+    try {
+        res = await link.adminFetch('/api/admin/venues/' + encodeURIComponent(state.venueId) + '/player', { method: 'GET' });
+    } catch (e) { return false; }
+    if (!res || res.status !== 200 || !res.data) return false;
+    const srv = res.data;
+    // The file becomes the shared truth once a player has
+    // established it (browserPlayer). Before that there is
+    // nothing to adopt: this player's first sync creates the
+    // file from its local queue.
+    if (!srv.browserPlayer) return false;
+    const serverQueue = Array.isArray(srv.queue) ? srv.queue : [];
+    const serverSung = (Array.isArray(srv.sung) ? srv.sung : []).filter(x => x && typeof x === 'object');
+    const local = state.queue.state;
+    const serverIds = new Set(serverQueue.map(q => String(q && q.queueId)));
+    const localIds = new Set(local.queue.map(q => String(q.queueId)));
+    const queueDiffers = serverIds.size !== localIds.size || [...serverIds].some(id => !localIds.has(id));
+    if (!queueDiffers && local.queue.length) return false;
+    if (!serverQueue.length && !local.queue.length && !serverSung.length) return false;
+    // Did the file move after this tab's copy was written?
+    // Either a dashboard queue edit is still waiting un-acked
+    // in it (those pending commands ARE the file moving), or a
+    // player was seen polling after the local save (a later
+    // life of this player, or another player entirely). If
+    // neither, the local copy is newer than the file and
+    // stands.
+    const pendingEdit = (Array.isArray(srv.pendingCommands) ? srv.pendingCommands : [])
+        .some(c => c && QUEUE_MUTATING_COMMAND_TYPES.includes(c.type));
+    const lastSeenMs = Date.parse(srv.lastSeen || '') || 0;
+    if (!pendingEdit && lastSeenMs < queueSessionSavedAt) return false;
+    // New ids minted after adoption must not collide with the
+    // adopted ones (ids are 'q' + counter).
+    let counter = local.counter || 1;
+    for (const q of serverQueue.concat(serverSung)) {
+        const m = /^q(\d+)$/.exec(String(q.queueId || ''));
+        if (m) counter = Math.max(counter, parseInt(m[1], 10) + 1);
+    }
+    const adopted = state.queue.restore({
+        queue: serverQueue.map(q => Object.assign({}, q)),
+        nowPlaying: null,
+        pitch: typeof srv.pitch === 'number' ? srv.pitch : 0,
+        currentRotation: srv.currentRotation || 1,
+        lastAddedQueueId: null,
+        sung: serverSung.map(x => Object.assign({}, x)),
+        counter
+    });
+    if (!adopted) return false;
+    // The adopted queue already reflects every queue-mutating
+    // command still pending in the file (the server applied
+    // them to the file at command time, atomically with
+    // queueing them, so a snapshot that lists a command also
+    // carries its effect). Remember their ids so the first
+    // poll acks them without re-applying (see
+    // applyServerCommands): a second application of a relative
+    // move or a rotation-next would move the show twice.
+    for (const c of (Array.isArray(srv.pendingCommands) ? srv.pendingCommands : [])) {
+        if (c && c.id && QUEUE_MUTATING_COMMAND_TYPES.includes(c.type)) adoptedCommandIds.add(String(c.id));
+    }
+    saveQueueSession();
+    refreshQueue();
+    loadLog('server queue adopted', serverQueue.length + ' queued, ' + serverSung.length + ' sung; the shared queue file wins over the local session copy');
+    return true;
 }
 
 function refreshQueue() {
@@ -3839,6 +4005,7 @@ async function saveEdit() {
         setStatus('Could not save the edit.');
         return;
     }
+    pushTrackToServer(track);
     // v3.9.52: mid-song, the heavy push (catalog rebuild, library
     // backup upload) waits until the song finishes so playback
     // does not stutter; the edit itself is already saved above.
@@ -4052,6 +4219,7 @@ async function commitAddTracks() {
             track.missing = true;
         }
         try { await DB.putTrack(sanitiseTrack(track)); } catch (e) { continue; }
+        pushTrackToServer(track);
         state.library.push(track);
         added++;
     }
@@ -4555,6 +4723,15 @@ async function applyServerCommand(cmd) {
 async function applyServerCommands(commands) {
     const acked = [];
     for (const cmd of commands || []) {
+        // A command the boot adoption already reflected in
+        // the queue this tab adopted (see adoptServerQueueState)
+        // is acked without being applied again, so its effect
+        // lands exactly once.
+        if (cmd.id && adoptedCommandIds.has(String(cmd.id))) {
+            adoptedCommandIds.delete(String(cmd.id));
+            acked.push(String(cmd.id));
+            continue;
+        }
         await applyServerCommand(cmd);
         if (cmd.id) acked.push(String(cmd.id));
     }
@@ -4823,8 +5000,11 @@ async function handleAcceptRequest(cmd) {
 // file" on a queued song asked the DASHBOARD to open its track
 // picker (the requestChangeFile round trip through the server
 // and the link channel); Bruce works in the player, so the
-// dialog opens in this window instead, over the player's own
-// library, and the pick applies at once. The dashboard can
+// dialog opens in this window instead, and the pick applies
+// at once. (Dec 5, 2026: the dialog's data source is the
+// server's one library file now, not the player's own copy;
+// see the searching note above startChangeFileServerSearch.)
+// The dashboard can
 // still send a queue-change-file command (its own picker, e.g.
 // when the host is working in the dashboard), and
 // applyServerCommand still handles it. The search prefill is
@@ -4867,13 +5047,35 @@ function openChangeFileDialog(item) {
 // exactly as before. A generation counter supersedes an
 // in-flight throttled scan whenever a newer search starts, so
 // stale results never paint over fresher ones.
+//
+// Dec 5, 2026 (one server library file): the local scan is no
+// longer this dialog's data source at all. Bruce's ruling is
+// that both pickers read ONE library file on the server, so
+// the dialog now asks the server's library-search endpoint,
+// the exact request the dashboard picker makes, and paints
+// the rows it returns: a track changed on either side is in
+// that file (player edits write through per record, see
+// pushTrackToServer) and shows in both pickers at once. The
+// search is a server round-trip, so there is no 373k-record
+// scan on this thread in any state, playing or idle, and the
+// v3.9.60 throttling requirement is satisfied by there being
+// no local scan to throttle; the status line shows
+// "Searching..." while the request is out. The local library
+// survives as the fallback for that search only when the
+// server cannot be reached (or has no library file for the
+// venue yet): the fallback is logged to Load Diagnostics so
+// the divergence is visible, and when it runs during
+// playback it still runs through the yielding chunked twins,
+// exactly as v3.9.60 built them.
 const CHANGE_FILE_SEARCH_CHUNK = 2000;
 let changeFileSearchGen = 0;
 let changeFileVisibleCache = null; // {library, tracks}
+let changeFileFallbackReason = '';
 
 // The dialog's searchable set (everything but audio-only
 // tracks), rebuilt only when the library array itself is
-// replaced, not on every keystroke.
+// replaced, not on every keystroke. Fallback searches only:
+// the server search filters on the server.
 function changeFileVisibleTracks() {
     if (changeFileVisibleCache && changeFileVisibleCache.library === state.library) {
         return changeFileVisibleCache.tracks;
@@ -4883,9 +5085,95 @@ function changeFileVisibleTracks() {
     return tracks;
 }
 
-function startChangeFileThrottledSearch(query) {
+// One library-search row from the server, in the track shape
+// the results table and applyChangeFile read. The row's field
+// names are the endpoint's (trackId, album, key, timeMs);
+// everything else lines up with a library record. A row whose
+// track is not in the local library (added on another machine,
+// not yet restored here) still picks fine: applyChangeFile
+// only needs the id, artist, title and kind, and the load
+// path resolves the rest when the song is played.
+function pickerRowToTrack(row) {
+    return {
+        id: row.trackId,
+        artist: row.artist || '',
+        title: row.title || '',
+        lyrxAlbum: row.album || '',
+        lyrxPitchKey: (row.key === undefined || row.key === null) ? '' : row.key,
+        durationMs: (typeof row.timeMs === 'number') ? row.timeMs : -1,
+        kind: row.kind || '',
+        corrupted: row.corrupted ? { reason: row.corruptedReason || '' } : undefined
+    };
+}
+
+// The primary search: the server's library-search, the same
+// request the dashboard picker makes (free text in q, or the
+// exact versions of the queued song when the field is empty,
+// current track pinned first). The generation counter
+// supersedes a slow answer whenever a newer search starts, so
+// stale rows never paint over fresher ones.
+function startChangeFileServerSearch(query) {
     const gen = ++changeFileSearchGen;
     const item = changeFileItem;
+    $('changeFileStatus').textContent = 'Searching...';
+    let qs;
+    if (query) {
+        qs = 'q=' + encodeURIComponent(query);
+    } else {
+        qs = 'mode=versions&artist=' + encodeURIComponent(item ? item.artist || '' : '') +
+            '&title=' + encodeURIComponent(item ? item.title || '' : '');
+        if (item && item.trackId) qs += '&trackId=' + encodeURIComponent(item.trackId);
+    }
+    const url = '/api/admin/venues/' + encodeURIComponent(state.venueId) + '/library-search?' + qs;
+    state.link.adminFetch(url).then(res => {
+        if (gen !== changeFileSearchGen) return;
+        const data = res && res.data;
+        if (res && res.status === 200 && data && data.backup) {
+            changeFileFallbackReason = '';
+            renderChangeFileList((data.items || []).map(pickerRowToTrack));
+            return;
+        }
+        const reason = (!res || res.status === 0 || !data) ? 'the server did not answer'
+            : (data.backup === false ? 'the server has no library file for this venue yet'
+            : 'the server search failed (HTTP ' + res.status + ')');
+        changeFileLocalFallback(query, gen, reason);
+    }).catch(() => {
+        if (gen !== changeFileSearchGen) return;
+        changeFileLocalFallback(query, gen, 'the server did not answer');
+    });
+}
+
+// The server search could not serve this query, so this one
+// search runs against the player's local library copy. The
+// fallback is logged once per distinct reason (Load
+// Diagnostics is the record that the rows on screen may be
+// stale), then the local search itself follows the playback
+// rule: yielded slices while a track is on stage, synchronous
+// when idle.
+function changeFileLocalFallback(query, gen, reason) {
+    if (reason !== changeFileFallbackReason) {
+        changeFileFallbackReason = reason;
+        loadLog('picker search fell back to local library', reason +
+            '; showing the player copy for this search, which may be stale');
+    }
+    changeFileLocalSearch(query, gen);
+}
+
+// A search of the local library copy under an existing
+// generation: the fallback path, and (when the player has no
+// server link at all) the only path. While a karaoke track
+// is on stage the scan runs through the chunked twins in
+// lib/picker.js in small yielding slices; when nothing is
+// playing it runs synchronously at full speed.
+function changeFileLocalSearch(query, gen) {
+    const item = changeFileItem;
+    if (!karaokeBusy()) {
+        const results = query
+            ? Picker.search(state.library, query)
+            : (item ? Picker.versions(state.library, item.artist || '', item.title || '', item.trackId || '') : []);
+        if (gen === changeFileSearchGen) renderChangeFileList(results);
+        return;
+    }
     $('changeFileStatus').textContent = 'Searching...';
     const opts = {
         chunkSize: CHANGE_FILE_SEARCH_CHUNK,
@@ -4905,6 +5193,11 @@ function startChangeFileThrottledSearch(query) {
             $('changeFileStatus').textContent = 'Search failed. Try different words.';
         }
     });
+}
+
+function startChangeFileThrottledSearch(query) {
+    const gen = ++changeFileSearchGen;
+    changeFileLocalSearch(query, gen);
 }
 
 // Dec 5, 2026: the results render as a TABLE in the admin
@@ -4927,28 +5220,38 @@ function startChangeFileThrottledSearch(query) {
 // 50 rows, and the time cell rounds like the dashboard's
 // fmtPickerTime. The empty state is the dashboard's in-table
 // row, and there is no result-count line, as in the
-// dashboard. The dialog searches the player's own live
-// library rather than the server's backup of it: the player
-// is where the library lives, and the backup is made from
-// it, so the rows are the same set, fresher.
+// dashboard. (Dec 5, 2026, later the same day: Bruce closed
+// the data-source split this paragraph used to defend. The
+// dialog searched the player's own live library then; it now
+// searches the server's one library file through the same
+// library-search endpoint as the dashboard, so both pickers
+// return the same rows from the same data at the same
+// moment. The local library is the logged fallback only, see
+// the searching note above startChangeFileServerSearch.)
 //
 // The optional `precomputed` argument carries the results of
-// a throttled chunked scan (see startChangeFileThrottledSearch):
-// while a karaoke track is on stage, a call without results
-// hands the scan to that scanner instead of blocking the
-// render loop, and the scanner calls back in with the array.
+// an asynchronous search (the server round-trip, or a
+// throttled chunked scan of the local fallback): a call
+// without results starts the search and returns, and the
+// search calls back in with the array when it lands.
 function renderChangeFileList(precomputed) {
     const item = changeFileItem;
     const query = $('changeFileSearch').value.trim();
     const versionsView = !query;
     if (!Array.isArray(precomputed)) {
-        // No results in hand: while a karaoke track is on
-        // stage, hand the scan to the throttled scanner and
-        // return; it calls back into this function with the
-        // results when the scan completes. (The debounced
-        // input listener passes no argument, so it takes this
-        // path too.) Otherwise supersede any in-flight
-        // throttled scan and search synchronously.
+        // No results in hand: ask the server's library file
+        // first, the one file both pickers read. With no
+        // server link at all, the local copy is the only
+        // source: while a karaoke track is on stage the scan
+        // goes to the throttled scanner, which calls back in
+        // with the results; otherwise supersede any in-flight
+        // scan and search synchronously. (The debounced input
+        // listener passes no argument, so it takes this path
+        // too.)
+        if (state.link && typeof state.link.adminFetch === 'function' && state.venueId) {
+            startChangeFileServerSearch(query);
+            return;
+        }
         if (karaokeBusy()) { startChangeFileThrottledSearch(query); return; }
         changeFileSearchGen++;
     }
@@ -5644,7 +5947,35 @@ function setNowSubLine(text) {
     sub.hidden = !text;
 }
 
+// The Spotify SDK device can only make sound once its
+// element has been activated (Spotify's activateElement(),
+// meant to be called from a user gesture; see lib/spotify.js).
+// The host runs the show from the dashboard, so this tab can
+// go a whole night without a gesture of its own, and an
+// unactivated filler element sits silent while Spotify's
+// servers report it playing (Bruce, Dec 5, 2026: the filler
+// "started" at the silence onset but the room heard nothing
+// until the karaoke track had fully ended). Arm activation
+// on every pointer/key press in this tab instead: the first
+// real interaction with the player activates the filler
+// element for the rest of the session, independent of the
+// karaoke track's lifecycle. Registered once; the handler
+// reads state.spotifyPlayer at press time, so presses before
+// the SDK connects are simply no-ops.
+let spotifyGestureArmed = false;
+function armSpotifyGestureActivation() {
+    if (spotifyGestureArmed) return;
+    if (typeof document === 'undefined' || !document.addEventListener) return;
+    spotifyGestureArmed = true;
+    const activate = () => {
+        if (state.spotifyPlayer && state.spotifyPlayer.activateElement) state.spotifyPlayer.activateElement();
+    };
+    document.addEventListener('pointerdown', activate);
+    document.addEventListener('keydown', activate);
+}
+
 async function ensureSpotifyPlayer() {
+    armSpotifyGestureActivation();
     if (state.spotifyPlayer && state.spotifyDeviceId) return state.spotifyDeviceId;
     const client = spotifyClient();
     const sdk = window.KaraokeSpotify.createSdkPlayer({
@@ -5834,6 +6165,22 @@ async function fireSpotifyFiller(staged, fadeMs) {
     state.spotifyFillerPlaying = true;
     state.spotifyPauseIntentional = false;
     state.spotifyLastTrackUri = '';
+    // Dec 5, 2026: the play call above is a cloud command, and
+    // the 'started' line below proves only that Spotify's API
+    // accepted it, not that this tab is making sound. Two
+    // things make the filler an independent audio path that
+    // does not wait on the karaoke track's lifecycle: kick
+    // this tab's device directly with the SDK's own resume()
+    // (its local start for the element in this tab), and arm
+    // the playing confirmation, so the first SDK state report
+    // that shows a track actually playing logs 'filler
+    // playing confirmed' (see onSpotifyPlayerState) and the
+    // diagnostics can tell command-accepted from really
+    // playing. The element activation that resume() needs is
+    // armed separately, on user gestures in this tab (see
+    // armSpotifyGestureActivation).
+    if (state.spotifyPlayer && state.spotifyPlayer.resume) state.spotifyPlayer.resume().catch(() => {});
+    state.spotifyPlayConfirmAt = Date.now();
     // Dec 5, 2026: remember the playlist/source name for the
     // small line under the now line; onSpotifyPlayerState puts
     // it there once the SDK reports the song actually playing.
@@ -5963,6 +6310,9 @@ function pauseSpotifyFiller() {
     const wasPlaying = state.spotifyFillerPlaying;
     state.spotifyPauseIntentional = true;
     state.spotifyFillerPlaying = false;
+    // A stopped filler never confirms: drop any armed playing
+    // confirmation so a later report cannot log a stale one.
+    state.spotifyPlayConfirmAt = 0;
     state.spotifyLastTrackUri = '';
     if (state.spotifyPlayer) state.spotifyPlayer.pause().catch(() => {});
     // Dec 5, 2026: while a song shows, the now line no longer
@@ -6007,6 +6357,23 @@ function onSpotifyPlayerState(s) {
     if (nowTrackLabel) {
         $('nowLine').textContent = nowTrackLabel;
         setNowSubLine(state.spotifyFillerLabel);
+    }
+    // Filler playing confirmation (Dec 5, 2026): a fire arms
+    // state.spotifyPlayConfirmAt; the first report after it
+    // that shows a track playing (not paused) is the proof
+    // the filler is actually sounding, as opposed to the
+    // 'filler started' line at fire time, which only proves
+    // Spotify accepted the play command. Logged once per
+    // start, with the report's own playback position, so a
+    // log can be read as: started at the fire, confirmed
+    // playing sinceFireMs later (or never, which is its own
+    // diagnosis). A paused report does not confirm and does
+    // not disarm: the start may still take effect.
+    if (state.spotifyPlayConfirmAt && !s.paused && track && uri) {
+        fillerLog('playing confirmed', 'filler=spotify; track=' + (nowTrackLabel || uri) +
+            '; position=' + (typeof s.position === 'number' ? (s.position / 1000).toFixed(1) : '?') + 's' +
+            '; sinceFireMs=' + (Date.now() - state.spotifyPlayConfirmAt));
+        state.spotifyPlayConfirmAt = 0;
     }
     if (uri && state.spotifyLastTrackUri && uri !== state.spotifyLastTrackUri) {
         state.spotifyLastTrackUri = uri;
@@ -6300,6 +6667,10 @@ async function initServerLink() {
         state.linkAuthed = true;
         showServerLogin(false);
         setLinkStatus('Linked to the show. Syncing...');
+        // Adopt the shared server queue file BEFORE the first
+        // poll syncs this tab's restored session queue up over
+        // it (see adoptServerQueueState).
+        await adoptServerQueueState(link);
         link.start();
         flushHistoryOutbox();
     } else {

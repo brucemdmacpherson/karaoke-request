@@ -36,6 +36,12 @@ const nodemailer = require('nodemailer');
 // uploads the songbook now (owner-only); the server parses it
 // and stores it as the singer catalog.
 const Songbook = require('./public/player/lib/songbook.js');
+// The player's own queue module (also UMD): the player-command
+// handler runs the order/rotation transformations through it
+// against the mirrored queue, so the shared queue file lands
+// exactly where the player's queue lands when it applies the
+// same command (see withMirrorQueue below).
+const KaraokeQueue = require('./public/player/lib/queue.js');
 
 const app = express();
 const port = Number(process.env.KARAOKE_PORT || 12345);
@@ -1016,6 +1022,18 @@ function manualDeleteTombstones(state) {
     const list = state && Array.isArray(state.deletedQueueIds) ? state.deletedQueueIds : [];
     return list.filter(d => d && d.queueId && (now - (Number(d.at) || 0)) < HISTORY_DELETE_TOMBSTONE_MS);
 }
+// Note one manual delete in a player state's tombstone list
+// (pruned to fresh entries, deduplicated, capped; the caller
+// saves the state). Shared by the player-history endpoint (the
+// player reporting a delete) and the player-command endpoint
+// (the dashboard deleting with no player connected), so both
+// writers leave the list in exactly the same shape.
+function noteManualDeleteTombstone(state, queueId) {
+    const list = manualDeleteTombstones(state);
+    if (!list.some(d => String(d.queueId) === String(queueId))) list.push({ queueId, at: Date.now() });
+    state.deletedQueueIds = list.slice(-200);
+    return state.deletedQueueIds;
+}
 // The manual-delete counterpart: drop the history entry keyed
 // to one queue item (this venue only). Entries recorded any
 // other way carry no queueId and are never touched by this.
@@ -1775,9 +1793,27 @@ function savePlayerCatalog(venue, catalogVersion, catalog, source, songbookCount
 // capping at 200k would leave a third of the library
 // unsearchable. durationMs is the XML duration_ms (ms, -1 when
 // unknown); the picker shows it as the Time column when known.
-function cleanLibraryBackup(list) {
-    if (!Array.isArray(list)) return [];
-    return list.map(t => ({
+//
+// Dec 5, 2026 (one server library file): this file
+// (players/<venueId>/library-backup.json) is the ONE library
+// both track pickers read: the dashboard picker has searched
+// it since v3.9.17, and the player's change-track picker
+// queries the same library-search endpoint now instead of the
+// player's local IndexedDB copy (Bruce: two independent
+// databases do not make sense; a track changed on one side
+// must show that change when picked on the other). For the
+// file to serve as the canonical library it must carry every
+// field the player writes onto a record, so the cleaner now
+// also preserves the corrupted-zip mark (the library-search
+// row has read t.corrupted since v3.9.57, but the cleaner
+// dropped it, so a full backup upload silently erased the
+// mark from the server file), the detected/manual BPM, the
+// per-track sync offset, and the analysis stamps. The
+// per-track upsert endpoint (player-backup-track) cleans
+// through the same single-record function.
+function cleanLibraryBackupRecord(t) {
+    t = (t && typeof t === 'object') ? t : {};
+    const out = {
         id: String(t.id ?? '').slice(0, 100),
         lyrxId: (t.lyrxId === undefined || t.lyrxId === null) ? '' : String(t.lyrxId).slice(0, 100),
         artist: String(t.artist || '').slice(0, 200),
@@ -1798,7 +1834,37 @@ function cleanLibraryBackup(list) {
         pathResolved: (t.pathResolved === undefined || t.pathResolved === null) ? '' : String(t.pathResolved).slice(0, 40),
         edited: !!t.edited,
         _rel: Array.isArray(t._rel) ? t._rel.slice(0, 20).map(s => String(s).slice(0, 200)) : null
-    }));
+    };
+    // The corrupted-zip mark (v3.9.57): an object with when it
+    // was marked and why; anything else is not a mark.
+    if (t.corrupted && typeof t.corrupted === 'object') {
+        out.corrupted = {
+            at: String(t.corrupted.at || '').slice(0, 40),
+            reason: String(t.corrupted.reason || '').slice(0, 200)
+        };
+    }
+    // Detected / manual BPM (the player's sanitiseTrack shape:
+    // a finite value above zero, two decimals; bpmManual marks
+    // a host-typed value detection must never replace).
+    const bpmVal = Number(t.bpm);
+    if (isFinite(bpmVal) && bpmVal > 0) {
+        out.bpm = Math.round(bpmVal * 100) / 100;
+        out.bpmManual = !!t.bpmManual;
+    }
+    // Per-track sync offset, clamped to the slider range the
+    // player's lib/sync.js enforces (-300..+300 ms).
+    const syncVal = Number(t.syncOffsetMs);
+    out.syncOffsetMs = isFinite(syncVal) ? Math.max(-300, Math.min(300, Math.round(syncVal))) : 0;
+    // Analysis stamps (lib/analysis.js): the pass has run, and
+    // which detector version ran it.
+    if (t.autoAnalysed) out.autoAnalysed = true;
+    const analysisVer = Number(t.analysisVersion);
+    if (isFinite(analysisVer) && analysisVer > 0) out.analysisVersion = Math.floor(analysisVer);
+    return out;
+}
+function cleanLibraryBackup(list) {
+    if (!Array.isArray(list)) return [];
+    return list.map(cleanLibraryBackupRecord);
 }
 
 // Chunked upload for the big player payloads (mirrored catalog,
@@ -1908,7 +1974,97 @@ app.post('/api/admin/venues/:id/player-sync', requireAdmin, (req, res) => {
     const state = loadPlayerState(venue);
     const now = new Date().toISOString();
     state.venueCode = venue.code || '';
+    // Reconcile against dashboard edits the player has not
+    // acked yet (see the player-command handler): every
+    // dashboard queue mutation is already applied to the
+    // mirror, so a sync built from a queue that predates the
+    // edit (an in-flight sync that crossed the dashboard's
+    // command POST, or a restored session queue) must not
+    // write the pre-edit state back. The pending command is
+    // the reconciliation record: the player's poll applies the
+    // inbox before it syncs and acks what it applied, so by
+    // the time a command leaves this list the player's own
+    // queue agrees with the mirror, and every guard below is
+    // a no-op for it. The guards, per command class:
+    //   - remove / mark-sung: the item cannot re-enter the
+    //     queue (and a dashboard-written sung entry survives,
+    //     see the sung block below).
+    //   - edit / change-file / pause (per-item field edits):
+    //     the fields those commands set keep the mirror's
+    //     values for the targeted item.
+    //   - move / move-to / boundary moves / rotation-next /
+    //     rotation-add (order and rotation structure): the
+    //     mirror's order and per-item rotations stand for the
+    //     items both sides carry; items only the sync carries
+    //     (the player added them itself) keep their incoming
+    //     order and rotation after them.
+    //   - rotation-next / queue-clear: the mirror's
+    //     currentRotation stands (see the rotation write
+    //     below). A clear deliberately gets NO queue guard:
+    //     filtering the whole queue on its account was too
+    //     broad (see the command handler's note); it converges
+    //     through boot adoption instead.
+    // Membership otherwise stays the sync's own: an item the
+    // player removed locally while a dashboard move was
+    // pending still leaves, because the order guard only
+    // reorders what the sync carries.
+    const mirrorQueue = Array.isArray(state.queue) ? state.queue : [];
+    const pendingRemoveIds = new Set();
+    const pendingSungIds = new Set();
+    const pendingFieldIds = new Set();
+    let pendingOrder = false;
+    let pendingRotation = false;
+    for (const c of (Array.isArray(state.pendingCommands) ? state.pendingCommands : [])) {
+        if (!c) continue;
+        if (c.type === 'queue-remove' && c.queueId) pendingRemoveIds.add(String(c.queueId));
+        else if (c.type === 'queue-mark-sung' && c.queueId) pendingSungIds.add(String(c.queueId));
+        else if ((c.type === 'queue-edit' || c.type === 'queue-change-file' || c.type === 'pause-singer') && c.queueId) pendingFieldIds.add(String(c.queueId));
+        else if (c.type === 'queue-move' || c.type === 'queue-move-to' ||
+            c.type === 'queue-move-boundary' || c.type === 'queue-move-boundary-to' ||
+            c.type === 'rotation-next' || c.type === 'rotation-add') pendingOrder = true;
+        if (c.type === 'rotation-next' || c.type === 'queue-clear') pendingRotation = true;
+    }
     state.queue = cleanPlayerQueue(body.queue);
+    if (pendingRemoveIds.size || pendingSungIds.size) {
+        state.queue = state.queue.filter(q => !pendingRemoveIds.has(String(q.queueId)) && !pendingSungIds.has(String(q.queueId)));
+    }
+    if (pendingFieldIds.size) {
+        // The union of fields the three field-edit commands
+        // set (singer/artist/title/pitch, trackId/kind,
+        // paused) keeps the mirror's values, which are the
+        // command-time results. Fields no pending command
+        // touches (initials, rotation) ride in with the sync.
+        const mirrorById = new Map(mirrorQueue.map(q => [String(q.queueId), q]));
+        for (const q of state.queue) {
+            if (!pendingFieldIds.has(String(q.queueId))) continue;
+            const m = mirrorById.get(String(q.queueId));
+            if (!m) continue;
+            q.singer = m.singer;
+            q.artist = m.artist;
+            q.title = m.title;
+            q.pitch = m.pitch;
+            q.trackId = m.trackId;
+            q.kind = m.kind;
+            q.paused = m.paused;
+        }
+    }
+    if (pendingOrder) {
+        const byId = new Map(state.queue.map(q => [String(q.queueId), q]));
+        const ordered = [];
+        const placed = new Set();
+        for (const m of mirrorQueue) {
+            const q = byId.get(String(m.queueId));
+            if (q) {
+                q.rotation = m.rotation;
+                ordered.push(q);
+                placed.add(String(q.queueId));
+            }
+        }
+        for (const q of state.queue) {
+            if (!placed.has(String(q.queueId))) ordered.push(q);
+        }
+        state.queue = ordered;
+    }
     // Attach backfill (the missing-entry case Bruce hit on
     // Dec 5, 2026: Will's song finished and never appeared in
     // his history, while Jordan's did). The attach event is a
@@ -1954,7 +2110,13 @@ app.post('/api/admin/venues/:id/player-sync', requireAdmin, (req, res) => {
     const pitch = parseInt(body.pitch);
     if (!isNaN(pitch)) state.pitch = Math.max(-5, Math.min(5, pitch));
     const rot = parseInt(body.currentRotation);
-    if (!isNaN(rot)) state.currentRotation = Math.max(1, rot);
+    // While a rotation-next (which advanced it) or a
+    // queue-clear (which reset it to 1) is still un-acked, the
+    // mirror's currentRotation is the dashboard's result and a
+    // stale sync must not write the pre-edit value back; once
+    // the player acks, its own value includes the command and
+    // flows again (see the reconciliation note above).
+    if (!isNaN(rot) && !pendingRotation) state.currentRotation = Math.max(1, rot);
     // The player's sung list is stored for the dashboard's Sung
     // Tonight list only. The sung list records no singer
     // history: history is attach-based (the player-history
@@ -1964,7 +2126,23 @@ app.post('/api/admin/venues/:id/player-sync', requireAdmin, (req, res) => {
     // from an organic clear anyway, and its queueId diff skipped a
     // fresh session's q1..qn as already recorded.
     if (Array.isArray(body.sung)) {
+        const storedSung = state.sung;
         state.sung = cleanPlayerSung(body.sung);
+        if (pendingSungIds.size) {
+            // Same reconciliation for the sung list: the
+            // dashboard marked an item sung offline and the
+            // shared file's sung entry (written at command
+            // time) must survive a stale sync whose own sung
+            // list does not carry the item yet. Once the
+            // player's list catches up, the entry rides in
+            // with it and this keep is a no-op.
+            const incomingIds = new Set(state.sung.map(x => (x && typeof x === 'object') ? String(x.queueId) : ''));
+            for (const kept of storedSung) {
+                if (kept && typeof kept === 'object' && kept.queueId && pendingSungIds.has(String(kept.queueId)) && !incomingIds.has(String(kept.queueId))) {
+                    state.sung.push(kept);
+                }
+            }
+        }
     }
     if (typeof body.fillerOn === 'boolean') state.fillerOn = body.fillerOn;
     // v3.9.12: the dashboard filler controls read these on every
@@ -2256,6 +2434,50 @@ app.post('/api/admin/venues/:id/player-backup-duration', requireAdmin, (req, res
     res.json({ success: true, updated: true, durationMs });
 });
 
+// Dec 5, 2026 (one server library file): upsert ONE track
+// record into the stored library file, the write-through
+// companion to player-backup-duration. The full backup upload
+// is a 373k-record chunked transfer that the player defers
+// while a song is playing, so a library edit made mid-show
+// (Edit Track, a manual or detected BPM/Key save, a
+// corrupted-zip mark, an Add to Karaoke Track DB commit)
+// used to reach the server file, and therefore the other
+// side's picker, only whenever the next full push ran.
+// Bruce's ruling is that both pickers read this one file, so
+// the player now writes each changed record through at once
+// with this endpoint: the record is cleaned with the same
+// cleaner the full upload uses, replaced in place when its
+// id is already in the file (library order is search order,
+// so an edit must not move the row), and appended when it is
+// new. The file's mtime changes on save, so the picker's
+// search cache (keyed by mtime) picks the change up on the
+// very next search from either side. Like the duration
+// endpoint, a venue with no library file yet gets a 404: the
+// first full backup upload creates the file, and the player's
+// dirty flag keeps the change for that upload. Body:
+// { track: {...} }.
+app.post('/api/admin/venues/:id/player-backup-track', requireAdmin, (req, res) => {
+    const found = ownPlayerVenue(req, res);
+    if (!found) return;
+    const body = req.body || {};
+    const raw = (body.track && typeof body.track === 'object') ? body.track : null;
+    const trackId = raw ? String(raw.id || '') : '';
+    if (!raw || !trackId || trackId.length > 100) {
+        return res.status(400).json({ error: 'Bad track update: a track object with an id is required.' });
+    }
+    const saved = loadPlayerBackup(found.venue);
+    if (!saved) return res.status(404).json({ error: 'No library backup yet for this venue.' });
+    const record = cleanLibraryBackupRecord(raw);
+    const at = saved.library.findIndex(t => String(t.id || '') === trackId);
+    const created = at < 0;
+    if (created) saved.library.push(record);
+    else saved.library[at] = record;
+    saved.updatedAt = new Date().toISOString();
+    saved.count = saved.library.length;
+    saveJson(playerBackupFile(found.venue.id), saved);
+    res.json({ success: true, created, count: saved.count });
+});
+
 // Fetch the stored library backup (null when none exists yet).
 // The browser player restores from this when its local library
 // is lost.
@@ -2330,6 +2552,11 @@ app.get('/api/admin/venues/:id/player', requireAdmin, (req, res) => {
 // library without re-reading and re-parsing a large JSON file on
 // every keystroke. The folded artist/title are precomputed once
 // per backup, so each search is plain string comparisons.
+// Dec 5, 2026: the player's change-track picker queries this
+// same endpoint now (one server library file for both
+// pickers), and the per-track write-through endpoint
+// (player-backup-track) bumps the file's mtime on every edit,
+// so the cache invalidation below covers both sides.
 const librarySearchCache = {};
 function cachedLibraryBackup(venue) {
     const file = playerBackupFile(venue.id);
@@ -2517,6 +2744,34 @@ function queueToPlayer(h, venue, item) {
     ps.updatedAt = new Date().toISOString();
     savePlayerState(ps);
     return requestId;
+}
+
+// Run one order/rotation transformation through the player's
+// own queue logic (lib/queue.js) seeded from the mirror, and
+// write the resulting queue + currentRotation back. The
+// transformations with real semantics of their own (move,
+// moveTo, moveBoundary, moveBoundaryTo, rotationNext,
+// rotationAdd) go through here so the mirror cannot drift
+// from what the player's queue does with the same command:
+// same rotation-block rules for moves, same landing-neighbour
+// rotation adoption for moveTo, same divider rules, same
+// split rules for rotationAdd. The scratch queue is seeded
+// with copies, so nothing mutates until the write-back.
+function withMirrorQueue(state, fn) {
+    const kq = KaraokeQueue.createQueue({});
+    kq.restore({
+        queue: (Array.isArray(state.queue) ? state.queue : []).map(q => ({ ...q })),
+        nowPlaying: state.nowPlaying || null,
+        pitch: typeof state.pitch === 'number' ? state.pitch : 0,
+        currentRotation: state.currentRotation || 1,
+        lastAddedQueueId: null,
+        sung: [],
+        counter: 1
+    });
+    const out = fn(kq);
+    state.queue = kq.state.queue;
+    state.currentRotation = kq.state.currentRotation;
+    return out;
 }
 
 // Queue a command for the player to pick up on its next inbox poll.
@@ -2746,6 +3001,190 @@ app.post('/api/admin/venues/:id/player-command', requireAdmin, (req, res) => {
     if (state.pendingCommands.length >= 500) {
         return res.status(400).json({ error: 'Too many un-acked player commands are queued. Wait for the player to pick them up.' });
     }
+    // Offline edits (Bruce's live report, Dec 5, 2026): he
+    // closed the player with two singers queued, deleted one
+    // and marked the other Sung from the dashboard, confirmed
+    // both dialogs, and both singers persisted until he loaded
+    // the player again. The commands only ever waited in
+    // pendingCommands, and the dashboard renders the mirror
+    // (state.queue / state.sung), which nothing but a player
+    // sync ever changed. EVERY dashboard queue mutation
+    // therefore applies to the mirror HERE, at command time,
+    // so the dashboard reflects it at once with no player
+    // connected: queue-remove, queue-mark-sung, queue-clear,
+    // queue-move, queue-move-to, queue-move-boundary,
+    // queue-move-boundary-to, queue-change-file, queue-edit,
+    // pause-singer, rotation-next, and rotation-add. (Bruce
+    // asked the same day whether moves land in the file too,
+    // not just the remove/sung/clear this handler started
+    // with; they do now.) Playback commands (next, pause,
+    // resume, set-pitch, the filler family, ticker,
+    // spotify-playlist) are NOT queue edits and stay
+    // command-only, and accept-request keeps its own
+    // server-side path (the inbox accept routes the item
+    // through the pending list; the player adds it to its own
+    // queue, so there is no mirror item to edit yet).
+    // The command still queues, and when a player returns it
+    // applies the same edit to its own queue: a convergence,
+    // not a second effect. The absolute edits (remove,
+    // mark-sung, clear, move-to, move-boundary-to, edit,
+    // change-file, pause) re-apply as no-ops or land on the
+    // same values; the relative ones (move, move-boundary,
+    // rotation-next) would double-apply against a queue that
+    // already reflects them, so the player's boot adoption
+    // notes the pending queue-mutating command ids in the
+    // file it adopts and acks those without re-applying them
+    // (see adoptedCommandIds in the player). The player-sync
+    // handler reconciles in the other direction: while a
+    // mutation is un-acked, a sync from a player that has not
+    // applied it yet cannot write the pre-edit state back
+    // into the mirror (per-item guards for removes, sung
+    // entries, and field edits; order/rotation guards for the
+    // reorder and rotation commands; currentRotation held
+    // for rotation-next and clear). A clear gets no queue
+    // guard there: it converges through boot adoption, the
+    // returning player adopting the emptied file and then
+    // applying the queued clear to its own queue, so its
+    // syncs agree with the file.
+    if (type === 'queue-remove') {
+        state.queue = state.queue.filter(q => String(q.queueId) !== command.queueId);
+        // A dashboard delete is a manual delete, exactly as if
+        // the player had reported it: the item's attach-based
+        // history entry is removed, and the queueId is
+        // tombstoned so an in-flight sync cannot backfill the
+        // entry back (see manualDeleteTombstones). Both happen
+        // even if the item is already out of the mirror queue,
+        // so the history outcome never depends on a player
+        // window being open to relay the event (in a fresh tab
+        // session the returning player's restored queue does
+        // not even contain the item, and its remove handler
+        // sends no event at all).
+        removeAttachedHistory(found.h, command.queueId, found.venue);
+        noteManualDeleteTombstone(state, command.queueId);
+    } else if (type === 'queue-mark-sung') {
+        const idx = state.queue.findIndex(q => String(q.queueId) === command.queueId);
+        if (idx !== -1) {
+            const item = state.queue[idx];
+            state.queue.splice(idx, 1);
+            // Marking sung is an organic clear: the history
+            // entry stays untouched. The item joins the
+            // mirrored sung list, so the dashboard's Sung
+            // Tonight shows it at once; the player appends its
+            // own sung entry when it applies the command, and
+            // its next sync replaces this list with its own
+            // (the sync handler keeps this entry until then if
+            // the id is still missing there).
+            const alreadySung = state.sung.some(s => s && typeof s === 'object' && String(s.queueId) === command.queueId);
+            if (!alreadySung) {
+                state.sung.push({
+                    queueId: item.queueId,
+                    trackId: item.trackId ?? null,
+                    artist: item.artist,
+                    title: item.title,
+                    singer: item.singer,
+                    initials: item.initials,
+                    filePath: '',
+                    pitch: typeof item.pitch === 'number' ? item.pitch : null,
+                    sungAt: new Date().toISOString()
+                });
+            }
+        }
+    } else if (type === 'queue-clear') {
+        // Clear Rotation is the same class of edit (a
+        // whole-queue removal), so the shared file empties at
+        // command time too, with the player's own clear()
+        // effects: queue empty, nothing on stage, rotation
+        // back to 1. An organic clear: the sung list and every
+        // history entry stay exactly as they are.
+        state.queue = [];
+        state.nowPlaying = null;
+        state.currentRotation = 1;
+    } else if (type === 'queue-move') {
+        // Reorder within one rotation, exactly the player's
+        // move(): the transformation runs through the player's
+        // own queue module (withMirrorQueue).
+        withMirrorQueue(state, kq => kq.move(command.queueId, command.direction));
+    } else if (type === 'queue-move-to') {
+        // Drag-and-drop reorder, the player's moveTo(): the
+        // item lands at the target index and adopts the
+        // landing neighbour's rotation.
+        withMirrorQueue(state, kq => kq.moveTo(command.queueId, command.index));
+    } else if (type === 'queue-move-boundary') {
+        // Divider arrows, the player's moveBoundary().
+        withMirrorQueue(state, kq => kq.moveBoundary(command.direction));
+    } else if (type === 'queue-move-boundary-to') {
+        // Divider drag, the player's moveBoundaryTo().
+        withMirrorQueue(state, kq => kq.moveBoundaryTo(command.index));
+    } else if (type === 'rotation-next') {
+        // Start Next Rotation, the player's rotationNext():
+        // the current rotation's singers move up a rotation
+        // and currentRotation advances.
+        withMirrorQueue(state, kq => kq.rotationNext());
+    } else if (type === 'rotation-add') {
+        // Add Rotation, the player's rotationAdd(): the last
+        // singer of the current rotation splits into a new
+        // next rotation (a no-op in the mirror, as in the
+        // player, when one already exists or the rotation has
+        // fewer than 2 singers).
+        withMirrorQueue(state, kq => kq.rotationAdd());
+    } else if (type === 'pause-singer') {
+        // The player's setPaused with the command's absolute
+        // value (its dashboard handler passes !!cmd.paused).
+        const item = state.queue.find(q => String(q.queueId) === command.queueId);
+        if (item) item.paused = !!command.paused;
+    } else if (type === 'queue-edit') {
+        // The player's edit handler, field for field: singer,
+        // artist, title, pitch. The track does not change,
+        // and (as in the player, which sends no history event
+        // for an edit) the history entry is NOT rewritten: it
+        // keeps the artist/title from attach time.
+        const item = state.queue.find(q => String(q.queueId) === command.queueId);
+        if (item) {
+            item.singer = command.singer;
+            item.artist = command.artist;
+            item.title = command.title;
+            item.pitch = command.pitch || 0;
+        }
+    } else if (type === 'queue-change-file') {
+        // The player's change-file handler, field for field:
+        // trackId, artist, title, kind swap on the queued
+        // item; singer, pitch, rotation, and position stay.
+        const item = state.queue.find(q => String(q.queueId) === command.queueId);
+        if (item) {
+            item.trackId = command.trackId;
+            item.artist = command.artist;
+            item.title = command.title;
+            item.kind = command.kind || 'cdg';
+            // The history entry follows the new track at
+            // command time too, through the same upsert the
+            // player's track-changed event lands on
+            // (recordAttachedHistory keys on venueId +
+            // queueId and rewrites artist/title/trackId in
+            // place), so History shows the dashboard's pick
+            // with no player connected. When the returning
+            // player applies the command and sends its own
+            // track-changed event, the upsert rewrites the
+            // same values onto the same entry: a no-op,
+            // exactly like removeAttachedHistory for a
+            // remove, so the update lands exactly once. The
+            // event built here carries no filePath (the
+            // command does not carry one), so the upsert
+            // drops the old path rather than pair the new
+            // trackId with the old file; the player's event
+            // restores the new track's path when it lands.
+            recordAttachedHistory(found.h, {
+                queueId: item.queueId,
+                name: item.singer,
+                initials: item.initials,
+                artist: item.artist,
+                title: item.title,
+                pitch: item.pitch > 0 ? '+' + item.pitch : String(item.pitch || 0),
+                singers: 1,
+                trackId: item.trackId,
+                filePath: null
+            }, found.venue);
+        }
+    }
     state.pendingCommands.push(command);
     state.updatedAt = new Date().toISOString();
     savePlayerState(state);
@@ -2834,9 +3273,7 @@ app.post('/api/admin/venues/:id/player-history', requireAdmin, (req, res) => {
         // attach backfill. The list is pruned to fresh entries
         // when the sync reads it; the cap is a backstop.
         const ps = loadPlayerState(venue);
-        const list = manualDeleteTombstones(ps);
-        if (!list.some(d => String(d.queueId) === queueId)) list.push({ queueId, at: Date.now() });
-        ps.deletedQueueIds = list.slice(-200);
+        noteManualDeleteTombstone(ps, queueId);
         savePlayerState(ps);
         return res.json({ success: true, removed });
     }
