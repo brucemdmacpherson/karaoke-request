@@ -1931,6 +1931,37 @@ async function importXml() {
         // track, edited or not (they are not XML data).
         const prevAny = state.libraryById ? state.libraryById.get(rec.id) : null;
         if (prevAny && prevAny.syncOffsetMs) rec.syncOffsetMs = clampSyncMs(prevAny.syncOffsetMs);
+        // The player's own values survive a re-import too.
+        // The import rebuilds every record from the XML and
+        // replaces the whole library with the result, so
+        // anything the XML does not carry would be silently
+        // wiped: a host-typed key (keyManual) must win over
+        // the XML pitch_key (Bop To The Top's XML key is
+        // blank: the host's typed key was the only one it
+        // would ever have, and a re-import erased it), a
+        // host-typed BPM likewise, and detected BPM/key
+        // values plus the analysis stamps carry so a
+        // re-import neither loses the detector's work nor
+        // re-runs it over the whole library. An imported
+        // pitch_key still wins over a merely detected key:
+        // when LYRX itself gains a key, the import is the
+        // authority for that field.
+        if (prevAny) {
+            if (prevAny.keyManual && trackHasKey(prevAny)) {
+                rec.lyrxPitchKey = prevAny.lyrxPitchKey;
+                rec.keyManual = true;
+            } else if (!trackHasKey(rec) && trackHasKey(prevAny)) {
+                rec.lyrxPitchKey = prevAny.lyrxPitchKey;
+                if (prevAny.keyManual) rec.keyManual = true;
+            }
+            if (trackHasBpm(prevAny)) {
+                rec.bpm = prevAny.bpm;
+                rec.bpmManual = !!prevAny.bpmManual;
+            }
+            if (prevAny.autoAnalysed) rec.autoAnalysed = true;
+            const prevVer = Number(prevAny.analysisVersion);
+            if (isFinite(prevVer) && prevVer > 0) rec.analysisVersion = Math.floor(prevVer);
+        }
         if (rec.ostatus === '1') {
             // KCP streaming track: no local file by definition.
             rec.missing = true;
@@ -2073,6 +2104,18 @@ function sanitiseTrack(rec) {
     const analysisVer = Number(rec ? rec.analysisVersion : NaN);
     if (isFinite(analysisVer) && analysisVer > 0) out.analysisVersion = Math.floor(analysisVer);
     else delete out.analysisVersion;
+    // A host-typed key (the KEY row edit) is marked keyManual,
+    // the key's mirror of bpmManual: the mark is what tells
+    // the LYRX re-import merge that this pitch_key is the
+    // host's own value and must win over the XML's, and what
+    // tells detection to leave the field alone even if the
+    // value itself is ever lost. The mark only rides a record
+    // that actually carries a key; a mark with no key is
+    // dropped here so it can never strand a blank field
+    // against the detector.
+    const keyVal = Number(rec ? rec.lyrxPitchKey : NaN);
+    if (rec && rec.keyManual && isFinite(keyVal) && keyVal >= 1 && keyVal <= 12) out.keyManual = true;
+    else delete out.keyManual;
     return out;
 }
 
@@ -3086,8 +3129,9 @@ function maybeAnalyseTrack(track, audioBuffer) {
                     '; confidence=' + result.bpm.confidence.toFixed(2) + '; track=' + label);
             }
             let keyMissLogged = false;
-            if (result && result.key && !trackHasKey(track)) {
+            if (result && result.key && !trackHasKey(track) && !track.keyManual) {
                 track.lyrxPitchKey = result.key.key;
+                track.keyManual = false;
                 changed = true;
                 loadLog('key detected', 'key=' + (KeyName ? KeyName.keyName(result.key.key) : result.key.key) +
                     '; confidence=' + result.key.confidence.toFixed(2) + '; track=' + label);
@@ -3158,13 +3202,16 @@ async function setManualBpm(trackId, value) {
 
 // The host's own key for a track (same row edit): a note
 // name ('Bb', 'F#') or a number 1-12, saved into the same
-// lyrxPitchKey field the import uses. Detection only fills
-// blanks, so a manual key is never replaced.
+// lyrxPitchKey field the import uses. The value is marked
+// keyManual: detection only fills blanks, and the re-import
+// merge treats a marked key as the host's own, so neither
+// ever replaces it.
 async function setManualKey(trackId, input) {
     const track = state.libraryById ? state.libraryById.get(trackId) : null;
     const v = (KeyName && KeyName.parseKeyInput) ? KeyName.parseKeyInput(input) : null;
     if (!track || !v) return false;
     track.lyrxPitchKey = v;
+    track.keyManual = true;
     try { await DB.putTrack(sanitiseTrack(track)); } catch (e) {}
     pushTrackToServer(track);
     markBackupDirty();
@@ -7076,8 +7123,13 @@ function bindSetting(id, key, parse) {
 // input; Enter or blur saves (through setManualBpm /
 // setManualKey, so the value lands on the track record as a
 // manual value detection never replaces), Escape cancels.
-// Only a loaded karaoke track can be edited.
-function wireMetaEdit(labelId, editId, commit) {
+// Only a loaded karaoke track can be edited. A save the
+// setter rejects (text that is not a usable value) is NOT
+// silent: it is logged and the status line says so, because
+// a refusal the host cannot see reads as "it refused to
+// save" with nothing to go on (Bruce, Dec 5, 2026: a typed
+// key for Bop To The Top vanished with no trace in the log).
+function wireMetaEdit(labelId, editId, commit, noun) {
     const label = $(labelId);
     const input = $(editId);
     if (!label || !input) return;
@@ -7089,7 +7141,12 @@ function wireMetaEdit(labelId, editId, commit) {
     let openedWith = null;
     label.addEventListener('click', () => {
         const c = state.current;
-        if (!c || !c.trackId || isFillerCurrent()) return;
+        if (!c || !c.trackId || isFillerCurrent()) {
+            loadLog(noun + ' edit unavailable', !c || !c.trackId
+                ? 'no karaoke track is loaded'
+                : 'the filler is on stage, not a karaoke track');
+            return;
+        }
         input.value = (label.textContent && label.textContent !== '-') ? label.textContent : '';
         openedWith = input.value;
         label.style.display = 'none';
@@ -7103,7 +7160,16 @@ function wireMetaEdit(labelId, editId, commit) {
         const value = input.value;
         input.style.display = 'none';
         label.style.display = '';
-        if (save && c && c.trackId && value.trim() !== (openedWith || '').trim()) await commit(c.trackId, value);
+        if (save && c && c.trackId && value.trim() !== (openedWith || '').trim()) {
+            const savedOk = await commit(c.trackId, value);
+            if (!savedOk) {
+                loadLog(noun + ' edit rejected', 'input=' + JSON.stringify(value) +
+                    '; track=' + ((c.artist ? c.artist + ' - ' : '') + (c.title || c.trackId)));
+                setStatus(noun === 'KEY'
+                    ? '"' + value + '" is not a key I can save. Use a note name (Eb, F#) or a number 1-12.'
+                    : '"' + value + '" is not a BPM I can save. Use a number between 20 and 400.');
+            }
+        }
         waveformDrawnSig = '';
         drawWaveform();
     };
@@ -7115,8 +7181,8 @@ function wireMetaEdit(labelId, editId, commit) {
 }
 
 function wireUI() {
-    wireMetaEdit('bpmLabel', 'bpmEdit', (trackId, v) => setManualBpm(trackId, v));
-    wireMetaEdit('keyLabel', 'keyEdit', (trackId, v) => setManualKey(trackId, v));
+    wireMetaEdit('bpmLabel', 'bpmEdit', (trackId, v) => setManualBpm(trackId, v), 'BPM');
+    wireMetaEdit('keyLabel', 'keyEdit', (trackId, v) => setManualKey(trackId, v), 'KEY');
     $('pickFolderBtn').addEventListener('click', async () => {
         if (await pickFolder()) {
             await restoreXmlHandle();
