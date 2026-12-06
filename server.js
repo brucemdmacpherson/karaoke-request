@@ -1809,6 +1809,21 @@ function defaultPlayerState(venue) {
         venueCode: venue.code || '',
         updatedAt: new Date().toISOString(),
         lastSeen: null,
+        // PR 2 of the queue redesign: fresh player presence is
+        // a heartbeat, not the sticky browserPlayer flag. The
+        // player's existing polls (player-inbox, player-sync)
+        // stamp playerHeartbeatAt server-side; presence is
+        // "a heartbeat within PLAYER_PRESENCE_MS".
+        playerHeartbeatAt: null,
+        // Per-venue show mode: '' (unset), 'player' (built-in
+        // player), or 'dashboard' (dashboard only, no built-in
+        // player). Stored here, in the venue's player state,
+        // so it is server-side and per-venue.
+        showMode: '',
+        // The one-time no-player prompt latches here: it fires
+        // once per mode-unset period, and setting the mode back
+        // to unset (via the show-mode endpoint) re-arms it.
+        showPromptLatched: false,
         queue: [],
         nowPlaying: null,
         pitch: 0,
@@ -1971,6 +1986,32 @@ function browserPlayerOn(venue, accountId) {
     venue.browserPlayer = true;
     if (accountId) saveHost(accountId);
     return true;
+}
+// PR 2 of the queue redesign: show mode + fresh heartbeat.
+// Presence window matches the dashboard's long-standing
+// offline window for the player panel.
+const PLAYER_PRESENCE_MS = 60000;
+function normalizeShowMode(v) {
+    return (v === 'player' || v === 'dashboard') ? v : '';
+}
+function playerPresent(state, nowMs) {
+    if (!state || !state.playerHeartbeatAt) return false;
+    const t = Date.parse(state.playerHeartbeatAt);
+    if (isNaN(t)) return false;
+    const now = (typeof nowMs === 'number') ? nowMs : Date.now();
+    return (now - t) <= PLAYER_PRESENCE_MS && (now - t) >= -5000;
+}
+function stampPlayerHeartbeat(state) {
+    state.playerHeartbeatAt = new Date().toISOString();
+    return state.playerHeartbeatAt;
+}
+function showModeView(state) {
+    return {
+        showMode: normalizeShowMode(state && state.showMode),
+        playerHeartbeatAt: (state && state.playerHeartbeatAt) || null,
+        playerPresent: playerPresent(state),
+        showPromptLatched: !!(state && state.showPromptLatched)
+    };
 }
 function loadPlayerCatalog(venue) {
     const saved = loadJson(playerCatalogFile(venue.id), null);
@@ -2488,6 +2529,7 @@ app.post('/api/admin/venues/:id/player-sync', requireAdmin, (req, res) => {
     }
     state.updatedAt = now;
     state.lastSeen = now;
+    state.playerHeartbeatAt = now;
     savePlayerState(state);
     if (!venue.browserPlayer || venue.playerTokenHash || venue.browserPlayerDisabled) {
         venue.browserPlayer = true;
@@ -2510,6 +2552,9 @@ app.get('/api/admin/venues/:id/player-inbox', requireAdmin, (req, res) => {
     if (!found) return;
     const state = loadPlayerState(found.venue);
     state.lastSeen = new Date().toISOString();
+    // PR 2: this poll is the player's link poll, so it is the
+    // fresh heartbeat the dashboard's presence check reads.
+    stampPlayerHeartbeat(state);
     savePlayerState(state);
     // v3.9.17: songbookSet rides along so the player learns it on
     // every poll (the sync response is not surfaced to the app).
@@ -2560,6 +2605,7 @@ app.post('/api/admin/venues/:id/player-ack', requireAdmin, (req, res) => {
     state.pendingRequests = state.pendingRequests.filter(r => !reqIds.has(String(r.id)));
     state.pendingCommands = state.pendingCommands.filter(c => !cmdIds.has(String(c.id)));
     state.lastSeen = new Date().toISOString();
+    stampPlayerHeartbeat(state);
     savePlayerState(state);
     res.json({ success: true });
 });
@@ -2854,6 +2900,10 @@ app.get('/api/admin/venues/:id/player', requireAdmin, (req, res) => {
     res.json({
         browserPlayer: browserPlayerOn(found.venue, found.h.accountId),
         lastSeen: state.lastSeen,
+        // PR 2: fresh-heartbeat presence + per-venue show mode
+        // for the dashboard (presence never reads the sticky
+        // browserPlayer flag).
+        ...showModeView(state),
         queue: state.queue,
         nowPlaying: state.nowPlaying,
         pitch: state.pitch,
@@ -2876,6 +2926,51 @@ app.get('/api/admin/venues/:id/player', requireAdmin, (req, res) => {
         spotifyPlaylists: Array.isArray(state.spotifyPlaylists) ? state.spotifyPlaylists : [],
         ...playerBackupMetadata(found.venue)
     });
+});
+
+// PR 2 of the queue redesign: per-venue show mode, stored
+// server-side in the venue's player state. GET reports the
+// mode plus fresh-heartbeat presence; POST sets the mode
+// ('player', 'dashboard', or ''/'unset' to unset it).
+// Setting the mode back to unset re-arms the one-time
+// no-player prompt (a new mode-unset period).
+app.get('/api/admin/venues/:id/show-mode', requireAdmin, (req, res) => {
+    const found = ownPlayerVenue(req, res);
+    if (!found) return;
+    const state = loadPlayerState(found.venue);
+    res.json({ success: true, ...showModeView(state) });
+});
+app.post('/api/admin/venues/:id/show-mode', requireAdmin, (req, res) => {
+    const found = ownPlayerVenue(req, res);
+    if (!found) return;
+    const raw = (req.body && typeof req.body.showMode === 'string') ? req.body.showMode : (req.body ? req.body.mode : undefined);
+    if (raw !== '' && raw !== 'unset' && raw !== 'player' && raw !== 'dashboard') {
+        return res.status(400).json({ error: 'showMode must be "player", "dashboard", or "" (unset).' });
+    }
+    const state = loadPlayerState(found.venue);
+    state.showMode = normalizeShowMode(raw);
+    if (!state.showMode) state.showPromptLatched = false;
+    savePlayerState(state);
+    res.json({ success: true, ...showModeView(state) });
+});
+// PR 2: the one-time no-player prompt's latch + answer.
+// POST { choice: 'shown' } only latches (the dashboard showed
+// the prompt, so it never fires again this unset period);
+// 'yes' latches and sets dashboard-only mode; 'no' latches
+// and sets built-in player mode.
+app.post('/api/admin/venues/:id/show-prompt', requireAdmin, (req, res) => {
+    const found = ownPlayerVenue(req, res);
+    if (!found) return;
+    const choice = (req.body && typeof req.body.choice === 'string') ? req.body.choice : '';
+    if (choice !== 'shown' && choice !== 'yes' && choice !== 'no') {
+        return res.status(400).json({ error: 'choice must be "shown", "yes", or "no".' });
+    }
+    const state = loadPlayerState(found.venue);
+    state.showPromptLatched = true;
+    if (choice === 'yes') state.showMode = 'dashboard';
+    else if (choice === 'no') state.showMode = 'player';
+    savePlayerState(state);
+    res.json({ success: true, ...showModeView(state) });
 });
 
 // v3.9.17: cached parsed library backup per venue, keyed by
