@@ -241,6 +241,7 @@ main {
 /* BPM / KEY values are click-to-edit (the host corrects the
    detector, or fills a value in by hand). */
 #bpmLabel, #keyLabel { cursor: pointer; }
+#endLabel { cursor: ew-resize; touch-action: none; user-select: none; }
 .wave-meta-edit { background: #141414; color: #ddd; border: 1px solid #555; border-radius: 4px; font-size: 15px; margin-left: 6px; padding: 1px 4px; }
 .pitch { display: flex; gap: 8px; justify-content: center; align-items: center; flex-wrap: wrap; margin-top: 8px; }
 .pitch .value { font-size: 22px; font-weight: bold; min-width: 90px; color: #ffd23f; }

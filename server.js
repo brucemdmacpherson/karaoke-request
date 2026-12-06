@@ -2096,7 +2096,8 @@ function savePlayerCatalog(venue, catalogVersion, catalog, source, songbookCount
 // row has read t.corrupted since v3.9.57, but the cleaner
 // dropped it, so a full backup upload silently erased the
 // mark from the server file), the detected/manual BPM, the
-// per-track sync offset, and the analysis stamps. The
+// per-track sync offset, the analysis stamps, and the stored
+// audio end. The
 // per-track upsert endpoint (player-backup-track) cleans
 // through the same single-record function.
 function cleanLibraryBackupRecord(t) {
@@ -2145,6 +2146,17 @@ function cleanLibraryBackupRecord(t) {
     // the one fact that makes the re-import merge protect
     // the typed key against the XML pitch_key.
     if (t.keyManual) out.keyManual = true;
+    // The stored audio end (the player's sanitiseTrack shape:
+    // integer milliseconds, like durationMs; audioEndManual
+    // marks a host-typed value the detector must never
+    // replace). Without this the server file would drop the
+    // persisted end on every upsert and full upload, and a
+    // much-used song would be re-detected on every load.
+    const audioEndVal = Number(t.audioEndMs);
+    if (isFinite(audioEndVal) && audioEndVal > 0) {
+        out.audioEndMs = Math.round(audioEndVal);
+        out.audioEndManual = !!t.audioEndManual;
+    }
     // Per-track sync offset, clamped to the slider range the
     // player's lib/sync.js enforces (-300..+300 ms).
     const syncVal = Number(t.syncOffsetMs);
