@@ -1,0 +1,153 @@
+// Ticker size slider (Bruce, Dec 6, 2026): Bruce installed
+// v3.9.66, liked the ticker at the #140 size as a starting
+// point, and wants it bigger, with a slider in the player's
+// Ticker settings to make adjusting it easy.
+//
+// Design under test:
+//   - The setting is tickerSize, a PERCENTAGE of the shared
+//     base definition PR #140 put on :root in singer.html
+//     (bar max(48px, 6vh), text max(24px, 3vh)). 100 is the
+//     default and reproduces that rendering exactly, string
+//     for string; the range is 50..200.
+//   - lib/ticker.js owns the math: clampSize cleans the stored
+//     value, sizeVars scales BOTH terms of BOTH variables by
+//     the same factor, so the vh growth #140 added survives at
+//     every size and the bar/text proportion (2:1) never moves.
+//   - singer.js applies the variables as inline properties on
+//     the root element wherever settings land (the settings
+//     broadcast and the queue broadcast), so the singer window
+//     and the embedded preview (the same page) resize together,
+//     live, while every consumer (bar height, text size and
+//     line-height, content reserve, status offset) keeps
+//     reading the same two variables.
+//   - app.js persists tickerSize per venue like the other
+//     ticker settings (it is NOT in GLOBAL_SETTING_KEYS),
+//     paints the slider and its percentage readout in
+//     applySettingsToUI, and saves on slider input.
+// Run with: npm test
+'use strict';
+const test = require('node:test');
+const assert = require('node:assert');
+const fs = require('node:fs');
+const path = require('node:path');
+
+const PLAYER = path.join(__dirname, '..', 'public', 'player');
+const Ticker = require(path.join(PLAYER, 'lib', 'ticker.js'));
+const singerHtml = fs.readFileSync(path.join(PLAYER, 'singer.html'), 'utf8');
+const singerJs = fs.readFileSync(path.join(PLAYER, 'singer.js'), 'utf8');
+const indexHtml = fs.readFileSync(path.join(PLAYER, 'index.html'), 'utf8');
+const appJs = fs.readFileSync(path.join(PLAYER, 'app.js'), 'utf8');
+
+test('clampSize: default, rounding, and clamping to the slider range', () => {
+    assert.strictEqual(Ticker.SIZE_DEFAULT, 100);
+    assert.strictEqual(Ticker.SIZE_MIN, 50);
+    assert.strictEqual(Ticker.SIZE_MAX, 200);
+    assert.strictEqual(Ticker.clampSize(undefined), 100, 'unset is the default');
+    assert.strictEqual(Ticker.clampSize(null), 100);
+    assert.strictEqual(Ticker.clampSize('loud'), 100, 'non-numeric is the default');
+    assert.strictEqual(Ticker.clampSize(100), 100);
+    assert.strictEqual(Ticker.clampSize(137.6), 138, 'stored values are rounded');
+    assert.strictEqual(Ticker.clampSize(20), 50, 'below the range clamps to the minimum');
+    assert.strictEqual(Ticker.clampSize(999), 200, 'above the range clamps to the maximum');
+    assert.strictEqual(Ticker.clampSize('150'), 150, 'numeric strings are accepted');
+});
+
+test('sizeVars at 100 percent reproduces the #140 base definition exactly', () => {
+    const vars = Ticker.sizeVars(100);
+    assert.strictEqual(vars.barHeight, 'max(48px, 6vh)');
+    assert.strictEqual(vars.fontSize, 'max(24px, 3vh)');
+    assert.strictEqual(Ticker.sizeVars(undefined).barHeight, 'max(48px, 6vh)',
+        'an unset size is the base definition');
+    // And that is the same pair singer.html carries as its static
+    // :root default, so the default setting changes nothing.
+    assert.ok(singerHtml.includes(':root { --ticker-bar-height: max(48px, 6vh); --ticker-font-size: max(24px, 3vh); }'),
+        'singer.html static default matches sizeVars(100)');
+});
+
+test('sizeVars scales both terms of both variables by the one factor', () => {
+    assert.deepStrictEqual(Ticker.sizeVars(200), {
+        barHeight: 'max(96px, 12vh)', fontSize: 'max(48px, 6vh)'
+    });
+    assert.deepStrictEqual(Ticker.sizeVars(50), {
+        barHeight: 'max(24px, 3vh)', fontSize: 'max(12px, 1.5vh)'
+    });
+    assert.deepStrictEqual(Ticker.sizeVars(150), {
+        barHeight: 'max(72px, 9vh)', fontSize: 'max(36px, 4.5vh)'
+    });
+    // Out-of-range requests land on the clamped extremes.
+    assert.deepStrictEqual(Ticker.sizeVars(1000), Ticker.sizeVars(200));
+    assert.deepStrictEqual(Ticker.sizeVars(1), Ticker.sizeVars(50));
+    // No float noise in the CSS at awkward percentages.
+    assert.deepStrictEqual(Ticker.sizeVars(105), {
+        barHeight: 'max(50.4px, 6.3vh)', fontSize: 'max(25.2px, 3.15vh)'
+    });
+});
+
+test('bar and text stay in the 2:1 proportion at every size', () => {
+    for (const pct of [50, 75, 100, 125, 160, 200]) {
+        const vars = Ticker.sizeVars(pct);
+        const nums = s => s.match(/[\d.]+/g).map(Number);
+        const [barPx, barVh] = nums(vars.barHeight);
+        const [fontPx, fontVh] = nums(vars.fontSize);
+        assert.strictEqual(barPx, fontPx * 2, pct + '%: bar px is twice the font px');
+        assert.strictEqual(barVh, fontVh * 2, pct + '%: bar vh is twice the font vh');
+    }
+});
+
+test('the slider lives in the Ticker settings, with a percentage readout', () => {
+    const field = indexHtml.match(/<div class="field"><label>Ticker size <input type="range" id="tickerSizeSlider"[^>]*> <span id="tickerSizeValue" class="value">100%<\/span><\/label><\/div>/);
+    assert.ok(field, 'ticker size slider field with readout, in the settings form');
+    const slider = indexHtml.match(/<input type="range" id="tickerSizeSlider"[^>]*>/)[0];
+    assert.ok(slider.includes('min="50"') && slider.includes('max="200"'),
+        'the slider spans the clamp range: ' + slider);
+    assert.ok(slider.includes('value="100"'), 'the slider starts at the default');
+    // It sits with the other ticker fields, after the count.
+    assert.ok(indexHtml.indexOf('id="tickerSizeSlider"') > indexHtml.indexOf('id="tickerCountInput"'),
+        'the slider is in the Ticker section, after the next-singers count');
+});
+
+test('app.js: tickerSize is a per-venue setting with the 100 default', () => {
+    assert.ok(appJs.includes('tickerSize: 100,'), 'DEFAULT_SETTINGS carries tickerSize: 100');
+    const globalKeys = appJs.match(/const GLOBAL_SETTING_KEYS = \{[^}]*\}/)[0];
+    assert.ok(!globalKeys.includes('tickerSize'),
+        'tickerSize is NOT a global setting, so venueSettingKey namespaces it per venue');
+    // The slider saves on input (live, like the volume sliders),
+    // and the settings UI paints slider + readout from the setting.
+    assert.ok(appJs.includes("saveSetting('tickerSize', Number(tickerSizeSlider.value))"),
+        'slider input saves the setting (saveSetting persists + broadcasts)');
+    assert.ok(appJs.includes("set('tickerSizeSlider', tickerSizeLevel());"),
+        'applySettingsToUI paints the slider from the setting');
+    assert.ok(appJs.includes('function updateTickerSizeLabel()'),
+        'the percentage readout has its own updater, called from applySettingsToUI');
+    // The dashboard ticker command can carry the size too, on the
+    // same saveSetting path as count/format.
+    assert.ok(appJs.includes("if (cmd.size !== undefined) await saveSetting('tickerSize', cmd.size);"),
+        'dashboard ticker commands can set the size');
+});
+
+test('singer.js consumes the setting into the shared variables wherever settings land', () => {
+    assert.ok(singerJs.includes('function applyTickerSize()'),
+        'singer.js has the size applier');
+    assert.ok(singerJs.includes("rootStyle.setProperty('--ticker-bar-height', vars.barHeight);"),
+        'the bar variable is set from sizeVars');
+    assert.ok(singerJs.includes("rootStyle.setProperty('--ticker-font-size', vars.fontSize);"),
+        'the font variable is set from sizeVars');
+    assert.ok(singerJs.includes('window.Ticker.sizeVars(settings ? settings.tickerSize : undefined)'),
+        'the value comes from the broadcast settings, through the shared lib math');
+    // Both settings entry points apply it: the settings broadcast
+    // handler and the queue broadcast (which also carries settings).
+    const applySettingsBody = singerJs.slice(singerJs.indexOf('function applySettings(s)'),
+        singerJs.indexOf('function applySettings(s)') + 200);
+    assert.ok(applySettingsBody.includes('applyTickerSize();'),
+        'the settings broadcast applies the size');
+    const queueBody = singerJs.slice(singerJs.indexOf('function applyQueue(msg)'),
+        singerJs.indexOf('function applyQueue(msg)') + 700);
+    assert.ok(queueBody.includes('applyTickerSize();'),
+        'the queue broadcast applies the size');
+    // The consumers still read the variables, so a size change
+    // moves the layout with it (also pinned by ticker-size.test.js).
+    assert.ok(singerHtml.includes('#content { position: relative; z-index: 1; height: calc(100vh - var(--ticker-bar-height));'),
+        'the content reserve still tracks the bar variable');
+    assert.ok(singerHtml.includes('bottom: calc(var(--ticker-bar-height) + 16px)'),
+        'the status offset still tracks the bar variable');
+});

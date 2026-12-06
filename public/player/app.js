@@ -242,6 +242,24 @@ function updateVolumeLabels() {
     setPct('fillerVolumeValuePlayback', fillerVolumeLevel());
 }
 
+// The ticker size setting as a clean percentage (lib/ticker.js
+// owns the range and the default: 50..200, 100 = the size the
+// singer display has today). Read through here so the slider,
+// its readout, and applySettingsToUI all agree on the value
+// even when storage held something out of range.
+function tickerSizeLevel() {
+    const s = state.settings ? state.settings.tickerSize : undefined;
+    return (window.Ticker && Ticker.clampSize) ? Ticker.clampSize(s) : 100;
+}
+
+// The percentage readout next to the ticker size slider, kept
+// in step wherever the slider is (re)applied, like the volume
+// readouts above.
+function updateTickerSizeLabel() {
+    const el = $('tickerSizeValue');
+    if (el) el.textContent = tickerSizeLevel() + '%';
+}
+
 function applySpotifyVolume() {
     // v3.9.28: Spotify is filler-only, but the filler volume
     // multiplies in only while a Spotify filler track is playing,
@@ -1128,6 +1146,15 @@ const DEFAULT_SETTINGS = {
     tickerText: '',
     tickerIncludeNext: true,
     tickerCount: 3,
+    // Ticker size (Bruce, Dec 6, 2026): a percentage of the
+    // shared base definition in singer.html (bar max(48px, 6vh),
+    // text max(24px, 3vh), PR #140), driven by the size slider in
+    // the Ticker settings. 100 reproduces the #140 rendering
+    // exactly; lib/ticker.js clamps to 50..200 and scales both
+    // variables with it, so the vh growth and the bar/text
+    // proportion hold at every size. Per venue like the other
+    // ticker settings.
+    tickerSize: 100,
     tickerFormat: 'name-song',
     // Singer-display media file names (v3.9.3). The blobs live in
     // IndexedDB ('media' store); only the names travel in settings
@@ -1286,6 +1313,8 @@ function applySettingsToUI() {
     set('tickerTextInput', s.tickerText);
     setChecked('tickerIncludeNextChk', s.tickerIncludeNext);
     set('tickerCountInput', s.tickerCount);
+    set('tickerSizeSlider', tickerSizeLevel());
+    updateTickerSizeLabel();
     set('tickerFormatSel', s.tickerFormat);
     const setName = (id, v) => { const el = $(id); if (el) el.textContent = v ? v : 'none'; };
     setName('bgImageName', s.backgroundImageName);
@@ -5494,6 +5523,7 @@ async function applyServerCommand(cmd) {
             if (cmd.text !== undefined) await saveSetting('tickerText', cmd.text);
             if (cmd.includeNext !== undefined) await saveSetting('tickerIncludeNext', !!cmd.includeNext);
             if (cmd.count !== undefined) await saveSetting('tickerCount', cmd.count);
+            if (cmd.size !== undefined) await saveSetting('tickerSize', cmd.size);
             if (cmd.format !== undefined) await saveSetting('tickerFormat', cmd.format);
             applySettingsToUI();
         } else if (cmd.type === 'filler') {
@@ -8310,6 +8340,18 @@ function wireUI() {
         applyGain();
         applySpotifyVolume();
         applyFillerGain();
+    });
+    // Ticker size slider (Settings, Ticker): a percentage of
+    // the singer display's base ticker size, saved per venue
+    // like the other ticker settings. saveSetting broadcasts
+    // the settings, so the singer window (and the preview,
+    // which is the same page) resizes its ticker live while
+    // the slider moves; the re-apply keeps the slider and its
+    // percentage readout in step with the stored value.
+    const tickerSizeSlider = $('tickerSizeSlider');
+    if (tickerSizeSlider) tickerSizeSlider.addEventListener('input', () => {
+        saveSetting('tickerSize', Number(tickerSizeSlider.value));
+        applySettingsToUI();
     });
     // v3.9.36: filler volume slider in the playback controls,
     // under the karaoke volume slider. Same setting as the
