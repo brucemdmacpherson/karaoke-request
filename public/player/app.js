@@ -63,6 +63,7 @@ const state = {
     filler: false,          // filler-music mode (random audio tracks when nothing is queued)
     fillerStatus: '',       // what the filler is doing, or why it did not start; pushed to the dashboard
     fillerStopLatch: false, // v3.9.57: a manual Stop filler sets this; auto-start stays off until a karaoke track ends (or the tab reloads)
+    fillerDeck: null,       // the local filler playing on its own audio path (its own context/gain/source; see the filler deck above playFillerFile). Null whenever local filler is not sounding; the karaoke slot (state.current) never holds a filler track any more.
     overlays: [],            // video overlays for the singer display (v3.9.5, LYRX-style)
     // --- Spotify filler (v3.9.6, PKCE, no secret) ------------------
     spotifyTokens: null,     // {accessToken, refreshToken, expiresAt} from IndexedDB ('meta' store)
@@ -172,11 +173,17 @@ function ensureAudio() {
 // CROSSFADE_MS is the longer crossfade between consecutive
 // songs: when a track ends and the next song or filler starts,
 // or when filler gives way to the next singer, the transition
-// runs over CROSSFADE_MS. Local audio shares one gain stage
-// and one generation counter, so the crossfade is sequential,
-// not a sample-level overlap: the side that still has audio
-// fades over CROSSFADE_MS, and when the outgoing track has
-// already ended the incoming one fades in over CROSSFADE_MS.
+// runs over CROSSFADE_MS. Local audio used to share one
+// gain stage and one generation counter, so the crossfade
+// was sequential, not a sample-level overlap: the side that
+// still had audio faded over CROSSFADE_MS, and when the
+// outgoing track had already ended the incoming one faded in
+// over CROSSFADE_MS. The filler now runs on its own audio
+// path (the filler deck: its own context, gain and fade
+// counter), so at a silence-onset transition the filler fade
+// and the karaoke track's last audible seconds genuinely
+// overlap; the sequential shape remains only where a singer
+// takes the stage from the filler or vice versa.
 // PLAY_FADE_MS (v3.9.43) is the filler fade-out when the host
 // EXPLICITLY starts a singer's song (dashboard Play, Next, the
 // player Play button). The 6 s crossfade is the automatic
@@ -201,15 +208,22 @@ let spotifyFadeLevel = 1;   // Spotify volume multiplier, 0..1
 // became audible. Separate counters keep each family's fades
 // its own; cancelFade still bumps both, because it restores
 // both levels to 1 outright.
-const fadeGen = { n: 0 };        // local audio ramps
+const fadeGen = { n: 0 };        // karaoke audio ramps
 const spotifyFadeGen = { n: 0 }; // Spotify volume ramps
+// The local filler deck has a third counter of its own
+// (localFillerFadeGen, with the deck below): its fades are
+// independent of both families above.
 
 function applyGain() {
-    // v3.9.28: local filler plays through this gain too, but at
-    // the filler volume, not the karaoke volume: when the current
-    // track is a filler pseudo item, the filler volume multiplies
-    // in. Karaoke tracks keep state.volume unchanged.
-    if (gainNode) gainNode.gain.value = state.volume * fadeLevel * (isFillerCurrent() ? fillerVolumeLevel() : 1);
+    // The karaoke path's gain: the karaoke volume and the
+    // karaoke fade, nothing else. Local filler used to play
+    // through this gain too (v3.9.28 multiplied the filler
+    // volume in when the current track was a filler pseudo
+    // item); it now has its own context and gain (the filler
+    // deck, see applyFillerGain), so a karaoke fade can never
+    // duck the filler and the filler volume never touches a
+    // singer's track.
+    if (gainNode) gainNode.gain.value = state.volume * fadeLevel;
 }
 
 // v3.9.52: every volume slider gets a percentage readout next
@@ -493,6 +507,14 @@ function onSilenceCutover(endWindow) {
 // fade-up lands on the quiet instead of trailing it (the
 // first version fired at the point and the filler was heard
 // starting after the track unloaded: "we moved backwards").
+// Dec 5, 2026, third live round (the second audio path): the
+// fire no longer ends the track. The filler starts on its
+// own path at the fire point and overlaps the track's last
+// audible seconds; the track is ended at its audio end (see
+// fireOnsetFiller and the deferred end in checkAudioEndOnset
+// below). Before this, the fire ran onTrackEnded first
+// (track stopped and unloaded, then the filler started), so
+// the overlap the log described never actually happened.
 // The gate is the track-end variant of the startable check
 // (fillerStartableAtTrackEnd): the onset replaces the
 // natural track end, so the manual-stop latch is evaluated
@@ -541,9 +563,30 @@ function checkAudioEndOnset() {
     // thing the transition starts. A paused track cannot
     // reach the point (state.playing is false), and a seek
     // into the tail lands past it, so the next sample fires.
-    if (!c || !c.audioBuffer || !state.playing || isFillerCurrent()) return;
-    if (typeof c.audioEndSec !== 'number' || c.audioEndFired) return;
+    // The filler test is the pseudo-item shape, not
+    // isFillerCurrent(): while the onset overlap runs, the
+    // local deck is sounding (isFillerCurrent() true) AND
+    // this karaoke track is still the current one, and the
+    // deferred end below must stay reachable.
+    const currentIsFillerItem = !!(c && c.item && String(c.item.queueId || '').indexOf('filler-') === 0);
+    if (!c || !c.audioBuffer || !state.playing || currentIsFillerItem) return;
+    if (typeof c.audioEndSec !== 'number') return;
     const pos = currentPosition();
+    if (c.audioEndFired) {
+        // The onset already fired the filler onto its own
+        // path (see fireOnsetFiller): this track is still here
+        // only to play out its last audible seconds under the
+        // filler's fade-up. When the position reaches the
+        // audio end itself, end the track for real;
+        // onTrackEnded finds the filler already live and
+        // leaves it alone.
+        if (c.onsetFillerLive && Number.isFinite(pos) && pos >= c.audioEndSec) {
+            loadLog('silence onset track end',
+                'the karaoke track reached its audio end at ' + c.audioEndSec.toFixed(2) + 's with the filler already sounding on its own path; ending the track now (sung, queue advance) without touching the filler');
+            onTrackEnded();
+        }
+        return;
+    }
     // The fire point is FIRE_LEAD_S ahead of the audio end
     // (lib/audioend.js onsetReached carries the same rule):
     // the filler fade-up begins two seconds before the silence
@@ -574,9 +617,58 @@ function checkAudioEndOnset() {
     c.audioEndFired = true;
     loadLog('silence onset transition',
         'firing ' + AudioEndLib.FIRE_LEAD_S.toFixed(2) + 's ahead of the audio end at ' + c.audioEndSec.toFixed(2) + 's of ' + c.audioBuffer.duration.toFixed(2) +
-        's; ending the track there so the filler fade-up lands on the ' + c.audioTailSec.toFixed(2) + 's silent tail');
+        's; the filler starts on its own audio path now, so its fade-up overlaps the track\'s last audible seconds and lands on the ' + c.audioTailSec.toFixed(2) + 's silent tail; the track itself ends when its audio end is reached, not here');
     setStatus('Track audio ended: starting filler music over the quiet tail.');
-    onTrackEnded();
+    fireOnsetFiller(c).catch(() => {});
+}
+
+// Fire the filler for a silence onset WITHOUT ending the
+// karaoke track first (Dec 5, 2026, the second-path change).
+// Until now the onset ran onTrackEnded at the fire point:
+// the track was stopped and unloaded, and only then did the
+// filler start, so the two never sounded together and any
+// delay or failure in the fire chain landed as dead air
+// while the log claimed the filler was playing (Bruce's OBS
+// recording, Dec 5 2026: two of three filler windows were
+// digital silence end to end despite 'filler playing
+// confirmed'). With the filler on its own path (the local
+// deck; the Spotify SDK device), the fire lands while the
+// track plays out its last FIRE_LEAD_S of audible audio: a
+// real overlap. The track is ended later, at its audio end,
+// by the deferred end in checkAudioEndOnset (or by its
+// natural end, whichever comes first); onTrackEnded finds
+// onsetFillerLive set and leaves the filler alone.
+// The ending track carries onsetFire for the length of the
+// start, which is what lets the start gates (startFillerTrack,
+// stageSpotifyFiller, fireSpotifyFiller, playFillerFile)
+// land beside a loaded track exactly this once; a load in
+// flight for the next singer still blocks, as always.
+// If the filler cannot start, fall back to ending the track
+// at the fire point through onTrackEnded, exactly the
+// pre-second-path behavior: its own start attempt, retry and
+// dead-air rules all live there.
+async function fireOnsetFiller(c) {
+    fillerStartSource = 'auto-start (song ended)';
+    try {
+        await armFillerMode();
+        c.onsetFire = true;
+        let started = false;
+        try {
+            started = await startFillerTrack(CROSSFADE_MS);
+        } finally {
+            c.onsetFire = false;
+        }
+        if (started) {
+            c.onsetFillerLive = true;
+            fillerStartSource = '';
+            loadLog('silence onset filler live',
+                'the filler is sounding on its own path while the karaoke track still has ' + AudioEndLib.FIRE_LEAD_S.toFixed(2) +
+                's of audible audio to play; under the old sequencing the track was stopped and unloaded before the filler could start, so the two could never overlap');
+            return;
+        }
+    } catch (e) { /* fall through to the track-end fallback */ }
+    fillerStartSource = '';
+    if (state.current === c && !trackEnding) onTrackEnded();
 }
 
 // --- filler pre-load (Dec 5, 2026) ----------------------------
@@ -682,8 +774,10 @@ async function stageLocalFiller() {
     }
     const file = await pickFillerFolderFile();
     if (!file) return null;
-    ensureAudio();
-    const buffer = await audioCtx.decodeAudioData(await file.arrayBuffer());
+    // Decoded on the filler deck's own context: that is the
+    // path the buffer will play on (see the filler deck).
+    ensureFillerAudio();
+    const buffer = await fillerCtx.decodeAudioData(await file.arrayBuffer());
     return { file, buffer };
 }
 
@@ -1669,17 +1763,181 @@ async function pickFillerFolderFile() {
     return null;
 }
 
-// Play one audio File from the filler folder through the same
-// pipeline as a library audio track (decode, then finishLoad),
-// fading in from silence. The track is a filler pseudo item, so
-// it is never in the queue and never marked sung. preDecoded
-// (the filler pre-load) supplies the already-decoded buffer
-// and skips the read + decode here.
+// --- the filler deck: the local filler's own audio path -------------------
+// Bruce (Dec 5, 2026, after the third live test): the filler
+// needs "a second audio path that can play at the same time
+// as the karaoke track." Until now local filler was not a
+// second path at all: playFillerFile loaded the file through
+// finishLoad as a pseudo queue item, so it played through the
+// karaoke track's exact chain (SoundTouch pipeline, analyser,
+// the one shared gainNode, the one fadeLevel) in the karaoke
+// track's one slot (state.current). The two could never sound
+// together, every karaoke fade, stop and seek acted on the
+// filler directly, and a filler start had to wait until the
+// karaoke track was fully stopped and unloaded.
+// The deck is the genuinely separate path: its own
+// AudioContext (fillerCtx), its own gain (fillerGainNode)
+// wired straight to that context's destination, its own
+// buffer sources, and its own fade level and generation
+// counter. Nothing in the karaoke lifecycle holds a reference
+// to any of it, so karaoke load/play/pause/stop/seek/fades
+// cannot disconnect, suspend, mute or strand the deck, and
+// the deck can sound while a karaoke track is loaded and
+// playing (the silence-onset overlap does exactly that). The
+// deck's level is the same product the shared gain used to
+// compute for a filler track: the player volume (the master)
+// x the filler volume x the deck fade.
+// state.fillerDeck is the live deck entry ({ file, label,
+// buffer, source, playing, stopped }) or null.
+// isFillerCurrent() reads it, so every existing "filler on
+// stage" gate keeps its meaning while state.current goes back
+// to meaning the karaoke track only.
+let fillerCtx = null, fillerGainNode = null;
+let localFillerFadeLevel = 1;        // deck gain multiplier, 0..1
+const localFillerFadeGen = { n: 0 }; // deck volume ramps
+
+function ensureFillerAudio() {
+    if (!fillerCtx) {
+        fillerCtx = new (window.AudioContext || window.webkitAudioContext)();
+        fillerGainNode = fillerCtx.createGain();
+        fillerGainNode.gain.value = state.volume * fillerVolumeLevel() * localFillerFadeLevel;
+        fillerGainNode.connect(fillerCtx.destination);
+    }
+    if (fillerCtx.state === 'suspended') fillerCtx.resume();
+    return fillerCtx;
+}
+
+function applyFillerGain() {
+    if (fillerGainNode) fillerGainNode.gain.value = state.volume * fillerVolumeLevel() * localFillerFadeLevel;
+}
+
+async function fadeFillerDeckTo(target, ms) {
+    return rampTo(() => localFillerFadeLevel, v => { localFillerFadeLevel = v; applyFillerGain(); }, target, ms, localFillerFadeGen);
+}
+
+// Stop a deck entry's source without running the track-ended
+// flow (a deliberate stop: fade-out, pause, replacement).
+function stopFillerDeckSource(deck) {
+    if (!deck || !deck.source) return;
+    deck.stopped = true;
+    try { deck.source.onended = null; } catch (e) {}
+    try { deck.source.stop(); } catch (e) {}
+    deck.source = null;
+}
+
+// Start a decoded filler file on the deck. The fade-in runs
+// in the background (v3.9.34's rule, as playFillerFile has
+// always done): the start must not hold the poll round.
+function startFillerDeck(file, buffer, fadeMs) {
+    ensureFillerAudio();
+    if (state.fillerDeck) stopFillerDeckSource(state.fillerDeck);
+    const deck = {
+        file, label: file.name.replace(/\.[^.]+$/, ''), buffer,
+        source: null, playing: false, stopped: false
+    };
+    const source = fillerCtx.createBufferSource();
+    source.buffer = buffer;
+    source.connect(fillerGainNode);
+    source.onended = () => { onFillerDeckEnded(deck); };
+    deck.source = source;
+    state.fillerDeck = deck;
+    // A deck start is the filler's load: re-arm the track-end
+    // guard the way finishLoad does for every load (v3.9.26),
+    // or the guard a previous track end left set would
+    // swallow this deck entry's own end.
+    trackEnding = false;
+    localFillerFadeLevel = 0;
+    applyFillerGain();
+    source.start(0);
+    deck.playing = true;
+    state.playing = true;
+    updatePlayButton();
+    fadeFillerDeckTo(1, fadeMs || FADE_MS).catch(() => {});
+    return deck;
+}
+
+// Stop the deck outright and clear it (the end state of a
+// filler fade-out, and of any full filler stop).
+function stopFillerDeck() {
+    const deck = state.fillerDeck;
+    if (!deck) return;
+    state.fillerDeck = null;
+    stopFillerDeckSource(deck);
+    deck.playing = false;
+    if (!state.current) state.playing = false;
+    localFillerFadeGen.n++;
+    localFillerFadeLevel = 1;
+    applyFillerGain();
+    updatePlayButton();
+}
+
+// Pause the deck in place (the dashboard pause command while
+// filler is sounding and no karaoke track is loaded): the
+// source stops, the deck entry stays, so the filler gates
+// keep seeing the filler as on stage, exactly as a paused
+// filler pseudo item used to read. Nothing resumes the deck
+// in place: Play hands the stage to the next singer (the
+// contract in resumePlayback), and Stop filler clears the
+// deck through fadeOutFiller.
+function pauseFillerDeck() {
+    const deck = state.fillerDeck;
+    if (!deck || !deck.playing) return;
+    stopFillerDeckSource(deck);
+    deck.playing = false;
+    if (!state.current) state.playing = false;
+    updatePlayButton();
+    broadcastState();
+}
+
+// The deck's source reached the end of its file on its own:
+// the filler track ended. The decisions that follow (restart
+// the filler, hold on the stop latch, hand the stage to a
+// waiting singer) are onTrackEnded's filler branch, unchanged
+// since v3.9.12, so the finished deck entry is presented to
+// it as the filler pseudo item it has always handled. The
+// pseudo item exists only for the length of that call; it is
+// never loaded and never plays.
+async function onFillerDeckEnded(deck) {
+    if (deck.stopped || state.fillerDeck !== deck) return; // a deliberate stop, or already replaced
+    state.fillerDeck = null;
+    deck.playing = false;
+    deck.source = null;
+    if (!state.current) state.playing = false;
+    localFillerFadeLevel = 1;
+    applyFillerGain();
+    if (state.current) {
+        // A karaoke track is on stage (the deck started at
+        // the silence onset and its file was shorter than the
+        // overlap): the deck ending underneath the track
+        // changes nothing. The track's own end flow starts a
+        // fresh filler when it finishes.
+        return;
+    }
+    state.current = {
+        item: { queueId: 'filler-deck', trackId: '', artist: '', title: deck.label, singer: '', kind: 'audio', rotation: 0, paused: false },
+        kind: 'audio', trackId: '', artist: '', title: deck.label, singer: '',
+        audioBuffer: deck.buffer, cdgData: null, videoUrl: null, audioUrl: null, cdgUrl: null,
+        useVideoAudio: true, lyrics: null, lyricsText: null
+    };
+    // The deck's end is a fresh end event: re-arm the
+    // track-end guard before presenting it. The end that set
+    // the guard may have started no new load (the deferred
+    // karaoke end during the overlap leaves it set), and
+    // onTrackEnded would swallow this end whole.
+    trackEnding = false;
+    await onTrackEnded();
+}
+
+// Play one audio File from the filler folder on the filler
+// deck (its own audio path, above), fading in from silence.
+// The deck entry is never in the queue and never marked sung.
+// preDecoded (the filler pre-load) supplies the
+// already-decoded buffer and skips the read + decode here.
 async function playFillerFile(file, fadeMs, preDecoded) {
     let audioBuf;
     try {
-        ensureAudio();
-        audioBuf = preDecoded || await audioCtx.decodeAudioData(await file.arrayBuffer());
+        ensureFillerAudio();
+        audioBuf = preDecoded || await fillerCtx.decodeAudioData(await file.arrayBuffer());
     } catch (e) {
         fillerLog('error', 'filler=local file; file=' + file.name + '; error=' + (e && e.message ? e.message : e));
         setFillerStatus('Could not play filler file ' + file.name + ': ' + (e && e.message ? e.message : e));
@@ -1687,38 +1945,22 @@ async function playFillerFile(file, fadeMs, preDecoded) {
     }
     // v3.9.57: the decode above can take seconds on a big file;
     // if a karaoke track was loaded or started loading meanwhile,
-    // drop this filler file instead of stomping the stage.
-    if (state.current || state.loadingQueueId) return false;
+    // drop this filler file instead of stomping the stage. The
+    // one exception is the track the silence onset is ending
+    // (onsetFire): the deck start is supposed to land while
+    // that track is still on stage, on the filler's own path.
+    if ((state.current && !state.current.onsetFire) || state.loadingQueueId) return false;
     const label = file.name.replace(/\.[^.]+$/, '');
-    const current = {
-        item: { queueId: 'filler-' + Date.now().toString(36), trackId: '', artist: '', title: label, singer: '', kind: 'audio', rotation: 0, paused: false },
-        kind: 'audio', trackId: '', artist: '', title: label, singer: '',
-        audioBuffer: audioBuf, cdgData: null,
-        videoUrl: null, audioUrl: trackBlobUrl(file), cdgUrl: null,
-        useVideoAudio: true, lyrics: null, lyricsText: null
-    };
-    fadeLevel = 0;
-    applyGain();
-    const ok = finishLoad(current, true);
-    if (ok) {
-        fillerLog('started', 'source=' + fillerSourceForLog() + '; filler=local file; identity=' + label + '; file=' + file.name);
-        setFillerStatus('Playing filler: ' + label);
-        // v3.9.34: the fade-in runs in the background, it is not
-        // awaited here. playFillerFile is awaited by the poll
-        // round (a dashboard filler command), so awaiting a
-        // 3 s fade held the whole round, and the sync that tells
-        // the dashboard the filler is on, behind the fade; in a
-        // background tab the throttled fade stretched that to a
-        // minute, so the dashboard button never flipped. The
-        // track is already playing at fadeLevel 0; the fade
-        // raises it from there without holding anyone up.
-        fadeLocalTo(1, fadeMs || FADE_MS).catch(() => {});
-    } else {
-        fillerLog('error', 'filler=local file; file=' + file.name + '; error=the player refused to load the filler track (finishLoad returned false)');
-        fadeLevel = 1;
-        applyGain();
-    }
-    return !!ok;
+    startFillerDeck(file, audioBuf, fadeMs);
+    $('nowLine').textContent = label;
+    setNowSubLine('Filler music');
+    $('lyricsBox').style.display = 'none';
+    broadcastState();
+    broadcastQueue();
+    fillerLog('started', 'source=' + fillerSourceForLog() + '; filler=local file; identity=' + label + '; file=' + file.name);
+    fillerLog('audio path', 'filler=local file; path=independent filler deck (its own audio context and gain, straight to the output); the karaoke path shares nothing with it, so no karaoke load, play, stop, seek or fade can cut it, and it can sound while a karaoke track plays');
+    setFillerStatus('Playing filler: ' + label);
+    return true;
 }
 
 // --- library: XML import + IndexedDB ----------------------------------------
@@ -2224,6 +2466,16 @@ function startAt(offset) {
 }
 
 function pausePlayback() {
+    // The filler deck sounding with no karaoke track loaded
+    // is a stage of its own (a dashboard pause in a filler
+    // gap): pause the deck. This check sits above the
+    // state.playing return because state.playing tracks the
+    // karaoke path, and after an onset overlap the track-end
+    // flow has already set it false while the deck plays on.
+    // The deck's pause is its own: nothing here touches the
+    // karaoke path, and nothing in the karaoke path above or
+    // below touches the deck.
+    if (!state.current && state.fillerDeck && state.fillerDeck.playing) { pauseFillerDeck(); return; }
     if (!state.playing) return;
     // A host pause cancels a staged filler pre-load (the fire
     // point math assumed uninterrupted playback). The track-
@@ -3559,6 +3811,22 @@ async function onTrackEnded() {
             fillerStartSource = 'auto-start (song ended)';
             await armFillerMode();
             state.current = null;
+            // The second audio path (Dec 5, 2026): when the
+            // silence onset already fired the filler and it is
+            // still sounding (this is its deferred end at the
+            // audio end, or the natural end arriving during the
+            // overlap), the gap is already filled: do not start
+            // the filler again, do not advance the queue, and
+            // do not touch the filler's path. If the host
+            // stopped the filler during the overlap it is no
+            // longer live, and the ordinary start below runs
+            // instead (the latch was already cleared above, as
+            // at any karaoke track end).
+            if (finished.onsetFillerLive && (state.spotifyFillerPlaying || state.fillerDeck)) {
+                fillerLog('start skipped', 'reason=the filler started at the silence onset is already playing on its own path; source=' + fillerSourceForLog() + '; filler=' + fillerPlayingKindForLog());
+                broadcastQueue();
+                return;
+            }
             // v3.9.27: the filler that follows a finished song
             // fades in over CROSSFADE_MS, the song-to-song
             // crossfade, not the plain start fade.
@@ -4678,6 +4946,7 @@ async function applyServerCommand(cmd) {
                 applySettingsToUI();
                 applyGain();
                 applySpotifyVolume();
+                applyFillerGain();
             }
         } else if (cmd.type === 'filler-auto') {
             // Dashboard auto music toggle (v3.9.12). Turning it
@@ -5403,13 +5672,19 @@ function saveEditSinger() {
 }
 
 // Filler music: when filler mode is on, play background music
-// in the gaps between songs. A filler track is a pseudo queue
-// item (queueId 'filler-...'); it is never in the queue and
-// never marked sung. Local filler plays audio files from the
-// filler folder (v3.9.12); it does NOT fall back to audio tracks
-// from the karaoke library, because audio-only files are not
-// karaoke tracks.
+// in the gaps between songs. Local filler plays audio files
+// from the filler folder (v3.9.12) on its own audio path (the
+// filler deck); it is never in the queue and never marked
+// sung, and it does NOT fall back to audio tracks from the
+// karaoke library, because audio-only files are not karaoke
+// tracks. "Filler current" is the local test: the deck is
+// sounding (or, for the length of onTrackEnded's filler
+// branch, the pseudo item the deck's end-of-file flow
+// presents to it; see onFillerDeckEnded). The Spotify filler
+// has its own flag (state.spotifyFillerPlaying); callers
+// check both, as they always have.
 function isFillerCurrent() {
+    if (state.fillerDeck) return true;
     return !!(state.current && state.current.item &&
         String(state.current.item.queueId || '').indexOf('filler-') === 0);
 }
@@ -5426,7 +5701,15 @@ function isFillerCurrent() {
 // 2026). Every automatic filler start now gates on this.
 function karaokeBusy() {
     if (state.loadingQueueId) return true;
-    return !!(state.current && !isFillerCurrent());
+    if (!state.current) return false;
+    // Busy means the current track is a karaoke track. The
+    // test is the pseudo-item shape, not isFillerCurrent():
+    // during the silence-onset overlap the local deck is
+    // sounding (isFillerCurrent() true) while a karaoke track
+    // is still loaded and playing, and that is busy.
+    const cur = state.current;
+    const isFillerItem = !!(cur.item && String(cur.item.queueId || '').indexOf('filler-') === 0);
+    return !isFillerItem;
 }
 
 // Auto music (v3.9.12): the master switch for automatic filler.
@@ -5512,12 +5795,26 @@ async function fadeOutFillerInner(ms) {
         return true;
     }
     if (isFillerCurrent()) {
-        const done = await fadeLocalTo(0, ms);
+        // The local filler stops on whichever path it is
+        // playing on: the deck (its own gain and fade counter)
+        // in the player today, or the legacy pseudo item in
+        // state.current (the shape onTrackEnded's filler branch
+        // is handed for the length of one call, and the shape
+        // the extracted-function tests drive). The display
+        // clearing below is shared.
+        let done;
+        const onDeck = !!state.fillerDeck;
+        if (onDeck) {
+            done = await fadeFillerDeckTo(0, ms);
+            if (done) stopFillerDeck();
+        } else {
+            done = await fadeLocalTo(0, ms);
+            if (done) stopPlayback();
+        }
         if (!done) {
             fillerLog('stop skipped', 'reason=fade-out superseded by a newer action; filler=' + playingKind);
             return false;
         }
-        stopPlayback();
         state.current = null;
         $('nowLine').textContent = 'Nothing playing';
         setNowSubLine('');
@@ -5526,8 +5823,13 @@ async function fadeOutFillerInner(ms) {
         // display so the preview goes back to the background.
         broadcastState();
         broadcastQueue();
-        fadeLevel = 1;
-        applyGain();
+        if (!onDeck) {
+            // The legacy path faded on the karaoke gain; hand
+            // it back at full. (The deck arm already reset its
+            // own fade inside stopFillerDeck.)
+            fadeLevel = 1;
+            applyGain();
+        }
         setFillerStatus('Filler music stopped.');
         fillerLog('stopped', 'reason=' + stopReason + '; filler=local file');
         return true;
@@ -5550,13 +5852,22 @@ async function startFillerTrack(fadeMs) {
     // v3.9.57: a karaoke load in flight blocks the start too,
     // not just a loaded track: state.current stays null for the
     // whole load, so without the loading test an automatic start
-    // fired into the load window (Bruce live, Dec 5 2026).
-    if (state.current || state.loadingQueueId) {
+    // fired into the load window (Bruce live, Dec 5 2026). The
+    // one exception is the track the silence onset is ending
+    // (onsetFire): the onset fires the filler on its own path
+    // while that track plays out its last audible seconds, so
+    // its still being loaded is the point, not a block. A load
+    // in flight for the NEXT track still blocks, onset or not.
+    if ((state.current && !state.current.onsetFire) || state.loadingQueueId) {
         fillerLog('start skipped', 'reason=karaoke track ' + (state.current ? 'loaded (' + ((state.current.item && state.current.item.title) || state.current.title || 'unknown title') + ')' : 'loading') + '; source=' + fillerSourceForLog() + '; filler=' + fillerKindForLog());
         return false;
     }
     if (state.spotifyFillerPlaying) {
         fillerLog('start skipped', 'reason=Spotify filler already playing; source=' + fillerSourceForLog() + '; filler=' + fillerKindForLog());
+        return false;
+    }
+    if (state.fillerDeck) {
+        fillerLog('start skipped', 'reason=local filler already playing; source=' + fillerSourceForLog() + '; filler=local file');
         return false;
     }
     // Filler pre-load (Dec 5, 2026): a filler staged during
@@ -5599,8 +5910,10 @@ async function startFillerTrack(fadeMs) {
     // restore, file pick) can span the moment the host presses
     // Play on a singer; a start that was legitimate when it
     // began must not land on top of the load that began
-    // meanwhile.
-    if (state.current || state.loadingQueueId) return false;
+    // meanwhile. (The onset's ending track is excepted, as at
+    // the first gate: the deck landing beside it is the
+    // overlap working as intended.)
+    if ((state.current && !state.current.onsetFire) || state.loadingQueueId) return false;
     return playFillerFile(file, fadeMs);
 }
 
@@ -5969,6 +6282,10 @@ function armSpotifyGestureActivation() {
     spotifyGestureArmed = true;
     const activate = () => {
         if (state.spotifyPlayer && state.spotifyPlayer.activateElement) state.spotifyPlayer.activateElement();
+        // The filler deck's context resumes on the same
+        // gesture: a click or keypress is what lets a context
+        // created earlier actually run.
+        try { if (fillerCtx && fillerCtx.state === 'suspended') fillerCtx.resume(); } catch (e) {}
     };
     document.addEventListener('pointerdown', activate);
     document.addEventListener('keydown', activate);
@@ -6065,8 +6382,11 @@ async function stageSpotifyFiller(forPreload) {
         // on top of the load. Nothing audible has started yet:
         // the transfer above does not play. (Skipped when
         // staging for the pre-load: a track is playing on
-        // purpose then, and the fire re-checks.)
-        if (!forPreload && (state.current || state.loadingQueueId)) return null;
+        // purpose then, and the fire re-checks.) The onset's
+        // ending track (onsetFire) is excepted at every one of
+        // these re-checks, as in startFillerTrack: the fire is
+        // supposed to land beside it, on the filler's own path.
+        if (!forPreload && ((state.current && !state.current.onsetFire) || state.loadingQueueId)) return null;
         const playlistId = state.settings.spotifyPlaylistId || '';
         let label;
         let playSpec = null;
@@ -6100,7 +6420,7 @@ async function stageSpotifyFiller(forPreload) {
             // slow window; same land-time re-check before the
             // play call (skipped while staging a pre-load; the
             // fire re-checks).
-            if (!forPreload && (state.current || state.loadingQueueId)) return null;
+            if (!forPreload && ((state.current && !state.current.onsetFire) || state.loadingQueueId)) return null;
             if (playlistUris && playlistUris.length) {
                 playSpec = { uris: window.KaraokeSpotify.shuffleUris(playlistUris) };
             } else if (playlistUris) {
@@ -6118,7 +6438,7 @@ async function stageSpotifyFiller(forPreload) {
             // v3.9.57: same land-time re-check as the playlist
             // path above, before the play call (skipped while
             // staging a pre-load; the fire re-checks).
-            if (!forPreload && (state.current || state.loadingQueueId)) return null;
+            if (!forPreload && ((state.current && !state.current.onsetFire) || state.loadingQueueId)) return null;
             if (!uris.length) {
                 if (!forPreload) {
                     fillerLog('start skipped', 'reason=no Liked Songs found on this Spotify account; source=' + fillerSourceForLog() + '; filler=spotify');
@@ -6149,7 +6469,12 @@ async function fireSpotifyFiller(staged, fadeMs) {
     if (!staged) return false;
     const client = staged.client;
     const deviceId = staged.deviceId;
-    if (state.current || state.loadingQueueId) return false;
+    // The onset's ending track (onsetFire) does not block the
+    // fire: the SDK device is the filler's own path, and the
+    // fire landing while that track plays out its last audible
+    // seconds is the overlap working as intended. Any other
+    // loaded track, and any load in flight, still block it.
+    if ((state.current && !state.current.onsetFire) || state.loadingQueueId) return false;
     // Fade in from silence once playback starts (v3.9.12).
     spotifyFadeLevel = 0;
     applySpotifyVolume();
@@ -6188,6 +6513,7 @@ async function fireSpotifyFiller(staged, fadeMs) {
     // fallback (the filler identity, as it has always shown).
     state.spotifyFillerLabel = staged.label;
     fillerLog('started', 'source=' + fillerSourceForLog() + '; filler=spotify; identity=' + staged.label + (staged.playlistId ? '; playlist=' + staged.playlistId : ''));
+    fillerLog('audio path', 'filler=spotify; path=Spotify SDK device (its own element in the SDK frame, outside the karaoke Web Audio graph); the karaoke path shares nothing with it, so no karaoke load, play, stop, seek or fade can cut it, and it can sound while a karaoke track plays');
     $('nowLine').textContent = 'Filler music (Spotify): ' + staged.label;
     setFillerStatus('Playing filler (Spotify): ' + staged.label);
     broadcastState();
@@ -7129,11 +7455,13 @@ function wireUI() {
     }
     $('volumeSlider').addEventListener('input', () => {
         state.volume = Number($('volumeSlider').value) / 100;
-        // applyGain / applySpotifyVolume multiply by the current
-        // fade level, so moving the slider mid-fade does not
-        // cancel the fade or jump the volume.
+        // applyGain / applySpotifyVolume / applyFillerGain
+        // multiply by the current fade level, so moving the
+        // slider mid-fade does not cancel the fade or jump the
+        // volume.
         applyGain();
         applySpotifyVolume();
+        applyFillerGain();
         updateVolumeLabels(); // v3.9.52: the percentage readout
     });
     // v3.9.28: filler volume slider (Settings, Filler music).
@@ -7150,6 +7478,7 @@ function wireUI() {
         applySettingsToUI();
         applyGain();
         applySpotifyVolume();
+        applyFillerGain();
     });
     // v3.9.36: filler volume slider in the playback controls,
     // under the karaoke volume slider. Same setting as the
@@ -7160,6 +7489,7 @@ function wireUI() {
         applySettingsToUI();
         applyGain();
         applySpotifyVolume();
+        applyFillerGain();
     });
     // v3.9.36: Start/Stop filler in the playback controls. Same
     // action as the dashboard Start filler button: setFiller is
@@ -7837,6 +8167,16 @@ async function init() {
         pickFillerFolderFile,
         getFadeLevel: () => fadeLevel,
         getSpotifyFadeLevel: () => spotifyFadeLevel,
+        // The filler deck (the second audio path): its own
+        // context/gain, so a test can prove the two paths share
+        // nothing and that karaoke events leave the deck alone.
+        getFillerDeck: () => state.fillerDeck,
+        getLocalFillerFadeLevel: () => localFillerFadeLevel,
+        getFillerAudioInfo: () => ({
+            context: fillerCtx, gain: fillerGainNode,
+            separateContext: !!(fillerCtx && audioCtx && fillerCtx !== audioCtx),
+            gainIsKaraokeGain: !!(fillerGainNode && gainNode && fillerGainNode === gainNode)
+        }),
         spotify: {
             buildAuthUrl: (opts) => window.KaraokeSpotify.buildAuthUrl(opts),
             exchangeCode: (opts) => window.KaraokeSpotify.exchangeCode(opts),
