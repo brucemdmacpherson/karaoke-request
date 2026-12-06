@@ -430,20 +430,48 @@
     // wrapper just waits for the first one's load; a failed load
     // clears the slot so a later start retries it.
     var sdkLoadPromise = null;
+    var sdkScriptEl = null;
 
     function loadSdkShared() {
         if (sdkLoadPromise) return sdkLoadPromise;
         sdkLoadPromise = new Promise(function (resolve, reject) {
             if (typeof window !== 'undefined' && window.Spotify && window.Spotify.Player) { resolve(); return; }
             var done = false;
-            function ok() { if (!done) { done = true; resolve(); } }
-            function fail(msg) { if (!done) { done = true; sdkLoadPromise = null; reject(new Error(msg)); } }
+            var timer = null;
+            function ok() { if (!done) { done = true; if (timer) clearTimeout(timer); resolve(); } }
+            function fail(msg, code) {
+                if (done) return;
+                done = true;
+                if (timer) clearTimeout(timer);
+                sdkLoadPromise = null;
+                // Dec 5, 2026: drop the failed script element
+                // too, and type the rejection (err.code). The
+                // old fail() only cleared the promise slot, so
+                // a retry appended a second element chasing
+                // the same stalled request while the dead one
+                // sat in the page; in Bruce's Dec 5 live test
+                // the first filler attempt of the session hit
+                // this 15 s timer, the song-end retry and a
+                // manual start hit it again identically, and
+                // only a tab reload (which wipes the DOM)
+                // cured it. Removing the element makes a
+                // retry a genuinely fresh fetch, and the code
+                // lets the app classify the failure (healable
+                // SDK load/connect class) instead of matching
+                // the message string.
+                if (s.parentNode) s.parentNode.removeChild(s);
+                if (sdkScriptEl === s) sdkScriptEl = null;
+                var err = new Error(msg);
+                err.code = code;
+                reject(err);
+            }
             window.onSpotifyWebPlaybackSDKReady = ok;
             var s = document.createElement('script');
+            sdkScriptEl = s;
             s.src = SDK_PATH;
-            s.onerror = function () { fail('Could not load the Spotify SDK.'); };
+            s.onerror = function () { fail('Could not load the Spotify SDK.', 'SDK_LOAD_ERROR'); };
             document.head.appendChild(s);
-            setTimeout(function () { fail('Spotify SDK timed out.'); }, 15000);
+            timer = setTimeout(function () { fail('Spotify SDK timed out.', 'SDK_LOAD_TIMEOUT'); }, 15000);
         });
         return sdkLoadPromise;
     }
@@ -458,6 +486,7 @@
         var getOAuthToken = opts.getOAuthToken;
         var volume = (opts.volume === undefined) ? 0.9 : opts.volume;
         var onReady = opts.onReady || function () {};
+        var onNotReady = opts.onNotReady || null;
         var onStateChange = opts.onStateChange || function () {};
         var onError = opts.onError || function () {};
         var player = null;
@@ -486,8 +515,28 @@
             return Promise.resolve();
         }
 
+        // Dec 5, 2026: the vendored SDK's own connect() has
+        // no timeout of its own (it resolves only when its
+        // iframe answers), so the whole connect — the SDK
+        // connect call plus the ready wait — races one
+        // deadline. A wedged iframe now produces a typed
+        // error the app can heal from instead of an await
+        // that never settles.
+        var CONNECT_DEADLINE_MS = 10000;
+
         async function connect() {
             if (player && deviceId) return deviceId;
+            if (player) {
+                // A previous attempt left a player with no
+                // device (its ready never arrived, or it went
+                // not_ready): disconnect it before replacing
+                // it. Overwriting it in place leaked a
+                // connected "Karaoke Player Filler" Connect
+                // device per failed attempt.
+                try { player.disconnect(); } catch (e) {}
+                player = null;
+                deviceId = null;
+            }
             await loadSdk();
             player = new window.Spotify.Player({
                 name: 'Karaoke Player Filler',
@@ -503,23 +552,74 @@
                 deviceId = e.device_id;
                 onReady(deviceId);
             });
-            player.addListener('not_ready', function () { deviceId = null; });
+            player.addListener('not_ready', function () {
+                // Dec 5, 2026: surface the drop. The app
+                // keeps the device id this wrapper handed
+                // out (state.spotifyDeviceId); if only the
+                // wrapper's internal id is nulled here, the
+                // app's fast path keeps handing out the dead
+                // id forever and never reconnects. The
+                // callback gets the id that just dropped so
+                // the app can tell its own device apart from
+                // a stale wrapper's late event.
+                var droppedId = deviceId;
+                deviceId = null;
+                if (onNotReady && droppedId) onNotReady(droppedId);
+            });
             player.addListener('initialization_error', function (e) { onError('initialization_error: ' + (e && e.message ? e.message : '')); });
             player.addListener('authentication_error', function (e) { onError('authentication_error: ' + (e && e.message ? e.message : '')); });
+            player.addListener('account_error', function (e) { onError('account_error: ' + (e && e.message ? e.message : '')); });
+            player.addListener('playback_error', function (e) { onError('playback_error: ' + (e && e.message ? e.message : '')); });
             player.addListener('player_state_changed', function (s) { onStateChange(s); });
-            var ok = await player.connect();
-            if (!ok) throw new Error('Could not connect the Spotify player.');
-            // The 'ready' event delivers the device id; wait
-            // briefly for it before returning.
-            for (var i = 0; i < 50 && !deviceId; i++) {
-                await new Promise(function (r) { setTimeout(r, 100); });
+            var deadlineTimer = null;
+            var deadline = new Promise(function (resolve, reject) {
+                deadlineTimer = setTimeout(function () {
+                    var err = new Error('Spotify player connect timed out.');
+                    err.code = 'SDK_CONNECT_TIMEOUT';
+                    reject(err);
+                }, CONNECT_DEADLINE_MS);
+            });
+            var readyWait = (async function () {
+                var ok = await player.connect();
+                if (!ok) {
+                    var err = new Error('Could not connect the Spotify player.');
+                    err.code = 'SDK_CONNECT_FAILED';
+                    throw err;
+                }
+                // The 'ready' event delivers the device id;
+                // wait briefly for it before returning.
+                for (var i = 0; i < 50 && !deviceId; i++) {
+                    await new Promise(function (r) { setTimeout(r, 100); });
+                }
+                if (!deviceId) {
+                    var err2 = new Error('Spotify player did not become ready.');
+                    err2.code = 'SDK_NOT_READY';
+                    throw err2;
+                }
+                return deviceId;
+            })();
+            var id;
+            try {
+                id = await Promise.race([readyWait, deadline]);
+            } catch (e) {
+                // A failed connect discards the half-built
+                // player (disconnect first): leaving it in
+                // place leaked its Connect device, and the
+                // next attempt must start from a clean slate
+                // anyway (the app's heal rebuilds the whole
+                // wrapper on this failure class).
+                try { player.disconnect(); } catch (e2) {}
+                player = null;
+                deviceId = null;
+                throw e;
+            } finally {
+                if (deadlineTimer) clearTimeout(deadlineTimer);
             }
-            if (!deviceId) throw new Error('Spotify player did not become ready.');
             // Attempt activation as soon as the device exists;
             // if the browser wants a real gesture first, the
             // app re-attempts on pointer/key presses.
             tryActivate();
-            return deviceId;
+            return id;
         }
 
         return {
