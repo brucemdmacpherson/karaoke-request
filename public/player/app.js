@@ -1003,6 +1003,7 @@ function broadcastSong() {
         kind: c.kind,
         artist: c.artist,
         title: c.title,
+        titleCard: c.titleCard || null,
         singer: c.singer,
         nextSinger: nextSingerName(),
         trackId: c.trackId || (c.item && c.item.trackId ? c.item.trackId : null),
@@ -2297,6 +2298,11 @@ async function importXml() {
             if (prevAny.autoAnalysed) rec.autoAnalysed = true;
             const prevVer = Number(prevAny.analysisVersion);
             if (isFinite(prevVer) && prevVer > 0) rec.analysisVersion = Math.floor(prevVer);
+            // The custom title card carries the same way: the
+            // XML has no title-card field, so a Creator-built
+            // track's card would vanish on the first re-import
+            // without this.
+            if (prevAny.titleCard) rec.titleCard = String(prevAny.titleCard);
         }
         if (rec.ostatus === '1') {
             // KCP streaming track: no local file by definition.
@@ -2469,6 +2475,14 @@ function sanitiseTrack(rec) {
         delete out.audioEndMs;
         delete out.audioEndManual;
     }
+    // Custom title card (Karaoke Creator): the host's own
+    // text for the singer display's song-title line, set when
+    // the track was built in the Creator studio. A plain
+    // string, normalised like the other text fields; an empty
+    // or absent card is dropped so the display falls back to
+    // artist - title.
+    if (rec && rec.titleCard) out.titleCard = String(rec.titleCard).slice(0, 200);
+    else delete out.titleCard;
     return out;
 }
 
@@ -3023,6 +3037,7 @@ async function loadTrackLoad(item, autoplay, depth, fadeInMs, fadeOutMs, gen) {
     const current = {
         item, kind: track.kind, trackId: track.id,
         artist: track.artist, title: track.title,
+        titleCard: track.titleCard || '',
         // Waveform row: the stored pitch_key for the KEY readout.
         // No BPM field exists on any track record (see
         // lib/waveform.js), so there is nothing to carry here.
@@ -3500,6 +3515,25 @@ async function pushTrackToServer(track) {
             loadLog('library write-through failed', (track.artist ? track.artist + ' - ' : '') +
                 (track.title || String(track.id)) + ': ' + ((res && res.error) || 'no answer') +
                 '; the backup push will reconcile');
+        }
+    } catch (e) {}
+}
+
+// Mirror an added track into the venue's singer songbook
+// (Karaoke Creator stack): a track added to the DB should be
+// singer-requestable right away, through the server's shared
+// append (same helper the Creator studio's save uses;
+// deduped server-side). Best-effort by design: the track is
+// already in the library when this runs, so a failed append
+// logs and moves on rather than failing the add.
+async function appendSongbookForTrack(track) {
+    try {
+        if (!track || !track.title) return;
+        if (!state.link || typeof state.link.appendSongbook !== 'function') return;
+        const res = await state.link.appendSongbook(track.artist || '', track.title);
+        if (!res || !res.ok) {
+            loadLog('songbook append failed', (track.artist ? track.artist + ' - ' : '') +
+                (track.title || '') + ': ' + ((res && res.error) || 'no answer'));
         }
     } catch (e) {}
 }
@@ -5028,6 +5062,7 @@ async function commitAddTracks() {
         }
         try { await DB.putTrack(sanitiseTrack(track)); } catch (e) { continue; }
         pushTrackToServer(track);
+        appendSongbookForTrack(track);
         state.library.push(track);
         added++;
     }

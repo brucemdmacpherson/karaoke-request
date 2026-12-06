@@ -13,6 +13,7 @@
     <script src="/vendor/tailwind.js"></script>
     <!-- QR code generator for venue QR codes (v3.0) -->
     <script src="/vendor/qrcode.min.js"></script>
+    <script src="/player/lib/creator.js"></script>
     <style>
         .hidden { display: none !important; }
         /* Dashboard layout (v3.0): the page never squeezes below 900px.
@@ -153,6 +154,14 @@
                     <!-- PLAYER PANEL BUTTON (v3.7) - linked karaoke player state -->
                     <button onclick="scrollToPlayerPanel()" class="bg-indigo-600 hover:bg-indigo-500 px-3 py-2 rounded font-semibold shadow-sm text-sm transition flex items-center gap-1">
                         🎛️ Player
+                    </button>
+
+                    <!-- CREATE KARAOKE TRACK (Karaoke Creator): opens the
+                         Creator studio. Every dashboard role can use it
+                         (owner, manager, host), so unlike the Database
+                         menu it is NOT owner-gated and never hidden. -->
+                    <button id="creatorNavBtn" onclick="openCreatorStudio()" class="bg-rose-600 hover:bg-rose-500 px-3 py-2 rounded font-semibold shadow-sm text-sm transition flex items-center gap-1">
+                        🎬 Create Karaoke Track
                     </button>
 
                     <!-- SINGER MODE BUTTON (v2.4) - host adds singers for them -->
@@ -916,6 +925,452 @@
             </div>
         </div>
     </div>
+
+    <!-- CREATOR STUDIO (Karaoke Creator): build a karaoke track
+         from a YouTube link. The server extracts the audio and
+         removes the vocals (jobs, polled below); lyrics come
+         from the token-free source chain (Genius API only when
+         a token is configured); tap sync times them into an
+         LRC; save writes the MP3 + LRC into the karaoke drive
+         folder and creates the library record + songbook entry
+         through the same endpoints the player uses. -->
+    <div id="creatorModal" class="fixed inset-0 bg-black bg-opacity-50 hidden flex items-center justify-center p-4 z-50">
+        <div class="bg-white rounded-xl shadow-xl p-6 w-full max-w-3xl max-h-[90vh] overflow-y-auto text-gray-800">
+            <div class="flex items-start justify-between mb-1">
+                <h2 class="text-xl font-bold">🎬 Create Karaoke Track</h2>
+                <button onclick="closeCreatorStudio()" class="text-gray-400 hover:text-gray-600 text-2xl leading-none px-1" title="Close">&times;</button>
+            </div>
+            <p class="text-sm text-gray-500 mb-4">Paste a YouTube link. The server pulls the audio, you remove the vocals, import or paste the lyrics, tap along to sync them, and save. The finished track lands in this venue's library and singer songbook.</p>
+
+            <label class="block text-sm font-semibold mb-1">1. YouTube link</label>
+            <div class="flex gap-2 mb-1">
+                <input id="creatorUrl" type="text" placeholder="https://www.youtube.com/watch?v=..." class="flex-1 border border-gray-300 rounded-lg px-3 py-2 text-sm">
+                <button id="creatorExtractBtn" onclick="creatorExtract()" class="bg-rose-600 hover:bg-rose-500 text-white px-4 py-2 rounded-lg font-semibold text-sm">Extract audio</button>
+            </div>
+            <p id="creatorStatus" class="text-sm text-gray-500 mb-4"></p>
+
+            <label class="block text-sm font-semibold mb-1">2. Artist and title</label>
+            <div class="flex gap-2 mb-4">
+                <input id="creatorArtist" type="text" placeholder="Artist" class="flex-1 border border-gray-300 rounded-lg px-3 py-2 text-sm">
+                <input id="creatorTitle" type="text" placeholder="Title" class="flex-1 border border-gray-300 rounded-lg px-3 py-2 text-sm">
+            </div>
+
+            <label class="block text-sm font-semibold mb-1">3. Instrumental</label>
+            <div class="flex flex-wrap gap-2 items-center mb-1">
+                <button id="creatorRemoveBtn" onclick="creatorRemoveVocals()" disabled class="bg-indigo-600 hover:bg-indigo-500 disabled:opacity-40 text-white px-4 py-2 rounded-lg font-semibold text-sm">Remove vocals</button>
+                <button id="creatorPreviewSourceBtn" onclick="creatorLoadAudio('source')" disabled class="bg-gray-200 hover:bg-gray-300 disabled:opacity-40 px-3 py-2 rounded-lg font-semibold text-sm">Preview source</button>
+                <button id="creatorPreviewInstBtn" onclick="creatorLoadAudio('instrumental')" disabled class="bg-gray-200 hover:bg-gray-300 disabled:opacity-40 px-3 py-2 rounded-lg font-semibold text-sm">Preview instrumental</button>
+            </div>
+            <label class="flex items-center gap-2 text-sm mb-1 cursor-pointer">
+                <input type="checkbox" id="creatorKaraokeToggle" onchange="creatorKaraokeToggleChanged()" class="w-4 h-4">
+                <span>Source is already a karaoke track <span class="text-gray-500">(skip vocal removal, and auto-sync from the on-screen lyrics)</span></span>
+            </label>
+            <div class="flex flex-wrap gap-2 items-center mb-1">
+                <button id="creatorSkipBtn" onclick="creatorSkipVocals()" disabled class="hidden bg-gray-200 hover:bg-gray-300 disabled:opacity-40 px-3 py-2 rounded-lg font-semibold text-sm">Use extracted audio as the instrumental</button>
+            </div>
+            <audio id="creatorAudio" controls class="w-full mb-4" preload="metadata"></audio>
+
+            <label class="block text-sm font-semibold mb-1">4. Lyrics</label>
+            <div class="flex flex-wrap gap-2 items-center mb-1">
+                <button id="creatorImportBtn" onclick="creatorImportLyrics()" class="bg-teal-600 hover:bg-teal-500 text-white px-4 py-2 rounded-lg font-semibold text-sm">Import lyrics</button>
+                <span id="creatorLyricsSource" class="text-sm text-gray-500"></span>
+            </div>
+            <div class="flex gap-2 mb-1">
+                <input id="creatorGeniusQuery" type="text" placeholder="Genius search (optional): artist title" class="flex-1 border border-gray-300 rounded-lg px-3 py-2 text-sm">
+                <button onclick="creatorGeniusSearch()" class="bg-gray-200 hover:bg-gray-300 px-3 py-2 rounded-lg font-semibold text-sm">Search Genius</button>
+            </div>
+            <div id="creatorGeniusResults" class="mb-1"></div>
+            <textarea id="creatorLyrics" rows="8" placeholder="Imported lyrics land here. You can also paste lyrics in directly, and edit them freely before syncing." class="w-full border border-gray-300 rounded-lg px-3 py-2 text-sm mb-4 font-mono"></textarea>
+
+            <label class="block text-sm font-semibold mb-1">5. Tap sync</label>
+            <p class="text-sm text-gray-500 mb-1">Play the instrumental, then tap (or press Space) as each line starts. Undo fixes a bad tap; Restart clears every stamp.</p>
+            <div class="flex flex-wrap gap-2 items-center mb-1">
+                <button onclick="creatorStartTap()" class="bg-gray-200 hover:bg-gray-300 px-3 py-2 rounded-lg font-semibold text-sm">Start tap sync</button>
+                <button id="creatorAutoSyncBtn" onclick="creatorAutoSync()" class="hidden bg-indigo-600 hover:bg-indigo-500 text-white px-3 py-2 rounded-lg font-semibold text-sm">Auto-sync from video</button>
+                <button id="creatorTapBtn" onclick="creatorTapNow()" disabled class="bg-rose-600 hover:bg-rose-500 disabled:opacity-40 text-white px-6 py-2 rounded-lg font-bold text-sm">TAP</button>
+                <button onclick="creatorUndoTap()" class="bg-gray-200 hover:bg-gray-300 px-3 py-2 rounded-lg font-semibold text-sm">Undo</button>
+                <button onclick="creatorRestartTap()" class="bg-gray-200 hover:bg-gray-300 px-3 py-2 rounded-lg font-semibold text-sm">Restart</button>
+                <span id="creatorTapProgress" class="text-sm text-gray-500"></span>
+            </div>
+            <div id="creatorTapLines" class="border border-gray-200 rounded-lg px-3 py-2 mb-2 text-sm font-mono max-h-40 overflow-y-auto"></div>
+            <label class="block text-sm font-semibold mb-1">Synced lyrics (LRC). Review and edit before saving.</label>
+            <textarea id="creatorLrc" rows="6" class="w-full border border-gray-300 rounded-lg px-3 py-2 text-sm mb-4 font-mono"></textarea>
+
+            <label class="block text-sm font-semibold mb-1">6. Title card</label>
+            <input id="creatorTitleCard" type="text" placeholder="Shown on the singer display (defaults to Artist - Title)" class="w-full border border-gray-300 rounded-lg px-3 py-2 text-sm mb-4">
+
+            <label class="block text-sm font-semibold mb-1">7. Save</label>
+            <div class="flex flex-wrap gap-2 items-center">
+                <button id="creatorSaveBtn" onclick="creatorSave()" disabled class="bg-green-600 hover:bg-green-500 disabled:opacity-40 text-white px-4 py-2 rounded-lg font-semibold text-sm">Save track</button>
+                <span id="creatorSaveStatus" class="text-sm text-gray-500"></span>
+            </div>
+        </div>
+    </div>
+    <script>
+    // Creator studio logic. window.KaraokeCreator is
+    // public/player/lib/creator.js (loaded in the head): link
+    // parsing, the tap-sync session and the LRC builder live
+    // there so they are unit-tested; this block is the wiring.
+    const creatorState = { jobId: null, poll: null, session: null, audioKind: '', saved: false, metaTouched: false, uncertain: new Set(), autoSyncConsumed: true, autoSyncLyrics: '' };
+    function creatorVenuePath(suffix) {
+        return '/api/admin/venues/' + encodeURIComponent(currentActiveVenueData.id) + '/' + suffix;
+    }
+    function creatorSetStatus(msg, isError) {
+        const el = document.getElementById('creatorStatus');
+        el.textContent = msg || '';
+        el.className = 'text-sm mb-4 ' + (isError ? 'text-red-600 font-semibold' : 'text-gray-500');
+    }
+    function openCreatorStudio() {
+        creatorResetStudio();
+        document.getElementById('creatorModal').classList.remove('hidden');
+    }
+    function closeCreatorStudio() {
+        creatorStopPoll();
+        const audio = document.getElementById('creatorAudio');
+        try { audio.pause(); } catch (e) {}
+        if (creatorState.jobId && !creatorState.saved) {
+            adminFetch(creatorVenuePath('creator/jobs/' + encodeURIComponent(creatorState.jobId)), { method: 'DELETE' }).catch(() => {});
+        }
+        creatorState.jobId = null;
+        document.getElementById('creatorModal').classList.add('hidden');
+    }
+    function creatorResetStudio() {
+        creatorStopPoll();
+        creatorState.jobId = null; creatorState.session = null; creatorState.saved = false; creatorState.metaTouched = false;
+        ['creatorUrl', 'creatorArtist', 'creatorTitle', 'creatorLyrics', 'creatorLrc', 'creatorTitleCard', 'creatorGeniusQuery'].forEach(id => { document.getElementById(id).value = ''; });
+        document.getElementById('creatorGeniusResults').innerHTML = '';
+        document.getElementById('creatorTapLines').innerHTML = '';
+        document.getElementById('creatorTapProgress').textContent = '';
+        document.getElementById('creatorLyricsSource').textContent = '';
+        document.getElementById('creatorSaveStatus').textContent = '';
+        document.getElementById('creatorRemoveBtn').disabled = true;
+        document.getElementById('creatorPreviewSourceBtn').disabled = true;
+        document.getElementById('creatorPreviewInstBtn').disabled = true;
+        document.getElementById('creatorSaveBtn').disabled = true;
+        document.getElementById('creatorTapBtn').disabled = true;
+        document.getElementById('creatorKaraokeToggle').checked = false;
+        document.getElementById('creatorSkipBtn').classList.add('hidden');
+        document.getElementById('creatorAutoSyncBtn').classList.add('hidden');
+        creatorState.uncertain = new Set();
+        creatorState.autoSyncConsumed = true;
+        creatorState.autoSyncLyrics = '';
+        const audio = document.getElementById('creatorAudio');
+        audio.removeAttribute('src'); audio.load();
+        creatorSetStatus('');
+    }
+    ['creatorArtist', 'creatorTitle'].forEach(id => {
+        document.addEventListener('input', (e) => { if (e.target && e.target.id === id) creatorState.metaTouched = true; });
+    });
+    function creatorStopPoll() {
+        if (creatorState.poll) { clearInterval(creatorState.poll); creatorState.poll = null; }
+    }
+    async function creatorExtract() {
+        const url = document.getElementById('creatorUrl').value.trim();
+        if (!window.KaraokeCreator || !KaraokeCreator.isYouTubeUrl(url)) {
+            creatorSetStatus('That does not look like a YouTube link.', true);
+            return;
+        }
+        creatorSetStatus('Starting extraction on the server...');
+        const res = await adminFetch(creatorVenuePath('creator/jobs'), {
+            method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ url })
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) { creatorSetStatus(data.error || 'Extraction could not be started.', true); return; }
+        creatorState.jobId = data.job.id;
+        creatorState.saved = false;
+        creatorPollStart();
+    }
+    function creatorPollStart() {
+        creatorStopPoll();
+        creatorState.poll = setInterval(creatorPollOnce, 1200);
+        creatorPollOnce();
+    }
+    async function creatorPollOnce() {
+        if (!creatorState.jobId) { creatorStopPoll(); return; }
+        const res = await adminFetch(creatorVenuePath('creator/jobs/' + encodeURIComponent(creatorState.jobId)));
+        if (!res.ok) { creatorStopPoll(); return; }
+        const data = await res.json().catch(() => ({}));
+        const job = data.job;
+        if (!job) { creatorStopPoll(); return; }
+        if (job.status === 'error') {
+            creatorStopPoll();
+            creatorSetStatus(job.error || 'The Creator job failed.', true);
+            return;
+        }
+        if (job.step === 'extract' || job.status === 'extracting') { creatorSetStatus('Extracting the audio on the server...'); return; }
+        if (job.step === 'separate' || job.status === 'separating') { creatorSetStatus('Removing the vocals on the server. This is the slow step (quality model).'); return; }
+        if (job.step === 'autosync' || job.status === 'autosyncing') { creatorSetStatus('Reading the on-screen lyrics off the video (frame sampling + OCR)...'); return; }
+        creatorStopPoll();
+        if (job.autoSync && !creatorState.autoSyncConsumed) creatorConsumeAutoSync(job.autoSync);
+        if (!creatorState.metaTouched) {
+            document.getElementById('creatorArtist').value = job.artist || '';
+            document.getElementById('creatorTitle').value = job.title || '';
+            if (!document.getElementById('creatorTitleCard').value) {
+                document.getElementById('creatorTitleCard').value = ((job.artist || '') + (job.artist && job.title ? ' - ' : '') + (job.title || '')).trim();
+            }
+        }
+        document.getElementById('creatorRemoveBtn').disabled = !job.hasSource;
+        document.getElementById('creatorPreviewSourceBtn').disabled = !job.hasSource;
+        document.getElementById('creatorPreviewInstBtn').disabled = !job.hasInstrumental;
+        document.getElementById('creatorSaveBtn').disabled = !job.hasInstrumental;
+        document.getElementById('creatorSkipBtn').disabled = !job.hasSource;
+        if (job.hasInstrumental) {
+            creatorSetStatus('Instrumental ready. Import the lyrics, tap sync, and save.');
+            creatorLoadAudio('instrumental');
+        } else {
+            creatorSetStatus('Audio extracted. Press Remove vocals when you are ready.');
+            creatorLoadAudio('source');
+        }
+    }
+    async function creatorRemoveVocals() {
+        if (!creatorState.jobId) return;
+        creatorSetStatus('Starting vocal removal...');
+        const res = await adminFetch(creatorVenuePath('creator/jobs/' + encodeURIComponent(creatorState.jobId) + '/remove-vocals'), { method: 'POST' });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) { creatorSetStatus(data.error || 'Vocal removal could not be started.', true); return; }
+        creatorPollStart();
+    }
+    function creatorKaraokeToggleChanged() {
+        const on = document.getElementById('creatorKaraokeToggle').checked;
+        document.getElementById('creatorSkipBtn').classList.toggle('hidden', !on);
+        document.getElementById('creatorAutoSyncBtn').classList.toggle('hidden', !on);
+    }
+    async function creatorSkipVocals() {
+        if (!creatorState.jobId) return;
+        const res = await adminFetch(creatorVenuePath('creator/jobs/' + encodeURIComponent(creatorState.jobId) + '/skip-vocals'), { method: 'POST' });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) { creatorSetStatus(data.error || 'Skip could not be applied.', true); return; }
+        creatorSetStatus('Using the extracted audio as the instrumental. Import the lyrics, then auto-sync or tap sync.');
+        creatorPollStart();
+    }
+    async function creatorAutoSync() {
+        if (!creatorState.jobId) { creatorSetStatus('Extract a track first.', true); return; }
+        const lyrics = document.getElementById('creatorLyrics').value;
+        if (!lyrics.trim()) { creatorSetStatus('Import or paste the lyrics first: auto-sync times the known lines, it does not read the words off the screen.', true); return; }
+        creatorState.autoSyncLyrics = lyrics;
+        creatorState.autoSyncConsumed = false;
+        const res = await adminFetch(creatorVenuePath('creator/jobs/' + encodeURIComponent(creatorState.jobId) + '/auto-sync'), {
+            method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ lyrics })
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) { creatorState.autoSyncConsumed = true; creatorSetStatus(data.error || 'Auto-sync could not be started.', true); return; }
+        creatorPollStart();
+    }
+    // Load a finished auto-sync draft into the tap editor:
+    // the session is rebuilt from the exact lyrics the server
+    // matched against, the matched stamps land on their
+    // lines, and lines the video never showed confidently
+    // are flagged (the ⚠ rows) for the host to tap by hand.
+    function creatorConsumeAutoSync(autoSync) {
+        creatorState.autoSyncConsumed = true;
+        if (!autoSync.usable) {
+            creatorSetStatus('Auto-sync could not read enough lyric lines off the video. Tap sync is unchanged, nothing was lost.', true);
+            return;
+        }
+        const session = KaraokeCreator.createTapSession(creatorState.autoSyncLyrics || document.getElementById('creatorLyrics').value);
+        Object.keys(autoSync.stamps || {}).forEach(k => { session.stamps[k] = autoSync.stamps[k]; });
+        creatorState.session = session;
+        creatorState.uncertain = new Set(autoSync.unmatchedLines || []);
+        document.getElementById('creatorTapBtn').disabled = false;
+        creatorRenderTap();
+        creatorRefreshLrc();
+        const extra = (autoSync.unmatchedOcr && autoSync.unmatchedOcr.length)
+            ? ' ' + autoSync.unmatchedOcr.length + ' on-screen line(s) could not be matched to the lyrics and were ignored.'
+            : '';
+        creatorSetStatus('Auto-sync draft loaded: ' + autoSync.matched.length + ' lines timed from the video. Lines marked ⚠ were not found on screen; play through and tap those by hand, then save.' + extra);
+    }
+    async function creatorLoadAudio(kind) {
+        if (!creatorState.jobId) return;
+        const res = await adminFetch(creatorVenuePath('creator/jobs/' + encodeURIComponent(creatorState.jobId) + '/file/' + kind));
+        if (!res.ok) { creatorSetStatus('That audio is not ready yet.', true); return; }
+        const blob = await res.blob();
+        const audio = document.getElementById('creatorAudio');
+        if (audio.dataset.blobUrl) URL.revokeObjectURL(audio.dataset.blobUrl);
+        const objUrl = URL.createObjectURL(blob);
+        audio.dataset.blobUrl = objUrl;
+        audio.src = objUrl;
+        creatorState.audioKind = kind;
+    }
+    async function creatorImportLyrics() {
+        const artist = document.getElementById('creatorArtist').value.trim();
+        const title = document.getElementById('creatorTitle').value.trim();
+        const src = document.getElementById('creatorLyricsSource');
+        src.textContent = 'Searching for lyrics...';
+        const res = await adminFetch(creatorVenuePath('creator/lyrics/fetch'), {
+            method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ artist, title })
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+            src.textContent = (data.error || 'Lyrics could not be fetched.') + ' Paste them in below instead.';
+            return;
+        }
+        document.getElementById('creatorLyrics').value = data.lyrics;
+        src.textContent = 'Lyrics from ' + data.source + (data.sourceUrl ? ' (' + data.sourceUrl + ')' : '') + '. Edit freely before syncing.';
+    }
+    async function creatorGeniusSearch() {
+        const q = document.getElementById('creatorGeniusQuery').value.trim() ||
+            (document.getElementById('creatorArtist').value.trim() + ' ' + document.getElementById('creatorTitle').value.trim()).trim();
+        const box = document.getElementById('creatorGeniusResults');
+        box.innerHTML = '';
+        if (!q) { box.innerHTML = '<p class="text-sm text-gray-500">Type a search first.</p>'; return; }
+        const res = await adminFetch(creatorVenuePath('creator/genius/search') + '?q=' + encodeURIComponent(q));
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) { box.innerHTML = '<p class="text-sm text-red-600">' + (data.error || 'Genius search failed.') + '</p>'; return; }
+        if (!data.configured) {
+            box.innerHTML = '<p class="text-sm text-gray-500">Genius search needs a Genius API token on the server, and none is configured. Use Import lyrics above (it searches the web without a token) or paste the lyrics.</p>';
+            return;
+        }
+        if (!data.results.length) { box.innerHTML = '<p class="text-sm text-gray-500">No Genius results for that search.</p>'; return; }
+        data.results.forEach(r => {
+            const b = document.createElement('button');
+            b.className = 'block w-full text-left px-3 py-2 mb-1 bg-gray-100 hover:bg-gray-200 rounded-lg text-sm font-medium';
+            b.textContent = r.artist + ' - ' + r.title;
+            b.onclick = () => creatorGeniusPick(r.url);
+            box.appendChild(b);
+        });
+    }
+    async function creatorGeniusPick(url) {
+        const res = await adminFetch(creatorVenuePath('creator/genius/lyrics'), {
+            method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ url })
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+            document.getElementById('creatorLyricsSource').textContent = data.error || 'That Genius page could not be imported.';
+            return;
+        }
+        document.getElementById('creatorLyrics').value = data.lyrics;
+        document.getElementById('creatorLyricsSource').textContent = 'Lyrics from Genius (' + url + '). Edit freely before syncing.';
+    }
+    function creatorStartTap() {
+        const text = document.getElementById('creatorLyrics').value;
+        if (!text.trim()) { creatorSetStatus('Import or paste the lyrics first.', true); return; }
+        creatorState.session = KaraokeCreator.createTapSession(text);
+        creatorState.uncertain = new Set();
+        document.getElementById('creatorTapBtn').disabled = false;
+        creatorRenderTap();
+        creatorRefreshLrc();
+    }
+    function creatorTapNow() {
+        const s = creatorState.session;
+        if (!s) return;
+        const audio = document.getElementById('creatorAudio');
+        const idx = KaraokeCreator.tap(s, audio.currentTime || 0);
+        if (idx < 0) return;
+        creatorState.uncertain.delete(idx);
+        creatorRenderTap();
+        creatorRefreshLrc();
+    }
+    function creatorUndoTap() {
+        const s = creatorState.session;
+        if (!s) return;
+        KaraokeCreator.undoTap(s);
+        creatorRenderTap();
+        creatorRefreshLrc();
+    }
+    function creatorRestartTap() {
+        if (!creatorState.session) return;
+        creatorState.session = KaraokeCreator.createTapSession(document.getElementById('creatorLyrics').value);
+        creatorState.uncertain = new Set();
+        creatorRenderTap();
+        creatorRefreshLrc();
+    }
+    function creatorRenderTap() {
+        const s = creatorState.session;
+        const box = document.getElementById('creatorTapLines');
+        if (!s) { box.innerHTML = ''; return; }
+        const next = KaraokeCreator.nextTapIndex(s);
+        box.innerHTML = s.lines.map((line, i) => {
+            const stamp = s.stamps[i] === null ? '' : KaraokeCreator.formatLrcTime(s.stamps[i]);
+            const cls = i === next ? 'bg-rose-100 font-bold' : (s.stamps[i] === null ? 'text-gray-400' : '');
+            const flag = creatorState.uncertain.has(i) ? ' ⚠' : '';
+            return '<div class="px-1 ' + cls + '">' + (stamp ? stamp + ' ' : '') + escapeHTML(line || ' ') + flag + '</div>';
+        }).join('');
+        const p = KaraokeCreator.tapProgress(s);
+        document.getElementById('creatorTapProgress').textContent = p.stamped + ' of ' + p.total + ' lines stamped';
+    }
+    function creatorRefreshLrc() {
+        const s = creatorState.session;
+        if (!s) return;
+        const out = KaraokeCreator.buildLrc(s, {
+            artist: document.getElementById('creatorArtist').value.trim(),
+            title: document.getElementById('creatorTitle').value.trim()
+        });
+        document.getElementById('creatorLrc').value = out.lrc;
+    }
+    document.addEventListener('keydown', (e) => {
+        if (e.code !== 'Space') return;
+        if (document.getElementById('creatorModal').classList.contains('hidden')) return;
+        if (!creatorState.session) return;
+        const t = e.target;
+        if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT' || t.isContentEditable)) return;
+        e.preventDefault();
+        creatorTapNow();
+    });
+    async function creatorSave() {
+        const status = document.getElementById('creatorSaveStatus');
+        const artist = document.getElementById('creatorArtist').value.trim();
+        const title = document.getElementById('creatorTitle').value.trim();
+        const lrc = document.getElementById('creatorLrc').value.trim();
+        if (!creatorState.jobId) { status.textContent = 'Extract a track first.'; return; }
+        if (!artist || !title) { status.textContent = 'Artist and title are required.'; return; }
+        if (!lrc) { status.textContent = 'Sync the lyrics first (the LRC box is empty).'; return; }
+        if (!window.showDirectoryPicker) { status.textContent = 'This browser cannot write to the karaoke drive (Chrome is required).'; return; }
+        status.textContent = 'Fetching the instrumental from the server...';
+        const res = await adminFetch(creatorVenuePath('creator/jobs/' + encodeURIComponent(creatorState.jobId) + '/file/instrumental'));
+        if (!res.ok) { status.textContent = 'The instrumental is not ready yet.'; return; }
+        const mp3 = await res.blob();
+        let dir;
+        try {
+            dir = await window.showDirectoryPicker({ mode: 'readwrite' });
+        } catch (e) {
+            status.textContent = 'Save cancelled (no drive folder picked).';
+            return;
+        }
+        const base = KaraokeCreator.trackFileBase(artist, title);
+        try {
+            const mp3Handle = await dir.getFileHandle(base + '.mp3', { create: true });
+            const w1 = await mp3Handle.createWritable();
+            await w1.write(mp3); await w1.close();
+            const lrcHandle = await dir.getFileHandle(base + '.lrc', { create: true });
+            const w2 = await lrcHandle.createWritable();
+            await w2.write(lrc + '\n'); await w2.close();
+        } catch (e) {
+            status.textContent = 'Writing to the drive folder failed: ' + e.message;
+            return;
+        }
+        const audio = document.getElementById('creatorAudio');
+        const titleCard = document.getElementById('creatorTitleCard').value.trim();
+        const record = {
+            id: 'local:' + Date.now().toString(36) + Math.random().toString(36).slice(2, 7),
+            lyrxId: '', artist, title, genre: '', notes: '', kind: 'audio', origin: 'added',
+            lyrxAlbum: '', lyrxTrack: '', lyrxPath: '', lyrxPitchKey: '',
+            durationMs: (creatorState.audioKind === 'instrumental' && isFinite(audio.duration) && audio.duration > 0) ? Math.round(audio.duration * 1000) : -1,
+            explicit: false, ostatus: '', mediatype: '', missing: false, pathResolved: '', edited: false,
+            _rel: [base + '.mp3']
+        };
+        if (titleCard) record.titleCard = titleCard;
+        status.textContent = 'Files saved. Adding the track to the library...';
+        const up = await adminFetch(creatorVenuePath('player-backup-track'), {
+            method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ track: record })
+        });
+        if (!up.ok) {
+            const d = await up.json().catch(() => ({}));
+            status.textContent = 'Files are on the drive, but the library record failed: ' + (d.error || up.status) + ' (the library backup may not exist yet; open the player once so it syncs, then save again).';
+            return;
+        }
+        creatorState.saved = true;
+        const sb = await adminFetch(creatorVenuePath('songbook/append'), {
+            method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ artist, title })
+        });
+        const sbd = await sb.json().catch(() => ({}));
+        let sbMsg = 'Songbook: not updated.';
+        if (sb.ok && sbd.added) sbMsg = 'Added to the singer songbook too.';
+        else if (sb.ok && sbd.reason === 'duplicate') sbMsg = 'Already in the singer songbook.';
+        else if (sb.ok && sbd.reason === 'library-catalog') sbMsg = 'This venue has no separate songbook, so singers already find it in the library.';
+        status.textContent = 'Saved: ' + base + '.mp3 + .lrc are on the drive and the track is in the library. ' + sbMsg;
+        creatorSetStatus('Track created. You can close the studio.');
+    }
+    </script>
 
     <!-- SHOW MODE PROMPT (PR 2 of the queue redesign): shown
          once, the first time an unattached song is added while

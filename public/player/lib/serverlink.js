@@ -310,6 +310,29 @@
             return { ok: true, created: !!data.created };
         }
 
+        // Append one song to the venue's singer songbook (the
+        // server's shared append: deduped on folded
+        // artist+title; a venue whose catalog is the library
+        // itself answers added:false, which is fine). Used by
+        // the Add to Karaoke Track DB flow so a track the host
+        // adds mid-show is singer-requestable right away, the
+        // same landing spot the Creator studio's save uses.
+        async function appendSongbook(artist, title) {
+            var res;
+            try {
+                res = await adminFetch(venuePath('/songbook/append'), {
+                    method: 'POST',
+                    body: JSON.stringify({ artist: artist || '', title: title || '' })
+                });
+            } catch (e) {
+                return { ok: false, error: e && e.message ? e.message : String(e) };
+            }
+            if (res.status === 401) return { ok: false, error: 'unauthorized' };
+            if (res.status !== 200) return { ok: false, error: (res.data && res.data.error) || res.error || 'songbook append failed' };
+            var data = res.data || {};
+            return { ok: true, added: !!data.added, reason: data.reason || '' };
+        }
+
         // Bulk transfers run in the background so show commands can
         // still wake the poll while a catalog or backup chunk is pending.
         async function pushPendingUploads() {
@@ -425,6 +448,7 @@
             pushBackupNow: pushBackup,
             pushDuration: pushDuration,
             pushTrack: pushTrack,
+            appendSongbook: appendSongbook,
             fetchBackup: fetchBackup,
             adminFetch: adminFetch
         };
