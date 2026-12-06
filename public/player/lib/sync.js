@@ -17,7 +17,7 @@
 //                   System sync slider still starts at / displays
 //                   0; the base sits underneath it.
 // Effective offset = base + system + track. Each slider is
-// -300..+300 ms; the base is outside those clamps.
+// -3000..+3000 ms; the base is outside those clamps.
 //
 // Sign convention: a POSITIVE offset means the graphics are
 // rendered LATER relative to the audio. The graphics clock is
@@ -36,8 +36,8 @@
 })(typeof self !== 'undefined' ? self : this, function () {
     'use strict';
 
-    var MIN_MS = -300;
-    var MAX_MS = 300;
+    var MIN_MS = -3000;
+    var MAX_MS = 3000;
 
     // The baked-in global lyrics correction (see the header):
     // +200 ms on every track, measured live by Bruce
@@ -60,8 +60,8 @@
 
     function effectiveOffsetMs(trackValue, systemValue) {
         // Each input is clamped to the slider range; the sum is
-        // deliberately NOT clamped, so +300 track and +300 system
-        // really do shift by 600 ms.
+        // deliberately NOT clamped, so +3000 track and +3000 system
+        // really do shift by 6000 ms.
         return clampOffsetMs(trackValue) + clampOffsetMs(systemValue);
     }
 

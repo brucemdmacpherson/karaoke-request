@@ -14,11 +14,18 @@
 // player commands at the player queue, so nothing could reach
 // the entry in st.queue.
 //
-// The fix: with the player on, add-from-history routes the song
-// to the player (pending list + accept-request command, exactly
-// like a dashboard Accept), reusing the remembered pick when
-// there is one; orphans already in the local queue are listed
-// by GET /api/queue and can be sent to the player or removed.
+// The fix (v3.9.42): with the player on, add-from-history routes
+// the song to the player instead of the local queue, reusing
+// the remembered pick when there is one; orphans already in
+// the local queue are listed by GET /api/queue and can be sent
+// to the player or removed.
+//
+// PR 1 of the queue redesign (direct insert): the routing is
+// no longer a pending list + accept-request command. The song
+// writes straight into the shared player queue file at
+// submission, with the remembered pick silently attached; the
+// assertions below follow that model (visible in the player
+// queue at once, no pending entry, no accept command).
 //
 // v3.9.50 correction: there is NO separate dashboard section
 // for those local-queue entries. fetchQueue() in admin.html
@@ -145,39 +152,27 @@ test('add from history with the player on reaches the player, not the local queu
     assert.equal(r.status, 200, 'add from history succeeds: ' + JSON.stringify(r.data));
     assert.equal(r.data.via, 'player', 'with the player on the song goes via the player: ' + JSON.stringify(r.data));
     assert.equal(r.data.needsPick, false, 'the remembered pick supplies the track: ' + JSON.stringify(r.data));
-    assert.ok(r.data.requestId, 'a pending request id comes back');
+    assert.ok(r.data.queueId, 'the shared-queue row id comes back');
+    const addedQueueId = r.data.queueId;
 
     // No phantom: the local queue must NOT hold it.
     r = await api('GET', '/api/queue', { token: ownerToken });
     assert.equal(r.status, 200);
     assert.ok(!r.data.some((q) => q.title === 'Dancing Queen'), 'local queue has no phantom entry: ' + JSON.stringify(r.data));
 
-    // It IS in the pending list (Needs Attention) with the
-    // picked track, and the accept-request command carries it.
-    r = await api('GET', inboxPath(), { token: ownerToken });
-    assert.equal(r.status, 200);
-    const req = (r.data.requests || []).find((x) => x.title === 'Dancing Queen');
-    assert.ok(req, 'pending list holds the song: ' + JSON.stringify(r.data.requests));
-    assert.equal(req.trackId, 'lyrx:6', 'pending entry carries the remembered track');
-    const cmd = (r.data.commands || []).find((c) => c.type === 'accept-request' && c.requestId === req.id);
-    assert.ok(cmd, 'accept-request command queued: ' + JSON.stringify(r.data.commands));
-    assert.equal(cmd.trackId, 'lyrx:6');
-
-    // Simulate the player adding it (sync its queue, ack the
-    // request) and confirm the dashboard mirror shows it.
-    r = await api('POST', venuePath('player-sync'), {
-        token: ownerToken,
-        body: { queue: [{ queueId: 'q1', trackId: 'lyrx:6', artist: 'ABBA', title: 'Dancing Queen', singer: 'Dave Allen', kind: 'cdg', rotation: 1, paused: false, pitch: 0 }] },
-    });
-    assert.equal(r.status, 200);
-    r = await api('POST', venuePath('player-ack'), { token: ownerToken, body: { requestIds: [req.id], commandIds: [cmd.id] } });
-    assert.equal(r.status, 200);
+    // It IS in the shared player queue at once, with the
+    // remembered track attached, and there is no pending entry
+    // and no accept-request command for it.
     r = await api('GET', playerPath(), { token: ownerToken });
     assert.equal(r.status, 200);
-    assert.ok((r.data.queue || []).some((q) => q.title === 'Dancing Queen' && q.singer === 'Dave Allen'),
-        'player queue (dashboard mirror) shows the song: ' + JSON.stringify(r.data.queue));
+    const row = (r.data.queue || []).find((q) => q.title === 'Dancing Queen' && q.singer === 'Dave Allen');
+    assert.ok(row, 'player queue (dashboard mirror) shows the song at once: ' + JSON.stringify(r.data.queue));
+    assert.equal(row.trackId, 'lyrx:6', 'the row carries the remembered track');
+    assert.equal(row.queueId, addedQueueId, 'the row in the file is the row the insert returned');
     r = await api('GET', inboxPath(), { token: ownerToken });
-    assert.ok(!(r.data.requests || []).some((x) => x.title === 'Dancing Queen'), 'acked out of the pending list');
+    assert.equal(r.status, 200);
+    assert.ok(!(r.data.requests || []).some((x) => x.title === 'Dancing Queen'), 'nothing waits in a pending list');
+    assert.ok(!(r.data.commands || []).some((c) => c.type === 'accept-request'), 'no accept-request command was queued');
 });
 
 test('the singer duplicate check agrees with the visible queue, and the song can be removed and re-added', async () => {
@@ -200,27 +195,31 @@ test('the singer duplicate check agrees with the visible queue, and the song can
     assert.match(r.data.error, /already has that song in the queue/);
 
     // Remove it the way the dashboard does in mirror mode
-    // (queue-remove player command), the player applies it,
-    // and the song is gone everywhere and re-addable.
-    r = await api('POST', venuePath('player-command'), { token: ownerToken, body: { type: 'queue-remove', queueId: 'q1' } });
+    // (queue-remove player command, applied to the shared file
+    // at command time), and the song is gone everywhere and
+    // re-addable.
+    r = await api('GET', playerPath(), { token: ownerToken });
+    const dq = (r.data.queue || []).find((q) => q.title === 'Dancing Queen');
+    assert.ok(dq, 'the song is in the shared queue before removal');
+    r = await api('POST', venuePath('player-command'), { token: ownerToken, body: { type: 'queue-remove', queueId: dq.queueId } });
     assert.equal(r.status, 200, 'dashboard remove queues the command: ' + JSON.stringify(r.data));
-    r = await api('POST', venuePath('player-sync'), { token: ownerToken, body: { queue: [] } });
-    assert.equal(r.status, 200);
     r = await api('GET', playerPath(), { token: ownerToken });
     assert.ok(!(r.data.queue || []).some((q) => q.title === 'Dancing Queen'), 'player queue no longer has it');
     r = await api('POST', '/api/request', {
         body: { name: 'Dave Allen', initials: 'DA', singers: 1, pitch: 0, artist: 'ABBA', title: 'Dancing Queen', venueId, code: venueCode },
     });
     assert.equal(r.status, 200, 're-adding after removal works: ' + JSON.stringify(r.data));
-    // Clean up the re-added inbox request so later tests start clean.
-    const inbox = await api('GET', '/api/inbox', { token: ownerToken });
-    const item = (inbox.data || []).find((q) => q.title === 'Dancing Queen');
-    if (item) await api('POST', `/api/inbox/${item.id}/dismiss`, { token: ownerToken });
-    const mamma = (inbox.data || []).find((q) => q.title === 'Mamma Mia');
-    if (mamma) await api('POST', `/api/inbox/${mamma.id}/dismiss`, { token: ownerToken });
+    assert.equal(r.data.status, 'queued', 'the re-add direct-inserts: ' + JSON.stringify(r.data));
+    // Clean up the re-added row and the other direct-inserted
+    // request so later tests start clean (both live in the
+    // shared player queue now, not the inbox).
+    r = await api('GET', playerPath(), { token: ownerToken });
+    for (const q of (r.data.queue || []).filter((x) => x.singer === 'Dave Allen')) {
+        await api('POST', venuePath('player-command'), { token: ownerToken, body: { type: 'queue-remove', queueId: q.queueId } });
+    }
 });
 
-test('add from history with no remembered pick lands visibly in Needs Attention, not in a hidden list', async () => {
+test('add from history with no remembered pick lands in the player queue unattached, not in a hidden list', async () => {
     // Erin never sang this song: no remembered pick, no track.
     let r = await api('POST', '/api/queue/add-from-history', {
         token: ownerToken,
@@ -231,14 +230,17 @@ test('add from history with no remembered pick lands visibly in Needs Attention,
     assert.equal(r.data.needsPick, true, 'no version attached yet: ' + JSON.stringify(r.data));
     r = await api('GET', '/api/queue', { token: ownerToken });
     assert.ok(!r.data.some((q) => q.title === 'Waterloo'), 'no phantom in the local queue');
+    r = await api('GET', playerPath(), { token: ownerToken });
+    const row = (r.data.queue || []).find((q) => q.title === 'Waterloo');
+    assert.ok(row, 'the song is visible in the shared player queue: ' + JSON.stringify(r.data.queue));
+    assert.equal(row.trackId, null, 'the row is unattached (trackId null)');
     r = await api('GET', inboxPath(), { token: ownerToken });
-    const req = (r.data.requests || []).find((x) => x.title === 'Waterloo');
-    assert.ok(req, 'the song is visible in Needs Attention: ' + JSON.stringify(r.data.requests));
-    // The host can clear it from there.
-    r = await api('POST', venuePath('player-dismiss-request'), { token: ownerToken, body: { requestId: req.id } });
-    assert.equal(r.status, 200, 'dismiss works: ' + JSON.stringify(r.data));
-    r = await api('GET', inboxPath(), { token: ownerToken });
-    assert.ok(!(r.data.requests || []).some((x) => x.title === 'Waterloo'), 'dismissed from Needs Attention');
+    assert.ok(!(r.data.requests || []).some((x) => x.title === 'Waterloo'), 'nothing waits in a pending list');
+    // The host can clear it from the queue.
+    r = await api('POST', venuePath('player-command'), { token: ownerToken, body: { type: 'queue-remove', queueId: row.queueId } });
+    assert.equal(r.status, 200, 'remove works: ' + JSON.stringify(r.data));
+    r = await api('GET', playerPath(), { token: ownerToken });
+    assert.ok(!(r.data.queue || []).some((q) => q.title === 'Waterloo'), 'removed from the player queue');
 });
 
 test('the dashboard has no separate orphan section: local entries merge into Tonight\'s Rotation', async () => {
@@ -287,18 +289,21 @@ test('a pre-existing local-queue entry is part of the single Tonight\'s Rotation
     assert.ok(orphan, 'GET /api/queue lists the entry fetchQueue merges into Tonight\'s Rotation: ' + JSON.stringify(r.data));
 
     // Send it to the player: it leaves the local queue and
-    // joins the pending list with the picked track.
+    // direct-inserts into the shared player queue with the
+    // picked track attached.
     r = await api('POST', `/api/queue/${orphan.id}/send-to-player`, { token: ownerToken, body: { trackId: 'lyrx:9' } });
     assert.equal(r.status, 200, 'send to player succeeds: ' + JSON.stringify(r.data));
-    assert.ok(r.data.requestId);
+    assert.ok(r.data.queueId, 'the shared-queue row id comes back');
+    assert.equal(r.data.needsPick, false);
     r = await api('GET', '/api/queue', { token: ownerToken });
     assert.ok(!r.data.some((q) => q.title === 'Fernando'), 'orphan left the local queue');
+    r = await api('GET', playerPath(), { token: ownerToken });
+    const sent = (r.data.queue || []).find((q) => q.title === 'Fernando');
+    assert.ok(sent, 'orphan is in the shared player queue: ' + JSON.stringify(r.data.queue));
+    assert.equal(sent.trackId, 'lyrx:9');
     r = await api('GET', inboxPath(), { token: ownerToken });
-    const req = (r.data.requests || []).find((x) => x.title === 'Fernando');
-    assert.ok(req, 'orphan is in the pending list: ' + JSON.stringify(r.data.requests));
-    assert.equal(req.trackId, 'lyrx:9');
-    const cmd = (r.data.commands || []).find((c) => c.type === 'accept-request' && c.requestId === req.id);
-    assert.ok(cmd && cmd.trackId === 'lyrx:9', 'accept-request carries the track');
+    assert.ok(!(r.data.requests || []).some((x) => x.title === 'Fernando'), 'nothing waits in a pending list');
+    assert.ok(!(r.data.commands || []).some((c) => c.type === 'accept-request'), 'no accept-request command was queued');
 
     // A second orphan can be cleared outright.
     r = await api('POST', venuePath('player-disable'), { token: ownerToken, body: {} });
@@ -317,8 +322,8 @@ test('a pre-existing local-queue entry is part of the single Tonight\'s Rotation
     assert.equal(r.status, 200, 'local remove clears the orphan: ' + JSON.stringify(r.data));
     r = await api('GET', '/api/queue', { token: ownerToken });
     assert.ok(!r.data.some((q) => q.title === 'Gimme! Gimme! Gimme!'), 'orphan gone from the local queue');
-    // And the sent-to-player orphan can be dismissed too.
-    r = await api('POST', venuePath('player-dismiss-request'), { token: ownerToken, body: { requestId: req.id } });
+    // And the sent-to-player row can be removed from the queue too.
+    r = await api('POST', venuePath('player-command'), { token: ownerToken, body: { type: 'queue-remove', queueId: sent.queueId } });
     assert.equal(r.status, 200);
 });
 

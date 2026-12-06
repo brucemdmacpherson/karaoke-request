@@ -1809,10 +1809,32 @@ function defaultPlayerState(venue) {
         venueCode: venue.code || '',
         updatedAt: new Date().toISOString(),
         lastSeen: null,
+        // PR 2 of the queue redesign: fresh player presence is
+        // a heartbeat, not the sticky browserPlayer flag. The
+        // player's existing polls (player-inbox, player-sync)
+        // stamp playerHeartbeatAt server-side; presence is
+        // "a heartbeat within PLAYER_PRESENCE_MS".
+        playerHeartbeatAt: null,
+        // Per-venue show mode: '' (unset), 'player' (built-in
+        // player), or 'dashboard' (dashboard only, no built-in
+        // player). Stored here, in the venue's player state,
+        // so it is server-side and per-venue.
+        showMode: '',
+        // The one-time no-player prompt latches here: it fires
+        // once per mode-unset period, and setting the mode back
+        // to unset (via the show-mode endpoint) re-arms it.
+        showPromptLatched: false,
         queue: [],
         nowPlaying: null,
         pitch: 0,
         currentRotation: 1,
+        // Direct-insert queue ids (see directInsertPlayerQueue):
+        // the server mints queueIds into the shared file, so it
+        // keeps its own counter here, seeded past any id the
+        // player already used (the player's boot adoption
+        // recomputes its counter from the file the same way).
+        queueCounter: 1,
+        lastAddedQueueId: null,
         sung: [],
         pendingRequests: [],
         pendingCommands: [],
@@ -1851,10 +1873,81 @@ function defaultPlayerState(venue) {
         spotifyPlaylists: []
     };
 }
+// Seed the player's own queue module from a player state
+// (the shared queue file), the same seeding withMirrorQueue
+// uses for order/rotation transformations, plus the server's
+// queueId counter so a server-minted id can never collide
+// with one already in the file.
+function seedMirrorQueue(state) {
+    const kq = KaraokeQueue.createQueue({});
+    let counter = parseInt(state.queueCounter, 10) || 1;
+    for (const q of [...(Array.isArray(state.queue) ? state.queue : []), ...(Array.isArray(state.sung) ? state.sung : [])]) {
+        const m = /^q(\d+)$/.exec(String((q && q.queueId) || ''));
+        if (m) counter = Math.max(counter, parseInt(m[1], 10) + 1);
+    }
+    kq.restore({
+        queue: (Array.isArray(state.queue) ? state.queue : []).map(q => ({ ...q })),
+        nowPlaying: state.nowPlaying || null,
+        pitch: typeof state.pitch === 'number' ? state.pitch : 0,
+        currentRotation: state.currentRotation || 1,
+        lastAddedQueueId: state.lastAddedQueueId || null,
+        sung: [],
+        counter
+    });
+    return kq;
+}
+function writeBackMirrorQueue(state, kq) {
+    state.queue = kq.state.queue;
+    state.currentRotation = kq.state.currentRotation;
+    state.nowPlaying = kq.state.nowPlaying;
+    state.queueCounter = kq.state.counter;
+    state.lastAddedQueueId = kq.state.lastAddedQueueId;
+}
+// Direct-insert migration (PR 1 of the queue redesign): the
+// old flow parked accepted requests in pendingRequests (Needs
+// Attention) with an accept-request command for the player.
+// That flow is gone: requests insert straight into the queue.
+// On first touch of a player state that still carries the old
+// shape, every pending entry migrates into the queue as an
+// UNATTACHED row (its failure reason, when the player reported
+// one, rides along as the row's internal note), and every
+// pending accept-request command is dropped, whether or not
+// its request is still in the list: a dismissed request's
+// unprocessed command used to resurrect the song when the
+// player next opened (the dismiss-zombie), and with the
+// command type retired no accept-request command may survive
+// at all. Returns true when the state changed.
+function migratePendingRequests(state) {
+    let changed = false;
+    if (Array.isArray(state.pendingCommands) && state.pendingCommands.some(c => c && c.type === 'accept-request')) {
+        state.pendingCommands = state.pendingCommands.filter(c => !(c && c.type === 'accept-request'));
+        changed = true;
+    }
+    const pending = Array.isArray(state.pendingRequests) ? state.pendingRequests : [];
+    if (!pending.length) {
+        if (changed) state.pendingRequests = [];
+        return changed;
+    }
+    const kq = seedMirrorQueue(state);
+    for (const r of pending) {
+        if (!r || typeof r !== 'object') continue;
+        const item = kq.add({ id: null, artist: String(r.artist || ''), title: String(r.title || ''), kind: '' }, String(r.name || ''));
+        item.initials = String(r.initials || '').slice(0, 20);
+        const p = parseInt(r.pitch, 10);
+        item.pitch = isNaN(p) ? 0 : Math.max(-5, Math.min(5, p));
+        item.singers = Math.max(1, Math.min(4, parseInt(r.singers, 10) || 1));
+        item.directInsert = true;
+        if (r.reason) item.note = String(r.reason).slice(0, 200);
+        if (r.timestamp) item.addedAt = String(r.timestamp).slice(0, 100);
+    }
+    writeBackMirrorQueue(state, kq);
+    state.pendingRequests = [];
+    return true;
+}
 function loadPlayerState(venue) {
     const saved = loadJson(playerStateFile(venue.id), null);
     if (saved && typeof saved === 'object') {
-        return {
+        const state = {
             ...defaultPlayerState(venue),
             ...saved,
             queue: Array.isArray(saved.queue) ? saved.queue : [],
@@ -1862,6 +1955,11 @@ function loadPlayerState(venue) {
             pendingRequests: Array.isArray(saved.pendingRequests) ? saved.pendingRequests : [],
             pendingCommands: Array.isArray(saved.pendingCommands) ? saved.pendingCommands : []
         };
+        // First touch migrates the old pending flow away (see
+        // migratePendingRequests) and persists the result, so
+        // the migration happens exactly once per venue.
+        if (migratePendingRequests(state)) savePlayerState(state);
+        return state;
     }
     return defaultPlayerState(venue);
 }
@@ -1888,6 +1986,32 @@ function browserPlayerOn(venue, accountId) {
     venue.browserPlayer = true;
     if (accountId) saveHost(accountId);
     return true;
+}
+// PR 2 of the queue redesign: show mode + fresh heartbeat.
+// Presence window matches the dashboard's long-standing
+// offline window for the player panel.
+const PLAYER_PRESENCE_MS = 60000;
+function normalizeShowMode(v) {
+    return (v === 'player' || v === 'dashboard') ? v : '';
+}
+function playerPresent(state, nowMs) {
+    if (!state || !state.playerHeartbeatAt) return false;
+    const t = Date.parse(state.playerHeartbeatAt);
+    if (isNaN(t)) return false;
+    const now = (typeof nowMs === 'number') ? nowMs : Date.now();
+    return (now - t) <= PLAYER_PRESENCE_MS && (now - t) >= -5000;
+}
+function stampPlayerHeartbeat(state) {
+    state.playerHeartbeatAt = new Date().toISOString();
+    return state.playerHeartbeatAt;
+}
+function showModeView(state) {
+    return {
+        showMode: normalizeShowMode(state && state.showMode),
+        playerHeartbeatAt: (state && state.playerHeartbeatAt) || null,
+        playerPresent: playerPresent(state),
+        showPromptLatched: !!(state && state.showPromptLatched)
+    };
 }
 function loadPlayerCatalog(venue) {
     const saved = loadJson(playerCatalogFile(venue.id), null);
@@ -1972,7 +2096,8 @@ function savePlayerCatalog(venue, catalogVersion, catalog, source, songbookCount
 // row has read t.corrupted since v3.9.57, but the cleaner
 // dropped it, so a full backup upload silently erased the
 // mark from the server file), the detected/manual BPM, the
-// per-track sync offset, and the analysis stamps. The
+// per-track sync offset, the analysis stamps, and the stored
+// audio end. The
 // per-track upsert endpoint (player-backup-track) cleans
 // through the same single-record function.
 function cleanLibraryBackupRecord(t) {
@@ -2021,10 +2146,21 @@ function cleanLibraryBackupRecord(t) {
     // the one fact that makes the re-import merge protect
     // the typed key against the XML pitch_key.
     if (t.keyManual) out.keyManual = true;
+    // The stored audio end (the player's sanitiseTrack shape:
+    // integer milliseconds, like durationMs; audioEndManual
+    // marks a host-typed value the detector must never
+    // replace). Without this the server file would drop the
+    // persisted end on every upsert and full upload, and a
+    // much-used song would be re-detected on every load.
+    const audioEndVal = Number(t.audioEndMs);
+    if (isFinite(audioEndVal) && audioEndVal > 0) {
+        out.audioEndMs = Math.round(audioEndVal);
+        out.audioEndManual = !!t.audioEndManual;
+    }
     // Per-track sync offset, clamped to the slider range the
-    // player's lib/sync.js enforces (-300..+300 ms).
+    // player's lib/sync.js enforces (-3000..+3000 ms).
     const syncVal = Number(t.syncOffsetMs);
-    out.syncOffsetMs = isFinite(syncVal) ? Math.max(-300, Math.min(300, Math.round(syncVal))) : 0;
+    out.syncOffsetMs = isFinite(syncVal) ? Math.max(-3000, Math.min(3000, Math.round(syncVal))) : 0;
     // Analysis stamps (lib/analysis.js): the pass has run, and
     // which detector version ran it.
     if (t.autoAnalysed) out.autoAnalysed = true;
@@ -2076,6 +2212,17 @@ function cleanPlayerQueue(list) {
         kind: String(q.kind || '').slice(0, 40),
         rotation: Math.max(1, parseInt(q.rotation) || 1),
         paused: !!q.paused,
+        // Direct-insert rows (PR 1 of the queue redesign) carry
+        // the singer count, the internal note (a migrated
+        // pending entry's failure reason), and the directInsert
+        // flag (a player sync that does not carry the row yet
+        // must not drop it; see the player-sync handler). A
+        // sync that DOES carry the row is the player having
+        // adopted it, so the flag clears there.
+        singers: Math.max(1, Math.min(4, parseInt(q.singers, 10) || 1)),
+        ...(q.note ? { note: String(q.note).slice(0, 200) } : {}),
+        ...(q.directInsert ? { directInsert: true } : {}),
+        ...(q.addedAt ? { addedAt: String(q.addedAt).slice(0, 100) } : {}),
         // v3.9.17: the per-song pitch, so the dashboard mirror
         // shows it (the player sets it when a request is added).
         pitch: (q.pitch === undefined || q.pitch === null) ? 0 : (isNaN(parseInt(q.pitch, 10)) ? 0 : Math.max(-5, Math.min(5, parseInt(q.pitch, 10))))
@@ -2198,6 +2345,31 @@ app.post('/api/admin/venues/:id/player-sync', requireAdmin, (req, res) => {
     if (pendingRemoveIds.size || pendingSungIds.size) {
         state.queue = state.queue.filter(q => !pendingRemoveIds.has(String(q.queueId)) && !pendingSungIds.has(String(q.queueId)));
     }
+    // Direct-insert rows (PR 1 of the queue redesign): the
+    // server now writes new requests straight into this file,
+    // and a live player whose queue does not carry such a row
+    // yet has simply not adopted it (adoption is the player
+    // PR's side); its sync must not erase the row before then.
+    // Once a sync DOES carry the row, the player owns it and
+    // the flag clears (cleanPlayerQueue only keeps the flag
+    // when the incoming row carries it, and the player's own
+    // rows never do). A row the dashboard removed or marked
+    // sung is already filtered out above / out of the mirror,
+    // so this only preserves rows nothing has acted on.
+    {
+        const incomingIds = new Set(state.queue.map(q => String(q.queueId)));
+        // A row the sync itself reports as sung has left the
+        // queue for real; it is not an unadopted row.
+        const sungIds = new Set((Array.isArray(body.sung) ? body.sung : [])
+            .map(x => (x && typeof x === 'object') ? String(x.queueId) : ''));
+        for (const m of mirrorQueue) {
+            if (m && m.directInsert && m.queueId && !incomingIds.has(String(m.queueId)) && !sungIds.has(String(m.queueId))) {
+                state.queue.push({ ...m });
+                incomingIds.add(String(m.queueId));
+            }
+        }
+        state.queue.sort((a, b) => (a.rotation || 1) - (b.rotation || 1));
+    }
     if (pendingFieldIds.size) {
         // The union of fields the three field-edit commands
         // set (singer/artist/title/pitch, trackId/kind,
@@ -2318,6 +2490,33 @@ app.post('/api/admin/venues/:id/player-sync', requireAdmin, (req, res) => {
                 }
             }
         }
+        // An UNATTACHED row that the player marked sung (PR 1
+        // of the queue redesign): it was in the mirror queue
+        // with no track, it rides in on this sung list, and it
+        // has no attach entry (nothing was ever attached), so
+        // the sing is recorded now with no track rather than
+        // dropped. A sung entry for an item that was never in
+        // the mirror queue records nothing (the attach-based
+        // rule stands), and an item that had a track keeps its
+        // attach entry untouched, exactly as before.
+        for (const s of state.sung) {
+            if (!s || typeof s !== 'object' || !s.queueId) continue;
+            const prev = mirrorQueue.find(q => String(q.queueId) === String(s.queueId));
+            if (!prev || prev.trackId) continue;
+            const exists = found.h.history.some(e => e && e.queueId === String(s.queueId) && String(e.venueId) === String(venue.id) && singerKey(e.name, e.initials) === singerKey(prev.singer, prev.initials));
+            if (exists) continue;
+            recordAttachedHistory(found.h, {
+                queueId: prev.queueId,
+                name: prev.singer,
+                initials: prev.initials,
+                artist: prev.artist,
+                title: prev.title,
+                pitch: prev.pitch > 0 ? '+' + prev.pitch : String(prev.pitch || 0),
+                singers: prev.singers || 1,
+                trackId: null,
+                filePath: null
+            }, venue);
+        }
     }
     if (typeof body.fillerOn === 'boolean') state.fillerOn = body.fillerOn;
     // v3.9.12: the dashboard filler controls read these on every
@@ -2342,6 +2541,7 @@ app.post('/api/admin/venues/:id/player-sync', requireAdmin, (req, res) => {
     }
     state.updatedAt = now;
     state.lastSeen = now;
+    state.playerHeartbeatAt = now;
     savePlayerState(state);
     if (!venue.browserPlayer || venue.playerTokenHash || venue.browserPlayerDisabled) {
         venue.browserPlayer = true;
@@ -2364,6 +2564,9 @@ app.get('/api/admin/venues/:id/player-inbox', requireAdmin, (req, res) => {
     if (!found) return;
     const state = loadPlayerState(found.venue);
     state.lastSeen = new Date().toISOString();
+    // PR 2: this poll is the player's link poll, so it is the
+    // fresh heartbeat the dashboard's presence check reads.
+    stampPlayerHeartbeat(state);
     savePlayerState(state);
     // v3.9.17: songbookSet rides along so the player learns it on
     // every poll (the sync response is not surfaced to the app).
@@ -2414,6 +2617,7 @@ app.post('/api/admin/venues/:id/player-ack', requireAdmin, (req, res) => {
     state.pendingRequests = state.pendingRequests.filter(r => !reqIds.has(String(r.id)));
     state.pendingCommands = state.pendingCommands.filter(c => !cmdIds.has(String(c.id)));
     state.lastSeen = new Date().toISOString();
+    stampPlayerHeartbeat(state);
     savePlayerState(state);
     res.json({ success: true });
 });
@@ -2708,6 +2912,10 @@ app.get('/api/admin/venues/:id/player', requireAdmin, (req, res) => {
     res.json({
         browserPlayer: browserPlayerOn(found.venue, found.h.accountId),
         lastSeen: state.lastSeen,
+        // PR 2: fresh-heartbeat presence + per-venue show mode
+        // for the dashboard (presence never reads the sticky
+        // browserPlayer flag).
+        ...showModeView(state),
         queue: state.queue,
         nowPlaying: state.nowPlaying,
         pitch: state.pitch,
@@ -2730,6 +2938,51 @@ app.get('/api/admin/venues/:id/player', requireAdmin, (req, res) => {
         spotifyPlaylists: Array.isArray(state.spotifyPlaylists) ? state.spotifyPlaylists : [],
         ...playerBackupMetadata(found.venue)
     });
+});
+
+// PR 2 of the queue redesign: per-venue show mode, stored
+// server-side in the venue's player state. GET reports the
+// mode plus fresh-heartbeat presence; POST sets the mode
+// ('player', 'dashboard', or ''/'unset' to unset it).
+// Setting the mode back to unset re-arms the one-time
+// no-player prompt (a new mode-unset period).
+app.get('/api/admin/venues/:id/show-mode', requireAdmin, (req, res) => {
+    const found = ownPlayerVenue(req, res);
+    if (!found) return;
+    const state = loadPlayerState(found.venue);
+    res.json({ success: true, ...showModeView(state) });
+});
+app.post('/api/admin/venues/:id/show-mode', requireAdmin, (req, res) => {
+    const found = ownPlayerVenue(req, res);
+    if (!found) return;
+    const raw = (req.body && typeof req.body.showMode === 'string') ? req.body.showMode : (req.body ? req.body.mode : undefined);
+    if (raw !== '' && raw !== 'unset' && raw !== 'player' && raw !== 'dashboard') {
+        return res.status(400).json({ error: 'showMode must be "player", "dashboard", or "" (unset).' });
+    }
+    const state = loadPlayerState(found.venue);
+    state.showMode = normalizeShowMode(raw);
+    if (!state.showMode) state.showPromptLatched = false;
+    savePlayerState(state);
+    res.json({ success: true, ...showModeView(state) });
+});
+// PR 2: the one-time no-player prompt's latch + answer.
+// POST { choice: 'shown' } only latches (the dashboard showed
+// the prompt, so it never fires again this unset period);
+// 'yes' latches and sets dashboard-only mode; 'no' latches
+// and sets built-in player mode.
+app.post('/api/admin/venues/:id/show-prompt', requireAdmin, (req, res) => {
+    const found = ownPlayerVenue(req, res);
+    if (!found) return;
+    const choice = (req.body && typeof req.body.choice === 'string') ? req.body.choice : '';
+    if (choice !== 'shown' && choice !== 'yes' && choice !== 'no') {
+        return res.status(400).json({ error: 'choice must be "shown", "yes", or "no".' });
+    }
+    const state = loadPlayerState(found.venue);
+    state.showPromptLatched = true;
+    if (choice === 'yes') state.showMode = 'dashboard';
+    else if (choice === 'no') state.showMode = 'player';
+    savePlayerState(state);
+    res.json({ success: true, ...showModeView(state) });
 });
 
 // v3.9.17: cached parsed library backup per venue, keyed by
@@ -2853,30 +3106,6 @@ app.get('/api/admin/venues/:id/library-search', requireAdmin, (req, res) => {
     return res.json({ total: lib.length, items: out.map(row), backup: true });
 });
 
-// Build the accept-request command for one inbox item (the
-// same shape the player-command route validates for a dashboard
-// Accept). The inbox fields were cleaned and bounded when the
-// request arrived, so this only re-clamps the pitch/singers.
-// Used by the venue inbox-accept endpoint (v3.9.13).
-function acceptRequestCommandFor(item, requestId) {
-    const pitchNum = parseInt(item.pitch, 10);
-    const clamped = !isNaN(pitchNum) ? Math.max(-5, Math.min(5, pitchNum)) : 0;
-    const command = {
-        id: 'cmd-' + Date.now().toString(36) + crypto.randomBytes(4).toString('hex'),
-        type: 'accept-request',
-        requestId: String(requestId),
-        name: String(item.name || '').trim().slice(0, 60),
-        initials: String(item.initials || '').trim().slice(0, 3).toUpperCase(),
-        artist: String(item.artist || '').trim().slice(0, 120),
-        title: String(item.title || '').trim().slice(0, 120),
-        pitch: clamped > 0 ? '+' + clamped : String(clamped),
-        singers: Math.max(1, Math.min(4, parseInt(item.singers) || 1))
-    };
-    const trackId = String(item.trackId || '').trim().slice(0, 100);
-    if (trackId) command.trackId = trackId;
-    return command;
-}
-
 // v3.9.42: the most recent history entry with a trackId for one
 // singer+song (the v3.9.11 remembered pick). The /remembered-pick
 // endpoint and the add-from-history / send-to-player routes share
@@ -2915,36 +3144,194 @@ function rememberedPickFor(h, name, initials, artist, title) {
     return best;
 }
 
-// v3.9.42: route one queue item to the browser player. The item
-// joins the venue's pending list (Needs Attention) and an
-// accept-request command carrying it (with the picked trackId
-// when known) is queued for the player, exactly as a dashboard
-// Accept does. The player adds it to its own queue and acks it
-// out of the pending list; a request it cannot add stays there
-// with a reason, so it is always visible and dismissible. This
-// is the ONLY way a song reaches the player queue: the player
-// never reads the host's local st.queue, so pushing there while
-// the player is on made phantom entries (in the queue for the
-// duplicate guard, invisible everywhere else). Returns the
-// pending request id, or null when the command queue is full.
-function queueToPlayer(h, venue, item) {
+// Unique exact library match for the silent auto-attach
+// (PR 1 of the queue redesign): the server library file's
+// versions logic (the same matching the library-search
+// endpoint's mode=versions applies: folded artist equality,
+// then a folded/raw title hit with or without a trailing
+// parenthetical), counting PLAYABLE versions only (not
+// missing, not KCP streaming, not audio-only). Exactly one
+// playable version returns its library record; zero or
+// several return null, so the row stays unattached for a
+// host pick instead of guessing between versions.
+function uniqueLibraryMatch(venue, artist, title) {
+    if (!venue) return null;
+    const cached = cachedLibraryBackup(venue);
+    if (!cached) return null;
+    const lib = cached.library;
+    const folds = cached.folds;
+    const playable = t => !t.missing && String(t.ostatus || '') !== '1' && String(t.kind || '') !== 'audio';
+    const a = foldText(artist);
+    const t = foldText(title);
+    if (!a || !t) return null;
+    const rawT = String(title || '').trim().toLowerCase();
+    const base = rawT.replace(/\s*\([^)]*\)$/, '');
+    const roots = base === rawT ? [rawT] : [rawT, base];
+    const baseFold = foldText(base);
+    const foldRoots = baseFold === t ? [t] : [t, baseFold];
+    let found = null;
+    let count = 0;
+    for (let i = 0; i < lib.length; i++) {
+        const track = lib[i];
+        if (folds[i].foldArtist !== a) continue;
+        const tt = folds[i].lowerTitle;
+        const tf = folds[i].foldTitle;
+        const hit = foldRoots.some(r => tf === r) ||
+            roots.some(r => tt === r || (tt.startsWith(r + ' (') && tt.endsWith(')')));
+        if (!hit) continue;
+        if (!playable(track)) continue;
+        count++;
+        found = track;
+        if (count > 1) return null;
+    }
+    return count === 1 ? found : null;
+}
+// The silent auto-attach order, shared by every direct
+// insert (singer requests, dashboard manual adds,
+// add-from-history, send-to-player): (a) the request's own
+// catalog trackId (or a host's explicit pick, passed as
+// explicitTrackId), (b) the remembered pick (the exact file
+// this singer sang this song from last time), (c) a unique
+// exact library match. Returns { trackId, track, filePath }:
+// track is the server library record when the winner lives
+// there (its artist/title/kind/file path ride the queue
+// row), null for a catalog/remembered id the library file
+// does not carry; trackId null means insert unattached.
+function resolveAutoAttach(h, venue, item, explicitTrackId) {
+    const libTrack = (trackId) => {
+        if (!venue || !trackId) return null;
+        const cached = cachedLibraryBackup(venue);
+        if (!cached) return null;
+        return cached.library.find(t => String(t.id || '') === String(trackId)) || null;
+    };
+    const explicit = String(explicitTrackId || item.trackId || '').trim().slice(0, 100);
+    if (explicit) {
+        const track = libTrack(explicit);
+        return { trackId: explicit, track, filePath: track ? (track.lyrxPath || '') : '' };
+    }
+    const pick = rememberedPickFor(h, item.name, item.initials, item.artist, item.title);
+    if (pick && pick.trackId) {
+        const trackId = String(pick.trackId).slice(0, 100);
+        const track = libTrack(trackId);
+        return { trackId, track, filePath: track ? (track.lyrxPath || '') : (pick.filePath || '') };
+    }
+    const unique = uniqueLibraryMatch(venue, item.artist, item.title);
+    if (unique && unique.id) {
+        return { trackId: String(unique.id).slice(0, 100), track: unique, filePath: unique.lyrxPath || '' };
+    }
+    return { trackId: null, track: null, filePath: '' };
+}
+// Direct insert into the shared player queue file (PR 1 of
+// the queue redesign): the ONLY way a new song reaches a
+// player venue's queue now. The insert runs through the
+// player's own queue module seeded from the file (the
+// PR #117 pattern), so rotation placement is the player's
+// placement, not a port of it; the 5-song cap and the
+// duplicate rule are the player's singerCapError rules
+// (singer name only, exact artist+title) checked against the
+// shared queue before the add. The track is silently
+// auto-attached first (see resolveAutoAttach); with no
+// winner the row inserts with trackId null (unattached).
+// An attached insert records the history entry at once,
+// exactly as a player attach event does. item:
+// { name, initials, artist, title, pitch (string), singers,
+// trackId?, note? }. Returns { queueItem, trackId } or
+// { error }.
+function directInsertPlayerQueue(h, venue, item) {
     const ps = loadPlayerState(venue);
-    if (ps.pendingCommands.length >= 500) return null;
-    const requestId = 'pr-' + Date.now().toString(36) + crypto.randomBytes(4).toString('hex');
-    ps.pendingRequests.push({
-        id: requestId,
-        name: item.name,
-        initials: item.initials,
-        singers: item.singers,
-        pitch: item.pitch,
-        artist: item.artist, title: item.title,
-        timestamp: new Date().toISOString(),
-        ...(item.trackId ? { trackId: item.trackId } : {})
-    });
-    ps.pendingCommands.push(acceptRequestCommandFor(item, requestId));
+    const nameLower = String(item.name || '').trim().toLowerCase();
+    const mine = ps.queue.filter(q => String(q.singer || '').trim().toLowerCase() === nameLower);
+    if (mine.length >= 5) return { error: (item.name || 'A singer') + ' already has 5 songs in the queue.' };
+    if (mine.some(q => String(q.artist || '').toLowerCase() === String(item.artist || '').toLowerCase() &&
+        String(q.title || '').toLowerCase() === String(item.title || '').toLowerCase())) {
+        return { error: (item.name || 'A singer') + ' already has ' + (item.title || '') + ' in the queue.' };
+    }
+    const attach = resolveAutoAttach(h, venue, item, item.trackId);
+    const track = attach.track;
+    const kq = seedMirrorQueue(ps);
+    const added = kq.add({
+        id: attach.trackId,
+        artist: track ? String(track.artist || item.artist) : item.artist,
+        title: track ? String(track.title || item.title) : item.title,
+        kind: track ? String(track.kind || '') : ''
+    }, String(item.name || ''));
+    added.initials = String(item.initials || '').slice(0, 20);
+    const pitchNum = parseInt(item.pitch, 10);
+    added.pitch = isNaN(pitchNum) ? 0 : Math.max(-5, Math.min(5, pitchNum));
+    added.singers = Math.max(1, Math.min(4, parseInt(item.singers, 10) || 1));
+    added.directInsert = true;
+    if (item.note) added.note = String(item.note).slice(0, 200);
+    writeBackMirrorQueue(ps, kq);
     ps.updatedAt = new Date().toISOString();
     savePlayerState(ps);
-    return requestId;
+    if (attach.trackId) {
+        recordAttachedHistory(h, {
+            queueId: added.queueId,
+            type: 'attach',
+            name: added.singer,
+            initials: added.initials,
+            artist: added.artist,
+            title: added.title,
+            pitch: String(item.pitch || '0'),
+            singers: added.singers,
+            trackId: attach.trackId,
+            filePath: attach.filePath || null
+        }, venue);
+    }
+    return { queueItem: added, trackId: attach.trackId };
+}
+// Direct insert into the host's LOCAL queue (player-off
+// venues): the same direct-insert meaning in the local
+// model. The row lands in st.queue at once (no inbox stop),
+// rotation from the local assignRotation rule, the track
+// silently auto-attached in the same order, and an attached
+// insert records its history entry at once (keyed by the
+// local row id, so a later manual remove can drop exactly
+// it and a later sung does not double-record). Caller saves
+// the host. Returns the queue row.
+function insertLocalQueue(h, venue, item) {
+    const st = h.state;
+    const attach = resolveAutoAttach(h, venue, item, item.trackId);
+    const track = attach.track;
+    const row = {
+        id: st.queueIdCounter++,
+        name: item.name,
+        initials: item.initials,
+        singers: Math.max(1, Math.min(4, parseInt(item.singers, 10) || 1)),
+        pitch: String(item.pitch || '0'),
+        artist: track ? String(track.artist || item.artist) : item.artist,
+        title: track ? String(track.title || item.title) : item.title,
+        rotation: assignRotation(h, item.name, item.initials),
+        timestamp: new Date(),
+        trackId: attach.trackId
+    };
+    st.queue.push(row);
+    sortQueueByRotation(h);
+    if (attach.trackId && venue) {
+        recordAttachedHistory(h, {
+            queueId: String(row.id),
+            type: 'attach',
+            name: row.name,
+            initials: row.initials,
+            artist: row.artist,
+            title: row.title,
+            pitch: row.pitch,
+            singers: row.singers,
+            trackId: attach.trackId,
+            filePath: attach.filePath || null
+        }, venue);
+    }
+    return row;
+}
+// Whether a queue row already has an attach-based history
+// entry (so a sung handler records the sing only when no
+// entry exists: an attached entry already counts the
+// performance it was queued for, and an unattached row's
+// sing is recorded by the caller with no track).
+function hasAttachHistory(h, venue, queueId, name, initials) {
+    if (!venue) return false;
+    return h.history.some(e => e && e.queueId === String(queueId) && String(e.venueId) === String(venue.id) &&
+        singerKey(e.name, e.initials) === singerKey(name, initials));
 }
 
 // Run one order/rotation transformation through the player's
@@ -2979,7 +3366,6 @@ function withMirrorQueue(state, fn) {
 // Contract types (the player implements handlers for each):
 //   next, pause, resume (Play = resume; there is no 'play' type),
 //   set-pitch {semitones},
-//   accept-request {requestId, name, initials, artist, title, pitch, singers, trackId?},
 //   rotation-next, rotation-add, pause-singer {queueId, paused},
 //   filler {on}.
 //   filler-source {source: 'local' | 'spotify'},
@@ -2999,7 +3385,7 @@ function withMirrorQueue(state, fn) {
 // singer, queue-mark-sung marks one sung, queue-change-file swaps
 // the karaoke track of a queued song, queue-move-boundary /
 // queue-move-boundary-to move the rotation divider.
-const PLAYER_COMMAND_TYPES = ['next', 'pause', 'resume', 'set-pitch', 'accept-request', 'rotation-next', 'rotation-add', 'pause-singer', 'filler', 'filler-source', 'filler-auto', 'filler-volume', 'spotify-playlist', 'ticker', 'queue-move', 'queue-move-to', 'queue-remove', 'queue-mark-sung', 'queue-change-file', 'queue-move-boundary', 'queue-move-boundary-to', 'queue-edit', 'queue-clear'];
+const PLAYER_COMMAND_TYPES = ['next', 'pause', 'resume', 'set-pitch', 'rotation-next', 'rotation-add', 'pause-singer', 'filler', 'filler-source', 'filler-auto', 'filler-volume', 'spotify-playlist', 'ticker', 'queue-move', 'queue-move-to', 'queue-remove', 'queue-mark-sung', 'queue-change-file', 'queue-move-boundary', 'queue-move-boundary-to', 'queue-edit', 'queue-clear'];
 app.post('/api/admin/venues/:id/player-command', requireAdmin, (req, res) => {
     const found = ownPlayerVenue(req, res);
     if (!found) return;
@@ -3009,36 +3395,11 @@ app.post('/api/admin/venues/:id/player-command', requireAdmin, (req, res) => {
     const body = req.body || {};
     const type = String(body.type || '');
     if (!PLAYER_COMMAND_TYPES.includes(type)) {
-        return res.status(400).json({ error: 'Command type must be next, pause, resume, set-pitch, accept-request, rotation-next, rotation-add, pause-singer, filler, filler-source, filler-auto, filler-volume, spotify-playlist, or ticker.' });
+        return res.status(400).json({ error: 'Command type must be next, pause, resume, set-pitch, rotation-next, rotation-add, pause-singer, filler, filler-source, filler-auto, filler-volume, spotify-playlist, or ticker.' });
     }
     const command = { id: 'cmd-' + Date.now().toString(36) + crypto.randomBytes(4).toString('hex'), type };
     if (type === 'set-pitch') {
         command.semitones = Math.max(-5, Math.min(5, parseInt(body.semitones) || 0));
-    } else if (type === 'accept-request') {
-        // The host hit Accept on a pending request in the
-        // dashboard. The player opens the version dialog for it
-        // (or adds the remembered pick with one click). Every
-        // field the player needs travels in the command, so the
-        // player never has to keep the pending list itself.
-        const requestId = String(body.requestId || '').trim().slice(0, 100);
-        const name = String(body.name || '').trim().slice(0, 60);
-        const initials = String(body.initials || '').trim().slice(0, 3).toUpperCase();
-        const artist = String(body.artist || '').trim().slice(0, 120);
-        const title = String(body.title || '').trim().slice(0, 120);
-        if (!requestId || !name || !artist || !title) {
-            return res.status(400).json({ error: 'accept-request needs a requestId, a singer name, an artist, and a title.' });
-        }
-        command.requestId = requestId;
-        command.name = name;
-        command.initials = initials;
-        command.artist = artist;
-        command.title = title;
-        const pitchNum = parseInt(body.pitch, 10);
-        const clamped = !isNaN(pitchNum) ? Math.max(-5, Math.min(5, pitchNum)) : 0;
-        command.pitch = clamped > 0 ? '+' + clamped : String(clamped);
-        command.singers = Math.max(1, Math.min(4, parseInt(body.singers) || 1));
-        const trackId = String(body.trackId || '').trim().slice(0, 100);
-        if (trackId) command.trackId = trackId;
     } else if (type === 'pause-singer') {
         const queueId = String(body.queueId || '').trim().slice(0, 100);
         if (!queueId || typeof body.paused !== 'boolean') {
@@ -3221,10 +3582,9 @@ app.post('/api/admin/venues/:id/player-command', requireAdmin, (req, res) => {
     // with; they do now.) Playback commands (next, pause,
     // resume, set-pitch, the filler family, ticker,
     // spotify-playlist) are NOT queue edits and stay
-    // command-only, and accept-request keeps its own
-    // server-side path (the inbox accept routes the item
-    // through the pending list; the player adds it to its own
-    // queue, so there is no mirror item to edit yet).
+    // command-only. (New songs are not commands at all any
+    // more: they direct-insert into this file at submission,
+    // see directInsertPlayerQueue.)
     // The command still queues, and when a player returns it
     // applies the same edit to its own queue: a convergence,
     // not a second effect. The absolute edits (remove,
@@ -3267,6 +3627,27 @@ app.post('/api/admin/venues/:id/player-command', requireAdmin, (req, res) => {
         const idx = state.queue.findIndex(q => String(q.queueId) === command.queueId);
         if (idx !== -1) {
             const item = state.queue[idx];
+            // An UNATTACHED row marked sung (PR 1 of the queue
+            // redesign): no track was ever attached, so it has
+            // no attach entry, and the sing is recorded now
+            // with no track rather than dropped. An attached
+            // row's entry already exists and this upsert lands
+            // on the same entry, so the sing is never counted
+            // twice.
+            if (!hasAttachHistory(found.h, found.venue, item.queueId, item.singer, item.initials)) {
+                recordAttachedHistory(found.h, {
+                    queueId: item.queueId,
+                    type: 'attach',
+                    name: item.singer,
+                    initials: item.initials,
+                    artist: item.artist,
+                    title: item.title,
+                    pitch: item.pitch > 0 ? '+' + item.pitch : String(item.pitch || 0),
+                    singers: item.singers || 1,
+                    trackId: item.trackId || null,
+                    filePath: null
+                }, found.venue);
+            }
             state.queue.splice(idx, 1);
             // Marking sung is an organic clear: the history
             // entry stays untouched. The item joins the
@@ -3394,15 +3775,16 @@ app.post('/api/admin/venues/:id/player-command', requireAdmin, (req, res) => {
     res.json({ success: true, command });
 });
 
-// Accept one inbox request for a venue (v3.9.13). The host
-// Accepts in New Requests; when the browser player is on, the
-// request moves to the venue's pending list (Needs Attention)
-// and an accept-request command is queued, so the player opens
-// the version dialog for it (or adds the remembered pick with
-// one click). Picking a version acks it out of the pending
-// list; a request the player cannot add stays there with a
-// reason. When the player is off, the request joins the local
-// rotation exactly as the inbox Accept always did.
+// Accept one inbox request for a venue. Legacy inbox items
+// (requests that arrived before the direct-insert redesign,
+// or player-off requests the host still moderates from the
+// inbox) Accept straight into the queue: with the browser
+// player on, the direct insert writes the shared queue file
+// at once (no pending list, no accept-request command); a
+// body trackId is the host's explicit pick and wins the
+// auto-attach order. With the player off, the request joins
+// the local rotation exactly as the inbox Accept always did,
+// and an attached track records its history entry.
 app.post('/api/admin/venues/:id/inbox/:requestId/accept', requireAdmin, (req, res) => {
     const found = ownPlayerVenue(req, res);
     if (!found) return;
@@ -3412,39 +3794,32 @@ app.post('/api/admin/venues/:id/inbox/:requestId/accept', requireAdmin, (req, re
     const index = st.inbox.findIndex(q => q.id === id);
     if (index === -1) return res.status(404).json({ error: 'Not found' });
     const item = st.inbox[index];
-    if (found.venue.browserPlayer) {
-        const ps = loadPlayerState(found.venue);
-        if (ps.pendingCommands.length >= 500) {
-            return res.status(400).json({ error: 'Too many un-acked player commands are queued. Wait for the player to pick them up.' });
-        }
-        st.inbox.splice(index, 1);
-        const requestId = 'pr-' + Date.now().toString(36) + crypto.randomBytes(4).toString('hex');
-        ps.pendingRequests.push({
-            id: requestId,
-            name: item.name,
-            initials: item.initials,
-            singers: item.singers,
-            pitch: item.pitch,
-            artist: item.artist, title: item.title,
-            timestamp: new Date().toISOString(),
-            ...(item.trackId ? { trackId: item.trackId } : {})
-        });
-        // v3.9.17: the dashboard picks the karaoke track first
-        // (in the track picker) and sends its trackId here; the
-        // player adds that exact track, no dialog. A body trackId
-        // (the host's pick) wins over the singer's own trackId.
+    if (browserPlayerOn(found.venue, h.accountId)) {
         const pickedTrackId = (req.body && typeof req.body.trackId === 'string') ? req.body.trackId.trim().slice(0, 100) : '';
-        const cmdItem = pickedTrackId ? Object.assign({}, item, { trackId: pickedTrackId }) : item;
-        ps.pendingCommands.push(acceptRequestCommandFor(cmdItem, requestId));
-        ps.updatedAt = new Date().toISOString();
-        savePlayerState(ps);
+        const result = directInsertPlayerQueue(h, found.venue, {
+            name: item.name, initials: item.initials,
+            singers: item.singers, pitch: String(item.pitch || '0'),
+            artist: item.artist, title: item.title,
+            trackId: pickedTrackId || item.trackId || null
+        });
+        if (result.error) return res.status(400).json({ error: result.error });
+        st.inbox.splice(index, 1);
         saveHost(h.accountId);
-        return res.json({ success: true, via: 'player', requestId });
+        return res.json({ success: true, via: 'player', queueId: result.queueItem.queueId, trackId: result.trackId });
     }
     st.inbox.splice(index, 1);
     item.rotation = assignRotation(h, item.name, item.initials);
     st.queue.push(item);
     sortQueueByRotation(h);
+    if (item.trackId) {
+        recordAttachedHistory(h, {
+            queueId: String(item.id), type: 'attach',
+            name: item.name, initials: item.initials,
+            artist: item.artist, title: item.title,
+            pitch: String(item.pitch || '0'), singers: item.singers,
+            trackId: item.trackId, filePath: null
+        }, found.venue);
+    }
     saveHost(h.accountId);
     res.json({ success: true, position: st.queue.length });
 });
@@ -3537,36 +3912,6 @@ app.post('/api/admin/venues/:id/player-history', requireAdmin, (req, res) => {
         return res.json({ success: true, recorded: !!entry, plays: entry ? Math.max(1, parseInt(entry.plays, 10) || 1) : 0 });
     }
     return res.status(400).json({ error: 'Unknown history event type' });
-});
-
-// The player reports why it could not add an accepted request
-// (v3.9.13): no version in the library, the singer hit the cap,
-// a duplicate, a missing file. The reason shows on that request
-// in Needs Attention, so the host knows what is wrong with it.
-// An empty reason clears it.
-app.post('/api/admin/venues/:id/player-request-reason', requireAdmin, (req, res) => {
-    const found = ownPlayerVenue(req, res);
-    if (!found) return;
-    const requestId = String((req.body || {}).requestId || '');
-    const reason = String((req.body || {}).reason || '').trim().slice(0, 200);
-    const state = loadPlayerState(found.venue);
-    const entry = state.pendingRequests.find(r => String(r.id) === requestId);
-    if (!entry) return res.status(404).json({ error: 'Not found' });
-    if (reason) entry.reason = reason;
-    else delete entry.reason;
-    savePlayerState(state);
-    res.json({ success: true });
-});
-
-// Drop one pending singer request (it never reaches the player).
-app.post('/api/admin/venues/:id/player-dismiss-request', requireAdmin, (req, res) => {
-    const found = ownPlayerVenue(req, res);
-    if (!found) return;
-    const requestId = String((req.body || {}).requestId || '');
-    const state = loadPlayerState(found.venue);
-    state.pendingRequests = state.pendingRequests.filter(r => String(r.id) !== requestId);
-    savePlayerState(state);
-    res.json({ success: true });
 });
 
 // v3.9.17: Change file, player side. The host taps "Change
@@ -3955,8 +4300,7 @@ app.post('/api/request', publicLimiter, (req, res) => {
     // The 5-song cap and the duplicate guard count the inbox
     // (not yet accepted), the rotation (already accepted), and,
     // for a venue with the browser player on, the player's
-    // synced queue and the requests waiting in Needs Attention
-    // (the pending list). A request in any of those counts
+    // synced queue. A request in any of those counts
     // toward the singer's 5, so the counts are added together.
     const mine = [...st.inbox, ...st.queue].filter(q =>
         q.name.toLowerCase() === cleanName.toLowerCase() &&
@@ -3966,13 +4310,10 @@ app.post('/api/request', publicLimiter, (req, res) => {
     // The player queue carries a singer name, not initials, so
     // it matches on name only; the pending list carries both.
     let playerMine = [];
-    if (venue && venue.browserPlayer) {
+    if (venue && browserPlayerOn(venue, host.accountId)) {
         const ps = loadPlayerState(venue);
-        playerMine = [
-            ...ps.pendingRequests.map(r => ({ name: r.name, initials: r.initials, artist: r.artist, title: r.title, fromQueue: false })),
-            ...ps.queue.map(q => ({ name: q.singer || '', initials: '', artist: q.artist, title: q.title, fromQueue: true }))
-        ].filter(q => q.name.toLowerCase() === cleanName.toLowerCase() &&
-            (q.fromQueue || q.initials.toLowerCase() === initials.toLowerCase()));
+        playerMine = ps.queue.map(q => ({ name: q.singer || '', initials: '', artist: q.artist, title: q.title, fromQueue: true }))
+            .filter(q => q.name.toLowerCase() === cleanName.toLowerCase());
     }
 
     if (mine.length + playerMine.length >= 5) {
@@ -3982,38 +4323,39 @@ app.post('/api/request', publicLimiter, (req, res) => {
     if (mine.some(isDup) || playerMine.some(isDup)) {
         return res.status(400).json({ error: "You already have that song in the queue." });
     }
-    // Safety valve: an unmoderated inbox can't grow without bound
-    // (every request costs 4 file writes on save).
-    if (st.inbox.length >= 500) {
-        return res.status(400).json({ error: "The request inbox is full right now. Please try again in a bit." });
-    }
-
     const singerCount = Math.min(4, Math.max(1, parseInt(singers) || 1));
     const pitchVal = Math.min(4, Math.max(-4, parseInt(pitch) || 0));
     const pitchStr = pitchVal > 0 ? `+${pitchVal}` : `${pitchVal}`;
     // v3.7: the singer page sends trackId when the song came from
-    // a player catalog result; store it when present so the player
-    // can match the request to its track.
+    // a player catalog result; it is the first candidate in the
+    // silent auto-attach order (see resolveAutoAttach).
     const cleanTrackId = (trackId === undefined || trackId === null || String(trackId) === '')
         ? null : String(trackId).slice(0, 100);
 
-    // v3.9.13: requests always land in the local inbox (New
-    // Requests), whether the browser player is on or off. The
-    // host Accepts them there; only a request the player cannot
-    // add lands in the pending list (Needs Attention).
-
-    st.inbox.push({
-        id: st.queueIdCounter++,
-        name: cleanName,
-        initials,
-        singers: singerCount,
-        pitch: pitchStr,
+    // Direct insert (PR 1 of the queue redesign): a request no
+    // longer stops in the inbox or a pending list. For a player
+    // venue it writes straight into the shared queue file at
+    // submission, through the player's own queue module, with
+    // the cap and duplicate rules enforced above against that
+    // same queue (and re-checked inside the insert). For a
+    // player-off venue it inserts straight into the local
+    // queue the same way. Either way the track is silently
+    // auto-attached when one resolves; otherwise the row is
+    // queued unattached.
+    const item = {
+        name: cleanName, initials,
+        singers: singerCount, pitch: pitchStr,
         artist: cleanArtist, title: cleanTitle,
-        timestamp: new Date(),
-        ...(cleanTrackId ? { trackId: cleanTrackId } : {})
-    });
+        trackId: cleanTrackId
+    };
+    if (venue && browserPlayerOn(venue, host.accountId)) {
+        const result = directInsertPlayerQueue(host, venue, item);
+        if (result.error) return res.status(400).json({ error: result.error });
+        return res.json({ success: true, status: 'queued', via: 'player', queueId: result.queueItem.queueId, trackId: result.trackId });
+    }
+    const row = insertLocalQueue(host, venue, item);
     saveHost(host.accountId);
-    res.json({ success: true, status: 'pending' });
+    res.json({ success: true, status: 'queued', via: 'local', queueId: row.id, trackId: row.trackId || null });
 });
 
 // --- ROTATION ---
@@ -4145,6 +4487,18 @@ app.post('/api/inbox/:id/accept', requireAdmin, (req, res) => {
     item.rotation = assignRotation(h, item.name, item.initials);
     st.queue.push(item);
     sortQueueByRotation(h);
+    if (item.trackId) {
+        const venue = activeVenueOf(h);
+        if (venue) {
+            recordAttachedHistory(h, {
+                queueId: String(item.id), type: 'attach',
+                name: item.name, initials: item.initials,
+                artist: item.artist, title: item.title,
+                pitch: String(item.pitch || '0'), singers: item.singers,
+                trackId: item.trackId, filePath: null
+            }, venue);
+        }
+    }
     saveHost(h.accountId);
     res.json({ success: true, position: st.queue.length });
 });
@@ -4196,13 +4550,10 @@ app.post('/api/queue/add-from-history', requireAdmin, (req, res) => {
     // it matches on name only; the pending list carries both.
     let playerMine = [];
     const venue = activeVenueOf(h);
-    if (venue && venue.browserPlayer) {
+    if (venue && browserPlayerOn(venue, h.accountId)) {
         const ps = loadPlayerState(venue);
-        playerMine = [
-            ...ps.pendingRequests.map(r => ({ name: r.name, initials: r.initials, artist: r.artist, title: r.title, fromQueue: false })),
-            ...ps.queue.map(q => ({ name: q.singer || '', initials: '', artist: q.artist, title: q.title, fromQueue: true }))
-        ].filter(q => q.name.toLowerCase() === cleanName.toLowerCase() &&
-            (q.fromQueue || q.initials.toLowerCase() === cleanInitials.toLowerCase()));
+        playerMine = ps.queue.map(q => ({ name: q.singer || '', initials: '', artist: q.artist, title: q.title, fromQueue: true }))
+            .filter(q => q.name.toLowerCase() === cleanName.toLowerCase());
     }
     if (mine.length + playerMine.length >= 5) {
         return res.status(400).json({ error: 'Song cap reached! This singer already has 5 songs in the queue.' });
@@ -4213,61 +4564,43 @@ app.post('/api/queue/add-from-history', requireAdmin, (req, res) => {
     }
 
     const pitchStr = cleanPitch > 0 ? `+${cleanPitch}` : `${cleanPitch}`;
-    if (venue && venue.browserPlayer) {
-        // v3.9.42: with the browser player on, the song must go
-        // to the PLAYER, not the local queue. The player never
-        // reads st.queue (it only pulls pending requests), and
-        // the dashboard renders the player mirror, so pushing
-        // here made a phantom entry: counted by the singer
-        // duplicate guard, visible nowhere, removable nowhere.
-        // Route it exactly like a dashboard Accept instead.
-        // The dashboard usually attaches the picked trackId; when
-        // it did not, reuse the file the singer sang last time.
-        let resolvedTrackId = cleanTrackId;
-        if (!resolvedTrackId) {
-            const pick = rememberedPickFor(h, cleanName, cleanInitials, cleanArtist, cleanTitle);
-            if (pick) resolvedTrackId = String(pick.trackId);
-        }
-        const item = {
-            name: cleanName, initials: cleanInitials,
-            singers: cleanSingers, pitch: pitchStr,
-            artist: cleanArtist, title: cleanTitle,
-            ...(resolvedTrackId ? { trackId: resolvedTrackId } : {})
-        };
-        const requestId = queueToPlayer(h, venue, item);
-        if (!requestId) {
-            return res.status(400).json({ error: 'Too many un-acked player commands are queued. Wait for the player to pick them up.' });
-        }
-        // needsPick: no version was attached, so the player will
-        // leave the request in Needs Attention with the reason
-        // and the host picks a version there. Either way the song
-        // is visible and dismissible from the dashboard.
-        return res.json({ success: true, via: 'player', requestId, needsPick: !resolvedTrackId });
+    const item = {
+        name: cleanName, initials: cleanInitials,
+        singers: cleanSingers, pitch: pitchStr,
+        artist: cleanArtist, title: cleanTitle,
+        trackId: cleanTrackId
+    };
+    if (venue && browserPlayerOn(venue, h.accountId)) {
+        // Direct insert (PR 1 of the queue redesign): with the
+        // browser player on, the song writes straight into the
+        // shared player queue file, exactly where the dashboard
+        // and the player both read it. Pushing into st.queue
+        // here made a phantom entry (the v3.9.42 report):
+        // counted by the duplicate guard, visible nowhere,
+        // removable nowhere. The silent auto-attach order
+        // applies: the dashboard's picked trackId, then the
+        // remembered pick, then a unique exact library match;
+        // needsPick says no version resolved, so the row is
+        // queued unattached for a host pick.
+        const result = directInsertPlayerQueue(h, venue, item);
+        if (result.error) return res.status(400).json({ error: result.error });
+        return res.json({ success: true, via: 'player', queueId: result.queueItem.queueId, trackId: result.trackId, needsPick: !result.trackId });
     }
 
-    st.queue.push({
-        id: st.queueIdCounter++,
-        name: cleanName,
-        initials: cleanInitials,
-        singers: cleanSingers,
-        pitch: pitchStr,
-        artist: cleanArtist, title: cleanTitle,
-        rotation: assignRotation(h, cleanName, cleanInitials),
-        timestamp: new Date()
-    });
-    sortQueueByRotation(h);
+    const row = insertLocalQueue(h, venue, item);
     saveHost(h.accountId);
-    res.json({ success: true, via: 'local', position: st.queue.length });
+    res.json({ success: true, via: 'local', position: st.queue.length, queueId: row.id, trackId: row.trackId || null });
 });
 
-// v3.9.42: rescue a song stuck in the local queue while the
-// browser player is on (a phantom entry from before the
-// add-from-history fix, or an Undo Sung restore). Moves it to
-// the player the same way add-from-history does, and drops it
-// from the local queue, so the dashboard's "not in the player"
-// section can send it on instead of only deleting it. The
-// dashboard usually attaches the picked trackId; when it did
-// not, the remembered pick is reused.
+// Rescue a song stuck in the local queue while the browser
+// player is on (a phantom entry from before the direct-insert
+// redesign, or an Undo Sung restore). Direct-inserts it into
+// the shared player queue file the same way add-from-history
+// does, and drops it from the local queue, so the dashboard's
+// "not in the player" section can send it on instead of only
+// deleting it. The silent auto-attach order applies: a body
+// trackId (the host's pick) first, then the remembered pick,
+// then a unique exact library match.
 app.post('/api/queue/:id/send-to-player', requireAdmin, (req, res) => {
     const h = req.hostEntry;
     const st = h.state;
@@ -4275,44 +4608,33 @@ app.post('/api/queue/:id/send-to-player', requireAdmin, (req, res) => {
     const idx = st.queue.findIndex(q => q.id === id);
     if (idx === -1) return res.status(404).json({ error: 'Not found' });
     const venue = activeVenueOf(h);
-    if (!venue || !venue.browserPlayer) {
+    if (!venue || !browserPlayerOn(venue, h.accountId)) {
         return res.status(400).json({ error: 'The browser player is not on for this venue.' });
     }
     const item = st.queue[idx];
-    // Duplicate guard against the player's own lists, so a song
-    // already in the player queue is not sent twice; the player
-    // enforces the cap itself at pick time.
+    // Duplicate guard against the player queue, so a song
+    // already there is not sent twice.
     const ps = loadPlayerState(venue);
     const isDup = q => foldText(q.artist) === foldText(item.artist) && foldText(q.title) === foldText(item.title);
     const inPlayerQueue = ps.queue.some(q =>
         String(q.singer || '').toLowerCase() === String(item.name || '').toLowerCase() && isDup(q));
-    const inPending = ps.pendingRequests.some(r =>
-        String(r.name || '').toLowerCase() === String(item.name || '').toLowerCase() &&
-        String(r.initials || '').toLowerCase() === String(item.initials || '').toLowerCase() && isDup(r));
-    if (inPlayerQueue || inPending) {
+    if (inPlayerQueue) {
         return res.status(400).json({ error: 'This song is already in the player queue.' });
     }
     const body = req.body || {};
-    let resolvedTrackId = (body.trackId === undefined || body.trackId === null || String(body.trackId) === '')
+    const explicitTrackId = (body.trackId === undefined || body.trackId === null || String(body.trackId) === '')
         ? null : String(body.trackId).slice(0, 100);
-    if (!resolvedTrackId) {
-        const pick = rememberedPickFor(h, item.name, item.initials, item.artist, item.title);
-        if (pick) resolvedTrackId = String(pick.trackId);
-    }
-    const cmdItem = {
+    const result = directInsertPlayerQueue(h, venue, {
         name: item.name, initials: item.initials,
         singers: Math.max(1, Math.min(4, parseInt(item.singers) || 1)),
         pitch: String(item.pitch || '0'),
         artist: item.artist, title: item.title,
-        ...(resolvedTrackId ? { trackId: resolvedTrackId } : {})
-    };
-    const requestId = queueToPlayer(h, venue, cmdItem);
-    if (!requestId) {
-        return res.status(400).json({ error: 'Too many un-acked player commands are queued. Wait for the player to pick them up.' });
-    }
+        trackId: explicitTrackId || item.trackId || null
+    });
+    if (result.error) return res.status(400).json({ error: result.error });
     st.queue.splice(idx, 1);
     saveHost(h.accountId);
-    res.json({ success: true, requestId, needsPick: !resolvedTrackId });
+    res.json({ success: true, queueId: result.queueItem.queueId, trackId: result.trackId, needsPick: !result.trackId });
 });
 
 app.post('/api/queue/:id/done', requireAdmin, (req, res) => {
@@ -4323,7 +4645,13 @@ app.post('/api/queue/:id/done', requireAdmin, (req, res) => {
     st.queue = st.queue.filter(q => q.id !== parseInt(req.params.id));
     if (item) {
         st.sung.push({ ...item, sungAt: new Date() });
-        recordSungHistory(h, item, activeVenueOf(h));
+        // An attached insert already recorded its history
+        // entry; an unattached row's sing is recorded here
+        // with no track (recordSungHistory stores no trackId
+        // when the row has none).
+        if (!hasAttachHistory(h, activeVenueOf(h), item.id, item.name, item.initials)) {
+            recordSungHistory(h, item, activeVenueOf(h));
+        }
     }
     const advanced = maybeAdvanceRotation(h);
     saveHost(h.accountId);
@@ -4337,7 +4665,9 @@ app.post('/api/queue/:id/sung', requireAdmin, (req, res) => {
     if (!item) return res.status(404).json({ error: 'Not found' });
     st.queue = st.queue.filter(q => q.id !== item.id);
     st.sung.push({ ...item, sungAt: new Date() });
-    recordSungHistory(h, item, activeVenueOf(h));
+    if (!hasAttachHistory(h, activeVenueOf(h), item.id, item.name, item.initials)) {
+        recordSungHistory(h, item, activeVenueOf(h));
+    }
     const advanced = maybeAdvanceRotation(h);
     saveHost(h.accountId);
     res.json({ success: true, currentRotation: st.currentRotation, advanced });
@@ -4384,8 +4714,17 @@ app.post('/api/queue/:id/pause', requireAdmin, (req, res) => {
 
 app.post('/api/queue/:id/remove', requireAdmin, (req, res) => {
     // The X button: singer left early or changed their mind. No log entry.
+    // A manual delete: an attached insert's history entry goes
+    // with the row (the attach-based rule, same as the player
+    // queue's manual delete).
     const h = req.hostEntry;
-    h.state.queue = h.state.queue.filter(q => q.id !== parseInt(req.params.id));
+    const id = parseInt(req.params.id);
+    const item = h.state.queue.find(q => q.id === id);
+    h.state.queue = h.state.queue.filter(q => q.id !== id);
+    if (item) {
+        const venue = activeVenueOf(h);
+        if (venue) removeAttachedHistory(h, String(id), venue, { name: item.name, initials: item.initials });
+    }
     saveHost(h.accountId);
     res.json({ success: true });
 });
