@@ -845,33 +845,43 @@
          /library-search); the columns are Artist, Title, Album,
          Key, and Time. The search is pre-filled with the requested
          title and artist and is editable. One click attaches the
-         track and sends it to the player. -->
+         track and sends it to the player.
+         Dec 5, 2026: the card is a flex column: the head (title,
+         subtitle, search) fixed at the top, the results scrolling
+         in the middle with the column headers stuck to the top of
+         the scroll area, and the status, actions and hint stuck
+         to the bottom, however long the list runs. The player's
+         change-file dialog is laid out the same way. -->
     <div id="trackPickerModal" class="fixed inset-0 bg-black bg-opacity-50 hidden flex items-center justify-center p-4 z-50">
-        <div class="bg-white rounded-xl shadow-xl p-6 w-full max-w-3xl max-h-[90vh] overflow-y-auto">
-            <h2 id="trackPickerTitle" class="text-xl font-bold mb-1 text-gray-800">Pick a karaoke track</h2>
-            <p id="trackPickerSub" class="text-sm text-gray-500 mb-3"></p>
-            <input id="trackPickerSearch" type="text" placeholder="Search the karaoke library..." autocomplete="off" class="w-full px-3 py-2 border border-gray-300 rounded-lg mb-3">
-            <div class="overflow-x-auto">
+        <div class="bg-white rounded-xl shadow-xl w-full max-w-3xl max-h-[90vh] flex flex-col overflow-hidden">
+            <div class="px-6 pt-6 shrink-0">
+                <h2 id="trackPickerTitle" class="text-xl font-bold mb-1 text-gray-800">Pick a karaoke track</h2>
+                <p id="trackPickerSub" class="text-sm text-gray-500 mb-3"></p>
+                <input id="trackPickerSearch" type="text" placeholder="Search the karaoke library..." autocomplete="off" class="w-full px-3 py-2 border border-gray-300 rounded-lg mb-3">
+            </div>
+            <div class="px-6 flex-1 min-h-0 overflow-y-auto overflow-x-auto">
                 <table class="w-full text-sm">
                     <thead>
-                        <tr class="text-left text-gray-500 border-b">
-                            <th class="py-2 pr-3">Artist</th>
-                            <th class="py-2 pr-3">Title</th>
-                            <th class="py-2 pr-3">Album</th>
-                            <th class="py-2 pr-3">Key</th>
-                            <th class="py-2">Time</th>
+                        <tr class="text-left text-gray-500">
+                            <th class="py-2 pr-3 border-b bg-white sticky top-0">Artist</th>
+                            <th class="py-2 pr-3 border-b bg-white sticky top-0">Title</th>
+                            <th class="py-2 pr-3 border-b bg-white sticky top-0">Album</th>
+                            <th class="py-2 pr-3 border-b bg-white sticky top-0">Key</th>
+                            <th class="py-2 border-b bg-white sticky top-0">Time</th>
                         </tr>
                     </thead>
                     <tbody id="trackPickerList"></tbody>
                 </table>
             </div>
-            <p id="trackPickerStatus" class="text-sm text-amber-600 font-semibold mt-3 min-h-5"></p>
-            <button id="trackPickerNeedsAttentionBtn" onclick="sendTrackPickerToNeedsAttention()" class="hidden mt-2 py-2 px-4 bg-amber-100 hover:bg-amber-200 text-amber-800 rounded-lg font-semibold text-sm">Send to Needs Attention</button>
-            <div class="flex gap-3 mt-4">
-                <button id="trackPickerDismissBtn" onclick="dismissTrackPickerRequest()" class="py-2.5 px-4 bg-red-100 hover:bg-red-200 text-red-700 rounded-lg font-semibold">Dismiss request</button>
-                <button onclick="closeTrackPicker()" class="flex-1 py-2.5 bg-gray-200 text-gray-800 rounded-lg font-semibold">Not now</button>
+            <div class="px-6 pb-6 shrink-0">
+                <p id="trackPickerStatus" class="text-sm text-amber-600 font-semibold mt-3 min-h-5"></p>
+                <button id="trackPickerNeedsAttentionBtn" onclick="sendTrackPickerToNeedsAttention()" class="hidden mt-2 py-2 px-4 bg-amber-100 hover:bg-amber-200 text-amber-800 rounded-lg font-semibold text-sm">Send to Needs Attention</button>
+                <div class="flex gap-3 mt-4">
+                    <button id="trackPickerDismissBtn" onclick="dismissTrackPickerRequest()" class="py-2.5 px-4 bg-red-100 hover:bg-red-200 text-red-700 rounded-lg font-semibold">Dismiss request</button>
+                    <button onclick="closeTrackPicker()" class="flex-1 py-2.5 bg-gray-200 text-gray-800 rounded-lg font-semibold">Not now</button>
+                </div>
+                <p class="text-xs text-gray-400 mt-3">Tap a row to attach that track. Dismiss drops the request; Not now leaves it waiting for later.</p>
             </div>
-            <p class="text-xs text-gray-400 mt-3">Tap a row to attach that track. Dismiss drops the request; Not now leaves it waiting for later.</p>
         </div>
     </div>
 
