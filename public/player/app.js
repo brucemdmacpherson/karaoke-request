@@ -533,14 +533,94 @@ function onSilenceCutover(endWindow) {
 const AUDIO_END_MIN_TAIL_S = AudioEndLib ? AudioEndLib.MIN_TAIL_S : 1.0;
 let audioEndCheckTimer = null; // the hidden-tab interval, started once in init()
 
-// Compute a load's (or a warm cache entry's) audio end from
-// its decoded buffer, once, and log it in the diagnostics.
-// Stores audioEndSec / audioTailSec on the holder object.
+// The audio end stored on a track's library record, in
+// seconds, or null when the record carries none. The record
+// field is audioEndMs (integer milliseconds, the durationMs
+// convention); audioEndManual marks a value the host set
+// in the END readout, which detection must never replace.
+function trackStoredAudioEndSec(track) {
+    if (!track) return null;
+    const ms = Number(track.audioEndMs);
+    if (!isFinite(ms) || ms <= 0) return null;
+    return ms / 1000;
+}
+
+// Save a freshly DETECTED audio end onto the track record
+// (Bruce, Dec 6, 2026: a song that gets used a lot should
+// not need its end detected again; it should already be
+// saved in the track's metadata). Same persistence shape as
+// the analysis pass: IndexedDB through sanitiseTrack, the
+// per-track write-through to the one server library file,
+// and the backup marked dirty so the next full upload
+// carries it too. Fire-and-forget and never throws: the
+// value is a cache of a computation, and a failed save only
+// means the next load detects again.
+function persistDetectedAudioEnd(track, audioEndSec) {
+    if (!track) return;
+    track.audioEndMs = Math.round(audioEndSec * 1000);
+    track.audioEndManual = false;
+    try {
+        const p = DB.putTrack(sanitiseTrack(track));
+        if (p && typeof p.catch === 'function') p.catch(() => {});
+    } catch (e) {}
+    pushTrackToServer(track);
+    markBackupDirty();
+}
+
+// Resolve a load's (or a warm cache entry's) audio end onto
+// the holder object as audioEndSec / audioTailSec, from the
+// first of these that answers:
+//   1. a MANUAL value on the track record (the host's END
+//      edit): it wins over everything, including a value
+//      this session already computed, so an edit made while
+//      the track sat in the warm cache is the number the
+//      onset machinery uses;
+//   2. the value already on the holder (computed by the
+//      prefetch that decoded this same buffer);
+//   3. a STORED detection on the record: applied as-is, no
+//      new scan of the buffer, logged as 'audio end from
+//      library' so the log shows the detection was skipped;
+//   4. a fresh detection from the decoded buffer, logged as
+//      'audio end detected' and then saved onto the record
+//      (persistDetectedAudioEnd) for every later load.
 // Undetermined (unreadable samples, or no audible audio in
-// the buffer) leaves the fields unset.
+// the buffer) leaves the fields unset. A stored value that
+// overruns this buffer's duration is stale (the file under
+// the record changed) and falls through to detection.
 function noteAudioEnd(holder, label) {
     if (!holder || !holder.audioBuffer || !AudioEndLib) return;
+    const holderIsFiller = !!(holder.item &&
+        String(holder.item.queueId || '').indexOf('filler-') === 0);
+    const track = (!holderIsFiller && holder.trackId && state.libraryById)
+        ? state.libraryById.get(holder.trackId) : null;
+    const durationSec = holder.audioBuffer.duration;
+    if (track && track.audioEndManual) {
+        const manualSec = trackStoredAudioEndSec(track);
+        if (manualSec !== null) {
+            if (holder.audioEndSec !== manualSec) {
+                holder.audioEndSec = manualSec;
+                holder.audioTailSec = Math.max(0, durationSec - manualSec);
+                loadLog('audio end from library',
+                    'audioEnd=' + manualSec.toFixed(2) + 's; duration=' + durationSec.toFixed(2) +
+                    's; tail=' + holder.audioTailSec.toFixed(2) + 's; source=manual (host-set in the END field); detection does not run' +
+                    (label ? '; track=' + label : ''));
+            }
+            return;
+        }
+    }
     if (typeof holder.audioEndSec === 'number') return;
+    if (track) {
+        const storedSec = trackStoredAudioEndSec(track);
+        if (storedSec !== null && storedSec <= durationSec + 0.05) {
+            holder.audioEndSec = storedSec;
+            holder.audioTailSec = Math.max(0, durationSec - storedSec);
+            loadLog('audio end from library',
+                'audioEnd=' + storedSec.toFixed(2) + 's; duration=' + durationSec.toFixed(2) +
+                's; tail=' + holder.audioTailSec.toFixed(2) + 's; source=stored detection; detection does not run again' +
+                (label ? '; track=' + label : ''));
+            return;
+        }
+    }
     let info = null;
     try { info = AudioEndLib.computeAudioEnd(holder.audioBuffer); } catch (e) { info = null; }
     if (!info) return;
@@ -552,6 +632,7 @@ function noteAudioEnd(holder, label) {
         (info.tailSec >= AUDIO_END_MIN_TAIL_S ? '' :
             '; tail is below the ' + AUDIO_END_MIN_TAIL_S.toFixed(2) + 's minimum, the onset transition stays off for this track') +
         (label ? '; track=' + label : ''));
+    if (track) persistDetectedAudioEnd(track, info.audioEndSec);
 }
 
 // One onset sample. Called from tick() (visible tab) and
@@ -2184,7 +2265,9 @@ async function importXml() {
         // host-typed BPM likewise, and detected BPM/key
         // values plus the analysis stamps carry so a
         // re-import neither loses the detector's work nor
-        // re-runs it over the whole library. An imported
+        // re-runs it over the whole library. The stored audio
+        // end (detected or host-typed) carries too: the XML
+        // has no field for it at all. An imported
         // pitch_key still wins over a merely detected key:
         // when LYRX itself gains a key, the import is the
         // authority for that field.
@@ -2199,6 +2282,17 @@ async function importXml() {
             if (trackHasBpm(prevAny)) {
                 rec.bpm = prevAny.bpm;
                 rec.bpmManual = !!prevAny.bpmManual;
+            }
+            // The stored audio end carries the same way: the
+            // XML carries no audio-end field at all, so the
+            // player's detected (or host-typed) value is the
+            // only one there is, and losing it on a re-import
+            // would send every much-used song back through
+            // detection. The manual mark carries with it.
+            const prevEndMs = Number(prevAny.audioEndMs);
+            if (isFinite(prevEndMs) && prevEndMs > 0) {
+                rec.audioEndMs = Math.round(prevEndMs);
+                rec.audioEndManual = !!prevAny.audioEndManual;
             }
             if (prevAny.autoAnalysed) rec.autoAnalysed = true;
             const prevVer = Number(prevAny.analysisVersion);
@@ -2358,6 +2452,23 @@ function sanitiseTrack(rec) {
     const keyVal = Number(rec ? rec.lyrxPitchKey : NaN);
     if (rec && rec.keyManual && isFinite(keyVal) && keyVal >= 1 && keyVal <= 12) out.keyManual = true;
     else delete out.keyManual;
+    // The stored audio end (lib/audioend.js detection, or
+    // the host's END readout edit): integer milliseconds,
+    // the durationMs convention. audioEndManual marks a
+    // host-typed value, the audio end's mirror of bpmManual:
+    // detection never replaces it, and the re-import merge
+    // carries it because the XML has no audio-end field at
+    // all. Like the key mark, the mark only rides a record
+    // that actually carries a value; a mark with no value is
+    // dropped here so it can never block a fresh detection.
+    const audioEndVal = Number(rec ? rec.audioEndMs : NaN);
+    if (isFinite(audioEndVal) && audioEndVal > 0) {
+        out.audioEndMs = Math.round(audioEndVal);
+        out.audioEndManual = !!(rec && rec.audioEndManual);
+    } else {
+        delete out.audioEndMs;
+        delete out.audioEndManual;
+    }
     return out;
 }
 
@@ -2762,6 +2873,13 @@ function fillerLog(event, detail) {
 const inflightLoads = new Map();
 let loadGeneration = 0;
 async function loadTrack(item, autoplay, depth, fadeInMs, fadeOutMs) {
+    // PR 3: an unattached row is not loadable. Every load path
+    // (row Play, Next, auto-advance, loadNowPlaying) funnels
+    // through here, so this one guard holds the show with the
+    // 'No track attached' status instead of trying to resolve
+    // a missing track, and the row is never marked sung by a
+    // failed load.
+    if (typeof isUnattachedItem === 'function' && isUnattachedItem(item)) return holdUnattached(item);
     // Loading a track (Play for another singer, a change of
     // file, the next-singer advance) cancels a staged filler
     // pre-load: the ending it was timed for is not happening.
@@ -3476,6 +3594,86 @@ async function setManualKey(trackId, input) {
     return true;
 }
 
+// Re-resolve the loaded track's audio end from its record
+// after an END edit (set or clear): the onset machinery reads
+// the current holder's audioEndSec / audioTailSec, so the
+// edit must land there too, not just on the record, or the
+// playing track would keep transitioning at the old point.
+// noteAudioEnd re-applies the record's value (manual, stored,
+// or a fresh detection of the buffer already decoded), and a
+// skip logged against the old point does not hold the new
+// one off.
+function applyAudioEndToCurrent(track) {
+    const c = state.current;
+    if (!c || !track || c.trackId !== track.id) return;
+    delete c.audioEndSec;
+    delete c.audioTailSec;
+    if (c.audioBuffer) noteAudioEnd(c, (c.artist ? c.artist + ' - ' : '') + c.title);
+    c.audioEndSkipLogged = false;
+    waveformDrawnSig = '';
+    drawWaveform();
+}
+
+// The host's own audio end for a track (the END readout):
+// where the detector got it wrong, saved as audioEndMs and
+// marked audioEndManual so detection (and the stored value)
+// never replaces it. The input is either a typed 'm:ss' /
+// plain-seconds string (the programmatic path) or a NUMBER
+// of seconds from the END readout's click-and-drag control
+// (wireEndDrag), already clamped to the track by the drag
+// math. An EMPTY input clears instead: the stored value and
+// the mark come off the record, and the track returns to
+// stored / detected behavior (the live holder re-detects from
+// its decoded buffer on the spot). A value past the track's
+// known duration is refused, as is text the time parser
+// cannot read; both return false, which the caller surfaces
+// on the status line and in Load Diagnostics.
+async function setManualAudioEnd(trackId, input) {
+    const track = state.libraryById ? state.libraryById.get(trackId) : null;
+    if (!track) return false;
+    const label = (track.artist ? track.artist + ' - ' : '') + track.title;
+    const raw = (input === null || input === undefined) ? '' : String(input).trim();
+    if (raw === '' && typeof input !== 'number') {
+        if (track.audioEndMs === undefined && !track.audioEndManual) return true;
+        delete track.audioEndMs;
+        delete track.audioEndManual;
+        try { await DB.putTrack(sanitiseTrack(track)); } catch (e) {}
+        pushTrackToServer(track);
+        markBackupDirty();
+        loadLog('audio end cleared', 'the stored audio end was removed; detection decides again; track=' + label);
+        applyAudioEndToCurrent(track);
+        return true;
+    }
+    const sec = (typeof input === 'number')
+        ? ((isFinite(input) && input > 0) ? input : null)
+        : ((Waveform && Waveform.parseTimeInput) ? Waveform.parseTimeInput(raw) : null);
+    if (sec === null) return false;
+    let duration = 0;
+    if (state.current && state.current.trackId === trackId) duration = knownTrackDuration();
+    if (!(duration > 0)) {
+        const dms = Number(track.durationMs);
+        if (isFinite(dms) && dms > 0) duration = dms / 1000;
+    }
+    if (duration > 0 && sec > duration) return false;
+    track.audioEndMs = Math.round(sec * 1000);
+    track.audioEndManual = true;
+    try { await DB.putTrack(sanitiseTrack(track)); } catch (e) {}
+    pushTrackToServer(track);
+    markBackupDirty();
+    loadLog('audio end set manually', 'audioEnd=' + sec.toFixed(2) + 's; track=' + label);
+    applyAudioEndToCurrent(track);
+    return true;
+}
+
+// Clear the host's manual audio end (the END drag's
+// double-click reset): the stored value and the manual mark
+// come off the record and detection decides again. The clear
+// branch of setManualAudioEnd does the work and logs
+// 'audio end cleared'.
+async function clearManualAudioEnd(trackId) {
+    return setManualAudioEnd(trackId, '');
+}
+
 function finishLoad(current, autoplay) {
     state.loadingQueueId = null;
     stopNode();
@@ -3623,17 +3821,33 @@ function updateLyricsDisplay() {
     if (at.next) box.appendChild(mk(at.next.text, 'lrc-next'));
 }
 
-// --- auto-mark sung at 90% (v3.9.38) ---------------------------------------
+// --- auto-mark sung at 90% (v3.9.38; basis changed Dec 6, 2026) -----------
 // A song that plays 90% through counts as sung, even when the
 // host stops or skips it before the natural end, so the
 // dashboard stops offering its Sung button and the singer's
-// history records it. The rule is 90% of the track's known
-// duration: decoded audio (CDG/audio/video-with-audio) uses
-// the audio buffer, video played through its own audio uses
-// the video element, and a track whose duration is unknown
-// (live audio, metadata not loaded yet) is never marked on a
-// guess. Runs once per track (autoSung on the current track
-// object, which finishLoad replaces per track). The song keeps
+// history records it. The 90% is measured against the
+// track's effective AUDIO END (the audible length), not the
+// full file duration: some songs have long repetitive
+// outros (the "na na na" repeats) and the singer is done
+// well before the file ends, so the host stops those tracks
+// early, and a mark measured against the file length (which
+// also counts any silent tail) could sit past the point
+// where the singing actually finished (Bruce, Dec 6, 2026).
+// The audio end is the same value the silence-onset
+// machinery consumes for the loaded track (holder
+// .audioEndSec, resolved by noteAudioEnd: a manual END
+// value on the record first, then a stored detection, then
+// the value computed for this buffer). When no audio end
+// has been resolved (never detected, detection not run yet,
+// or a kind with no audio end concept, like video played
+// through its own audio), the rule falls back to the track's
+// known duration exactly as before: decoded audio
+// (CDG/audio/video-with-audio) uses the audio buffer, video
+// played through its own audio uses the video element, and
+// a track whose length is unknown either way (live audio,
+// metadata not loaded yet) is never marked on a guess. Runs
+// once per track (autoSung on the current track object,
+// which finishLoad replaces per track). The song keeps
 // playing to the end: markSung only moves it from the queue
 // to the sung list and advances nowPlaying, and onTrackEnded
 // then finds it already sung and loads the next singer (see
@@ -3653,6 +3867,26 @@ function knownTrackDuration() {
     return 0;
 }
 
+// The length the 90% auto-mark measures against, in
+// seconds: the loaded track's effective audio end when one
+// has been resolved onto the holder (see the note above),
+// otherwise the known duration it is given. A resolved end
+// that overruns the duration is stale (the file under the
+// record changed; noteAudioEnd treats an overrunning
+// stored value the same way for the onset), so clamp it
+// to the duration: the mark must never land past the end
+// of the file. The caller has already established the
+// duration is known (an end only ever resolves for a
+// track whose buffer gave a duration too), so the result
+// is always a real length, never a guess.
+function autoMarkBasisSeconds(duration) {
+    const c = state.current;
+    const end = (c && typeof c.audioEndSec === 'number' && isFinite(c.audioEndSec) && c.audioEndSec > 0)
+        ? c.audioEndSec : 0;
+    if (end > 0) return Math.min(end, duration);
+    return duration;
+}
+
 // The live playback position in seconds, from the clock that
 // actually advances for this track kind. Video played through
 // its own audio has no pipeline position (state.position only
@@ -3670,7 +3904,8 @@ function autoMarkSungAt90() {
     if (!c.item || !c.item.queueId || c.autoSung) return;
     const duration = knownTrackDuration();
     if (!duration) return;
-    if (trackPositionSeconds() < duration * AUTO_SUNG_FRACTION) return;
+    const basis = autoMarkBasisSeconds(duration);
+    if (trackPositionSeconds() < basis * AUTO_SUNG_FRACTION) return;
     c.autoSung = true;
     const res = state.queue.markSung(c.item.queueId);
     if (!res) return; // already sung (the dashboard beat us to it)
@@ -3848,6 +4083,24 @@ async function onTrackEnded() {
         }
         saveQueueSession();
         refreshQueue();
+        // PR 3: when the next row in line is unattached, the
+        // show holds on it: no filler starts over it, the queue
+        // does not auto-advance past it, and it is not marked
+        // sung. The host attaches a track (Play on the row
+        // opens the picker) or removes the row.
+        {
+            const frontItem = state.queue.state.queue.find(q => q.queueId === ((res && res.nowPlaying) || state.queue.state.nowPlaying))
+                || state.queue.state.queue.find(q => !q.paused);
+            if (typeof isUnattachedItem === 'function' && isUnattachedItem(frontItem)) {
+                state.current = null;
+                trackEnding = false;
+                holdUnattached(frontItem);
+                broadcastState();
+                broadcastQueue();
+                updatePlayBtn();
+                return;
+            }
+        }
         // v3.9.57: a karaoke track ending is the genuine new idle
         // moment, so a manual Stop filler from an earlier gap no
         // longer holds: clear the stop latch before the filler
@@ -4021,8 +4274,8 @@ function restoreQueueSession() {
 // absolute ones (remove, edit, pause, ...) would only land on
 // the same values, but the relative ones (queue-move,
 // queue-move-boundary, rotation-next) would double-apply.
-// Playback commands and accept-request are never in this set:
-// they are not reflected in the file's queue and must apply.
+// Playback commands are never in this set: they are not
+// reflected in the file's queue and must apply.
 const QUEUE_MUTATING_COMMAND_TYPES = ['queue-remove', 'queue-mark-sung', 'queue-clear', 'queue-move', 'queue-move-to', 'queue-change-file', 'queue-move-boundary', 'queue-move-boundary-to', 'queue-edit', 'pause-singer', 'rotation-next', 'rotation-add'];
 const adoptedCommandIds = new Set();
 
@@ -4114,6 +4367,97 @@ async function adoptServerQueueState(link) {
     return true;
 }
 
+// --- Unattached rows (PR 3 of the queue redesign) ---------------------------
+// A queue row may carry trackId null: the server inserted it
+// directly (a singer request, a dashboard add) and no track
+// was silently auto-attached. Such a row is in the queue for
+// real (it counts, it holds its rotation place), but it is
+// NOT loadable: nothing can play until the host attaches a
+// track from the player's track picker. Filler pseudo-items
+// (queueId 'filler-...') are not queue rows and never count
+// as unattached.
+function isUnattachedItem(item) {
+    return !!(item && !item.trackId && String(item.queueId || '').indexOf('filler-') !== 0);
+}
+
+// Hold the show on an unattached row that reached the front:
+// say so plainly on the status line and the now-playing line,
+// and load nothing. The row is never marked sung and never
+// skipped past by this hold; the host attaches a track (Play
+// on the row opens the picker) or removes the row.
+function holdUnattached(item) {
+    const label = 'No track attached' + (item && item.title ? ' for ' + item.title : '') +
+        (item && item.singer ? ' (' + item.singer + ')' : '') + '. Pick a track to play it.';
+    setStatus(label);
+    try { $('nowLine').textContent = 'No track attached'; } catch (e) {}
+    loadLog('unattached hold', label);
+    return false;
+}
+
+// Merge the server's direct-insert rows into the live queue,
+// in the order the server placed them. Mid-session twin of
+// adoptServerQueueState: the server writes new requests
+// straight into the shared queue file while this player is
+// running, and the server-side sync preserves a directInsert
+// row this player has not adopted yet, but preservation alone
+// leaves the row invisible here until a reload. This merge
+// runs on every link poll (see adoptDirectInsertRows), so a
+// row inserted mid-session appears in this queue in the same
+// poll round, at the index the server's own queue module
+// placed it (no placement is re-run here, so nothing is
+// reordered). Rows already queued or already sung are left
+// exactly as they are. Returns the adopted rows.
+function mergeDirectInsertRows(serverQueue) {
+    const adopted = [];
+    if (!Array.isArray(serverQueue) || !state.queue) return adopted;
+    const local = state.queue.state;
+    const have = new Set(local.queue.map(q => String(q.queueId)));
+    const sung = new Set((local.sung || []).map(q => String(q && q.queueId)));
+    serverQueue.forEach((row, idx) => {
+        if (!row || !row.directInsert || !row.queueId) return;
+        const id = String(row.queueId);
+        if (have.has(id) || sung.has(id)) return;
+        const copy = Object.assign({}, row);
+        local.queue.splice(Math.min(idx, local.queue.length), 0, copy);
+        have.add(id);
+        adopted.push(copy);
+    });
+    if (adopted.length) {
+        let counter = local.counter || 1;
+        for (const q of adopted) {
+            const m = /^q(\d+)$/.exec(String(q.queueId || ''));
+            if (m) counter = Math.max(counter, parseInt(m[1], 10) + 1);
+        }
+        local.counter = counter;
+        if (!local.nowPlaying && local.queue.length) local.nowPlaying = local.queue[0].queueId;
+        loadLog('direct-insert rows adopted', adopted.length + ' row(s) the server added directly joined the live queue in placed order');
+    }
+    return adopted;
+}
+
+// Fetch the shared queue file and adopt its direct-insert
+// rows into the live queue. Runs inside the link poll's inbox
+// step, BEFORE the commands are applied and before the sync
+// body is built, so the same round's sync already carries the
+// adopted rows (with their singers count) back to the server:
+// the sync therefore never clobbers a server-added row, it
+// confirms it, and the server clears the row's directInsert
+// flag once a sync carries it.
+async function adoptDirectInsertRows(link) {
+    if (!link || !state.venueId) return [];
+    let res;
+    try {
+        res = await link.adminFetch('/api/admin/venues/' + encodeURIComponent(state.venueId) + '/player', { method: 'GET' });
+    } catch (e) { return []; }
+    if (!res || res.status !== 200 || !res.data) return [];
+    const adopted = mergeDirectInsertRows(Array.isArray(res.data.queue) ? res.data.queue : []);
+    if (adopted.length) {
+        saveQueueSession();
+        refreshQueue();
+    }
+    return adopted;
+}
+
 function refreshQueue() {
     renderQueue();
     broadcastQueue();
@@ -4154,6 +4498,11 @@ function renderQueue() {
         const li = document.createElement('li');
         if (item.queueId === q.nowPlaying) li.className = 'playing';
         if (item.paused) li.className += ' paused';
+        // PR 3: an unattached row (trackId null) renders dark
+        // orange (the .unattached rule in style.css), so the
+        // host can see at a glance which queued songs still
+        // need a track picked. Attached rows are unchanged.
+        if (typeof isUnattachedItem === 'function' && isUnattachedItem(item)) li.className += ' unattached';
         // v3.9.17 queue mirror: drag-and-drop reorder, like the
         // dashboard's Tonight's Rotation. Drag a row onto another
         // row to move it there (crossing the divider changes its
@@ -4216,12 +4565,7 @@ function renderQueue() {
             return b;
         };
         li.appendChild(mkBtn('▶', 'Play', async () => {
-            state.queue.play(item.queueId);
-            saveQueueSession();
-            refreshQueue();
-            // v3.9.43: an explicit host Play: PLAY_FADE_MS, not
-            // the 6 s automatic crossfade.
-            await loadTrack(item, true, 0, undefined, PLAY_FADE_MS);
+            await playQueueItem(item);
         }));
         li.appendChild(mkBtn(item.paused ? '▶' : '⏸', item.paused ? 'Resume singer' : 'Pause singer', () => {
             state.queue.setPaused(item.queueId);
@@ -4274,6 +4618,25 @@ function renderQueue() {
     const inCurrent = q.queue.filter(item => (item.rotation || 1) === q.currentRotation).length;
     $('startNextBtn').style.display = q.queue.length ? '' : 'none';
     $('addRotationBtn').style.display = (!hasNext && inCurrent >= 2) ? '' : 'none';
+}
+
+// Play on a queue row. An unattached row has nothing to
+// load: Play opens the player's track picker for that row
+// instead, and picking a track there attaches it (see
+// applyChangeFile). An attached row plays as always
+// (v3.9.43: an explicit host Play uses PLAY_FADE_MS, not the
+// 6 s automatic crossfade).
+async function playQueueItem(item) {
+    if (!item) return false;
+    if (isUnattachedItem(item)) {
+        openChangeFileDialog(item);
+        return false;
+    }
+    state.queue.play(item.queueId);
+    saveQueueSession();
+    refreshQueue();
+    await loadTrack(item, true, 0, undefined, PLAY_FADE_MS);
+    return true;
 }
 
 // --- library UI ---------------------------------------------------------------
@@ -4681,6 +5044,7 @@ function syncBody() {
         queue: q.queue.map(item => ({
             queueId: item.queueId, trackId: item.trackId, artist: item.artist,
             title: item.title, singer: item.singer, initials: item.initials || '', kind: item.kind,
+            singers: item.singers || 1,
             rotation: item.rotation, paused: !!item.paused,
             pitch: (typeof item.pitch === 'number' && !isNaN(item.pitch)) ? item.pitch : 0
         })),
@@ -4868,8 +5232,6 @@ async function applyServerCommand(cmd) {
             await resumePlayback();
         } else if (cmd.type === 'set-pitch') {
             setPitch(cmd.semitones || 0);
-        } else if (cmd.type === 'accept-request') {
-            await handleAcceptRequest(cmd);
         } else if (cmd.type === 'rotation-next') {
             state.queue.rotationNext();
             saveQueueSession();
@@ -5094,60 +5456,15 @@ async function applyServerCommands(commands) {
     return acked;
 }
 
-// v3.9.11: pending singer requests are NO LONGER auto-added.
-// They wait in the server's pending list until the host Accepts
-// one (the accept-request command, which opens the version dialog
-// in this tab, or adds the remembered pick with one click) or
-// Dismisses it in the dashboard. This function stays so the poll
-// loop's shape and the test hook are unchanged; it acks nothing.
+// Singer requests no longer arrive here as a pending list:
+// the server direct-inserts them into the shared queue file
+// at submission (PR 1 of the queue redesign), and this player
+// adopts those rows on every poll (see adoptDirectInsertRows).
+// The inbox therefore carries no requests for the player; this
+// stub stays so the poll loop's shape and the test hook are
+// unchanged, and it acks nothing.
 async function applyServerRequests(requests) {
     return [];
-}
-
-// --- Host-picked song versions (v3.9.11) -------------------------------------
-// The host Accepts a pending request in the dashboard; the
-// accept-request command carries the request here, and this tab
-// owns the version choice. First the remembered pick: if this
-// singer sang this song before, the server says which exact file
-// the host picked then, and it is added with one click and no
-// dialog. Otherwise the version dialog opens here and the host
-// picks the file. The 5-song cap and duplicate guard are enforced
-// at pick time (the queue may have changed since the request
-// arrived); a blocked pick stays pending so the host can dismiss
-// it in the dashboard.
-function singerCapError(name, artist, title) {
-    const nameLower = String(name || '').trim().toLowerCase();
-    const mine = state.queue.state.queue.filter(q => String(q.singer || '').trim().toLowerCase() === nameLower);
-    if (mine.length >= 5) return (name || 'A singer') + ' already has 5 songs in the queue.';
-    if (mine.some(q => (q.artist || '').toLowerCase() === String(artist || '').toLowerCase() &&
-        (q.title || '').toLowerCase() === String(title || '').toLowerCase())) {
-        return (name || 'A singer') + ' already has ' + (title || '') + ' in the queue.';
-    }
-    return null;
-}
-
-// Tell the server a pending request was added (it leaves the
-// pending list).
-async function ackPendingRequest(requestId) {
-    if (!state.link || !state.venueId || !requestId) return false;
-    try {
-        const res = await state.link.adminFetch('/api/admin/venues/' + encodeURIComponent(state.venueId) + '/player-ack', {
-            method: 'POST', body: JSON.stringify({ requestIds: [String(requestId)], commandIds: [] })
-        });
-        return res.status === 200;
-    } catch (e) { return false; }
-}
-
-// Tell the server why an accepted request could not be added
-// (v3.9.13): no version in the library, the singer hit the cap,
-// a duplicate, a missing file. The reason shows on that request
-// in Needs Attention, so the host knows what is wrong with it.
-// Fire-and-forget: a failed report must never block the pick.
-function setPendingReason(requestId, reason) {
-    if (!state.link || !state.venueId || !requestId) return;
-    state.link.adminFetch('/api/admin/venues/' + encodeURIComponent(state.venueId) + '/player-request-reason', {
-        method: 'POST', body: JSON.stringify({ requestId: String(requestId), reason: String(reason || '') })
-    }).catch(() => {});
 }
 
 // --- Attach-based singer history --------------------------------------
@@ -5329,71 +5646,6 @@ function sendHistoryEvent(type, item, track) {
         queueId: item.queueId,
         body
     });
-}
-
-// --- Host-picked song versions (v3.9.17) -------------------------------------
-// The host picks the karaoke track in the ADMIN DASHBOARD now
-// (the track picker there searches the server's library), and the
-// accept-request command carries the picked trackId here. This
-// tab adds that exact track to its queue (with the singer's
-// pitch, under the same placement/rotation rules) and acks the
-// request. There is no version dialog in this tab any more. The
-// remembered pick is checked in the dashboard before the picker
-// opens, so this tab does not look it up. A blocked pick (cap,
-// duplicate) or a track that is gone/missing reports the reason
-// so the request shows in Needs Attention, and stays pending.
-async function handleAcceptRequest(cmd) {
-    const req = {
-        requestId: String(cmd.requestId || ''),
-        name: String(cmd.name || ''),
-        initials: String(cmd.initials || ''),
-        artist: String(cmd.artist || ''),
-        title: String(cmd.title || ''),
-        pitch: cmd.pitch !== undefined ? cmd.pitch : '0',
-        singers: cmd.singers || 1,
-        trackId: cmd.trackId || null
-    };
-    if (!req.requestId || !req.name || !req.artist || !req.title) {
-        setStatus('Accept: the request was missing its singer or song.');
-        return;
-    }
-    if (!req.trackId) {
-        // No track was attached in the dashboard (no version in
-        // the library). It stays pending with the reason, so the
-        // host sees it in Needs Attention and can retry or dismiss.
-        setPendingReason(req.requestId, 'No version in the library');
-        setStatus('No version of ' + req.title + ' in the library. The request stays in Needs Attention.');
-        return;
-    }
-    const track = state.libraryById.get(String(req.trackId));
-    if (!track || track.missing || track.ostatus === '1') {
-        setPendingReason(req.requestId, 'File missing from the drive');
-        setStatus('The picked file for ' + req.title + ' is missing from the drive. The request stays in Needs Attention.');
-        return;
-    }
-    const blocked = singerCapError(req.name, track.artist, track.title);
-    if (blocked) {
-        setPendingReason(req.requestId, blocked);
-        setStatus(blocked);
-        return;
-    }
-    const item = state.queue.add(track, req.name);
-    const pitch = parseInt(req.pitch, 10);
-    if (!isNaN(pitch)) item.pitch = Math.max(-5, Math.min(5, pitch));
-    // The request's initials stick to the queue item exactly as
-    // entered (they were dropped here before, and the server
-    // derived replacements from the name for the history). The
-    // picked track is already on the item (queue.add stores
-    // trackId) and rides the session save and the server sync.
-    item.initials = req.initials;
-    if (req.singers) item.singers = req.singers;
-    saveQueueSession();
-    refreshQueue();
-    // Attaching the picked track writes the history entry now,
-    // not when the song is sung.
-    sendHistoryEvent('attach', item, track);
-    await ackPendingRequest(req.requestId);
-    setStatus('Added ' + track.title + ' for ' + req.name + '.');
 }
 
 // --- Change file -------------------------------------------------------------
@@ -5670,12 +5922,11 @@ function renderChangeFileList(precomputed) {
         cell.textContent = 'No tracks match. Try different words, or dismiss the request.';
         row.appendChild(cell);
         list.appendChild(row);
-        // The dashboard's versions-empty status, minus its
-        // "send it to Needs Attention" clause: that button
-        // acts on an admin inbox request, and this dialog
-        // works on a song already in the queue, so there is
-        // nothing to send. The search view leaves the status
-        // blank, as the dashboard's search does.
+        // The dashboard's versions-empty status, in this
+        // dialog's own form: this dialog works on a song
+        // already in the queue, so there is nothing to send
+        // anywhere. The search view leaves the status blank,
+        // as the dashboard's search does.
         $('changeFileStatus').textContent = versionsView
             ? 'No version of this song is in the library. Try the search.'
             : '';
@@ -5722,13 +5973,21 @@ function applyChangeFile(track) {
     // while a singer is on stage (v3.9.60): the queue item
     // points at the new track and the history entry follows
     // it. Nothing is read, inflated, or decoded here.
+    // PR 3: a row with no track yet is being ATTACHED (its
+    // dark-orange unattached state clears below); a row that
+    // already had a track is a track change. The history
+    // event matches: 'attach' creates the entry for a first
+    // attach, 'track-changed' follows an existing one (both
+    // upsert server-side, keyed by queueId, the same shape
+    // the dashboard's queue-change-file path produces).
+    const wasUnattached = (typeof isUnattachedItem === 'function') ? isUnattachedItem(item) : !item.trackId;
     item.trackId = track.id;
     item.artist = track.artist;
     item.title = track.title;
     item.kind = track.kind;
-    // The history entry follows the item's new track (the server
-    // updates the same entry, keyed by queueId).
-    sendHistoryEvent('track-changed', item, track);
+    if (wasUnattached) sendHistoryEvent('attach', item, track);
+    else sendHistoryEvent('track-changed', item, track);
+    if (typeof saveQueueSession === 'function') saveQueueSession();
     renderQueue();
     syncNow();
     // If the edited item is the one on stage, the attach is
@@ -7198,6 +7457,12 @@ async function initServerLink() {
             // flag, so the player learns a songbook was set or
             // cleared on every poll.
             if (inbox && typeof inbox.songbookSet === 'boolean') updateServerSongbookSet(inbox.songbookSet);
+            // PR 3: adopt the rows the server direct-inserted
+            // into the shared queue file since the last poll,
+            // BEFORE the commands apply and before this round's
+            // sync body is built, so the sync carries the
+            // adopted rows back instead of clobbering them.
+            await adoptDirectInsertRows(link);
             const commandIds = await applyServerCommands(inbox.commands || []);
             const requestIds = await applyServerRequests(inbox.requests || []);
             return { requestIds: requestIds, commandIds: commandIds };
@@ -7267,21 +7532,30 @@ async function initServerLink() {
 // prefetch / warm-cache path hands finishLoad the same decoded
 // buffer, so a prefetched track costs one computation, at its
 // first load. Filler (a pseudo item) and idle get a neutral
-// flat waveform, never a stale track's peaks. Under the
-// waveform, the TIME / BPM / KEY row: TIME is the position
+// flat waveform, never a stale track's peaks. A vertical
+// marker on the waveform shows the track's audio end (where
+// the audible audio stops and the silent tail begins).
+// Under the
+// waveform, the TIME / BPM / KEY / END row: TIME is the position
 // (tenths) and duration, KEY is the stored pitch_key through
 // the settled flat mapping (lib/keyname.js), and BPM shows
 // the value the track record carries. No record carries one
 // from the import (the LYRX XML has no bpm field); the value
 // appears once the player's own detector (lib/analysis.js)
 // has estimated it from the decoded audio and saved it to the
-// record, or the host has typed one in. This display never
+// record, or the host has typed one in. END is the effective
+// audio end in the same whole-second style as TIME: the
+// value the silence-onset machinery will use, from the
+// record's stored detection or the host's own correction.
+// This display never
 // estimates anything itself: it formats what the record
 // holds, and a record with nothing shows a dash. Clicking
-// the BPM or KEY value edits it (wireMetaEdit).
+// the BPM or KEY value edits it (wireMetaEdit); the END
+// value is a click-and-drag control (wireEndDrag).
 const waveformPeaksCache = new Map(); // trackId -> Float32Array peaks
 let waveformDrawnSig = '';             // last drawn signature (skip no-change redraws)
 let waveformScrubFraction = null;      // seek drag position, while state.seeking
+let endDrag = null;                    // END readout drag state (wireEndDrag), while dragging
 
 function prepareWaveform(current) {
     waveformDrawnSig = '';
@@ -7331,7 +7605,8 @@ function drawWaveform() {
     const h = Math.max(1, Math.round((canvas.clientHeight || 72) * dpr));
     const sig = (peaks ? (c.trackId || 'local') + ':' + peaks.length : 'none') +
         '|' + Math.round(fraction * 2000) + '|' + Math.round(duration * 10) +
-        '|' + w + 'x' + h + '|' + Math.round(pos * 10);
+        '|' + w + 'x' + h + '|' + Math.round(pos * 10) +
+        '|' + (karaoke && c && typeof c.audioEndSec === 'number' ? Math.round(c.audioEndSec * 1000) : 'noend');
     if (sig === waveformDrawnSig && canvas.width === w && canvas.height === h) return;
     waveformDrawnSig = sig;
     if (canvas.width !== w) canvas.width = w;
@@ -7362,19 +7637,45 @@ function drawWaveform() {
     drawBars('#7d7d7d', w);
     const playedX = Math.round(fraction * w);
     if (playedX > 0) drawBars('#ffd23f', playedX);
-    // TIME / BPM / KEY row under the waveform.
+    // The audio-end marker (Bruce, Dec 6, 2026): a vertical
+    // bar where the audible audio stops and the silent tail
+    // begins, so the end of the song and the tail the onset
+    // transition skips are visible at a glance. It tracks the
+    // effective audio end (manual, stored, or freshly
+    // detected: the current holder's audioEndSec, the same
+    // number the onset machinery consumes), drawn over the
+    // peaks in its own colour, distinct from the playhead
+    // highlight.
+    if (karaoke && c && typeof c.audioEndSec === 'number') {
+        const markerX = Waveform.audioEndMarkerX(c.audioEndSec, duration, w);
+        if (markerX >= 0) {
+            const markerW = Math.max(dpr, Math.round(2 * dpr));
+            const markerLeft = Math.max(0, Math.min(w - markerW, markerX - Math.floor(markerW / 2)));
+            ctx.fillStyle = '#ff5252';
+            ctx.fillRect(markerLeft, 0, markerW, h);
+        }
+    }
+    // TIME / BPM / KEY / END row under the waveform.
     const timeText = Waveform.formatTime(pos) + ' / ' + Waveform.formatTime(duration);
     if ($('timeLabel').textContent !== timeText) $('timeLabel').textContent = timeText;
-    let bpmText = '-', keyText = '-';
+    let bpmText = '-', keyText = '-', endText = '-';
     if (karaoke) {
         const track = c.trackId && state.libraryById ? state.libraryById.get(c.trackId) : null;
         const bpm = Waveform.bpmLabel(track || c);
         if (bpm) bpmText = bpm;
         const key = KeyName.keyName(track ? track.lyrxPitchKey : c.lyrxPitchKey);
         if (key) keyText = key;
+        // While the END readout is being dragged the value
+        // moves in milliseconds, so the readout shows the
+        // precise m:ss.mmm form and the marker above tracks
+        // the drag live; idle it is the whole-second m:ss.
+        if (typeof c.audioEndSec === 'number') {
+            endText = endDrag ? Waveform.formatTimeMs(c.audioEndSec) : Waveform.formatTime(c.audioEndSec);
+        }
     }
     if ($('bpmLabel').textContent !== bpmText) $('bpmLabel').textContent = bpmText;
     if ($('keyLabel').textContent !== keyText) $('keyLabel').textContent = keyText;
+    if ($('endLabel').textContent !== endText) $('endLabel').textContent = endText;
 }
 
 // The pointer position on the waveform as a fraction along it.
@@ -7401,6 +7702,7 @@ async function loadNowPlaying(autoplay, fadeInMs, fadeOutMs) {
     const item = q.queue.find(x => x.queueId === q.nowPlaying && !x.paused)
         || q.queue.find(x => !x.paused);
     if (!item) { setStatus('Queue is empty.'); return false; }
+    if (typeof isUnattachedItem === 'function' && isUnattachedItem(item)) return holdUnattached(item);
     if (q.nowPlaying !== item.queueId) {
         state.queue.play(item.queueId);
         saveQueueSession();
@@ -7444,11 +7746,14 @@ function bindSetting(id, key, parse) {
     });
 }
 
-// Click-to-edit for the BPM and KEY values in the TIME /
-// BPM / KEY row: clicking the value swaps it for a small
+// Click-to-edit for the BPM and KEY values in the
+// TIME /
+// BPM / KEY / END row: clicking the value swaps it for a small
 // input; Enter or blur saves (through setManualBpm /
 // setManualKey, so the value lands on the track record as a
 // manual value detection never replaces), Escape cancels.
+// (END is not click-to-edit: it is a click-and-drag control,
+// wireEndDrag below.)
 // Only a loaded karaoke track can be edited. A save the
 // setter rejects (text that is not a usable value) is NOT
 // silent: it is logged and the status line says so, because
@@ -7493,7 +7798,9 @@ function wireMetaEdit(labelId, editId, commit, noun) {
                     '; track=' + ((c.artist ? c.artist + ' - ' : '') + (c.title || c.trackId)));
                 setStatus(noun === 'KEY'
                     ? '"' + value + '" is not a key I can save. Use a note name (Eb, F#) or a number 1-12.'
-                    : '"' + value + '" is not a BPM I can save. Use a number between 20 and 400.');
+                    : noun === 'END'
+                        ? '"' + value + '" is not an end time I can save. Use m:ss (like 4:17) or plain seconds, no later than the end of the track.'
+                        : '"' + value + '" is not a BPM I can save. Use a number between 20 and 400.');
             }
         }
         waveformDrawnSig = '';
@@ -7506,9 +7813,101 @@ function wireMetaEdit(labelId, editId, commit, noun) {
     input.addEventListener('blur', () => { done(true); });
 }
 
+// The END readout is a click-and-drag control (Bruce,
+// Dec 6, 2026, replacing the typed edit): press on the value
+// and drag left/right; the audio end moves in milliseconds
+// behind the scenes (10 ms per pixel, 1 ms per pixel with
+// Shift) while the readout shows the precise m:ss.mmm and
+// the waveform's end marker tracks the drag live, so the
+// host places the end by watching the marker. On release the
+// value commits ONCE through setManualAudioEnd (the manual
+// mark, IndexedDB, the server write-through); a drag that
+// ends where it started writes nothing. Double-click resets
+// to detection (clearManualAudioEnd). The waveform itself is
+// untouched by this: waveform clicks and drags are seek only,
+// and the marker on it is a visual representation only,
+// never draggable. Only a loaded karaoke track can be
+// dragged; with nothing (or the filler) loaded the press is
+// refused in the log, never silently (the PR #124 lesson).
+function wireEndDrag() {
+    const label = $('endLabel');
+    if (!label || !Waveform || !Waveform.dragAudioEndSec) return;
+    label.addEventListener('pointerdown', (e) => {
+        const c = state.current;
+        if (!c || !c.trackId || isFillerCurrent()) {
+            loadLog('END edit unavailable', !c || !c.trackId
+                ? 'no karaoke track is loaded'
+                : 'the filler is on stage, not a karaoke track');
+            return;
+        }
+        const duration = knownTrackDuration();
+        if (!(duration > 0)) {
+            loadLog('END edit unavailable', 'the loaded track has no known duration to drag against');
+            return;
+        }
+        // Start from the current effective end: the holder's
+        // resolved value when there is one (manual, stored or
+        // freshly detected), else the track duration itself.
+        const startSec = (typeof c.audioEndSec === 'number' && isFinite(c.audioEndSec))
+            ? c.audioEndSec : duration;
+        endDrag = {
+            trackId: c.trackId, startX: (e && isFinite(e.clientX)) ? e.clientX : 0,
+            startSec: startSec, valueSec: startSec, duration: duration
+        };
+        try { label.setPointerCapture(e.pointerId); } catch (err) {}
+        if (e && e.preventDefault) e.preventDefault();
+        waveformDrawnSig = '';
+        drawWaveform(); // the readout switches to m:ss.mmm for the drag
+    });
+    label.addEventListener('pointermove', (e) => {
+        if (!endDrag) return;
+        const c = state.current;
+        if (!c || c.trackId !== endDrag.trackId) return;
+        const x = (e && isFinite(e.clientX)) ? e.clientX : endDrag.startX;
+        const sec = Waveform.dragAudioEndSec(endDrag.startSec, x - endDrag.startX,
+            endDrag.duration, !!(e && e.shiftKey));
+        endDrag.valueSec = sec;
+        // Live only: the holder (which the onset machinery
+        // reads) and the marker move with the drag; nothing
+        // persists until release.
+        c.audioEndSec = sec;
+        c.audioTailSec = Math.max(0, endDrag.duration - sec);
+        drawWaveform();
+    });
+    const finishEndDrag = async (commitIt) => {
+        if (!endDrag) return;
+        const drag = endDrag;
+        endDrag = null;
+        const track = state.libraryById ? state.libraryById.get(drag.trackId) : null;
+        if (commitIt && Math.round(drag.valueSec * 1000) !== Math.round(drag.startSec * 1000)) {
+            const savedOk = await setManualAudioEnd(drag.trackId, drag.valueSec);
+            if (!savedOk) {
+                loadLog('END drag rejected', 'audioEnd=' + drag.valueSec.toFixed(3) +
+                    's; track=' + (track ? ((track.artist ? track.artist + ' - ' : '') + track.title) : drag.trackId));
+                setStatus('That end position cannot be saved. The end has to be after the start of the track and no later than its end.');
+                if (track) applyAudioEndToCurrent(track); // the holder returns to the saved value
+            }
+        } else if (track) {
+            applyAudioEndToCurrent(track); // no net move (or a cancel): the holder returns to the record's value
+        }
+        waveformDrawnSig = '';
+        drawWaveform(); // the readout settles back to m:ss
+    };
+    label.addEventListener('pointerup', () => { finishEndDrag(true); });
+    label.addEventListener('pointercancel', () => { finishEndDrag(false); });
+    label.addEventListener('dblclick', async () => {
+        const c = state.current;
+        if (!c || !c.trackId || isFillerCurrent()) return;
+        await clearManualAudioEnd(c.trackId);
+        waveformDrawnSig = '';
+        drawWaveform();
+    });
+}
+
 function wireUI() {
     wireMetaEdit('bpmLabel', 'bpmEdit', (trackId, v) => setManualBpm(trackId, v), 'BPM');
     wireMetaEdit('keyLabel', 'keyEdit', (trackId, v) => setManualKey(trackId, v), 'KEY');
+    wireEndDrag();
     $('pickFolderBtn').addEventListener('click', async () => {
         if (await pickFolder()) {
             await restoreXmlHandle();
@@ -7992,6 +8391,9 @@ async function prefetchFirstTrack() {
     // warmed a track nobody was about to play and the real
     // first Play still loaded cold.
     const q = state.queue.state;
+    const head = q.queue.find(i => i.queueId === q.nowPlaying && !i.paused)
+        || q.queue.find(i => !i.paused);
+    if (typeof isUnattachedItem === 'function' && isUnattachedItem(head)) { loadLog('warm-up prefetch skipped', 'the first queued song has no track attached'); return; }
     const item = q.queue.find(i => i.queueId === q.nowPlaying && !i.paused && i.trackId)
         || q.queue.find(i => !i.paused && i.trackId);
     if (!item) { loadLog('warm-up prefetch skipped', 'no playable track in the queue'); return; }
@@ -8180,7 +8582,14 @@ function maybePrefetchNext() {
         }
         return;
     }
-    const item = nextSingers(10).find(i => i.trackId);
+    // PR 3: the prefetch aims at the NEXT row only. When that
+    // row is unattached it is not loadable, and the show will
+    // hold on it, so nothing behind it is prefetched either.
+    const item = nextSingers(10)[0] || null;
+    if (item && typeof isUnattachedItem === 'function' && isUnattachedItem(item)) {
+        if (nextPrefetch) invalidateNextPrefetch('the next row has no track attached');
+        return;
+    }
     if (!item) {
         if (nextPrefetch) invalidateNextPrefetch('nothing follows the playing track');
         return;
@@ -8396,10 +8805,8 @@ async function init() {
         warmUpPlayer, getWarmupInfo: () => warmupInfo, getWarmCache: () => warmCache,
         resolver: function () { return resolver; },
         initServerLink, applyServerCommands, applyServerRequests,
-        handleAcceptRequest, openChangeFileDialog, applyChangeFile, openEditSingerDialog, saveEditSinger,
-        ackPendingRequest,
-        setPendingReason,
-        singerCapError,
+        openChangeFileDialog, applyChangeFile, openEditSingerDialog, saveEditSinger,
+        isUnattachedItem, holdUnattached, mergeDirectInsertRows, adoptDirectInsertRows, playQueueItem,
         syncBody, catalogForPush, backupForPush, updateServerSongbookSet,
         setFiller, startFillerTrack, karaokeBusy, writeBackXml, restoreBackup,
         backupNow, resumePlayback, bumpCatalogVersion,
@@ -8408,12 +8815,15 @@ async function init() {
         saveSetting, setFillerStatus, fadeOutFiller, autoMusicOn,
         sync: { clampSyncMs, trackSyncOffsetMs, systemSyncOffsetMs, effectiveSyncOffsetMs, graphicsPositionSeconds, updateSyncUI, setTrackSyncOffsetMs, setSystemSyncOffsetMs, sanitiseTrack, baseOffsetMs: LYRICS_BASE_OFFSET_MS },
         // Tempo + key auto-detection (lib/analysis.js).
-        analysis: { analyse: (buf) => AnalysisLib ? AnalysisLib.analyse(buf) : null, maybeAnalyseTrack, setManualBpm, setManualKey, trackHasBpm, trackHasKey },
+        analysis: { analyse: (buf) => AnalysisLib ? AnalysisLib.analyse(buf) : null, maybeAnalyseTrack, setManualBpm, setManualKey, setManualAudioEnd, clearManualAudioEnd, trackHasBpm, trackHasKey },
         isFillerCurrent, onTrackEnded, karaokeSongPlaying,
         // v3.9.29: silence / dead-air cutover.
         checkSilenceCutover, onSilenceCutover, fillerLooksStartable,
         // Trailing-silence onset transition (lib/audioend.js).
         checkAudioEndOnset, noteAudioEnd,
+        // Auto-mark sung at 90% of the effective audio end
+        // (v3.9.38; audio-end basis Dec 6, 2026).
+        autoMarkSungAt90,
         // Filler pre-load (Dec 5, 2026).
         checkFillerPreload, cancelFillerPreload,
         getFillerPreload: () => fillerPreload,

@@ -158,6 +158,86 @@
         return String(m) + ':' + String(whole).padStart(2, '0');
     }
 
+    // Parse a host-typed time for the END readout edit: the
+    // 'm:ss' shape formatTime produces ('4:17', '0:06', with
+    // an optional fractional part '4:17.5'), or plain seconds
+    // ('257', '257.5'). Returns seconds, or null for anything
+    // else (junk, a zero or negative value, a seconds part of
+    // 60 or more). The mirror of lib/keyname.js parseKeyInput:
+    // the setter in app.js decides what a parsed value may do
+    // (range against the track's duration); this only reads
+    // the text.
+    function parseTimeInput(input) {
+        if (input === null || input === undefined) return null;
+        var s = String(input).trim();
+        if (!s) return null;
+        var m = s.match(/^(\d+):([0-5]?\d(?:\.\d+)?)$/);
+        if (m) {
+            var v = Number(m[1]) * 60 + Number(m[2]);
+            return (isFinite(v) && v > 0) ? v : null;
+        }
+        if (/^\d+(?:\.\d+)?$/.test(s)) {
+            var plain = Number(s);
+            return (isFinite(plain) && plain > 0) ? plain : null;
+        }
+        return null;
+    }
+
+    // Precise time for the END drag (Bruce, Dec 6, 2026): while
+    // the host drags the END readout the value moves in
+    // milliseconds, so the field shows m:ss.mmm for the drag's
+    // duration and sub-second movement stays visible. Idle the
+    // readout is formatTime's whole-second m:ss, like TIME.
+    function formatTimeMs(sec) {
+        var s = Number(sec);
+        if (!isFinite(s) || s < 0) s = 0;
+        var totalMs = Math.round(s * 1000);
+        var m = Math.floor(totalMs / 60000);
+        var whole = Math.floor((totalMs - m * 60000) / 1000);
+        var ms = totalMs - m * 60000 - whole * 1000;
+        return String(m) + ':' + String(whole).padStart(2, '0') + '.' + String(ms).padStart(3, '0');
+    }
+
+    // END drag math (Bruce, Dec 6, 2026): dragging the END
+    // readout left/right moves the audio end by milliseconds
+    // behind the m:ss display: DRAG_MS_PER_PX per pixel of
+    // horizontal travel, DRAG_FINE_MS_PER_PX with Shift held.
+    // The result is rounded to whole milliseconds and clamped
+    // to [0, durationSec] (a duration of 0 or unknown clamps
+    // only at zero). Pure: the caller owns the live holder,
+    // the marker redraw, and the commit on release.
+    var DRAG_MS_PER_PX = 10;
+    var DRAG_FINE_MS_PER_PX = 1;
+    function dragAudioEndSec(startSec, deltaPx, durationSec, fine) {
+        var start = Number(startSec);
+        if (!isFinite(start) || start < 0) start = 0;
+        var dx = Number(deltaPx);
+        if (!isFinite(dx)) dx = 0;
+        var rate = (fine ? DRAG_FINE_MS_PER_PX : DRAG_MS_PER_PX) / 1000;
+        var v = start + dx * rate;
+        if (v < 0) v = 0;
+        var dur = Number(durationSec);
+        if (isFinite(dur) && dur > 0 && v > dur) v = dur;
+        return Math.round(v * 1000) / 1000;
+    }
+
+    // The audio-end marker's x position in a waveform of
+    // `widthPx` device pixels: the vertical bar the player
+    // draws where the audible audio stops and the silent tail
+    // begins (Bruce, Dec 6, 2026: "a | added to the waveform,
+    // identifying the track end position"). -1 when there is
+    // nothing to mark (no usable end, no duration, no width).
+    // An end at the very start draws nothing either; an end
+    // at the duration returns the full width and the caller
+    // clamps the bar inside the canvas.
+    function audioEndMarkerX(audioEndSec, durationSec, widthPx) {
+        var w = Number(widthPx);
+        if (!isFinite(w) || w <= 0) return -1;
+        var f = fractionForTime(audioEndSec, durationSec);
+        if (!(f > 0)) return -1;
+        return Math.round(f * w);
+    }
+
     // BPM display text: the value only when the track record
     // actually carries one (see the header note), shown as a
     // whole number (Bruce, Dec 5, 2026: drop the decimals;
@@ -186,6 +266,12 @@
         timeForFraction: timeForFraction,
         fractionForOffset: fractionForOffset,
         formatTime: formatTime,
+        formatTimeMs: formatTimeMs,
+        dragAudioEndSec: dragAudioEndSec,
+        DRAG_MS_PER_PX: DRAG_MS_PER_PX,
+        DRAG_FINE_MS_PER_PX: DRAG_FINE_MS_PER_PX,
+        parseTimeInput: parseTimeInput,
+        audioEndMarkerX: audioEndMarkerX,
         bpmLabel: bpmLabel
     };
 });

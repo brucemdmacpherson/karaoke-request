@@ -191,7 +191,7 @@
             <div class="grid lg:grid-cols-2 gap-8 items-start">
                 <div>
                     <h2 class="text-xl font-bold mb-2 text-gray-800">📥 New Requests <span id="inboxCount" class="text-sm font-semibold text-gray-500"></span></h2>
-                    <p class="text-sm text-gray-500 mb-3">Requests from the website land here first. Accept adds the singer to the bottom of the rotation.</p>
+                    <p class="text-sm text-gray-500 mb-3">New requests go straight into Tonight's Rotation. Anything still listed here (from before, or while the player is off) can be accepted into the rotation from here.</p>
                     <div id="inboxList" class="space-y-3"></div>
                 </div>
                 <div>
@@ -291,8 +291,26 @@
                             <div id="playerNowPlaying" class="mb-4"></div>
                         </div>
                     </div>
-                    <h3 class="font-bold text-gray-700 mb-2">Needs Attention - Pending <span id="playerPendingCount" class="text-sm font-semibold text-gray-500"></span></h3>
-                    <div id="playerPendingList" class="space-y-2"></div>
+                </div>
+                <!-- PR 2 of the queue redesign: per-venue show
+                     mode (unset / built-in player / dashboard
+                     only), stored server-side, plus fresh
+                     heartbeat presence (never the sticky
+                     browserPlayer flag). -->
+                <div class="mt-4 pt-4 border-t border-gray-200">
+                    <div class="flex flex-wrap items-center gap-2">
+                        <label class="text-sm font-bold text-gray-700" for="showModeSel">Show mode</label>
+                        <select id="showModeSel" onchange="setShowMode(this.value)" class="px-2 py-1 border border-gray-300 rounded-lg text-sm">
+                            <option value="">Not set</option>
+                            <option value="player">Built-in player</option>
+                            <option value="dashboard">Dashboard only</option>
+                        </select>
+                        <span id="showModePresence" class="text-xs text-gray-500"></span>
+                        <span id="openPlayerPromptBar" class="hidden">
+                            <button onclick="openPlayerWindow('')" class="px-3 py-1.5 bg-gray-800 hover:bg-gray-700 text-white rounded-lg font-bold text-sm shadow-sm">Open player</button>
+                        </span>
+                    </div>
+                    <p class="text-xs text-gray-400 mt-1">Dashboard only runs the show from here, with no built-in player. Built-in player expects the player tab to be open.</p>
                 </div>
             </div>
 
@@ -875,12 +893,26 @@
             </div>
             <div class="px-6 pb-6 shrink-0">
                 <p id="trackPickerStatus" class="text-sm text-amber-600 font-semibold mt-3 min-h-5"></p>
-                <button id="trackPickerNeedsAttentionBtn" onclick="sendTrackPickerToNeedsAttention()" class="hidden mt-2 py-2 px-4 bg-amber-100 hover:bg-amber-200 text-amber-800 rounded-lg font-semibold text-sm">Send to Needs Attention</button>
                 <div class="flex gap-3 mt-4">
                     <button id="trackPickerDismissBtn" onclick="dismissTrackPickerRequest()" class="py-2.5 px-4 bg-red-100 hover:bg-red-200 text-red-700 rounded-lg font-semibold">Dismiss request</button>
                     <button onclick="closeTrackPicker()" class="flex-1 py-2.5 bg-gray-200 text-gray-800 rounded-lg font-semibold">Not now</button>
                 </div>
-                <p class="text-xs text-gray-400 mt-3">Tap a row to attach that track. Dismiss drops the request; Not now leaves it waiting for later.</p>
+                <p class="text-xs text-gray-400 mt-3">Tap a row to attach that track to the queued song.</p>
+            </div>
+        </div>
+    </div>
+
+    <!-- SHOW MODE PROMPT (PR 2 of the queue redesign): shown
+         once, the first time an unattached song is added while
+         the show mode is unset and no fresh player heartbeat
+         exists. Yes = dashboard only for the show; No = built-in
+         player. -->
+    <div id="showModePromptModal" class="fixed inset-0 bg-black bg-opacity-50 hidden flex items-center justify-center p-4 z-50">
+        <div class="bg-white rounded-xl shadow-xl p-6 w-full max-w-md">
+            <p class="text-gray-800 font-semibold mb-5">The built in player isn't detected as being open. Do you wish to run the show today without using the built in player?</p>
+            <div class="flex gap-3">
+                <button onclick="answerShowModePrompt('yes')" class="flex-1 py-2.5 bg-indigo-600 hover:bg-indigo-500 text-white rounded-lg font-semibold">Yes</button>
+                <button onclick="answerShowModePrompt('no')" class="flex-1 py-2.5 bg-gray-200 text-gray-800 rounded-lg font-semibold">No</button>
             </div>
         </div>
     </div>
@@ -1595,23 +1627,24 @@
 
         function closeSingerDetailModal() { document.getElementById('singerDetailModal').classList.add('hidden'); }
 
-        // v3.9.42: add one song from a singer's history (or a
-        // singer-mode search pick) to the queue. When the browser
-        // player is on, the song must reach the PLAYER queue, not
-        // the server's local queue: the player never reads the
-        // local queue and the dashboard renders the player mirror,
-        // so a direct local add made a phantom entry (the singer
-        // page said "already in the queue", the dashboard and the
-        // player showed nothing, and nothing could clear it).
-        // With the player on, reuse the file the singer sang last
-        // time when there is one (one click, no picker, like an
-        // inbox Accept with a remembered pick); otherwise open
-        // the track picker so the host picks the version first.
-        // With the player off, the local queue IS the queue, so
-        // the direct add stays. opts.closeFn runs after a
-        // successful add (e.g. close the modal the tap came from).
+        // PR 2: add one song from a singer's history (or a
+        // singer-mode search pick) straight into the queue.
+        // The server direct-inserts it (shared player queue
+        // file when the player is on, local queue when off) and
+        // silently auto-attaches in its usual order (catalog
+        // trackId, remembered pick, unique exact library
+        // match). No picker opens on the add; if the row lands
+        // unattached, the one-time show-mode prompt logic runs
+        // (host-initiated). opts.closeFn runs after a successful
+        // add (e.g. close the modal the tap came from).
         async function addHistorySong(name, initials, artist, title, pitch, singers, opts) {
             opts = opts || {};
+            // Remembered pick: same singer, same song, same file
+            // as last time. When one exists it rides along as
+            // the explicit trackId (the server's auto-attach
+            // order would find it anyway); when none exists the
+            // add still direct-inserts with no picker, and the
+            // server tries its own silent auto-attach.
             const playerOn = !!(playerPanelState && playerPanelState.browserPlayer) && !!currentActiveVenueData;
             if (playerOn) {
                 try {
@@ -1622,14 +1655,7 @@
                         await postHistorySong(name, initials, artist, title, pitch, singers, d.trackId, opts.closeFn);
                         return;
                     }
-                } catch (e) { /* a failed lookup just opens the picker */ }
-                openTrackPicker({
-                    mode: 'history', closeFn: opts.closeFn || null,
-                    name, initials, artist, title,
-                    pitch: pitch || '0', singers: singers || 1,
-                    trackId: ''
-                });
-                return;
+                } catch (e) { /* a failed lookup just direct-inserts */ }
             }
             await postHistorySong(name, initials, artist, title, pitch, singers, null, opts.closeFn);
         }
@@ -1647,13 +1673,16 @@
                     // about a second after the click.
                     afterAccept();
                     alert(data.needsPick
-                        ? `"${title}" by ${artist} for ${name} is in Needs Attention: pick a version there and the player will add it.`
+                        ? `"${title}" by ${artist} for ${name} is in Tonight's Rotation with no track attached yet. Use Attach/Change Track on its row to pick a version.`
                         : `Added "${title}" by ${artist} for ${name} to the player queue.`);
                 } else {
                     alert(`Added "${title}" by ${artist} for ${name} to the rotation (position #${data.position}).`);
                 }
                 if (closeFn) closeFn();
                 refreshDashboard();
+                if (!data.trackId && data.queueId) {
+                    maybePromptForUnattached({ queueId: data.queueId, hostInitiated: true });
+                }
             } else {
                 const err = await res.json();
                 alert(`Failed to add song: ${err.error || 'Unknown error'}`);
@@ -2905,12 +2934,131 @@
         // failed to start).
         let playerFillerStarting = false;
         let playerFillerStartingPolls = 0;
-        // v3.9.11: the pending requests the panel last showed, so
-        // Accept can send the whole request to the player.
-        let playerPendingRequests = [];
         function scrollToPlayerPanel() { document.getElementById('playerPanel').scrollIntoView({ behavior: 'smooth', block: 'start' }); }
         function setPlayerControlsDisabled(disabled) {
             document.querySelectorAll('#playerPanelLinked [data-pc]').forEach(el => { el.disabled = disabled; });
+        }
+        // --- SHOW MODE + NO-PLAYER PROMPT (PR 2) ----------------
+        // Per-venue show mode lives server-side (player state);
+        // presence is the FRESH player heartbeat the server
+        // stamps on the player's own polls, never the sticky
+        // browserPlayer flag. showModeState mirrors the last
+        // server answer ({ showMode, playerPresent,
+        // playerHeartbeatAt, showPromptLatched }).
+        let showModeState = { showMode: '', playerPresent: false, playerHeartbeatAt: null, showPromptLatched: false };
+        let showPromptCtx = null;
+        let showPromptInFlight = false;
+        // The decision, kept pure so it can be tested without a
+        // browser: prompt only when the mode is unset, no fresh
+        // player heartbeat exists, and the prompt has not
+        // already fired this mode-unset period (latched).
+        function decideUnattachedPrompt(input) {
+            if (!input || input.mode) return 'none';
+            if (input.playerPresent) return 'none';
+            if (input.promptLatched) return 'none';
+            return 'prompt';
+        }
+        function renderShowMode(data) {
+            if (!data) return;
+            if (data.showMode !== undefined) {
+                showModeState = {
+                    showMode: data.showMode || '',
+                    playerPresent: !!data.playerPresent,
+                    playerHeartbeatAt: data.playerHeartbeatAt || null,
+                    showPromptLatched: !!data.showPromptLatched
+                };
+            }
+            const sel = document.getElementById('showModeSel');
+            if (sel && document.activeElement !== sel) sel.value = showModeState.showMode || '';
+            const pres = document.getElementById('showModePresence');
+            if (pres) pres.innerText = showModeState.playerPresent
+                ? 'Built-in player detected (fresh heartbeat' + (showModeState.playerHeartbeatAt ? ', ' + new Date(showModeState.playerHeartbeatAt).toLocaleTimeString() : '') + ').'
+                : 'Built-in player not detected (no fresh heartbeat).';
+        }
+        async function loadShowMode() {
+            if (!currentActiveVenueData) return showModeState;
+            try {
+                const res = await adminFetch(`/api/admin/venues/${encodeURIComponent(currentActiveVenueData.id)}/show-mode`);
+                if (res.ok) renderShowMode(await res.json());
+            } catch (e) { /* keep the last known state */ }
+            return showModeState;
+        }
+        async function setShowMode(mode) {
+            if (!currentActiveVenueData) return;
+            const res = await adminFetch(`/api/admin/venues/${encodeURIComponent(currentActiveVenueData.id)}/show-mode`, {
+                method: 'POST', headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ showMode: mode || '' })
+            });
+            if (res.ok) renderShowMode(await res.json());
+            else { const err = await res.json().catch(() => ({})); alert(err.error || 'Could not set the show mode.'); }
+        }
+        async function postShowPrompt(choice) {
+            if (!currentActiveVenueData) return null;
+            const res = await adminFetch(`/api/admin/venues/${encodeURIComponent(currentActiveVenueData.id)}/show-prompt`, {
+                method: 'POST', headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ choice })
+            });
+            if (!res.ok) return null;
+            const data = await res.json();
+            renderShowMode(data);
+            return data;
+        }
+        // First unattached add of a mode-unset, no-player show:
+        // latch server-side at once (so a second tab or the
+        // queue poll cannot fire it again), then show the
+        // prompt. ctx: { queueId, hostInitiated, item }.
+        async function maybePromptForUnattached(ctx) {
+            if (!ctx || showPromptInFlight) return;
+            showPromptInFlight = true;
+            try {
+                await loadShowMode();
+                const action = decideUnattachedPrompt({
+                    mode: showModeState.showMode,
+                    playerPresent: showModeState.playerPresent,
+                    promptLatched: showModeState.showPromptLatched,
+                    hostInitiated: !!ctx.hostInitiated
+                });
+                if (action !== 'prompt') return;
+                await postShowPrompt('shown');
+                showPromptCtx = ctx;
+                document.getElementById('showModePromptModal').classList.remove('hidden');
+            } finally { showPromptInFlight = false; }
+        }
+        async function answerShowModePrompt(choice) {
+            const ctx = showPromptCtx;
+            showPromptCtx = null;
+            document.getElementById('showModePromptModal').classList.add('hidden');
+            await postShowPrompt(choice);
+            if (choice !== 'no' || !ctx) return;
+            // No: built-in player mode. A host-initiated add may
+            // open the player tab (it came from a click, so the
+            // popup is allowed) and, once the player checks in,
+            // open the picker for that song. A singer-request
+            // add has no click behind it, so never attempt a
+            // popup: show the Open player button instead.
+            if (ctx.hostInitiated) {
+                openPlayerWindow('');
+                waitForPlayerThenOpenPicker(ctx.queueId);
+            } else {
+                document.getElementById('openPlayerPromptBar').classList.remove('hidden');
+            }
+        }
+        // Poll the heartbeat until the player checks in, then
+        // open the track picker for the one song the host added.
+        function waitForPlayerThenOpenPicker(queueId) {
+            if (!queueId) return;
+            let tries = 0;
+            const timer = setInterval(async () => {
+                tries++;
+                await loadShowMode();
+                if (showModeState.playerPresent) {
+                    clearInterval(timer);
+                    await fetchQueue();
+                    openChangeFilePicker(queueId);
+                } else if (tries >= 30) {
+                    clearInterval(timer);
+                }
+            }, 2000);
         }
         async function loadPlayerPanel() {
             if (!currentActiveVenueData) return;
@@ -2931,6 +3079,7 @@
             }
             const data = await res.json();
             playerPanelState = data;
+            renderShowMode(data);
             const statusEl = document.getElementById('playerPanelStatus');
             const lastSeenMs = data.lastSeen ? Date.parse(data.lastSeen) : NaN;
             const online = !!data.browserPlayer && !isNaN(lastSeenMs) && (Date.now() - lastSeenMs) <= PLAYER_OFFLINE_MS;
@@ -3041,29 +3190,10 @@
             // v3.9.11: the player queue display is gone from this
             // panel (the queue lives in the player tab). The Now
             // playing line above stays.
-            const pending = data.pendingRequests || [];
-            // v3.9.13: Needs Attention holds ONLY songs the player
-            // could not add. Each one shows the issue/reason the
-            // player reported, so the host knows what is wrong
-            // with it. New requests land in New Requests above,
-            // not here.
-            playerPendingRequests = pending;
-            document.getElementById('playerPendingCount').innerText = pending.length ? '(' + pending.length + ' waiting)' : '';
-            document.getElementById('playerPendingList').innerHTML = pending.length === 0
-                ? '<div class="text-sm text-gray-400">No requests need attention. Only songs the player could not add show up here.</div>'
-                : pending.map(r => `
-                    <div class="p-3 bg-amber-50 rounded-lg border-l-4 border-amber-400 flex justify-between items-center">
-                        <div>
-                            <span class="font-bold text-gray-800">${escapeHTML(r.name)}</span> <span class="text-gray-400 text-sm">(${escapeHTML(r.initials)})</span>
-                            <div class="text-sm text-gray-700">${escapeHTML(r.title)} - ${escapeHTML(r.artist)}</div>
-                            <div class="text-xs text-gray-500">Singers: ${escapeHTML(String(r.singers))} - Pitch: ${escapeHTML(String(r.pitch))}</div>
-                            ${r.reason ? `<div class="text-xs text-red-600 font-semibold mt-1">Issue: ${escapeHTML(r.reason)}</div>` : ''}
-                        </div>
-                        <span class="flex gap-2 shrink-0">
-                        <button data-reqid="${escapeHTML(String(r.id))}" onclick="acceptPlayerRequest(this.dataset.reqid)" class="px-3 py-1.5 bg-indigo-600 hover:bg-indigo-500 text-white rounded text-sm font-bold">Accept</button>
-                        <button data-reqid="${escapeHTML(String(r.id))}" onclick="dismissPlayerRequest(this.dataset.reqid)" class="px-3 py-1.5 bg-gray-200 hover:bg-gray-300 text-gray-700 rounded text-sm font-bold">Dismiss</button>
-                        </span>
-                    </div>`).join('');
+            // PR 2: requests direct-insert into Tonight's
+            // Rotation (PR 1), and unattached rows there carry
+            // a "no track" marker; there is no separate pending
+            // panel in this dashboard any more.
             // v3.9.17: a Change file tap in the player asks the
             // dashboard to open the track picker for that queued
             // song. Open it once (and clear the request so it does
@@ -3109,8 +3239,8 @@
             setTimeout(refreshDashboard, 1000);
         }
         // Sends one command to the player via the server queue.
-        // `extra` carries the command payload (accept-request,
-        // filler, pause-singer, ticker, ...). Play is resume:
+        // `extra` carries the command payload (filler,
+        // pause-singer, ticker, ...). Play is resume:
         // there is no separate 'play' command type. Returns
         // whether the server accepted the command, so a caller
         // (v3.9.35: the filler toggle) can undo its optimistic
@@ -3184,23 +3314,6 @@
         function playerFillerVolumeChange(value) {
             playerCommand('filler-volume', undefined, { volume: Math.max(0, Math.min(1, (Number(value) || 0) / 100)) });
         }
-        // v3.9.17: Accept on a Needs Attention item retries the
-        // pick in the dashboard track picker. The request is
-        // already in the player's pending list; picking a track
-        // sends it as an accept-request command with the track
-        // attached, and the player adds it and acks the request.
-        async function acceptPlayerRequest(requestId) {
-            if (!currentActiveVenueData) return;
-            const r = (playerPendingRequests || []).find(x => String(x.id) === String(requestId));
-            if (!r) return;
-            openTrackPicker({
-                mode: 'request', pendingRequestId: r.id,
-                name: r.name, initials: r.initials,
-                artist: r.artist, title: r.title,
-                pitch: r.pitch, singers: r.singers,
-                trackId: r.trackId || ''
-            });
-        }
         // The player is served by this server, so its address is
         // known: /player/ for the operator tab (with this venue),
         // /player/singer.html for the singer display. The player
@@ -3212,14 +3325,6 @@
                 : '/player/?venue=' + encodeURIComponent(currentActiveVenueData.id);
             window.open(url, '_blank');
         }
-        async function dismissPlayerRequest(requestId) {
-            if (!currentActiveVenueData) return;
-            await adminFetch(`/api/admin/venues/${encodeURIComponent(currentActiveVenueData.id)}/player-dismiss-request`, {
-                method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ requestId })
-            });
-            loadPlayerPanel();
-        }
-
         async function fetchInbox() {
             const inbox = await (await adminFetch('/api/inbox')).json();
             document.getElementById('inboxCount').innerText = inbox.length ? `(${inbox.length} waiting)` : '';
@@ -3316,13 +3421,8 @@
             if (ctx) ctx.lastItems = data.items || [];
             renderTrackPickerList(data.items || []);
             const empty = !(data.items || []).length;
-            const naBtn = document.getElementById('trackPickerNeedsAttentionBtn');
-            // v3.9.42: history and local-queue picks can go to
-            // Needs Attention too (no version in the library);
-            // a retry from Needs Attention is already there.
-            if (naBtn) naBtn.classList.toggle('hidden', !empty || ctx.mode === 'change-file' || !(ctx.inboxId || ctx.mode === 'history' || ctx.mode === 'local-queue'));
             if (empty) {
-                document.getElementById('trackPickerStatus').textContent = 'No version of this song is in the library. Try the search, or send it to Needs Attention.';
+                document.getElementById('trackPickerStatus').textContent = 'No version of this song is in the library. Try the search.';
             } else {
                 document.getElementById('trackPickerStatus').textContent = '';
             }
@@ -3364,9 +3464,7 @@
             // character before any songs appeared. The search
             // is what an edit runs, so run it now; clearing
             // the field still routes back to the exact
-            // versions (searchTrackPicker's empty-query path),
-            // which is also where the Needs Attention button
-            // is decided.
+            // versions (searchTrackPicker's empty-query path).
             searchTrackPicker(document.getElementById('trackPickerSearch').value);
         }
         function closeTrackPicker() {
@@ -3440,16 +3538,7 @@
                 refreshDashboard();
                 return;
             }
-            if (ctx.pendingRequestId) {
-                // Retry from Needs Attention: the request is already
-                // in the player's pending list, so send the pick as
-                // an accept-request command with the picked track.
-                await playerCommand('accept-request', undefined, {
-                    requestId: ctx.pendingRequestId, name: ctx.name, initials: ctx.initials,
-                    artist: ctx.artist, title: ctx.title, pitch: ctx.pitch,
-                    singers: ctx.singers, trackId: track.trackId
-                });
-            } else {
+            {
                 // Accept from New Requests: the dashboard picks the
                 // track first, then the server routes it to the
                 // player with the track attached.
@@ -3469,126 +3558,38 @@
             const ctx = trackPickerCtx;
             if (!ctx) { closeTrackPicker(); return; }
             if (ctx.mode === 'change-file') { closeTrackPicker(); return; }
-            if (ctx.pendingRequestId) {
-                await dismissPlayerRequest(ctx.pendingRequestId);
-            } else if (ctx.inboxId) {
+            if (ctx.inboxId) {
                 await dismissReq(ctx.inboxId);
             }
             closeTrackPicker();
             refreshDashboard();
         }
-        // No version in the library: move the request to Needs
-        // Attention with the reason, so the host sees it there with
-        // Dismiss and Accept (retry the pick).
-        async function sendTrackPickerToNeedsAttention() {
-            const ctx = trackPickerCtx;
-            if (!ctx || ctx.mode === 'change-file' || !currentActiveVenueData) return;
-            // v3.9.42: a history add with no version in the
-            // library still goes to the player, just without a
-            // track: the player leaves it in Needs Attention with
-            // the reason, and the host retries the pick there.
-            if (ctx.mode === 'history') {
-                const res = await adminFetch('/api/queue/add-from-history', {
-                    method: 'POST', headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ name: ctx.name, initials: ctx.initials, artist: ctx.artist, title: ctx.title, pitch: ctx.pitch || '0', singers: ctx.singers || 1 })
-                });
-                if (res.ok) {
-                    afterAccept();
-                    if (ctx.closeFn) ctx.closeFn();
-                } else {
-                    const err = await res.json().catch(() => ({}));
-                    alert(err.error || 'Failed to add song.');
-                }
-                closeTrackPicker();
-                refreshDashboard();
-                return;
-            }
-            // v3.9.42: same for a local-queue orphan with no
-            // version in the library.
-            if (ctx.mode === 'local-queue') {
-                const res = await adminFetch(`/api/queue/${encodeURIComponent(ctx.localId)}/send-to-player`, {
-                    method: 'POST', headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({})
-                });
-                if (res.ok) afterAccept();
-                else {
-                    const err = await res.json().catch(() => ({}));
-                    alert(err.error || 'Failed to send to the player.');
-                }
-                closeTrackPicker();
-                refreshDashboard();
-                return;
-            }
-            if (!ctx.inboxId) return;
-            const res = await adminFetch(`/api/admin/venues/${encodeURIComponent(currentActiveVenueData.id)}/inbox/${encodeURIComponent(ctx.inboxId)}/accept`, { method: 'POST' });
-            if (res.ok) {
-                const data = await res.json().catch(() => ({}));
-                if (data.requestId) {
-                    await adminFetch(`/api/admin/venues/${encodeURIComponent(currentActiveVenueData.id)}/player-request-reason`, {
-                        method: 'POST', headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({ requestId: data.requestId, reason: 'No version in the library' })
-                    });
-                }
-                // v3.9.30: wake the player so it picks the pending
-                // request up at once (this path never calls
-                // playerCommand, so v3.9.20 never woke it).
-                afterAccept();
-            }
-            closeTrackPicker();
-            refreshDashboard();
-        }
-
-        // v3.9.13: Accept goes through the venue endpoint, so
-        // the server can route it to the browser player when it
-        // is on (the request moves to Needs Attention and an
-        // accept-request command goes to the player) or to the
-        // local rotation when it is off.
-        // v3.9.17: the host picks the karaoke track HERE, in the
-        // dashboard, before the request moves to the player. The
-        // remembered pick is checked first (a repeat request from
-        // the same singer for the same song is a one-click add
-        // with no picker). No active venue, or the player off:
-        // fall back to the local inbox Accept.
+        // PR 2: an inbox item that is still sitting here (a
+        // legacy request, or one held while the player was off)
+        // Accepts by direct insert: the venue endpoint writes
+        // it straight into Tonight's Rotation (the shared queue
+        // file when the player is on, the local queue when it
+        // is off), with the server's silent auto-attach. No
+        // picker opens on Accept; if the row lands unattached,
+        // the one-time show-mode prompt logic runs instead
+        // (host-initiated, so a No answer may open the player).
         async function acceptReq(id) {
             if (!currentActiveVenueData) {
                 await adminFetch(`/api/inbox/${id}/accept`, { method: 'POST' });
                 refreshDashboard();
                 return;
             }
-            const inbox = await (await adminFetch('/api/inbox')).json();
-            const item = (inbox || []).find(q => q.id === id);
-            if (!item) { refreshDashboard(); return; }
-            if (!playerPanelState || !playerPanelState.browserPlayer) {
-                await adminFetch(`/api/admin/venues/${encodeURIComponent(currentActiveVenueData.id)}/inbox/${encodeURIComponent(id)}/accept`, { method: 'POST' });
+            const res = await adminFetch(`/api/admin/venues/${encodeURIComponent(currentActiveVenueData.id)}/inbox/${encodeURIComponent(id)}/accept`, { method: 'POST' });
+            if (res.ok) {
+                const data = await res.json().catch(() => ({}));
+                if (data.via === 'player') afterAccept();
                 refreshDashboard();
+                if (data.via === 'player' && !data.trackId && data.queueId) {
+                    maybePromptForUnattached({ queueId: data.queueId, hostInitiated: true });
+                }
                 return;
             }
-            // Remembered pick: same singer, same song, same file as
-            // last time. One click, no picker.
-            try {
-                const q = new URLSearchParams({ name: item.name || '', initials: item.initials || '', artist: item.artist || '', title: item.title || '' });
-                const r = await adminFetch(`/api/admin/venues/${encodeURIComponent(currentActiveVenueData.id)}/remembered-pick?` + q.toString());
-                const d = r.ok ? await r.json() : null;
-                if (d && d.found && d.trackId) {
-                    const accRes = await adminFetch(`/api/admin/venues/${encodeURIComponent(currentActiveVenueData.id)}/inbox/${encodeURIComponent(id)}/accept`, {
-                        method: 'POST', headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({ trackId: d.trackId })
-                    });
-                    // v3.9.30: wake the player and re-read the
-                    // mirror shortly after (this path never calls
-                    // playerCommand, so v3.9.20 never woke it).
-                    if (accRes.ok) afterAccept();
-                    refreshDashboard();
-                    return;
-                }
-            } catch (e) { /* a failed lookup just opens the picker */ }
-            openTrackPicker({
-                mode: 'request', inboxId: item.id,
-                name: item.name, initials: item.initials,
-                artist: item.artist, title: item.title,
-                pitch: item.pitch, singers: item.singers,
-                trackId: item.trackId || ''
-            });
+            refreshDashboard();
         }
         async function dismissReq(id) { await adminFetch(`/api/inbox/${id}/dismiss`, { method: 'POST' }); refreshDashboard(); }
 
@@ -3637,6 +3638,29 @@
         // itself (flagged localOrphan), each with Send to player
         // and Remove controls in its rotation row.
         let localOrphanQueue = [];
+        // PR 2: queue-poll detection of NEW unattached rows.
+        // A row that appears between polls with no track and
+        // was not there before arrived without a host click
+        // (a singer request, direct-inserted by PR 1), so it
+        // feeds the one-time show-mode prompt as not
+        // host-initiated. The first fetch for a venue only
+        // seeds the known set: rows already in the queue when
+        // the dashboard opened are not "new".
+        let knownQueueRowIds = null;
+        let knownQueueVenueId = null;
+        function noteUnattachedQueueRows(queue) {
+            const venueKey = currentActiveVenueData ? String(currentActiveVenueData.id) : '';
+            if (knownQueueRowIds === null || knownQueueVenueId !== venueKey) {
+                knownQueueRowIds = new Set(queue.map(q => String(q.id)));
+                knownQueueVenueId = venueKey;
+                return;
+            }
+            const fresh = queue.filter(q => !knownQueueRowIds.has(String(q.id)) && !q.trackId && !q.localOrphan);
+            knownQueueRowIds = new Set(queue.map(q => String(q.id)));
+            if (fresh.length) {
+                maybePromptForUnattached({ queueId: fresh[0].id, hostInitiated: false });
+            }
+        }
         function deriveInitials(name) {
             const parts = String(name || '').trim().split(/\s+/).filter(Boolean);
             if (!parts.length) return '';
@@ -3714,6 +3738,7 @@
                 currentRotation = status.currentRotation || 1;
             }
             currentQueueItems = queue;
+            noteUnattachedQueueRows(queue);
 
             document.getElementById('queueCount').innerText = queue.length ? `(${queue.length} in line)` : '';
 
@@ -3804,6 +3829,7 @@
                                     <h3 class="font-bold text-lg">${escapeHTML(req.name)} <span class="text-gray-400 font-normal">(${escapeHTML(req.initials)})</span></h3>
                                     ${rotNum > currentRotation ? '<span class="text-xs bg-purple-100 text-purple-700 px-2 py-0.5 rounded font-bold">NEXT ROTATION</span>' : ''}
                                     ${paused ? '<span class="text-xs bg-amber-100 text-amber-700 px-2 py-0.5 rounded font-bold">⏸️ PAUSED</span>' : ''}
+                                    ${!req.trackId ? '<span class="text-xs bg-gray-200 text-gray-700 px-2 py-0.5 rounded font-bold">no track</span>' : ''}
                                 </div>
                                 <p class="text-gray-900 font-medium text-lg">${escapeHTML(req.title)}</p>
                                 <p class="text-sm text-gray-500">${escapeHTML(req.artist)} • Singers: ${escapeHTML(String(req.singers))} • Pitch: ${escapeHTML(String(req.pitch))}</p>
@@ -3814,7 +3840,7 @@
                                     <button onclick="moveReq(${rowId}, 'down')" class="p-2 bg-gray-100 hover:bg-gray-200 rounded text-gray-600" ${req.globalIndex === queue.length - 1 ? 'disabled' : ''}>⬇️</button>
                                     <button onclick="pauseReq(${rowId})" title="${paused ? 'Resume this singer' : 'Pause this singer (stepped away, keeps their spot)'}" class="p-2 ${paused ? 'bg-amber-200 hover:bg-amber-300 text-amber-800' : 'bg-amber-100 hover:bg-amber-200 text-amber-700'} rounded font-bold">${paused ? '▶️' : '⏸️'}</button>
                                     <button onclick="openEditQueueModal(${rowId})" title="Edit song details" class="p-2 bg-blue-100 hover:bg-blue-200 rounded text-blue-600 font-bold">✏️</button>
-                                    <button onclick="openChangeFilePicker(${rowId})" title="Change the karaoke track for this song" class="p-2 bg-indigo-100 hover:bg-indigo-200 rounded text-indigo-700 font-bold">🎵</button>
+                                    <button onclick="openChangeFilePicker(${rowId})" title="Attach/Change Track for this song" class="p-2 bg-indigo-100 hover:bg-indigo-200 rounded text-indigo-700 font-bold">🎵</button>
                                     <button onclick="removeReq(${rowId})" title="Remove (singer left or changed their mind)" class="p-2 bg-red-100 hover:bg-red-200 rounded text-red-600 font-bold">✕</button>
                                 </div>
                                 <label class="flex items-center justify-center gap-1.5 py-1.5 bg-green-500 hover:bg-green-600 text-white rounded text-sm font-bold shadow-sm cursor-pointer px-2">
@@ -3867,31 +3893,30 @@
         // player from its row inside Tonight's Rotation.
         // Remembered pick first (one click, no picker, like an
         // inbox Accept); otherwise the track picker, like Accept.
+        // PR 2: send a local-queue entry to the player by
+        // direct insert. The server applies its silent
+        // auto-attach order (the row's own track, remembered
+        // pick, unique exact library match); no picker opens.
+        // An unattached result runs the one-time show-mode
+        // prompt logic (host-initiated).
         async function sendLocalQueueToPlayer(id) {
             const item = (localOrphanQueue || []).find(q => String(q.id) === String(id));
             if (!item || !currentActiveVenueData) return;
-            try {
-                const q = new URLSearchParams({ name: item.name || '', initials: item.initials || '', artist: item.artist || '', title: item.title || '' });
-                const r = await adminFetch(`/api/admin/venues/${encodeURIComponent(currentActiveVenueData.id)}/remembered-pick?` + q.toString());
-                const d = r.ok ? await r.json() : null;
-                if (d && d.found && d.trackId) {
-                    const res = await adminFetch(`/api/queue/${encodeURIComponent(item.id)}/send-to-player`, {
-                        method: 'POST', headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({ trackId: d.trackId })
-                    });
-                    if (res.ok) { afterAccept(); refreshDashboard(); return; }
-                    const err = await res.json().catch(() => ({}));
-                    alert(err.error || 'Failed to send to the player.');
-                    return;
-                }
-            } catch (e) { /* a failed lookup just opens the picker */ }
-            openTrackPicker({
-                mode: 'local-queue', localId: item.id,
-                name: item.name, initials: item.initials,
-                artist: item.artist, title: item.title,
-                pitch: item.pitch || '0', singers: item.singers || 1,
-                trackId: ''
+            const res = await adminFetch(`/api/queue/${encodeURIComponent(item.id)}/send-to-player`, {
+                method: 'POST', headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({})
             });
+            if (res.ok) {
+                const data = await res.json().catch(() => ({}));
+                afterAccept();
+                refreshDashboard();
+                if (!data.trackId && data.queueId) {
+                    maybePromptForUnattached({ queueId: data.queueId, hostInitiated: true });
+                }
+                return;
+            }
+            const err = await res.json().catch(() => ({}));
+            alert(err.error || 'Failed to send to the player.');
         }
 
         async function startNextRotation() {
