@@ -141,6 +141,7 @@ function makeStartHarness(o) {
     const src = [
         "let fillerStartSource = 'manual';",
         "let fillerStopReason = '';",
+        "let fillerStartGen = 0;",
         extractFunction(APP_JS, 'fillerKindForLog', false),
         extractFunction(APP_JS, 'fillerSourceForLog', false),
         extractFunction(APP_JS, 'fillerLog', false, 'event, detail'),
@@ -241,6 +242,7 @@ function makeSetFillerHarness(o) {
     const src = [
         "let fillerStartSource = '';",
         "let fillerStopReason = '';",
+        "let fillerStartGen = 0;",
         extractFunction(APP_JS, 'fillerKindForLog', false),
         extractFunction(APP_JS, 'fillerSourceForLog', false),
         extractFunction(APP_JS, 'isFillerCurrent', false),
@@ -309,6 +311,7 @@ function makeFadeHarness(o) {
     const src = [
         "let fillerStartSource = '';",
         "let fillerStopReason = '';",
+        "let fillerStartGen = 0;",
         extractFunction(APP_JS, 'fillerKindForLog', false),
         extractFunction(APP_JS, 'isFillerCurrent', false),
         extractFunction(APP_JS, 'fillerPlayingKindForLog', false),
@@ -400,6 +403,7 @@ function makeEndHarness(o) {
     const src = [
         "let fillerStartSource = '';",
         "let fillerStopReason = '';",
+        "let fillerStartGen = 0;",
         extractFunction(APP_JS, 'fillerKindForLog', false),
         extractFunction(APP_JS, 'fillerSourceForLog', false),
         extractFunction(APP_JS, 'fillerLog', false, 'event, detail'),

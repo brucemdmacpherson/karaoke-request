@@ -893,9 +893,9 @@ function takeFillerPreload() {
     return p;
 }
 
-async function firePreloadedFiller(p, fadeMs) {
-    if (p.kind === 'spotify') return fireSpotifyFiller(p.spotify, fadeMs);
-    return playFillerFile(p.local.file, fadeMs, p.local.buffer);
+async function firePreloadedFiller(p, fadeMs, startGen) {
+    if (p.kind === 'spotify') return fireSpotifyFiller(p.spotify, fadeMs, startGen);
+    return playFillerFile(p.local.file, fadeMs, p.local.buffer, startGen);
 }
 
 function currentPosition() {
@@ -2044,7 +2044,7 @@ async function onFillerDeckEnded(deck) {
 // The deck entry is never in the queue and never marked sung.
 // preDecoded (the filler pre-load) supplies the
 // already-decoded buffer and skips the read + decode here.
-async function playFillerFile(file, fadeMs, preDecoded) {
+async function playFillerFile(file, fadeMs, preDecoded, startGen) {
     let audioBuf;
     try {
         ensureFillerAudio();
@@ -2052,6 +2052,16 @@ async function playFillerFile(file, fadeMs, preDecoded) {
     } catch (e) {
         fillerLog('error', 'filler=local file; file=' + file.name + '; error=' + (e && e.message ? e.message : e));
         setFillerStatus('Could not play filler file ' + file.name + ': ' + (e && e.message ? e.message : e));
+        return false;
+    }
+    // Dec 6, 2026: the decode above is exactly the window Ken's
+    // review flagged: a Stop pressed during it found no deck
+    // yet and did nothing, so the deck started after the stop.
+    // A stop or takeover bumps fillerStartGen; a stale
+    // generation here means this start was cancelled while it
+    // decoded, so drop the file instead of starting the deck.
+    if (startGen !== fillerStartGen) {
+        fillerLog('start cancelled', 'reason=a filler stop or stage takeover landed while the filler file was decoding; filler=local file; file=' + file.name);
         return false;
     }
     // v3.9.57: the decode above can take seconds on a big file;
@@ -2939,6 +2949,10 @@ function loadLog(event, detail) {
 //   filler start skipped    reason=<why>; source=<who asked>;
 //                           filler=<kind>
 //   filler start retry      reason=<why>; source=...; filler=...
+//   filler start cancelled  reason=<where the start died>;
+//                           filler=<kind> (a stop or a stage
+//                           takeover landed while the start
+//                           was in flight; see fillerStartGen)
 //   filler mode armed       source=<who asked>; filler=<kind>
 //   filler stop requested   reason=<why>; filler=<kind playing>
 //   filler stopped          reason=<why>; filler=<kind stopped>
@@ -2971,6 +2985,23 @@ function loadLog(event, detail) {
 // "filler stopped" with reason=manual stop.
 let fillerStartSource = '';
 let fillerStopReason = '';
+// Filler start generation (Dec 6, 2026, Ken's v3.9.67
+// review): bumped by every filler stop and stage takeover
+// (setFiller(false), the track-load filler stop, the
+// Play-press filler stop). A start chain captures the
+// generation when it begins and re-checks it at every
+// land-time point (staging, decode, the play call); a
+// mismatch means a stop landed while the start was in
+// flight, and the start cancels instead of producing audio
+// after the stop. The shipped checks could not do this:
+// the local path only re-checked karaoke-busy after decode
+// and the Spotify path only before the play call, so a Stop
+// pressed during either async gap lost, and a late Spotify
+// play could even resume the SDK after a singer had taken
+// the stage. fadeOutFiller deliberately does NOT bump: the
+// source switch calls it and then starts the new source
+// itself, which would cancel its own start.
+let fillerStartGen = 0;
 function fillerKindForLog() {
     return (state.settings && state.settings.fillerSource) === 'spotify' ? 'spotify' : 'local file';
 }
@@ -3045,6 +3076,11 @@ async function loadTrackLoad(item, autoplay, depth, fadeInMs, fadeOutMs, gen) {
     if (!isFillerItem && (state.spotifyFillerPlaying || isFillerCurrent())) {
         fillerStopReason = 'track load (a singer track is loading)';
         fillerLog('stop requested', 'reason=track load (a singer track is loading); filler=' + fillerPlayingKindForLog());
+        // A stage takeover also invalidates any filler start
+        // still in flight: it must not land after this stop
+        // (the bump sits inside the stop block so it travels
+        // with it wherever the stop runs).
+        fillerStartGen++;
         await fadeOutFiller(fadeOutMs || CROSSFADE_MS);
     }
     if (!isFillerItem) cancelFade();
@@ -6440,16 +6476,24 @@ async function startFillerTrack(fadeMs) {
         fillerLog('start skipped', 'reason=local filler already playing; source=' + fillerSourceForLog() + '; filler=local file');
         return false;
     }
+    // Filler start generation (Dec 6, 2026): capture the
+    // generation this start belongs to. Every filler stop and
+    // stage takeover bumps it (see fillerStartGen); the chain
+    // below re-checks the capture at each land-time point, so
+    // a stop issued while this start is in flight (restore,
+    // pick, decode, staging, the Spotify play call) cancels
+    // it instead of the filler starting after the stop.
+    const startGen = fillerStartGen;
     // Filler pre-load (Dec 5, 2026): a filler staged during
     // the ending track fires immediately (the play call only);
     // a fire that fails falls through to the cold start below.
     const preloaded = takeFillerPreload();
     if (preloaded) {
-        if (await firePreloadedFiller(preloaded, fadeMs)) return true;
+        if (await firePreloadedFiller(preloaded, fadeMs, startGen)) return true;
         fillerLog('start retry', 'reason=the pre-loaded filler failed to fire; falling back to a cold start; source=' + fillerSourceForLog() + '; filler=' + fillerKindForLog());
     }
     if ((state.settings && state.settings.fillerSource) === 'spotify') {
-        return startSpotifyFiller(fadeMs);
+        return startSpotifyFiller(fadeMs, startGen);
     }
     // v3.9.46: the folder handle may be stored but not attached
     // (its permission lapsed at load, or the attach failed
@@ -6483,8 +6527,15 @@ async function startFillerTrack(fadeMs) {
     // meanwhile. (The onset's ending track is excepted, as at
     // the first gate: the deck landing beside it is the
     // overlap working as intended.)
+    // Dec 6, 2026: the generation is re-checked here too: a
+    // stop or takeover that landed during the restore/pick
+    // cancels the start before it reaches the decode.
+    if (startGen !== fillerStartGen) {
+        fillerLog('start cancelled', 'reason=a filler stop or stage takeover landed while this start was in flight; source=' + fillerSourceForLog() + '; filler=' + fillerKindForLog());
+        return false;
+    }
     if ((state.current && !state.current.onsetFire) || state.loadingQueueId) return false;
-    return playFillerFile(file, fadeMs);
+    return playFillerFile(file, fadeMs, undefined, startGen);
 }
 
 // v3.9.36: the playback-controls Start/Stop filler button shows
@@ -6590,6 +6641,10 @@ async function setFiller(on) {
         // filler is turned back on by hand, or on reload (boot
         // is a genuine idle moment).
         state.fillerStopLatch = true;
+        // The stop also invalidates any filler start still in
+        // flight (decoding, staging, waiting on Spotify): it
+        // must not produce audio after this stop.
+        fillerStartGen++;
         fadeOutFiller().catch(() => {});
         setFillerStatus('Filler music is off.');
     }
@@ -7009,7 +7064,7 @@ function spotifyFillerStatus(text) {
 // stages; fireSpotifyFiller re-checks at the play call) and
 // the skip logs/statuses are suppressed (nothing was asked to
 // start yet; the pre-load logs its own cancellation).
-async function stageSpotifyFiller(forPreload) {
+async function stageSpotifyFiller(forPreload, startGen) {
     if (!state.spotifyTokens) {
         if (!forPreload) {
             fillerLog('start skipped', 'reason=not configured (Spotify account not linked); source=' + fillerSourceForLog() + '; filler=spotify');
@@ -7069,6 +7124,7 @@ async function stageSpotifyFiller(forPreload) {
         // ending track (onsetFire) is excepted at every one of
         // these re-checks, as in startFillerTrack: the fire is
         // supposed to land beside it, on the filler's own path.
+        if (!forPreload && startGen !== fillerStartGen) { fillerLog('start cancelled', 'reason=a filler stop or stage takeover landed while the start was staging; filler=spotify'); return null; }
         if (!forPreload && ((state.current && !state.current.onsetFire) || state.loadingQueueId)) return null;
         const playlistId = state.settings.spotifyPlaylistId || '';
         let label;
@@ -7103,6 +7159,7 @@ async function stageSpotifyFiller(forPreload) {
             // slow window; same land-time re-check before the
             // play call (skipped while staging a pre-load; the
             // fire re-checks).
+            if (!forPreload && startGen !== fillerStartGen) { fillerLog('start cancelled', 'reason=a filler stop or stage takeover landed while the start was staging; filler=spotify'); return null; }
             if (!forPreload && ((state.current && !state.current.onsetFire) || state.loadingQueueId)) return null;
             if (playlistUris && playlistUris.length) {
                 playSpec = { uris: window.KaraokeSpotify.shuffleUris(playlistUris) };
@@ -7121,6 +7178,7 @@ async function stageSpotifyFiller(forPreload) {
             // v3.9.57: same land-time re-check as the playlist
             // path above, before the play call (skipped while
             // staging a pre-load; the fire re-checks).
+            if (!forPreload && startGen !== fillerStartGen) { fillerLog('start cancelled', 'reason=a filler stop or stage takeover landed while the start was staging; filler=spotify'); return null; }
             if (!forPreload && ((state.current && !state.current.onsetFire) || state.loadingQueueId)) return null;
             if (!uris.length) {
                 if (!forPreload) {
@@ -7172,10 +7230,17 @@ async function stageSpotifyFiller(forPreload) {
 // that makes sound, which is why the pre-load stages
 // everything else ahead of time. The v3.9.57 land-time
 // re-check lives here now, at the play call itself.
-async function fireSpotifyFiller(staged, fadeMs) {
+async function fireSpotifyFiller(staged, fadeMs, startGen) {
     if (!staged) return false;
     const client = staged.client;
     const deviceId = staged.deviceId;
+    // Dec 6, 2026: a stop or stage takeover that landed while
+    // this start was staging cancels it before the play call
+    // (see fillerStartGen).
+    if (startGen !== fillerStartGen) {
+        fillerLog('start cancelled', 'reason=a filler stop or stage takeover landed before the play call; filler=spotify');
+        return false;
+    }
     // The onset's ending track (onsetFire) does not block the
     // fire: the SDK device is the filler's own path, and the
     // fire landing while that track plays out its last audible
@@ -7192,6 +7257,21 @@ async function fireSpotifyFiller(staged, fadeMs) {
         applySpotifyVolume();
         fillerLog('error', 'filler=spotify; error=' + (e && e.message ? e.message : e));
         spotifyFillerStatus('Spotify filler could not start: ' + (e && e.message ? e.message : e));
+        return false;
+    }
+    // Dec 6, 2026: the play call is the other window Ken's
+    // review flagged: a Stop pressed while it was in flight
+    // found spotifyFillerPlaying still false and did nothing,
+    // so without this check the filler started after the stop,
+    // and the resume below could even kick the SDK after a
+    // singer took the stage. The play has already landed on
+    // the device, so pause it at once and stand down: no
+    // playing flag, no resume, no fade-in, no verify.
+    if (startGen !== fillerStartGen) {
+        spotifyFadeLevel = 1;
+        applySpotifyVolume();
+        pauseSpotifyFiller();
+        fillerLog('start cancelled', 'reason=a filler stop or stage takeover landed while the play call was in flight; the play had already landed, so the device was paused at once; filler=spotify');
         return false;
     }
     state.spotifyFillerPlaying = true;
@@ -7247,15 +7327,18 @@ async function fireSpotifyFiller(staged, fadeMs) {
     return true;
 }
 
-async function startSpotifyFiller(fadeMs) {
+async function startSpotifyFiller(fadeMs, startGen) {
+    // Direct callers (the test API, the dashboard poll) may
+    // not carry a generation: they belong to the current one.
+    if (typeof startGen !== 'number') startGen = fillerStartGen;
     // A local filler track gives way to the Spotify filler.
     if (isFillerCurrent()) {
         fillerStopReason = 'source switch (local filler gives way to Spotify filler)';
         await fadeOutFiller();
     }
-    const staged = await stageSpotifyFiller(false);
+    const staged = await stageSpotifyFiller(false, startGen);
     if (!staged) return false;
-    return fireSpotifyFiller(staged, fadeMs);
+    return fireSpotifyFiller(staged, fadeMs, startGen);
 }
 
 // v3.9.41: a manual Start Filler after a Stop replayed the track
@@ -7531,6 +7614,9 @@ async function resumePlayback() {
     if (state.spotifyFillerPlaying || isFillerCurrent()) {
         fillerStopReason = 'Play pressed (a singer takes the stage)';
         fillerLog('stop requested', 'reason=Play pressed (a singer takes the stage); filler=' + fillerPlayingKindForLog());
+        // A stage takeover also invalidates any filler start
+        // still in flight (see fillerStartGen).
+        fillerStartGen++;
         await fadeOutFiller(PLAY_FADE_MS);
         await loadNowPlaying(true, undefined, PLAY_FADE_MS);
         return;
