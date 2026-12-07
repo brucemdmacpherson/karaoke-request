@@ -6414,12 +6414,14 @@ function bumpCatalogVersion() {
 
 // --- Singer songbook (v3.9.17) --------------------------------------------
 // The songbook moved to the admin dashboard (owner-only) in v3.9.17:
-// the owner uploads the curated CSV there and the server stores it
-// as the singer catalog. The player no longer uploads, clears, or
-// pushes a songbook; it only checks the server's songbookSet flag
-// (see catalogForPush) so it does not overwrite a songbook catalog
-// with the library-derived one. The IndexedDB 'songbook' store in
-// lib/db.js is left in place, unused.
+// the owner uploads the curated CSV there. Dec 7, 2026: the upload
+// replaces the ONE shared songbook (the server's songs.json, the
+// same database the Songs button edits), so the player has nothing
+// songbook-shaped to protect: its catalog pushes are the venue's
+// library mirror and land independently. The player only tracks
+// the server's songbookSet flag so a cleared book triggers a fresh
+// catalog push (singer search falls back to the catalog then). The
+// IndexedDB 'songbook' store in lib/db.js is left in place, unused.
 
 // Push the queue state to the server at once instead of
 // waiting for the link's 5 s poll (the poll stays the source
@@ -6491,12 +6493,16 @@ let catalogCache = null;
 let catalogCacheVersion = -1;
 let lastCatalogAttemptAt = 0;
 let catalogForcePush = false; // a songbook clear forces a re-push at once, not after the 60 s throttle
-// v3.9.17: whether the server has a songbook catalog set (the
-// owner uploaded it in the dashboard). The player learns it from
-// the sync/inbox responses (see updateServerSongbookSet). While
-// it is set, the player must NOT push the library-derived
-// catalog over it; when it clears, the library catalog is
-// re-pushed at once.
+// v3.9.17: whether the server has a songbook set (the owner
+// uploaded it in the dashboard). The player learns it from
+// the sync/inbox responses (see updateServerSongbookSet).
+// While it was stored AS the venue catalog (pre-Dec 7, 2026),
+// the player had to hold its library pushes so it did not
+// overwrite the book. Since the unification the songbook is
+// the shared songs.json store, which a catalog push can never
+// touch, so pushes always flow; the flag now only drives the
+// re-push below, because singer search falls back to this
+// venue's catalog when the shared book is empty.
 let serverSongbookSet = false;
 function updateServerSongbookSet(value) {
     const next = !!value;
@@ -6504,9 +6510,10 @@ function updateServerSongbookSet(value) {
     const wasSet = serverSongbookSet;
     serverSongbookSet = next;
     if (wasSet && !next) {
-        // The songbook was cleared in the dashboard: the server
-        // catalog is empty now, so re-push the library catalog.
-        // Bump the version so catalogForPush rebuilds it.
+        // The shared songbook was cleared: singer search now
+        // falls back to this venue's catalog, so re-push the
+        // library catalog at once. Bump the version so
+        // catalogForPush rebuilds it.
         bumpCatalogVersion();
         catalogForcePush = true;
     }
@@ -6527,9 +6534,11 @@ function karaokeSongPlaying() {
 }
 
 function catalogForPush() {
-    // v3.9.17: a songbook catalog on the server wins. The player
-    // never pushes the library catalog while one is set.
-    if (serverSongbookSet) return null;
+    // v3.9.17 held the push while a songbook catalog was set on
+    // the server. Dec 7, 2026: the songbook lives in the shared
+    // songs.json store now, so this push (the venue's library
+    // mirror) can never overwrite it and always flows when the
+    // version is unsynced.
     if (state.catalogVersion <= state.catalogSyncedVersion) return null;
     // v3.9.52: defer the rebuild while a karaoke song plays (see
     // karaokeSongPlaying). The version stays unsynced, so the

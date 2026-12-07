@@ -347,7 +347,9 @@ test('player status notices new songbooks and library backups after earlier poll
     const inbox = await api('GET', inboxPath(), { token });
     assert.equal(inbox.data.songbookCount, 105);
     const search = await api('GET', '/api/songs?code=' + encodeURIComponent(venueCode) + '&q=celine%20song');
-    assert.equal(search.data.source, 'player');
+    // Dec 7, 2026 unification: the upload replaced the ONE
+    // shared songbook, so the book itself answers singer search.
+    assert.equal(search.data.source, 'songbook');
     assert.equal(search.data.total, 105);
     assert.equal(search.data.items.length, 100);
     assert.equal(search.data.items[0].title, 'Song 0');

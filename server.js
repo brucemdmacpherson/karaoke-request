@@ -1032,7 +1032,13 @@ app.use(express.static(path.join(__dirname, 'public')));
 // --- SHARED HELPERS ---
 const normalizeText = (text) => {
     if (!text) return "";
-    return text.toLowerCase().replace(/[.,/#!$%^&*;:{}=\-_`~()'"\\]/g, "").trim();
+    // Dec 7, 2026: accents fold away (NFD + strip combining
+    // marks), the way foldText already did for history. Singer
+    // search over the songbook used to run through the player
+    // catalog's accent-insensitive text; with the songbook
+    // unified into this store, the same queries ("celine" for
+    // "Céline") must keep matching here.
+    return text.normalize('NFD').replace(/[\u0300-\u036f]/g, "").toLowerCase().replace(/[.,/#!$%^&*;:{}=\-_`~()'"\\]/g, "").trim();
 };
 function singerKey(name, initials) {
     return `${(name || '').trim().toLowerCase()}|${(initials || '').trim().toLowerCase()}`;
@@ -1403,14 +1409,31 @@ const activePollFor = (h, venueId) => h.state.polls.find(p => String(p.venueId) 
 const pollFor = (h, venueId, month, year) =>
     h.state.polls.find(p => String(p.venueId) === String(venueId) && p.month === month && p.year === year) || null;
 
-// --- SONGS (shared company-wide library, persisted in songs.json) ---
+// --- SONGS (the ONE shared songbook, persisted in songs.json) ---
+// Dec 7, 2026 (Bruce): the singer songbook and the dashboard
+// Songs button are the same database. This store is it: the
+// Songs dialog edits it, the songbook CSV upload replaces it,
+// and singer search reads it for every venue. (Before this, an
+// uploaded CSV went to a separate per-venue player catalog that
+// shadowed this store for singer search, so Songs-dialog edits
+// never reached singers.) The player-pushed karaoke track
+// catalog stays a separate thing on the track side.
 const songsFile = path.join(__dirname, 'songs.json');
 let songs = [];
+let songsUpdatedAt = null;
 function indexSongs(list) {
     return list.map(s => ({ artist: s.artist, title: s.title, na: normalizeText(s.artist), nt: normalizeText(s.title) }));
 }
+function persistSongs() {
+    saveJson(songsFile, songs.map(s => ({ artist: s.artist, title: s.title })));
+    songsUpdatedAt = new Date().toISOString();
+}
 const savedSongs = loadJson(songsFile, null);
 if (Array.isArray(savedSongs)) songs = indexSongs(savedSongs);
+try {
+    const st = fs.statSync(songsFile, { throwIfNoEntry: false });
+    if (st) songsUpdatedAt = new Date(st.mtimeMs).toISOString();
+} catch (e) { /* no book yet: the timestamp stays null */ }
 
 // ONE shared library search, used by the singers' songbook
 // (GET /api/songs) and the admin Songs modal (GET /api/songs/manage).
@@ -1691,7 +1714,7 @@ app.post('/api/setup/songs', requireAdmin, requireOwner, (req, res) => {
     });
     // v3.8 (M3): back up the library before a bulk song add changes it.
     backupDataFile(songsFile, true);
-    saveJson(songsFile, songs.map(s => ({ artist: s.artist, title: s.title })));
+    persistSongs();
     res.json({ success: true, added, skipped, total: songs.length });
 });
 
@@ -2149,38 +2172,26 @@ function loadPlayerCatalog(venue) {
             updatedAt: saved.updatedAt || null,
             catalogVersion: saved.catalogVersion || 0,
             catalog: saved.catalog,
-            // v3.9.17: 'songbook' when the catalog is Bruce's
-            // curated songbook (uploaded in the dashboard,
-            // owner-only); 'library' when it is the player's
-            // library-derived catalog. The player must not
-            // overwrite a songbook catalog with the library one.
+            // v3.9.17: 'songbook' marked a catalog that held the
+            // curated songbook. Dec 7, 2026: the songbook moved
+            // into the shared songs.json store, so nothing writes
+            // a 'songbook' catalog anymore; the value is read
+            // only so a pre-unification file is recognized (and
+            // replaced by the player's next library push).
             source: saved.source === 'songbook' ? 'songbook' : 'library',
             songbookCount: saved.songbookCount || 0
         };
     }
     return { venueId: venue.id, venueCode: venue.code || '', updatedAt: null, catalogVersion: 0, catalog: [], source: 'library', songbookCount: 0 };
 }
-// Live polls only need a few fields. Keep metadata in memory and
-// re-read the JSON when an upload, duration update, or restore replaces it.
-const playerMetadataCache = new Map();
-function cachedPlayerMetadata(file, readMetadata) {
-    const stat = fs.statSync(file, { throwIfNoEntry: false });
-    if (!stat) {
-        playerMetadataCache.delete(file);
-        return null;
-    }
-    const revision = `${stat.ino}:${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`;
-    const cached = playerMetadataCache.get(file);
-    if (cached?.revision === revision) return cached.metadata;
-    const metadata = readMetadata();
-    playerMetadataCache.set(file, { revision, metadata });
-    return metadata;
-}
 function playerCatalogMetadata(venue) {
-    return cachedPlayerMetadata(playerCatalogFile(venue.id), () => {
-        const { source, songbookCount, updatedAt } = loadPlayerCatalog(venue);
-        return { songbookSet: source === 'songbook', songbookCount, songbookUpdatedAt: source === 'songbook' ? updatedAt : null };
-    }) || { songbookSet: false, songbookCount: 0, songbookUpdatedAt: null };
+    // Dec 7, 2026: the songbook status describes the ONE shared
+    // songbook (songs.json), not the venue's player catalog: the
+    // book is company-wide now, so every venue reports the same
+    // set/count/updatedAt. (The venue argument stays because the
+    // callers are per-venue; a pre-unification 'songbook' catalog
+    // file no longer means anything here.)
+    return { songbookSet: songs.length > 0, songbookCount: songs.length, songbookUpdatedAt: songs.length > 0 ? songsUpdatedAt : null };
 }
 function playerBackupMetadata(venue) {
     // The effective library (base + journal), through the
@@ -3101,19 +3112,11 @@ app.post('/api/admin/venues/:id/player-catalog', requireAdmin, (req, res) => {
             return res.status(400).json({ error: `Catalog chunk ${i} is unreadable. Re-send the upload.` });
         }
     }
-    // v3.9.21: the player must not overwrite a songbook catalog
-    // with the library one. After an install the player reloads
-    // and bumps its catalog version, so it tries to push the
-    // library catalog before it has learned (from the inbox) that
-    // a songbook is set; without this guard that push wipes the
-    // songbook and the owner has to re-upload the CSV. If a
-    // songbook is set, drop the library push and report success
-    // so the player marks the version synced and stops retrying.
-    const existing = loadPlayerCatalog(found.venue);
-    if (existing.source === 'songbook') {
-        try { fs.rmSync(dir, { recursive: true, force: true }); } catch (e) {}
-        return res.json({ success: true, count: all.length, keptSongbook: true });
-    }
+    // v3.9.21 kept a library push from overwriting a 'songbook'
+    // catalog. Dec 7, 2026: the songbook lives in the shared
+    // songs.json store now, so a catalog push can never touch it;
+    // the push always lands as the venue's library mirror,
+    // replacing any pre-unification 'songbook' catalog file.
     savePlayerCatalog(found.venue, version, cleanPlayerCatalog(all), 'library', 0);
     try { fs.rmSync(dir, { recursive: true, force: true }); } catch (e) {}
     res.json({ success: true, count: all.length });
@@ -3122,13 +3125,14 @@ app.post('/api/admin/venues/:id/player-catalog', requireAdmin, (req, res) => {
 // v3.9.17: the singer songbook lives in the dashboard now
 // (owner-only), not in the player. The owner uploads the
 // curated songbook CSV (Artist,Title); the server parses it
-// with the same RFC 4180 parser the player used, dedupes it,
-// and stores it as the singer catalog (source 'songbook', with
-// the stable 'sb:' ids), so singers search only those songs.
-// The player must not overwrite it with the library catalog
-// (it checks songbookSet on sync/inbox). Clearing it drops the
-// catalog back to empty, and the player re-pushes the library
-// catalog on its next poll.
+// with the same RFC 4180 parser the player used and dedupes
+// it. Dec 7, 2026: the parsed book REPLACES the one shared
+// songbook (songs.json) instead of becoming a per-venue
+// catalog, so the upload, the Songs dialog, and singer search
+// all work on the same database (Bruce's unification). The
+// 'sb:' ids the parser mints are no longer stored anywhere;
+// singer picks from the book carry no trackId, like picks from
+// the Songs database always did.
 app.post('/api/admin/venues/:id/songbook', requireAdmin, requireOwner, async (req, res) => {
     const found = ownPlayerVenue(req, res);
     if (!found) return;
@@ -3141,15 +3145,28 @@ app.post('/api/admin/venues/:id/songbook', requireAdmin, requireOwner, async (re
     } catch (e) {
         return res.status(400).json({ error: 'Could not parse the songbook CSV: ' + (e && e.message ? e.message : e) });
     }
-    const catalog = parsed.songs.map(s => ({ trackId: s.id, artist: s.artist, title: s.title, key: '', genre: '' }));
-    const version = Date.now();
-    savePlayerCatalog(found.venue, version, cleanPlayerCatalog(catalog), 'songbook', parsed.songs.length);
+    // Dec 7, 2026: the upload replaces the ONE shared songbook
+    // (songs.json), the same database the Songs dialog edits and
+    // singer search reads for every venue. Before this it wrote
+    // a per-venue 'songbook' catalog that shadowed songs.json,
+    // which is why an upload never showed in the Songs dialog.
+    // The parser still dedupes, so the shared book takes the
+    // deduped rows, exactly what singers used to search.
+    songs = indexSongs(parsed.songs.map(s => ({ artist: s.artist, title: s.title })));
+    persistSongs();
+    // A pre-unification 'songbook' catalog for this venue is
+    // inert now; drop it so the venue's catalog file is the
+    // player's library mirror again from the next push on.
+    const existing = loadPlayerCatalog(found.venue);
+    if (existing.source === 'songbook') {
+        try { fs.rmSync(playerCatalogFile(found.venue.id), { force: true }); } catch (e) {}
+    }
     // v3.9.21: keep the uploaded CSV itself on the server (next
-    // to the parsed catalog) so the songbook source is retained
+    // to the venue's catalog) so the songbook source is retained
     // across installs like the karaoke database, and the owner
     // does not have to re-upload the file after an update.
     try { fs.writeFileSync(path.join(playersRoot, String(found.venue.id), 'songbook.csv'), csvText); } catch (e) {}
-    res.json({ success: true, count: parsed.songs.length, rows: parsed.rows, skipped: parsed.skipped, catalogVersion: version });
+    res.json({ success: true, count: songs.length, rows: parsed.rows, skipped: parsed.skipped, catalogVersion: Date.now() });
 });
 app.get('/api/admin/venues/:id/songbook', requireAdmin, (req, res) => {
     const found = ownPlayerVenue(req, res);
@@ -3160,27 +3177,32 @@ app.get('/api/admin/venues/:id/songbook', requireAdmin, (req, res) => {
 app.post('/api/admin/venues/:id/songbook/clear', requireAdmin, requireOwner, (req, res) => {
     const found = ownPlayerVenue(req, res);
     if (!found) return;
-    // Empty catalog, source library: the singer search falls
-    // back to the shared library until the player re-pushes its
-    // library catalog on the next poll.
-    savePlayerCatalog(found.venue, Date.now(), [], 'library', 0);
+    // Dec 7, 2026: clearing empties the ONE shared songbook
+    // (songs.json) for every venue, since there is only the one
+    // book now. Singer search then falls back to each venue's
+    // player catalog until a new book is uploaded or songs are
+    // added from the Songs dialog.
+    songs = indexSongs([]);
+    persistSongs();
     // v3.9.21: drop the retained CSV too, so a cleared songbook
     // does not leave a stale source file behind.
     try { fs.rmSync(path.join(playersRoot, String(found.venue.id), 'songbook.csv'), { force: true }); } catch (e) {}
     res.json({ success: true });
 });
 
-// Append ONE song to the venue's singer songbook (Karaoke
+// Append ONE song to the shared singer songbook (Karaoke
 // Creator + player Add to Karaoke Track DB): a track that was
 // just added to the library should be requestable by singers
 // right away, without the owner re-uploading the whole
-// curated CSV. The dedupe key is the songbook's own stable id
-// (folded artist+title), so re-saving the same song is a
-// no-op. When the venue's catalog is the library itself (no
-// curated songbook set), singers already reach every library
-// track, so there is nothing to append; the answer says so
-// instead of silently switching the venue to a one-song
-// songbook. The retained CSV gets the row too (RFC 4180
+// curated CSV. Dec 7, 2026: the append lands in the ONE shared
+// songbook (songs.json), with the same folded duplicate guard
+// as the Songs dialog's add. Before the unification it only
+// worked when the venue had an uploaded songbook catalog, and
+// answered 'library-catalog' otherwise; now it always appends,
+// which is also what the Creator spec wants (a created track
+// registers in the songbook automatically). The id returned
+// is the songbook's stable id, kept for the callers that
+// report it. The retained CSV gets the row too (RFC 4180
 // quoting), so a later re-parse of the file keeps the song.
 function csvQuoteField(s) {
     const v = String(s ?? '');
@@ -3190,16 +3212,13 @@ function appendSongbookEntry(venue, artist, title) {
     artist = String(artist || '').trim().slice(0, 200);
     title = String(title || '').trim().slice(0, 200);
     if (!artist || !title) return { ok: false, error: 'Artist and title are both required.' };
-    const current = loadPlayerCatalog(venue);
-    if (current.source !== 'songbook') {
-        return { ok: true, added: false, songbookSet: false, reason: 'library-catalog' };
-    }
     const id = Songbook.songbookId(artist, title);
-    if (current.catalog.some(c => c.trackId === id)) {
-        return { ok: true, added: false, songbookSet: true, reason: 'duplicate', id };
+    const key = foldText(artist) + '|' + foldText(title);
+    if (songs.some(s => foldText(s.artist) + '|' + foldText(s.title) === key)) {
+        return { ok: true, added: false, songbookSet: songs.length > 0, reason: 'duplicate', id };
     }
-    const catalog = current.catalog.concat([{ trackId: id, artist, title, key: '', genre: '' }]);
-    savePlayerCatalog(venue, Date.now(), cleanPlayerCatalog(catalog), 'songbook', catalog.length);
+    songs.push({ artist, title, na: normalizeText(artist), nt: normalizeText(title) });
+    persistSongs();
     try {
         const csvFile = path.join(playersRoot, String(venue.id), 'songbook.csv');
         let prefix = '';
@@ -3211,7 +3230,7 @@ function appendSongbookEntry(venue, artist, title) {
         }
         fs.appendFileSync(csvFile, prefix + csvQuoteField(artist) + ',' + csvQuoteField(title) + '\n');
     } catch (e) {}
-    return { ok: true, added: true, songbookSet: true, id, count: catalog.length };
+    return { ok: true, added: true, songbookSet: true, id, count: songs.length };
 }
 app.post('/api/admin/venues/:id/songbook/append', requireAdmin, (req, res) => {
     const found = ownPlayerVenue(req, res);
@@ -5838,17 +5857,32 @@ app.post('/api/polls/vote', publicLimiter, (req, res) => {
 // ROUTES: KARAOKE SYSTEM
 // ============================================================
 
-// Song search (public). A venue with a linked player and a
-// mirrored catalog searches THAT catalog instead of the shared
-// library (same bounded-term rules), so singers see exactly what
-// the player at their venue can play, with the trackId the player
-// needs. Otherwise the global songs.json search, unchanged.
-// `source` tells the singer page which one answered.
+// Song search (public). Dec 7, 2026: the ONE shared songbook
+// (songs.json) answers first, for every venue, whenever it has
+// songs: it is the book the owner curates in the Songs dialog
+// and by CSV upload (Bruce: the Songs button is how he updates
+// the public songbook, so the two are the same database). Only
+// when no songbook is set does a venue's mirrored player
+// catalog answer instead (same bounded-term rules), so singers
+// at a bookless venue still see what the player there can
+// play, with the trackId the player needs. `source` tells the
+// singer page which one answered.
 app.get('/api/songs', publicLimiter, (req, res) => {
     // Bounded: a 100-char query with at most 5 terms keeps the
     // 96k-song scan short no matter what a client sends.
     const rawQuery = (req.query.q || '').trim().slice(0, 100);
     const { venue } = resolvePublicHost(req);
+    if (songs.length > 0) {
+        const { terms, matches } = searchLibrary(rawQuery);
+        if (terms.length === 0) {
+            return res.json({ total: songs.length, items: [], source: 'songbook' });
+        }
+        return res.json({
+            total: songs.length,
+            items: matches.slice(0, 100).map(s => ({ artist: s.artist, title: s.title })),
+            source: 'songbook'
+        });
+    }
     const catalog = venue ? loadPlayerCatalog(venue) : null;
     if (catalog && Array.isArray(catalog.catalog) && catalog.catalog.length > 0) {
         if (!rawQuery) {
@@ -6839,7 +6873,7 @@ app.post('/api/songs/:index/edit', requireAdmin, requireOwner, (req, res) => {
     songs[index].na = normalizeText(songs[index].artist);
     songs[index].nt = normalizeText(songs[index].title);
     // Persist the raw artist/title pairs (without normalized fields)
-    saveJson(songsFile, songs.map(s => ({ artist: s.artist, title: s.title })));
+    persistSongs();
     res.json({ success: true, song: { artist: songs[index].artist, title: songs[index].title } });
 });
 
@@ -6850,7 +6884,7 @@ app.post('/api/songs/:index/delete', requireAdmin, requireOwner, (req, res) => {
         return res.status(404).json({ error: 'Song not found' });
     }
     const removed = songs.splice(index, 1)[0];
-    saveJson(songsFile, songs.map(s => ({ artist: s.artist, title: s.title })));
+    persistSongs();
     res.json({ success: true, removed: { artist: removed.artist, title: removed.title } });
 });
 
@@ -6873,7 +6907,7 @@ app.post('/api/songs/add', requireAdmin, requireOwner, (req, res) => {
         na: normalizeText(newArtist),
         nt: normalizeText(newTitle)
     });
-    saveJson(songsFile, songs.map(s => ({ artist: s.artist, title: s.title })));
+    persistSongs();
     res.json({ success: true, song: { artist: newArtist, title: newTitle }, total: songs.length });
 });
 
@@ -6930,7 +6964,7 @@ app.post('/api/upload', requireAdmin, requireOwner, uploadCSV.single('file'), (r
     parseSongsCsv(req.file.buffer, 200000, (err, results) => {
         if (err) return res.status(400).json({ error: err.message || 'Failed to parse CSV' });
         songs = indexSongs(results);
-        saveJson(songsFile, results);
+        persistSongs();
         res.json({ success: true, count: songs.length });
     });
 });
@@ -7078,7 +7112,7 @@ app.post('/api/songs/import-confirm', requireAdmin, requireOwner, (req, res) => 
     });
     // v3.8 (M3): back up the library before a bulk import changes it.
     backupDataFile(songsFile, true);
-    saveJson(songsFile, songs.map(s => ({ artist: s.artist, title: s.title })));
+    persistSongs();
     res.json({ success: true, added, skipped, total: songs.length });
 });
 
@@ -7247,7 +7281,7 @@ app.post('/api/admin/suggestions/:id/add-to-library', requireAdmin, requireOwner
         na: normalizeText(item.artist),
         nt: normalizeText(item.title)
     });
-    saveJson(songsFile, songs.map(s => ({ artist: s.artist, title: s.title })));
+    persistSongs();
     item.status = 'added';
     saveHost(h.accountId);
     res.json({ success: true, total: songs.length });

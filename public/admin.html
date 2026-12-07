@@ -108,7 +108,7 @@
                             </button>
                             <input type="file" id="songbookCsvFile" accept=".csv" class="hidden" onchange="uploadSongbookCsv()">
                             <button onclick="document.getElementById('songbookCsvFile').click()" class="w-full text-left px-4 py-2 hover:bg-gray-100 text-sm font-medium flex items-center gap-2">
-                                📖 Update Songbook
+                                📖 Update Songbook (shared, all venues)
                             </button>
                         </div>
                     </div>
@@ -1454,7 +1454,6 @@
         let sbMsg = 'Songbook: not updated.';
         if (sb.ok && sbd.added) sbMsg = 'Added to the singer songbook too.';
         else if (sb.ok && sbd.reason === 'duplicate') sbMsg = 'Already in the singer songbook.';
-        else if (sb.ok && sbd.reason === 'library-catalog') sbMsg = 'This venue has no separate songbook, so singers already find it in the library.';
         status.textContent = 'Saved: ' + base + '.mp3 + .lrc are on the drive and the track is in the library. ' + sbMsg;
         creatorSetStatus('Track created. You can close the studio.');
     }
@@ -3329,10 +3328,14 @@
 
         // --- SINGER SONGBOOK CSV UPLOAD (v3.9.22) ---
         // The Database menu's "Update / Replace DB" replaces the
-        // SHARED library (all 373k tracks); it does NOT set the
-        // singer songbook. This uploads the curated songbook CSV
-        // (Artist,Title) for the active venue, so singers search
-        // only those songs. Owner-only, like the Database menu.
+        // karaoke track library; it does NOT set the singer
+        // songbook. This uploads the curated songbook CSV
+        // (Artist,Title), which REPLACES the one shared songbook
+        // (the same database the Songs button edits), so singers
+        // at every venue search exactly those songs. The venue in
+        // the request is the dashboard's active venue; since the
+        // Dec 7, 2026 unification the book itself is not
+        // per-venue anymore. Owner-only, like the Database menu.
         async function uploadSongbookCsv() {
             const fileInput = document.getElementById('songbookCsvFile');
             if (!fileInput.files.length) return;
@@ -3346,7 +3349,7 @@
             });
             if (res.ok) {
                 const data = await res.json();
-                alert(`✅ Songbook updated! ${data.count.toLocaleString()} songs. Singers now search the songbook, not the full library.`);
+                alert(`✅ Songbook updated! ${data.count.toLocaleString()} songs in the shared songbook. Singers at every venue now search it, and it is the same list the Songs button shows.`);
             } else {
                 const data = await res.json().catch(() => ({}));
                 alert('❌ Failed to upload the songbook. ' + (data.error || ''));
