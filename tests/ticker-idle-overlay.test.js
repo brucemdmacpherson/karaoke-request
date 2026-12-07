@@ -95,8 +95,8 @@ test('the overlay layer paints above the ticker, and the ticker keeps its v3.9.5
     const tickerRule = html.match(/#tickerBar \{[^}]*\}/)[0];
     assert.ok(tickerRule.includes('left: 10px') && tickerRule.includes('right: 10px'),
         'the ticker keeps its 10px side insets');
-    assert.ok(tickerRule.includes('bottom: 0') && tickerRule.includes('margin-top: 0'),
-        'the ticker keeps bottom: 0 and zero top margin');
+    assert.ok(tickerRule.includes('bottom: var(--ticker-bottom-inset)') && tickerRule.includes('margin-top: 0'),
+        'the ticker keeps its bottom inset (Dec 7, 2026: the overlays\u2019 5px edge inset, superseding flush bottom: 0) and zero top margin');
 });
 
 test('no Next up lines under the preview at all (v3.9.56: removed, the queue panel is beside it)', () => {
