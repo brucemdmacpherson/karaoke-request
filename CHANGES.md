@@ -1,5 +1,11 @@
 ## Unreleased
 
+# Karaoke Request System v3.9.77 - Changes (2026-12-07)
+
+Change record: `2026-12-07 | Release | GitHub Actions | workflow | v3.9.77: A placeholder can no longer become the owner password on a fresh deploy.`
+
+## NEW in v3.9.77
+
 - **A placeholder can no longer become the owner password on a fresh deploy.** The Dec 7, 2026 turnitupent.us deploy exposed the trap end to end: the shipped .env.example carried `OWNER_PASSWORD=<redacted>` as an active example value, the deploy's .env was that file with only the port, UID, and SITE_URL lines edited, and first boot faithfully created the owner account with the literal placeholder as its password on a site that went public minutes later (the setup wizard, quite correctly, reported an owner already existed and offered only a login). Two halves to the fix. The example file now ships with the owner lines commented out and guidance to leave them that way (the wizard is the recommended path), so a verbatim copy has no owner credentials at all. And the server's first-boot owner creation treats a placeholder value (`<redacted>`, `changeme`) exactly like an unset password, whichever of OWNER_PASSWORD or ADMIN_PASSWORD carried it: no owner is created, owner login stays disabled, the setup wizard can still create the owner in the browser, and the startup log names the placeholder as the reason instead of the generic not-set warning. Real env passwords are untouched, including the ADMIN_PASSWORD legacy path. tests/owner-password-fail-closed.test.js gains three tests: a placeholder OWNER_PASSWORD creates no owner, cannot itself log in, and logs the placeholder warning; a placeholder ADMIN_PASSWORD behaves the same; and a source pin that .env.example carries no active OWNER_PASSWORD value. Live verification still owed: the next fresh deploy from the example file should boot to the create-owner wizard, not a login prompt.
 
 # Karaoke Request System v3.9.76 - Changes (2026-12-07)
