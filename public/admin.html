@@ -1749,14 +1749,15 @@
         }
 
         // v3.9.65: version update notice. The server checks (at
-        // most every 6 hours, and only when an update-check token
-        // is configured) whether main has a newer version; this
-        // reads that cached result and shows the banner when a
-        // newer version is known. Dismissal is per user and per
+        // most every 6 hours) whether main has a newer version;
+        // this reads that cached result and shows the banner when
+        // a newer version is known. Dismissal is per user and per
         // version, kept in localStorage so it survives reloads:
         // dismissing vX hides vX, and a later vY shows again.
-        // With no token configured the endpoint reports nothing,
-        // so the banner simply never appears.
+        // The check needs no token since the repo went public
+        // (Dec 6, 2026); when no check has succeeded yet the
+        // endpoint reports nothing, so the banner simply never
+        // appears.
         let updateNoticeInfo = null;
 
         function updateNoticeDismissKey() {

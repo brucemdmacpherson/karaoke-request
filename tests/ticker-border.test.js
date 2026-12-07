@@ -48,7 +48,7 @@ test('only the border changed: text, size source, position, and the half-black b
     assert.ok(rule.includes('height: var(--ticker-bar-height)'),
         'ticker bar height comes from the shared --ticker-bar-height definition');
     assert.ok(rule.includes('position: fixed'), 'ticker bar is still fixed');
-    assert.ok(rule.includes('bottom: 0'), 'ticker bar is still at the bottom');
+    assert.ok(rule.includes('bottom: var(--ticker-bottom-inset)'), 'ticker bar is anchored by the shared bottom-inset variable');
     assert.ok(rule.includes('background: rgba(0,0,0,0.5)'),
         'ticker background is 50% black (Dec 6, 2026, supersedes v3.9.40 transparency)');
     assert.ok(!rule.includes('background: transparent'),

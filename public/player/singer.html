@@ -39,8 +39,8 @@
        height, the text size, the content area's bottom
        reserve, and the full-screen status offset all read
        these two variables. */
-    :root { --ticker-bar-height: calc(var(--ticker-font-size) + 6px); --ticker-font-size: max(24px, 3.4vw); }
-    #content { position: relative; z-index: 1; height: calc(100vh - var(--ticker-bar-height)); display: flex; flex-direction: column; }
+    :root { --ticker-bar-height: calc(var(--ticker-font-size) + 6px); --ticker-font-size: max(24px, 3.4vw); --ticker-bottom-inset: 5px; }
+    #content { position: relative; z-index: 1; height: calc(100vh - var(--ticker-bar-height) - var(--ticker-bottom-inset)); display: flex; flex-direction: column; }
     /* Title card fit (Dec 7, 2026): the singer name and the song
        line are the title card shown before the lyrics. Their base
        sizes are viewport-relative, which says nothing about the
@@ -68,8 +68,14 @@
        no top margin, and its sides are inset 10 px so the graphic
        overlay never touches the left/right screen edges. Height
        and the missing top border are unchanged; the background
-       changed later (see the Dec 6, 2026 note below). */
-    #tickerBar { position: fixed; left: 10px; right: 10px; bottom: 0; margin-top: 0; height: var(--ticker-bar-height); z-index: 3; background: rgba(0,0,0,0.5); border-top: none; overflow: hidden; display: none; align-items: center; }
+       changed later (see the Dec 6, 2026 note below).
+       Dec 7, 2026 (Bruce): the bottom gets an inset too, the
+       same 5 px minimum the graphic overlays keep from every
+       screen edge (EDGE_MIN_INSET_PX in lib/overlays.js), instead
+       of sitting flush at bottom: 0. --ticker-bottom-inset
+       carries the value so the content height above the bar and
+       the full-screen status offset stay in step with it. */
+    #tickerBar { position: fixed; left: 10px; right: 10px; bottom: var(--ticker-bottom-inset); margin-top: 0; height: var(--ticker-bar-height); z-index: 3; background: rgba(0,0,0,0.5); border-top: none; overflow: hidden; display: none; align-items: center; }
     /* v3.9.40: the ticker background was transparent on BOTH the
        standalone singer window and the embedded dashboard preview
        (same page, singer.html?embed=1), so the lyrics and the
@@ -130,7 +136,7 @@
     body.playing-visual #songTitle { display: none !important; }
     #fsBtn { position: fixed; top: 12px; right: 12px; z-index: 5; background: rgba(20,20,20,0.85); color: #fff; border: 1px solid #666; border-radius: 6px; padding: 8px 14px; font-size: 15px; cursor: pointer; }
     #fsBtn:hover { border-color: #ffd23f; }
-    #fsStatus { position: fixed; left: 50%; bottom: calc(var(--ticker-bar-height) + 16px); transform: translateX(-50%); z-index: 5; background: rgba(20,20,20,0.9); color: #ffd23f; border: 1px solid #666; border-radius: 6px; padding: 8px 16px; font-size: 16px; display: none; }
+    #fsStatus { position: fixed; left: 50%; bottom: calc(var(--ticker-bar-height) + var(--ticker-bottom-inset) + 16px); transform: translateX(-50%); z-index: 5; background: rgba(20,20,20,0.9); color: #ffd23f; border: 1px solid #666; border-radius: 6px; padding: 8px 16px; font-size: 16px; display: none; }
 </style>
 </head>
 <body>

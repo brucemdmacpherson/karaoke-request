@@ -71,7 +71,7 @@ test('sizeVars at 100 percent reproduces the base definition exactly', () => {
     // static :root default (the bar there is the font variable
     // plus the same 6 px), so the default setting changes
     // nothing.
-    assert.ok(singerHtml.includes(':root { --ticker-bar-height: calc(var(--ticker-font-size) + 6px); --ticker-font-size: max(24px, 3.4vw); }'),
+    assert.ok(singerHtml.includes(':root { --ticker-bar-height: calc(var(--ticker-font-size) + 6px); --ticker-font-size: max(24px, 3.4vw); --ticker-bottom-inset: 5px; }'),
         'singer.html static default is the same sizing as sizeVars(100)');
 });
 
@@ -155,8 +155,8 @@ test('singer.js consumes the setting into the shared variables wherever settings
         'the queue broadcast applies the size');
     // The consumers still read the variables, so a size change
     // moves the layout with it (also pinned by ticker-size.test.js).
-    assert.ok(singerHtml.includes('#content { position: relative; z-index: 1; height: calc(100vh - var(--ticker-bar-height));'),
+    assert.ok(singerHtml.includes('#content { position: relative; z-index: 1; height: calc(100vh - var(--ticker-bar-height) - var(--ticker-bottom-inset));'),
         'the content reserve still tracks the bar variable');
-    assert.ok(singerHtml.includes('bottom: calc(var(--ticker-bar-height) + 16px)'),
+    assert.ok(singerHtml.includes('bottom: calc(var(--ticker-bar-height) + var(--ticker-bottom-inset) + 16px)'),
         'the status offset still tracks the bar variable');
 });

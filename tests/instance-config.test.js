@@ -153,3 +153,49 @@ test('.env.example documents SPOTIFY_REDIRECT_URI with a placeholder and the exa
     assert.ok(example.includes('character') && example.includes('registered in your Spotify developer app'),
         'example env warns the value must be the full registered redirect URI');
 });
+
+test('GET /api/config derives the redirect URI from SITE_URL when SPOTIFY_REDIRECT_URI is unset', async (t) => {
+    const srv = await startServer({ env: { SITE_URL: 'https://karaoke.example.com' } });
+    t.after(() => srv.stop());
+    const r = await srv.request('GET', '/api/config');
+    assert.equal(r.status, 200);
+    assert.equal(r.json.spotifyRedirectUri, 'https://karaoke.example.com/player/');
+    assert.equal(r.json.spotifyRedirectUriSource, 'siteUrl');
+});
+
+test('GET /api/config normalizes a trailing slash on SITE_URL when deriving', async (t) => {
+    const srv = await startServer({ env: { SITE_URL: 'https://karaoke.example.com/' } });
+    t.after(() => srv.stop());
+    const r = await srv.request('GET', '/api/config');
+    assert.equal(r.json.spotifyRedirectUri, 'https://karaoke.example.com/player/');
+    assert.equal(r.json.spotifyRedirectUriSource, 'siteUrl');
+});
+
+test('GET /api/config: an explicit SPOTIFY_REDIRECT_URI wins over the SITE_URL derivation', async (t) => {
+    const srv = await startServer({ env: { SITE_URL: 'https://karaoke.example.com', SPOTIFY_REDIRECT_URI: 'https://other.example.com/player/' } });
+    t.after(() => srv.stop());
+    const r = await srv.request('GET', '/api/config');
+    assert.equal(r.json.spotifyRedirectUri, 'https://other.example.com/player/');
+    assert.equal(r.json.spotifyRedirectUriSource, 'env');
+});
+
+test('GET /api/config reports an empty source when no redirect URI is configured or derivable', async (t) => {
+    const srv = await startServer();
+    t.after(() => srv.stop());
+    const r = await srv.request('GET', '/api/config');
+    assert.equal(r.json.spotifyRedirectUri, '');
+    assert.equal(r.json.spotifyRedirectUriSource, '');
+});
+
+test('player names the derived redirect URI it needs when nothing is configured', () => {
+    const app = read('public/player/app.js');
+    assert.ok(app.includes('spotifyRedirectUriSource'),
+        'player reads the redirect URI source from /api/config');
+    assert.ok(app.includes("window.location.origin + '/player/'"),
+        'player derives the candidate URI from its own address');
+    assert.ok(app.includes('This installation') && app.includes('redirect URI should be'),
+        'player names the URI a fresh installation needs');
+    const page = read('public/player/index.html');
+    assert.ok(page.includes('spotifyRedirectDerived'),
+        'the Spotify hint has a slot for the derived-URI note');
+});
