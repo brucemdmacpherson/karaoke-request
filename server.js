@@ -760,13 +760,27 @@ function migrateLegacyInto(ownerId) {
 // owner login is disabled until a password is set. If no owner
 // credentials are supplied at all, the first-run setup wizard can
 // still create the owner in the browser instead.
+// Placeholder tokens that must never become a real owner password.
+// The shipped .env.example once carried one of these as its example
+// value; a deploy that copied the example verbatim (turnitupent.us,
+// Dec 7, 2026) silently created the owner with the placeholder as
+// its password on a public site. A placeholder is treated exactly
+// like an unset password: no owner is created, the wizard can.
+const PLACEHOLDER_OWNER_PASSWORDS = new Set(['<redacted>', 'changeme']);
 function ensureOwnerAndMigrate() {
     if (accounts) return; // already set up
     const envUser = process.env.OWNER_USERNAME;
-    const envPass = process.env.OWNER_PASSWORD || process.env.ADMIN_PASSWORD;
+    const envPassRaw = process.env.OWNER_PASSWORD || process.env.ADMIN_PASSWORD;
+    const placeholderSupplied = !!envPassRaw
+        && PLACEHOLDER_OWNER_PASSWORDS.has(String(envPassRaw).trim().toLowerCase());
+    const envPass = placeholderSupplied ? '' : envPassRaw;
     if (!envPass) {
         accounts = [];
-        console.warn('⚠️  Owner password is not set: no owner account was created and owner login is disabled. Set OWNER_PASSWORD in the server .env file (or set ADMIN_PASSWORD) and restart the server to create the owner account.');
+        if (placeholderSupplied) {
+            console.warn('⚠️  Owner password is a placeholder, not a real password: no owner account was created and owner login is disabled. Set a real OWNER_PASSWORD in the server .env file (or set ADMIN_PASSWORD) and restart the server to create the owner account, or open the setup page in a browser to create one.');
+        } else {
+            console.warn('⚠️  Owner password is not set: no owner account was created and owner login is disabled. Set OWNER_PASSWORD in the server .env file (or set ADMIN_PASSWORD) and restart the server to create the owner account.');
+        }
         if (!envUser) {
             console.log('ℹ️  No owner account yet. Open the setup page in a browser to create one.');
         }

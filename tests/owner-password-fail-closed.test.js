@@ -95,3 +95,63 @@ test('source guard: no fallback default for the env owner password', () => {
     assert.doesNotMatch(src, /DEFAULT password/, 'no default-password warning path remains');
     assert.match(src, /Owner password is not set: no owner account was created and owner login is disabled\. Set OWNER_PASSWORD in the server \.env file/);
 });
+
+test('placeholder OWNER_PASSWORD (<redacted>): treated as unset, no owner created, log names the placeholder', async (t) => {
+    // Regression for the Dec 7, 2026 turnitupent.us deploy: the
+    // shipped .env.example carried OWNER_PASSWORD=<redacted> as its
+    // example value, a verbatim copy became the live .env, and the
+    // server created a public owner account whose password was the
+    // literal placeholder. A placeholder must behave exactly like
+    // no password at all.
+    const srv = await startServer({
+        setupComplete: false,
+        env: { OWNER_PASSWORD: '<redacted>', ADMIN_PASSWORD: '' }
+    });
+    t.after(() => srv.stop());
+
+    const status = await srv.request('GET', '/api/setup-status');
+    assert.strictEqual(status.status, 200, status.text);
+    assert.strictEqual(status.json.ownerExists, false);
+
+    const accountsFile = path.join(srv.dir, 'accounts.json');
+    if (fs.existsSync(accountsFile)) {
+        const accounts = JSON.parse(fs.readFileSync(accountsFile, 'utf8'));
+        assert.ok(!accounts.some(a => a.role === 'owner'),
+            'accounts.json must not contain an owner created from a placeholder');
+    }
+
+    // Not even the placeholder itself can log in.
+    const r = await srv.request('POST', '/api/auth', { username: 'admin', password: '<redacted>' });
+    assert.ok(r.status === 401 || r.status === 503,
+        'placeholder login should be rejected (401 or 503), got ' + r.status + ': ' + r.text);
+    assert.ok(!r.json || !r.json.token, 'no token may be issued');
+
+    const log = srv.log();
+    assert.match(log, /Owner password is a placeholder/);
+    assert.match(log, /no owner account was created/);
+});
+
+test('placeholder ADMIN_PASSWORD (changeme): treated as unset too', async (t) => {
+    const srv = await startServer({
+        setupComplete: false,
+        env: { OWNER_PASSWORD: '', ADMIN_PASSWORD: 'changeme' }
+    });
+    t.after(() => srv.stop());
+    const status = await srv.request('GET', '/api/setup-status');
+    assert.strictEqual(status.status, 200, status.text);
+    assert.strictEqual(status.json.ownerExists, false);
+    assert.match(srv.log(), /Owner password is a placeholder/);
+});
+
+test('example env file ships no active owner password', () => {
+    // The other half of the Dec 7, 2026 fix: .env.example must not
+    // carry an uncommented OWNER_PASSWORD with a value, or the next
+    // verbatim copy recreates the placeholder owner even with the
+    // server-side guard as the only line of defense.
+    const example = fs.readFileSync(path.join(ROOT, '.env.example'), 'utf8');
+    for (const line of example.split(/\r?\n/)) {
+        if (/^\s*#/.test(line)) continue;
+        assert.doesNotMatch(line, /^OWNER_PASSWORD=\S/,
+            '.env.example must not set an active OWNER_PASSWORD value');
+    }
+});
