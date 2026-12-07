@@ -61,6 +61,84 @@ test('parseKeyInput: mode words and unicode accidentals still land on the tonic'
     assert.strictEqual(KeyName.parseKeyInput('F♯'), 10);
 });
 
+test('minor keys render in short notation: G minor is Gm (Bruce, Dec 7, 2026)', () => {
+    const expected = {
+        1: 'Am', 2: 'Bbm', 3: 'Bm', 4: 'Cm', 5: 'Dbm', 6: 'Dm',
+        7: 'Ebm', 8: 'Em', 9: 'Fm', 10: 'Gbm', 11: 'Gm', 12: 'Abm'
+    };
+    for (const [stored, name] of Object.entries(expected)) {
+        assert.strictEqual(KeyName.keyName(stored, 'minor'), name, 'minor stored ' + stored);
+        assert.strictEqual(KeyName.keyName(Number(stored), 'minor'), name, 'minor numeric ' + stored);
+        assert.strictEqual(KeyName.MINOR_NAMES[stored], name, 'MINOR_NAMES ' + stored);
+        // The major display of the same stored value is untouched.
+        assert.strictEqual(KeyName.keyName(stored), KeyName.NAMES[stored], 'major stored ' + stored);
+        assert.strictEqual(KeyName.keyName(stored, 'major'), KeyName.NAMES[stored], 'explicit major ' + stored);
+    }
+    // The decided case, spelled out: not 'Gmin', not 'G Minor', not bare 'G'.
+    assert.strictEqual(KeyName.keyName(11, 'minor'), 'Gm');
+    assert.strictEqual(KeyName.keyName(11, 'min'), 'Gm');
+    assert.strictEqual(KeyName.keyName(11, 'm'), 'Gm');
+});
+
+test('minor rendering keeps the blank rules: 0, above 12, and non-numbers', () => {
+    for (const v of [0, '0', 13, '13', 23, '', null, undefined, 'abc', NaN]) {
+        assert.strictEqual(KeyName.keyName(v, 'minor'), '', 'minor ' + JSON.stringify(v));
+    }
+});
+
+test('keyList: the selectable key list carries every major and every minor, Gm included', () => {
+    const list = KeyName.keyList();
+    assert.strictEqual(list.length, 24, '12 tonics x 2 modes');
+    const labels = list.map(e => e.label);
+    for (const name of ['A', 'Bb', 'B', 'C', 'Db', 'D', 'Eb', 'E', 'F', 'Gb', 'G', 'Ab',
+        'Am', 'Bbm', 'Bm', 'Cm', 'Dbm', 'Dm', 'Ebm', 'Em', 'Fm', 'Gbm', 'Gm', 'Abm']) {
+        assert.ok(labels.includes(name), 'list includes ' + name);
+    }
+    assert.deepStrictEqual(list.find(e => e.label === 'Gm'), { value: 11, mode: 'minor', label: 'Gm' });
+    assert.deepStrictEqual(list.find(e => e.label === 'G'), { value: 11, mode: 'major', label: 'G' });
+    // Chromatic order, major before its minor, and every label
+    // round-trips: the formatter renders it, the parser stores it.
+    for (let i = 0; i < list.length; i++) {
+        const e = list[i];
+        assert.strictEqual(e.value, Math.floor(i / 2) + 1, 'order at ' + i);
+        assert.strictEqual(e.mode, i % 2 === 0 ? 'major' : 'minor', 'mode order at ' + i);
+        assert.strictEqual(KeyName.keyName(e.value, e.mode), e.label, 'renders ' + e.label);
+        assert.strictEqual(KeyName.parseKeyInput(e.label), e.value, 'parses ' + e.label);
+    }
+});
+
+test('dashboard mirror: admin.html picker tables carry the same minors, Gm included', () => {
+    const fs = require('node:fs');
+    const path = require('node:path');
+    const vm = require('node:vm');
+    const html = fs.readFileSync(path.join(__dirname, '..', 'public', 'admin.html'), 'utf8');
+    const grab = (name) => {
+        const m = html.match(new RegExp('const ' + name + ' = \\{[^}]*\\};'));
+        assert.ok(m, name + ' present in admin.html');
+        return m[0];
+    };
+    const fn = html.match(/function pickerKeyName\(value, mode\) \{[\s\S]*?\n        \}/);
+    assert.ok(fn, 'pickerKeyName(value, mode) present in admin.html');
+    const listFn = html.match(/function pickerKeyList\(\) \{[\s\S]*?\n        \}/);
+    assert.ok(listFn, 'pickerKeyList() present in admin.html');
+    const sandbox = {};
+    vm.createContext(sandbox);
+    vm.runInContext([grab('PICKER_KEY_NAMES'), grab('PICKER_KEY_MINOR_NAMES'), fn[0], listFn[0],
+        'this.__name = pickerKeyName; this.__list = pickerKeyList;'].join('\n'), sandbox);
+    assert.strictEqual(sandbox.__name(11, 'minor'), 'Gm');
+    assert.strictEqual(sandbox.__name(11), 'G');
+    assert.strictEqual(sandbox.__name(1, 'minor'), 'Am');
+    assert.strictEqual(sandbox.__name(12, 'minor'), 'Abm');
+    assert.strictEqual(sandbox.__name(0, 'minor'), '');
+    assert.strictEqual(sandbox.__name(13, 'minor'), '');
+    const list = sandbox.__list();
+    assert.strictEqual(list.length, 24);
+    const gm = list.find(e => e.label === 'Gm');
+    assert.ok(gm && gm.value === 11 && gm.mode === 'minor', 'dashboard list carries Gm at value 11 minor');
+    // The dashboard list and the player list are the same list.
+    assert.deepStrictEqual(Array.from(list, e => e.label), KeyName.keyList().map(e => e.label));
+});
+
 test('parseKeyInput: junk is rejected so a typo never writes', () => {
     for (const v of ['H', '0', '13', '-1', '', '   ', 'xyz', 'minor', 'm', null, undefined]) {
         assert.strictEqual(KeyName.parseKeyInput(v), null, JSON.stringify(v));

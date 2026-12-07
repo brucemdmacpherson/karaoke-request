@@ -4135,9 +4135,29 @@
         // 4=C, 5=Db, 6=D, 7=Eb, 8=E, 9=F, 10=Gb, 11=G, 12=Ab.
         // Stored 0 or anything above 12 is not a key: blank.
         const PICKER_KEY_NAMES = { 1: 'A', 2: 'Bb', 3: 'B', 4: 'C', 5: 'Db', 6: 'D', 7: 'Eb', 8: 'E', 9: 'F', 10: 'Gb', 11: 'G', 12: 'Ab' };
-        function pickerKeyName(value) {
+        // Key lists carry the minor keys too, in short notation
+        // (Bruce, Dec 7, 2026: "list key minors"): the tonic's
+        // flat name plus 'm', so 11 minor is 'Gm'. Mirror of
+        // MINOR_NAMES in the player's lib/keyname.js.
+        const PICKER_KEY_MINOR_NAMES = { 1: 'Am', 2: 'Bbm', 3: 'Bm', 4: 'Cm', 5: 'Dbm', 6: 'Dm', 7: 'Ebm', 8: 'Em', 9: 'Fm', 10: 'Gbm', 11: 'Gm', 12: 'Abm' };
+        function pickerKeyName(value, mode) {
             const n = Number(value);
-            return Number.isFinite(n) ? (PICKER_KEY_NAMES[n] || '') : '';
+            if (!Number.isFinite(n)) return '';
+            const minor = typeof mode === 'string' && ['minor', 'min', 'm'].includes(mode.trim().toLowerCase());
+            return (minor ? PICKER_KEY_MINOR_NAMES[n] : PICKER_KEY_NAMES[n]) || '';
+        }
+        // The full key list for selectors and listings (mirror
+        // of keyList() in lib/keyname.js): every tonic in
+        // chromatic order, major then minor, 24 entries of
+        // { value, mode, label } — G (11, major) and Gm (11,
+        // minor) included.
+        function pickerKeyList() {
+            const out = [];
+            for (let n = 1; n <= 12; n++) {
+                out.push({ value: n, mode: 'major', label: PICKER_KEY_NAMES[n] });
+                out.push({ value: n, mode: 'minor', label: PICKER_KEY_MINOR_NAMES[n] });
+            }
+            return out;
         }
         function renderTrackPickerList(items) {
             const list = document.getElementById('trackPickerList');
