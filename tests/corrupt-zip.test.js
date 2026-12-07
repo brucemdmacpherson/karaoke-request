@@ -285,6 +285,14 @@ function makeWarmEngine(opts) {
         extractFn(APP_JS, 'zipErrorKind', false),
         extractFn(APP_JS, 'markTrackCorrupted', true),
         extractFn(APP_JS, 'noteAudioEnd', false),
+        // buildWarmCache opens zips through openZipArchive
+        // (the Deflate64 fallback helper); extract it and its
+        // loader too. This engine provides no window.zip, so
+        // the fallback is unavailable here and an
+        // unsupported-compression error would rethrow as-is;
+        // no case below produces one.
+        extractFn(APP_JS, 'loadZipJsFallback', false),
+        extractFn(APP_JS, 'openZipArchive', true),
         extractFn(APP_JS, 'buildWarmCache', true),
         'this.__warm = buildWarmCache; this.__san = sanitiseTrack;'
     ].join('\n');

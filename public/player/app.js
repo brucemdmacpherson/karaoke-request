@@ -11,9 +11,11 @@
 // Reuses the Node player's browser code: cdg.js (CDG decoder),
 // vendor/soundtouch.js (pitch), vendor/jszip.min.js (zip CDG),
 // lrc.js (synced lyrics), ticker.js (singer ticker), and the
-// queue/rotation rules (lib/queue.js). Server-only features are
-// not here: no request-server sync, no Spotify, no stems, no key
-// detection, no filler. Those are future phases.
+// queue/rotation rules (lib/queue.js). vendor/zip-native.min.js
+// (zip.js) is the Deflate64 fallback zip reader, lazy-loaded by
+// openZipArchive only when JSZip refuses an archive. Server-only
+// features are not here: no request-server sync, no Spotify, no
+// stems, no key detection, no filler. Those are future phases.
 import { SoundTouch, SimpleFilter, WebAudioBufferSource, getWebAudioNode } from './vendor/soundtouch.js';
 
 const $ = id => document.getElementById(id);
@@ -2848,6 +2850,95 @@ function stopPlayback() {
     broadcastState();
 }
 
+// Deflate64 fallback reader (Bruce, Dec 6 2026): JSZip
+// rejects an archive at load time when ANY entry uses a
+// compression method it does not implement (Deflate64 is
+// method 9), with "Corrupted zip : compression ... unknown
+// (inner file : ...)" — the whole archive, even when only
+// one entry uses the method and the file is perfectly valid
+// (see zipErrorKind). zip.js (@zip.js/zip.js v2.25.1,
+// vendored as vendor/zip-native.min.js) inflates Deflate64,
+// so openZipArchive below reopens such an archive with
+// zip.js behind a thin facade exposing what the zip call
+// sites use: zip.file(name), entry.async('arraybuffer'),
+// entry.name, and the files map for pair matching. The
+// vendored zip.js is NOT loaded with the page: its script
+// tag is injected on first fallback use, so the store/deflate
+// archives that make up effectively every track pay nothing.
+// The native build is pure JavaScript (no WASM) and is
+// configured to run its codecs on the main thread
+// (useWebWorkers: false), like JSZip already does. Entry
+// reads pass checkCrc32 so the fallback verifies CRCs the
+// way JSZip's async() does (zip.js skips the check unless
+// asked). When the fallback also refuses the file, the
+// ORIGINAL JSZip error propagates, so every caller's verdict
+// logic is unchanged: a mark (if any) keeps the
+// unsupported-compression kind, and "unsupported" now means
+// both readers refused the archive.
+function loadZipJsFallback() {
+    if (typeof window !== 'undefined' && window.zip && window.zip.ZipReader) {
+        if (!loadZipJsFallback._configured) {
+            loadZipJsFallback._configured = true;
+            try { window.zip.configure({ useWebWorkers: false }); } catch (e) {}
+        }
+        return Promise.resolve(window.zip);
+    }
+    if (loadZipJsFallback._pending) return loadZipJsFallback._pending;
+    loadZipJsFallback._pending = new Promise((resolve, reject) => {
+        if (typeof document === 'undefined' || !document.createElement) {
+            reject(new Error('the zip.js fallback is unavailable in this context'));
+            return;
+        }
+        const s = document.createElement('script');
+        s.src = 'vendor/zip-native.min.js';
+        s.onload = () => {
+            if (typeof window !== 'undefined' && window.zip && window.zip.ZipReader) {
+                loadZipJsFallback._configured = true;
+                try { window.zip.configure({ useWebWorkers: false }); } catch (e) {}
+                resolve(window.zip);
+            } else {
+                reject(new Error('vendor/zip-native.min.js loaded but did not provide the zip global'));
+            }
+        };
+        s.onerror = () => reject(new Error('vendor/zip-native.min.js failed to load'));
+        (document.head || document.body || document.documentElement).appendChild(s);
+    });
+    return loadZipJsFallback._pending;
+}
+
+async function openZipArchive(file) {
+    try {
+        return await JSZip.loadAsync(file);
+    } catch (e) {
+        if (zipErrorKind(e) !== 'unsupported-compression') throw e;
+        try {
+            const zipLib = await loadZipJsFallback();
+            const blob = (typeof Blob !== 'undefined' && file instanceof Blob) ? file : new Blob([file]);
+            const reader = new zipLib.ZipReader(new zipLib.BlobReader(blob));
+            const entries = await reader.getEntries();
+            const files = {};
+            const byName = new Map();
+            for (const entry of entries) {
+                const facadeEntry = {
+                    name: entry.filename,
+                    dir: !!entry.directory,
+                    async: async (type) => {
+                        if (type !== 'arraybuffer') throw new Error('the zip.js fallback reads entries as arraybuffer only');
+                        const data = await entry.getData(new zipLib.Uint8ArrayWriter(), { checkCrc32: true });
+                        return data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength);
+                    }
+                };
+                files[entry.filename] = facadeEntry;
+                byName.set(entry.filename, facadeEntry);
+            }
+            loadLog('unzip fallback', 'JSZip cannot read this archive (' + (e && e.message ? e.message : String(e)) + '); zip.js opened it instead');
+            return { files, file: (name) => byName.get(name) || null };
+        } catch (fallbackErr) {
+            throw e;
+        }
+    }
+}
+
 // The one zip failure that is NOT corruption: JSZip reports
 // an entry whose compression method it does not implement
 // (Deflate64 is method 9; bzip2 and others exist too) as
@@ -2956,7 +3047,7 @@ async function recheckCorruptedTrack(track) {
             failure = new Error('File is no longer on the drive.');
         } else if (track.kind === 'cdg' && track.source === 'zip') {
             let zip = null;
-            try { zip = await JSZip.loadAsync(file); } catch (e) { failure = e; }
+            try { zip = await openZipArchive(file); } catch (e) { failure = e; }
             if (zip) {
                 let aE = track.audioEntry ? zip.file(track.audioEntry) : null;
                 let cE = track.graphicsEntry ? zip.file(track.graphicsEntry) : null;
@@ -3467,7 +3558,7 @@ async function loadTrackLoad(item, autoplay, depth, fadeInMs, fadeOutMs, gen) {
                 let zip;
                 loadLog('unzip start', label);
                 try {
-                    zip = await JSZip.loadAsync(file);
+                    zip = await openZipArchive(file);
                 } catch (e) {
                     // Unreadable/corrupt zip: the lazy check fails
                     // here, before any entry is read.
@@ -9494,7 +9585,7 @@ async function buildWarmCache(track) {
         // corruption and stay unmarked.
         let zip;
         try {
-            zip = await JSZip.loadAsync(file);
+            zip = await openZipArchive(file);
         } catch (e) {
             await markTrackCorrupted(track, e);
             return null;
@@ -9828,6 +9919,8 @@ async function init() {
         // Corrupt-mark recheck: a fresh full read that clears
         // or refreshes a mark (see recheckCorruptedTrack).
         recheckCorruptedTrack, recheckAllCorruptedTracks, zipErrorKind,
+        // Deflate64 fallback reader (zip.js behind openZipArchive).
+        openZipArchive,
         // v3.9.52: warm-up state for tests.
         warmUpPlayer, getWarmupInfo: () => warmupInfo, getWarmCache: () => warmCache,
         resolver: function () { return resolver; },
