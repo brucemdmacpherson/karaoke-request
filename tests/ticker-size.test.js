@@ -39,6 +39,7 @@ const path = require('node:path');
 
 const PLAYER = path.join(__dirname, '..', 'public', 'player');
 const singerHtml = fs.readFileSync(path.join(PLAYER, 'singer.html'), 'utf8');
+const singerJs = fs.readFileSync(path.join(PLAYER, 'singer.js'), 'utf8');
 const indexHtml = fs.readFileSync(path.join(PLAYER, 'index.html'), 'utf8');
 const appJs = fs.readFileSync(path.join(PLAYER, 'app.js'), 'utf8');
 
@@ -94,10 +95,32 @@ test('the ticker bar and text consume the shared definition, not fixed pixels', 
     const text = rule('#tickerText');
     assert.ok(text.includes('font-size: var(--ticker-font-size)'),
         'ticker text size reads the shared definition: ' + text);
-    assert.ok(text.includes('line-height: var(--ticker-bar-height)'),
-        'ticker line-height tracks the bar height: ' + text);
     assert.ok(!text.includes('font-size: 24px') && !text.includes('line-height: 48px'),
         'no fixed pixel sizes left on the ticker text: ' + text);
+});
+
+test('the ticker content is vertically centered within the bar at any bar height', () => {
+    // Dec 6, 2026 (Bruce): the scrolling line sits in the middle
+    // of the bar, not hung off the top or drifting with the
+    // baseline. The centering is structural, not size-derived:
+    // the bar is a flex container with align-items: center
+    // (singer.js shows it as display: flex), and the text span
+    // carries a font-relative line-height of 1, so the centering
+    // holds at every bar height the slider (50-200%) and the
+    // width-based sizing produce. This replaces the old
+    // line-height-equals-bar-height trick.
+    const bar = rule('#tickerBar');
+    assert.ok(bar.includes('align-items: center'),
+        'the bar centers its content vertically: ' + bar);
+    const text = rule('#tickerText');
+    assert.ok(text.includes('line-height: 1;'),
+        'the ticker text line-height is font-relative, not the bar height: ' + text);
+    assert.ok(!text.includes('line-height: var(--ticker-bar-height)'),
+        'the line-height-equals-bar-height trick is gone: ' + text);
+    assert.ok(text.includes('flex: none'),
+        'the ticker span never shrinks below its content width as a flex item: ' + text);
+    assert.ok(singerJs.includes("bar.style.display = 'flex';"),
+        'singer.js shows the ticker bar as flex so the centering applies');
 });
 
 test('the layout pieces that depend on the bar height read the same definition', () => {
@@ -107,10 +130,12 @@ test('the layout pieces that depend on the bar height read the same definition',
         'the full-screen status floats the same 16 px above the shared bar height');
 });
 
-test('settled ticker behaviour is unchanged: transparent, borderless, seamless loop', () => {
+test('settled ticker behaviour: half-black background, borderless, seamless loop', () => {
     const bar = rule('#tickerBar');
-    assert.ok(bar.includes('background: transparent') && bar.includes('border-top: none'),
-        'transparent background and no top border stay');
+    assert.ok(bar.includes('background: rgba(0,0,0,0.5)') && bar.includes('border-top: none'),
+        'the 50% black background (Dec 6, 2026) and no top border stay');
+    assert.ok(!bar.includes('background: transparent'),
+        'the fully transparent background from v3.9.40 is superseded');
     const text = rule('#tickerText');
     assert.ok(text.includes('animation: ticker-scroll 30s linear infinite'),
         'the seamless scroll animation stays');

@@ -22,9 +22,9 @@
 //     the root element wherever settings land (the settings
 //     broadcast and the queue broadcast), so the singer window
 //     and the embedded preview (the same page) resize together,
-//     live, while every consumer (bar height, text size and
-//     line-height, content reserve, status offset) keeps
-//     reading the same two variables.
+//     live, while every consumer (bar height, text size,
+//     content reserve, status offset) keeps reading the same
+//     two variables.
 //   - app.js persists tickerSize per venue like the other
 //     ticker settings (it is NOT in GLOBAL_SETTING_KEYS),
 //     paints the slider and its percentage readout in

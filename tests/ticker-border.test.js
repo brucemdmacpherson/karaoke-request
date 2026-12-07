@@ -2,9 +2,12 @@
 // (v3.9.45): Bruce's screenshot showed a gold horizontal line
 // above the ticker text, which was the 2 px gold top border on
 // #tickerBar in public/player/singer.html. The border is removed;
-// the ticker text, position, transparency, and scrolling from
-// v3.9.40 are unchanged. The dashboard preview embeds the same
-// page (singer.html?embed=1), so one rule covers both.
+// the ticker text, position, and scrolling from v3.9.40 are
+// unchanged. The dashboard preview embeds the same page
+// (singer.html?embed=1), so one rule covers both.
+// Dec 6, 2026 (Bruce): the v3.9.40 fully transparent background
+// is superseded; the bar now sits on a 50% black background
+// (rgba(0,0,0,0.5)). The no-gold-top-border rule stands.
 // Dec 6, 2026: the ticker SIZE moved from fixed pixels to the
 // shared --ticker-bar-height / --ticker-font-size definition
 // (see tests/ticker-size.test.js); the old pixel values survive
@@ -36,14 +39,16 @@ test('the ticker bar has no top border', () => {
         'expected an explicit border-top: none on #tickerBar: ' + rule);
 });
 
-test('only the border changed: text, size source, position, and transparency are intact', () => {
+test('only the border changed: text, size source, position, and the half-black background are intact', () => {
     const rule = tickerBarRule();
     assert.ok(rule.includes('height: var(--ticker-bar-height)'),
         'ticker bar height comes from the shared --ticker-bar-height definition');
     assert.ok(rule.includes('position: fixed'), 'ticker bar is still fixed');
     assert.ok(rule.includes('bottom: 0'), 'ticker bar is still at the bottom');
-    assert.ok(rule.includes('background: transparent'),
-        'ticker background is still transparent (v3.9.40)');
+    assert.ok(rule.includes('background: rgba(0,0,0,0.5)'),
+        'ticker background is 50% black (Dec 6, 2026, supersedes v3.9.40 transparency)');
+    assert.ok(!rule.includes('background: transparent'),
+        'the old fully transparent ticker background is gone');
     assert.ok(singerHtml.includes('#tickerText {') &&
         singerHtml.includes('font-size: var(--ticker-font-size)') &&
         singerHtml.includes('color: #fff'),
