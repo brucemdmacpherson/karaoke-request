@@ -4389,6 +4389,30 @@ async function loadManualFiles(fileList) {
         return false;
     }
     if (current.kind === 'cdg' && current.cdgData) checkCdgData(current);
+    // Dec 7, 2026: the commit point, same as loadTrackLoad.
+    // loadManualFiles is the one load entry point that bypassed
+    // loadTrack (the file picker and drag-and-drop play files
+    // with no library entry), and it never stopped the filler:
+    // the local deck kept sounding on its own audio path under
+    // the dropped track, and Spotify filler kept playing under
+    // it too (Bruce's released filler cue fix: cueing or loading
+    // a karaoke track stops the filler, whichever entry point
+    // loads it). The stop runs here, once the files are decoded
+    // and this track is about to take the stage, so a pick that
+    // fails to decode above leaves the filler playing. A manual
+    // pick is an explicit host start, so the fade is
+    // PLAY_FADE_MS, the same track-load fade an explicit Play
+    // uses. The preload cancel and the start-generation bump
+    // come with the stop, as at the loadTrack commit point, so
+    // no filler start already in flight can land after it.
+    cancelFillerPreload('new track load');
+    fillerStartGen++;
+    if (state.spotifyFillerPlaying || isFillerCurrent()) {
+        fillerStopReason = 'track load (a singer track is loading)';
+        fillerLog('stop requested', 'reason=track load (a singer track is loading); filler=' + fillerPlayingKindForLog());
+        await fadeOutFiller(PLAY_FADE_MS);
+    }
+    cancelFade();
     return finishLoad(current, true);
 }
 
@@ -10501,7 +10525,7 @@ async function init() {
             xmlFileHandle = handle;
             return true;
         },
-        loadLibraryFromDb, searchLibrary, loadTrack,
+        loadLibraryFromDb, searchLibrary, loadTrack, loadManualFiles,
         // Corrupt-mark recheck: a fresh full read that clears
         // or refreshes a mark (see recheckCorruptedTrack).
         recheckCorruptedTrack, recheckAllCorruptedTracks, zipErrorKind,
