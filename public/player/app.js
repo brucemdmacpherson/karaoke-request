@@ -3794,6 +3794,35 @@ function releaseLoadingQueue(gen, queueId) {
         loadingOwnerGen = 0;
     }
 }
+// The warm cache a zip load may consume INSTEAD of reading
+// the archive again (Dec 7 2026, zip load slowness): a
+// prefetch (buildWarmCache) has already read the whole zip
+// file end-to-end once, inflated the mp3+cdg pair and
+// decoded the audio. loadTrack's zip branch used to call
+// openZipArchive(file) unconditionally BEFORE consulting
+// the cache, and JSZip.loadAsync reads the entire file
+// (File.arrayBuffer / readAsArrayBuffer in the vendored
+// JSZip) just to enumerate the entries and resolve the
+// pair, so every prefetched zip track paid a SECOND full
+// drive read of a multi-MB archive on a slow external
+// drive, for information the cache already carries (the
+// entry names it inflated). The cache is only trusted when
+// it holds both inflated byte buffers for THIS track and
+// its entry names do not contradict the record's stored
+// entries (a record corrected or swapped since the
+// prefetch falls back to the full open, which re-derives
+// the pair from the archive itself). Returns the cache or
+// null; a null result is exactly the old cold path.
+function warmZipCacheFor(track) {
+    if (!track || typeof warmCache === 'undefined' || !warmCache) return null;
+    if (warmCache.trackId !== track.id) return null;
+    if (!warmCache.audioBuf || !warmCache.cdgBuf) return null;
+    if (!warmCache.audioEntry || !warmCache.cdgEntry) return null;
+    if (track.audioEntry && track.audioEntry !== warmCache.audioEntry) return null;
+    if (track.graphicsEntry && track.graphicsEntry !== warmCache.cdgEntry) return null;
+    return warmCache;
+}
+
 async function loadTrack(item, autoplay, depth, fadeInMs, fadeOutMs) {
     // PR 3: an unattached row is not loadable. Every load path
     // (row Play, Next, auto-advance, loadNowPlaying) funnels
@@ -3949,11 +3978,26 @@ async function loadTrackLoad(item, autoplay, depth, fadeInMs, fadeOutMs, gen) {
         if (track.kind === 'cdg') {
             let audioBuf, cdgBuf;
             if (track.source === 'zip') {
+                const label = (track.artist ? track.artist + ' - ' : '') + track.title;
+                // Warm-cache zip hit: the prefetch already read
+                // this archive end-to-end, inflated the pair and
+                // decoded the audio, so the load must not open
+                // the zip again just to resolve the entries
+                // (see warmZipCacheFor). The blob URLs and the
+                // decode step below consume the cached bytes
+                // and the cached decoded buffer exactly as the
+                // old inflate-skip / decode-skip checks did.
+                const warmZip = warmZipCacheFor(track);
+                if (warmZip) {
+                    audioBuf = warmZip.audioBuf;
+                    cdgBuf = warmZip.cdgBuf;
+                    loadLog('unzip skipped', 'warm cache holds the inflated bytes for ' + label + '; the zip file is not read again');
+                    loadLog('inflate skipped', 'warm cache holds the inflated bytes');
+                } else {
                 loadLog('drive file read start', 'resolving the zip file on the drive');
                 const file = await fileForTrack(track);
                 if (!file) throw new Error('File is no longer on the drive.');
                 loadLog('drive file read end', file.name + ' (' + file.size + ' bytes)');
-                const label = (track.artist ? track.artist + ' - ' : '') + track.title;
                 let zip;
                 loadLog('unzip start', label);
                 try {
@@ -4070,6 +4114,7 @@ async function loadTrackLoad(item, autoplay, depth, fadeInMs, fadeOutMs, gen) {
                     }
                     loadLog('inflate end', 'audio ' + audioBuf.byteLength + ' bytes, cdg ' + cdgBuf.byteLength + ' bytes');
                 }
+                } // end of the cold zip path (no warm cache to consume)
                 current.audioUrl = trackBlobUrl(new Blob([audioBuf]));
                 current.cdgUrl = trackBlobUrl(new Blob([cdgBuf]));
             } else {

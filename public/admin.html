@@ -1462,8 +1462,9 @@
 
     <!-- SHOW MODE PROMPT (PR 2 of the queue redesign): shown
          once, the first time an unattached song is added while
-         the show mode is unset and no fresh player heartbeat
-         exists. Yes = dashboard only for the show; No = built-in
+         the show expects the built-in player (mode unset or
+         built-in player) and no fresh player heartbeat exists.
+         Yes = dashboard only for the show; No = built-in
          player. -->
     <div id="showModePromptModal" class="fixed inset-0 bg-black bg-opacity-50 hidden flex items-center justify-center p-4 z-50">
         <div class="bg-white rounded-xl shadow-xl p-6 w-full max-w-md">
@@ -3604,11 +3605,18 @@
         let showPromptCtx = null;
         let showPromptInFlight = false;
         // The decision, kept pure so it can be tested without a
-        // browser: prompt only when the mode is unset, no fresh
-        // player heartbeat exists, and the prompt has not
-        // already fired this mode-unset period (latched).
+        // browser: prompt when the show expects the built-in
+        // player (mode unset, or explicitly built-in player),
+        // no fresh player heartbeat exists, and the prompt has
+        // not already fired this prompt period (latched).
+        // Dashboard-only mode is the one mode that never
+        // prompts: the host already said the show runs without
+        // the player. (Dec 7, 2026 live failure: the venue was
+        // in built-in player mode with the player closed, a pen
+        // submission arrived, and the old "any mode set means
+        // no prompt" gate suppressed the prompt forever.)
         function decideUnattachedPrompt(input) {
-            if (!input || input.mode) return 'none';
+            if (!input || input.mode === 'dashboard') return 'none';
             if (input.playerPresent) return 'none';
             if (input.promptLatched) return 'none';
             return 'prompt';
@@ -3670,10 +3678,11 @@
             renderShowMode(data);
             return data;
         }
-        // First unattached add of a mode-unset, no-player show:
-        // latch server-side at once (so a second tab or the
-        // queue poll cannot fire it again), then show the
-        // prompt. ctx: { queueId, hostInitiated, item }.
+        // First unattached add of a no-player show whose mode
+        // is unset or built-in player: latch server-side at
+        // once (so a second tab or the queue poll cannot fire
+        // it again), then show the prompt. ctx: { queueId,
+        // hostInitiated, item }.
         async function maybePromptForUnattached(ctx) {
             if (!ctx || showPromptInFlight) return;
             showPromptInFlight = true;
@@ -4126,9 +4135,29 @@
         // 4=C, 5=Db, 6=D, 7=Eb, 8=E, 9=F, 10=Gb, 11=G, 12=Ab.
         // Stored 0 or anything above 12 is not a key: blank.
         const PICKER_KEY_NAMES = { 1: 'A', 2: 'Bb', 3: 'B', 4: 'C', 5: 'Db', 6: 'D', 7: 'Eb', 8: 'E', 9: 'F', 10: 'Gb', 11: 'G', 12: 'Ab' };
-        function pickerKeyName(value) {
+        // Key lists carry the minor keys too, in short notation
+        // (Bruce, Dec 7, 2026: "list key minors"): the tonic's
+        // flat name plus 'm', so 11 minor is 'Gm'. Mirror of
+        // MINOR_NAMES in the player's lib/keyname.js.
+        const PICKER_KEY_MINOR_NAMES = { 1: 'Am', 2: 'Bbm', 3: 'Bm', 4: 'Cm', 5: 'Dbm', 6: 'Dm', 7: 'Ebm', 8: 'Em', 9: 'Fm', 10: 'Gbm', 11: 'Gm', 12: 'Abm' };
+        function pickerKeyName(value, mode) {
             const n = Number(value);
-            return Number.isFinite(n) ? (PICKER_KEY_NAMES[n] || '') : '';
+            if (!Number.isFinite(n)) return '';
+            const minor = typeof mode === 'string' && ['minor', 'min', 'm'].includes(mode.trim().toLowerCase());
+            return (minor ? PICKER_KEY_MINOR_NAMES[n] : PICKER_KEY_NAMES[n]) || '';
+        }
+        // The full key list for selectors and listings (mirror
+        // of keyList() in lib/keyname.js): every tonic in
+        // chromatic order, major then minor, 24 entries of
+        // { value, mode, label } — G (11, major) and Gm (11,
+        // minor) included.
+        function pickerKeyList() {
+            const out = [];
+            for (let n = 1; n <= 12; n++) {
+                out.push({ value: n, mode: 'major', label: PICKER_KEY_NAMES[n] });
+                out.push({ value: n, mode: 'minor', label: PICKER_KEY_MINOR_NAMES[n] });
+            }
+            return out;
         }
         function renderTrackPickerList(items) {
             const list = document.getElementById('trackPickerList');
