@@ -1,4 +1,4 @@
-// Tests for the Dec 7, 2026 filler stop responsiveness fix
+// Tests for the Dec 7, 2026 filler stop landing fix
 // (Bruce live, show Mac, v3.9.71): every manual Spotify
 // filler stop took ~3.0 s from "filler stop requested" to
 // "filler stopped" (3.017 / 3.023 / 3.043 s in the log),
@@ -12,17 +12,19 @@
 // Stop filler button appeared not to.
 //
 // The fix, all in public/player/app.js:
-//   - A host stop (setFiller(false)) sets fillerPromptStop;
-//     fadeOutFillerInner consumes it and, for Spotify,
-//     pauses at once (superseding any ramp in flight) and
-//     hands the level back, instead of ramping first. The
-//     transition fades (track load, source switch, Play)
-//     do not set the flag and keep their ramps.
-//   - fillerStopping marks the landing window: the player
-//     toggle button shows "Stopping filler…" disabled, and
-//     setFiller(true) inside the window logs a skip and is
-//     dropped, never replayed after the stop. setFiller(true)
-//     no longer awaits an in-flight fade-out.
+//   - The fade-out itself is deliberate and stays (Bruce's
+//     ruling, Dec 7 2026): a host stop ramps the volume over
+//     the fade and pauses when the ramp completes, exactly
+//     as before. An earlier revision of this fix paused
+//     Spotify at once instead; Bruce rejected that, he
+//     wants the fade out.
+//   - fillerStopping marks the landing window, from the
+//     moment a host stop begins until the fade completes
+//     and the pause lands: the player toggle button shows
+//     "Stopping filler…" disabled, and setFiller(true)
+//     inside the window logs a skip and is dropped, never
+//     replayed after the stop. setFiller(true) no longer
+//     awaits an in-flight fade-out.
 //   - A dashboard Start filler command in the first command
 //     batch after the player opens logs "filler queued
 //     start" (it was queued while the player was closed),
@@ -33,8 +35,9 @@
 // The stop tests extract the REAL setFiller, fadeOutFiller,
 // fadeOutFillerInner, pauseSpotifyFiller and
 // updateFillerToggleBtn (the filler-stop-cancels-start
-// harness pattern) with a Spotify fade the test holds open,
-// so a pause that waits for the fade cannot slip through.
+// harness pattern) with fades the test holds open and
+// releases, so the fade-then-pause order and the landing
+// window are both observable.
 // Run with: npm test
 'use strict';
 const test = require('node:test');
@@ -92,8 +95,9 @@ function extractFn(src, name, isAsync, args) {
 // A harness with the REAL stop path. opts.spotifyPlaying
 // starts a Spotify filler; opts.localCurrent starts a local
 // filler in the legacy state.current shape. The Spotify and
-// local fades are gates the test holds and releases, so a
-// stop that waits for its fade is observable.
+// local fades are gates the test holds and releases, so the
+// order the stop runs in (fade first, pause at its end) and
+// the landing window around it are observable.
 function makeStopHarness(opts) {
     const o = opts || {};
     const logs = [];
@@ -151,7 +155,6 @@ function makeStopHarness(opts) {
         "let fillerStopReason = '';",
         "let fillerStartGen = 0;",
         "let fillerStopping = false;",
-        "let fillerPromptStop = false;",
         "let spotifyHealAttempted = false;",
         "let fillerFadeOutPromise = null;",
         "let spotifyFadeLevel = 1;",
@@ -183,15 +186,24 @@ function makeStopHarness(opts) {
     };
 }
 
-test('a manual Spotify stop pauses at once, without waiting for the fade', async () => {
+test('a manual Spotify stop fades out first and pauses when the ramp completes', async () => {
     const h = makeStopHarness({ spotifyPlaying: true });
-    // The Spotify fade gate is never released in this test:
-    // a stop that ramps first (the shipped shape) would sit
-    // in fadeSpotifyTo forever and never pause.
+    // The Spotify fade gate is held open: the stop must be
+    // sitting in the ramp, unpaused, for as long as the fade
+    // runs. The fade is the stop (Bruce's ruling, Dec 7
+    // 2026: the fade-out stays); the pause lands at its end,
+    // the pre-fix ordering.
     await h.set(false);
     await sleep(25);
-    assert.strictEqual(h.calls.pause, 1, 'the SDK pause was issued promptly');
-    assert.strictEqual(h.calls.fadeSpotifyTo, 0, 'the stop did not ramp the volume first');
+    assert.strictEqual(h.calls.fadeSpotifyTo, 1, 'the stop started the volume ramp');
+    assert.strictEqual(h.calls.pause, 0, 'nothing paused before the ramp completed');
+    assert.strictEqual(h.isStopping(), true, 'the stop is still landing while the fade runs');
+    assert.strictEqual(h.btn().textContent, '■ Stopping filler…', 'the button shows the stop landing');
+    assert.strictEqual(h.btn().disabled, true, 'the button cannot be pressed back into a start');
+
+    h.releaseSpotifyFade();
+    await sleep(25);
+    assert.strictEqual(h.calls.pause, 1, 'the pause followed the completed ramp');
     assert.strictEqual(h.sandbox.state.spotifyFillerPlaying, false, 'the filler is marked stopped');
     const stopped = h.logs.find(l => l.event === 'filler stopped');
     assert.ok(stopped && stopped.detail.includes('reason=manual stop') && stopped.detail.includes('filler=spotify'),
@@ -233,10 +245,10 @@ test('a start pressed while a stop is landing is dropped, and a later start work
     assert.strictEqual(h.sandbox.state.filler, true, 'the mode is on');
 });
 
-test('a transition fade (no host stop) still ramps before it pauses', async () => {
-    // The prompt path belongs to host stops only: a bare
-    // fadeOutFiller (the track-load / source-switch shape)
-    // keeps the designed ramp-then-pause order.
+test('a transition fade ramps before it pauses', async () => {
+    // A bare fadeOutFiller (the track-load / source-switch
+    // shape) keeps the designed ramp-then-pause order, the
+    // same order a host stop runs.
     const h = makeStopHarness({ spotifyPlaying: true });
     const fadeP = h.fadeOut();
     await sleep(25);

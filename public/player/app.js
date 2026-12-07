@@ -3660,23 +3660,21 @@ let fillerStopReason = '';
 let fillerStartGen = 0;
 // Filler stop landing (Dec 7, 2026): fillerStopping is set
 // the moment a host stop (setFiller(false)) begins and clears
-// when the stop lands. While it is set, the toggle button
-// shows the stop landing, and a start pressed in the window
-// is dropped by setFiller, never queued behind the stop: the
-// shipped shape waited out the fade-out inside
+// when the stop lands, which for a faded stop is when the
+// fade completes and the pause lands. While it is set, the
+// toggle button shows the stop landing, and a start pressed
+// in the window is dropped by setFiller, never queued behind
+// the stop: the shipped shape waited out the fade-out inside
 // setFiller(true) and then started, so a press during the
 // ~3 s Spotify fade restarted the filler the host had just
 // stopped (Bruce live, Dec 7 2026: the start fired the same
 // millisecond the stop completed, and the track resumed).
-// fillerPromptStop is the companion flag the same stop sets
-// for fadeOutFillerInner: a host stop pauses Spotify at once
-// instead of ramping the volume for the whole fade first
-// (the ramp gated the pause, so the music played on for ~3 s
-// after every Stop and the button looked broken). The flag
-// is consumed by the next fade-out that starts, or spent by
-// fadeOutFiller when the stop joins a fade already running.
+// The fade-out itself is deliberate and stays (Bruce's
+// ruling, Dec 7 2026): a host stop ramps the volume over the
+// fade and pauses when the ramp completes, exactly as
+// before; only the restart race and the button's premature
+// flip to Start are fixed.
 let fillerStopping = false;
-let fillerPromptStop = false;
 // Dashboard command batches (Dec 7, 2026): the first batch
 // applyServerCommands applies after this player opened was
 // queued while the player was closed (commands are acked as
@@ -7476,27 +7474,15 @@ function fillerVolumeLevel() {
 // faded out. A newer fade supersedes this one: the fade returns
 // false and the caller must not stop anything, because the newer
 // action owns the state now. Concurrent callers share one
-// in-flight fade-out, so two of them never both stop the filler,
-// and so setFiller(true) can wait for a fade-out to finish
-// before starting again (otherwise the mode is on but nothing
-// plays when the host toggles off and straight back on).
+// in-flight fade-out, so two of them never both stop the filler.
+// (setFiller(true) used to wait this promise out before
+// starting; since Dec 7, 2026 it does not, because the wait
+// replayed a press made during a stop as a restart when the
+// fade landed. Starts during a stop are dropped instead; see
+// fillerStopping.)
 let fillerFadeOutPromise = null;
 async function fadeOutFiller(ms) {
-    if (fillerFadeOutPromise) {
-        if (fillerPromptStop && state.spotifyFillerPlaying) {
-            // A host stop does not queue behind a fade already
-            // running: the prompt stop runs now, alongside it.
-            // Its generation bump supersedes the running ramp,
-            // so the older fade reports itself skipped and does
-            // not pause a second time.
-            return fadeOutFillerInner(ms);
-        }
-        // A prompt request that joins a fade already running is
-        // spent with it: that fade stops the filler too, and
-        // the flag must not leak into a later, unrelated fade.
-        fillerPromptStop = false;
-        return fillerFadeOutPromise;
-    }
+    if (fillerFadeOutPromise) return fillerFadeOutPromise;
     fillerFadeOutPromise = fadeOutFillerInner(ms);
     try {
         return await fillerFadeOutPromise;
@@ -7509,29 +7495,8 @@ async function fadeOutFillerInner(ms) {
     ms = ms || FADE_MS;
     const stopReason = fillerStopReason || 'filler stop requested';
     fillerStopReason = '';
-    // A host stop (fillerPromptStop, set by setFiller(false))
-    // pauses Spotify at once: the plain path below ramps the
-    // volume for the whole fade before it pauses, so the music
-    // played on for ~3 s after every Stop (Bruce live, Dec 7
-    // 2026). The flag is consumed here so it can never leak
-    // into a later, unrelated fade.
-    const promptStop = fillerPromptStop;
-    fillerPromptStop = false;
     const playingKind = fillerPlayingKindForLog();
     if (state.spotifyFillerPlaying) {
-        if (promptStop) {
-            // Supersede any Spotify ramp in flight, pause now,
-            // then hand the level back at full so the next start
-            // is not ducked: the same tidy the faded path does
-            // after its pause, minus the wait.
-            spotifyFadeGen.n++;
-            pauseSpotifyFiller();
-            spotifyFadeLevel = 1;
-            applySpotifyVolume();
-            setFillerStatus('Filler music stopped.');
-            fillerLog('stopped', 'reason=' + stopReason + '; filler=spotify');
-            return true;
-        }
         const done = await fadeSpotifyTo(0, ms);
         if (!done) {
             fillerLog('stop skipped', 'reason=fade-out superseded by a newer action; filler=' + playingKind);
@@ -7755,7 +7720,7 @@ async function setFiller(on) {
     // the start and the stopped line landed in the same
     // millisecond, and the track resumed). The mode stays
     // off; the host presses Start again once the stop has
-    // landed, which for Spotify is now immediate.
+    // landed, which for Spotify is when the fade completes.
     if (on && fillerStopping) {
         fillerLog('start skipped', 'reason=a filler stop is still landing; a start pressed during a stop is dropped, not queued; source=' + requestSource + '; filler=' + fillerKindForLog());
         fillerStartSource = '';
@@ -7787,8 +7752,8 @@ async function setFiller(on) {
         // a stop restarted the filler; a start pressed while a
         // stop is landing is dropped at the gate above instead,
         // and once the stop has landed nothing is fading (the
-        // prompt stop resets the level itself), so a fresh
-        // start proceeds directly.
+        // faded stop handed the level back at full), so a
+        // fresh start proceeds directly.
         // v3.9.57: a karaoke load in flight blocks the immediate
         // start too (the mode still turns on, and the filler
         // takes the gap when that song ends).
@@ -7837,13 +7802,11 @@ async function setFiller(on) {
         // flight (decoding, staging, waiting on Spotify): it
         // must not produce audio after this stop.
         fillerStartGen++;
-        // A host stop is prompt (see fillerPromptStop): the
-        // fade-out below pauses Spotify at once instead of
-        // after the 3 s ramp. The landing window closes when
-        // the fade-out settles: for Spotify that is the same
-        // tick (the pause is issued inside it), for a local
-        // fade it is the fade's end.
-        fillerPromptStop = true;
+        // The fade-out below is the stop (Bruce's ruling,
+        // Dec 7 2026: the fade-out stays): it ramps the volume
+        // over the fade and pauses when the ramp completes.
+        // The landing window closes when the fade-out settles,
+        // which is that same moment.
         const stopFade = fadeOutFiller().catch(() => {});
         stopFade.finally(() => {
             fillerStopping = false;
