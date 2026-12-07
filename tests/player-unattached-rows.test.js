@@ -159,10 +159,13 @@ test('sync body carries an adopted row with its singers count (the sync confirms
     sandbox.state.spotifyTokens = null;
     sandbox.state.spotifyPlaylists = [];
     sandbox.state.libraryById = new Map();
+    sandbox.state.spotifyFillerPlaying = false;
     sandbox.autoMusicOn = () => false;
     sandbox.fillerVolumeLevel = () => 0.9;
+    sandbox.isFillerCurrent = () => false;
     vm.runInContext(extractFn(APP_JS, 'syncBody', false), sandbox);
     const body = sandbox.syncBody();
+    assert.equal(body.fillerPlaying, false, 'an idle player reports the filler as not playing (the dashboard button state source)');
     const row = body.queue.find(q => q.queueId === 'q9');
     assert.ok(row, 'the adopted row rides the same round\'s sync body');
     assert.equal(row.trackId, null, 'it syncs as unattached until a track is picked');

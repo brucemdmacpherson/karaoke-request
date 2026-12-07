@@ -1971,6 +1971,11 @@ function defaultPlayerState(venue) {
         // filler controls show (source, auto toggle, status,
         // folder, Spotify link and playlists).
         fillerOn: false,
+        // Whether filler audio is actually sounding, as the
+        // player reports it (both sources). The dashboard's
+        // filler button shows this, not the mode above: the
+        // mode persists across sessions and can be left on.
+        fillerPlaying: false,
         // QueueIds the host manually deleted, tombstoned by the
         // player-history endpoint so an in-flight sync cannot
         // resurrect their history entries via the attach
@@ -2638,6 +2643,11 @@ app.post('/api/admin/venues/:id/player-sync', requireAdmin, (req, res) => {
         }
     }
     if (typeof body.fillerOn === 'boolean') state.fillerOn = body.fillerOn;
+    // An older player build does not report fillerPlaying;
+    // fall back to the mode it does report, so its dashboard
+    // button behaves as it always has.
+    if (typeof body.fillerPlaying === 'boolean') state.fillerPlaying = body.fillerPlaying;
+    else if (typeof body.fillerOn === 'boolean') state.fillerPlaying = body.fillerOn;
     // v3.9.12: the dashboard filler controls read these on every
     // poll. Every field is validated and capped here, and an
     // absent field leaves the stored value alone, so an older
@@ -3749,6 +3759,7 @@ app.get('/api/admin/venues/:id/player', requireAdmin, (req, res) => {
         pendingChangeFile: state.pendingChangeFile || null,
         ...playerCatalogMetadata(found.venue),
         fillerOn: !!state.fillerOn,
+        fillerPlaying: !!state.fillerPlaying,
         fillerSource: state.fillerSource || 'local',
         autoMusic: state.autoMusic !== undefined ? !!state.autoMusic : true,
         fillerVolume: state.fillerVolume !== undefined ? state.fillerVolume : 0.9,
