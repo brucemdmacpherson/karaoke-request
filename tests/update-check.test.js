@@ -54,7 +54,7 @@ async function waitFor(fn, timeoutMs = 10000) {
 // A fake GitHub contents API: serves package.json and CHANGES.md
 // for a given "main" version, counts every hit.
 function fakeGithub(mainVersion) {
-    const state = { hits: 0, paths: [] };
+    const state = { hits: 0, paths: [], authHeaders: [] };
     const changes = [
         `# Karaoke Request System v${mainVersion} - Changes (2026-12-06)`,
         '',
@@ -66,6 +66,7 @@ function fakeGithub(mainVersion) {
     const server = http.createServer((req, res) => {
         state.hits++;
         state.paths.push(req.url);
+        state.authHeaders.push(req.headers.authorization || null);
         let body = null;
         if (req.url.includes('/contents/package.json')) body = JSON.stringify({ name: 'package.json', version: mainVersion }, null, 2);
         else if (req.url.includes('/contents/CHANGES.md')) body = changes;
@@ -182,6 +183,8 @@ test('detection: a newer main version surfaces at the endpoint and logs one line
     assert.ok(status.checkedAt, 'checkedAt is reported');
     assert.strictEqual(status.configured, true);
     assert.strictEqual(gh.state.hits, 2, 'one check fetches package.json and CHANGES.md exactly once');
+    assert.ok(gh.state.authHeaders.every(h => h === 'Bearer test-token'),
+        'a configured token is sent as a Bearer header on every fetch: ' + JSON.stringify(gh.state.authHeaders));
     await waitFor(() => srv.log().includes('Update available: v3.9.99'), 5000);
 });
 
@@ -203,18 +206,25 @@ test('cooldown: a fresh cached result means no fetch at boot, and the endpoint s
     assert.strictEqual(r.json.summary, 'seeded summary');
 });
 
-test('silent path: no token configured means no fetch and no update', async (t) => {
+test('tokenless path: with no token the check still runs (public repo) and sends no Authorization header', async (t) => {
+    // Supersedes the pre-public-repo behavior pinned here before
+    // Dec 7, 2026 ("no token, no check"), which left a fresh
+    // install on an old version with no notice at all: the repo
+    // is public, so the unauthenticated API serves the check.
     const gh = await fakeGithub('3.9.99');
     t.after(() => gh.server.close());
     const srv = await startServer({ env: { UPDATE_CHECK_API_BASE: gh.base, UPDATE_CHECK_BOOT_DELAY_MS: '0' } });
     t.after(() => srv.stop());
-    await sleep(1200);
-    assert.strictEqual(gh.state.hits, 0, 'no token, no GitHub traffic');
     const token = await srv.login();
-    const r = await srv.request('GET', '/api/update-check', undefined, { token });
-    assert.strictEqual(r.status, 200);
-    assert.strictEqual(r.json.updateAvailable, false);
-    assert.strictEqual(r.json.configured, false);
+    const status = await waitFor(async () => {
+        const r = await srv.request('GET', '/api/update-check', undefined, { token });
+        return (r.json && r.json.updateAvailable) ? r.json : null;
+    });
+    assert.strictEqual(status.latestVersion, '3.9.99');
+    assert.strictEqual(status.configured, true, 'the check needs no configuration on a public repo');
+    assert.strictEqual(gh.state.hits, 2, 'the tokenless check fetches package.json and CHANGES.md');
+    assert.ok(gh.state.authHeaders.every(h => h === null),
+        'no Authorization header goes out without a token (an empty Bearer would 401): ' + JSON.stringify(gh.state.authHeaders));
 });
 
 test('silent path: a failed fetch reports no update and the server stays healthy', async (t) => {

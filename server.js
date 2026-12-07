@@ -522,13 +522,21 @@ function saveFooterSettings(footer) {
 // fallen behind. Notification ONLY: nothing here downloads or
 // installs anything.
 //
-// The repo is PRIVATE, so the check needs a read-only token:
-// UPDATE_CHECK_TOKEN (or GITHUB_TOKEN) from the server env /
-// .env, sent as a Bearer header. With no token configured, or
-// when a check fails, the feature is SILENT: no banner, no
-// error surfaced to hosts, at most a debug log line. Checks run
-// at most once every 6 hours; the last attempt and its result
-// persist in update-check.json next to the other data files.
+// The repo went PUBLIC on Dec 6, 2026, so the check needs no
+// token: it reads package.json and CHANGES.md through the
+// unauthenticated GitHub API. A read-only token
+// (UPDATE_CHECK_TOKEN or GITHUB_TOKEN in the server env / .env)
+// is still honored for private forks, and is sent as a Bearer
+// header when one is set; with none set, no Authorization header
+// goes out at all (an empty Bearer is a 401 even on a public
+// repo). Until this change the check silently never ran without
+// a token, which is why the fresh turnitupent.us install,
+// two releases behind, showed no update notice at all (Bruce,
+// Dec 7, 2026). When a check fails, the feature stays SILENT:
+// no banner, no error surfaced to hosts, at most a debug log
+// line. Checks run at most once every 6 hours; the last attempt
+// and its result persist in update-check.json next to the other
+// data files.
 const updateCheckFile = path.join(__dirname, 'update-check.json');
 const UPDATE_CHECK_INTERVAL_MS = 6 * 60 * 60 * 1000;
 const UPDATE_CHECK_POLL_MS = 30 * 60 * 1000;
@@ -550,12 +558,14 @@ let updateCheckCache = loadUpdateCheckCache();
 let updateCheckInFlight = false;
 async function fetchRepoFile(pathInRepo) {
     const url = `${updateCheckApiBase}/repos/${updateCheckRepo}/contents/${pathInRepo}?ref=main`;
+    const headers = {
+        'Accept': 'application/vnd.github+json',
+        'User-Agent': 'karaoke-request-update-check'
+    };
+    const token = updateCheckToken();
+    if (token) headers['Authorization'] = 'Bearer ' + token;
     const res = await fetch(url, {
-        headers: {
-            'Authorization': 'Bearer ' + updateCheckToken(),
-            'Accept': 'application/vnd.github+json',
-            'User-Agent': 'karaoke-request-update-check'
-        },
+        headers,
         signal: AbortSignal.timeout(15000)
     });
     if (!res.ok) throw new Error(`GitHub API ${res.status} for ${pathInRepo}`);
@@ -565,7 +575,9 @@ async function fetchRepoFile(pathInRepo) {
 }
 async function runUpdateCheck() {
     if (updateCheckInFlight) return;
-    if (!updateCheckToken()) return; // silent by design: no token, no check
+    // No token gate: the repo is public, so the check runs on
+    // every install (see the section header). A token only adds
+    // the Authorization header for private forks.
     updateCheckInFlight = true;
     try {
         const latestVersion = UpdateCheck.parsePackageJsonVersion(await fetchRepoFile('package.json'));
@@ -5550,23 +5562,47 @@ app.post('/api/venues/code', requireAdmin, (req, res) => {
 // reports that no update is known. Any logged-in dashboard role
 // may read it; the notice is informational only.
 app.get('/api/update-check', requireAdmin, (req, res) => {
-    res.json(UpdateCheck.buildUpdateStatus(updateCheckCache, VERSION, !!updateCheckToken()));
+    // configured: the check needs no configuration since the
+    // repo went public, so it always reports true; the field
+    // stays in the payload for compatibility.
+    res.json(UpdateCheck.buildUpdateStatus(updateCheckCache, VERSION, true));
 });
+
+// The effective Spotify redirect URI for this instance, and where
+// it came from. An explicit SPOTIFY_REDIRECT_URI in the server .env
+// wins. Otherwise the URI is derived from SITE_URL, because it is
+// always the player page on the instance's own public address
+// (SITE_URL + /player/): a deploy that sets SITE_URL, the normal
+// case, needs no second setting. The Dec 7, 2026 turnitupent.us
+// install proved the need: SITE_URL was set but the Spotify URI
+// was not, and the player panel could only say "not configured"
+// without naming the URI the install actually required. Both
+// unset: '' here, and the player derives the candidate from its
+// own address and names it in the hint instead.
+function spotifyRedirectConfig() {
+    const explicit = (process.env.SPOTIFY_REDIRECT_URI || '').trim();
+    if (explicit) return { uri: explicit, source: 'env' };
+    const site = (process.env.SITE_URL || '').trim().replace(/\/+$/, '');
+    if (site) return { uri: site + '/player/', source: 'siteUrl' };
+    return { uri: '', source: '' };
+}
 
 // Public config for one venue: theme, requests on/off, live poll.
 // venueId or code query param selects the venue; without either,
 // the owner's active venue is used. spotifyRedirectUri is instance
-// config from the server .env (SPOTIFY_REDIRECT_URI): the player
-// needs it for the Spotify link flow, and it is not a secret (it
-// must match the URI registered in the operator's Spotify app).
+// config (see spotifyRedirectConfig): the player needs it for the
+// Spotify link flow, and it is not a secret (it must match the URI
+// registered in the operator's Spotify app).
 app.get('/api/config', (req, res) => {
     const { host, venue } = resolvePublicHost(req);
+    const redirect = spotifyRedirectConfig();
     res.json({
         ...publicVenue(venue),
         requestsEnabled: host.state.requestsEnabled,
         activePoll: publicPoll(activePollFor(host, venue.id)),
         version: VERSION,
-        spotifyRedirectUri: (process.env.SPOTIFY_REDIRECT_URI || '').trim()
+        spotifyRedirectUri: redirect.uri,
+        spotifyRedirectUriSource: redirect.source
     });
 });
 

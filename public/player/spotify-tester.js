@@ -250,7 +250,7 @@
         // player's link flow); init() loads it into the lib. With
         // none configured the login cannot work, so say so here.
         if (!Spotify.getRedirectUri()) {
-            setLinkStatus('Spotify is not configured on this server. Set SPOTIFY_REDIRECT_URI in the server .env to the exact redirect URI registered in your Spotify developer app, then reload this page.');
+            setLinkStatus('Spotify is not configured on this server. This installation\u2019s redirect URI should be ' + window.location.origin + '/player/' + ': register it in your Spotify developer app and set SPOTIFY_REDIRECT_URI in the server .env (or set SITE_URL to this address) to match, then reload this page.');
             return;
         }
         var verifier = Spotify.generateVerifier();
