@@ -4285,9 +4285,11 @@ function attachFailureMessage(item, failure) {
 // restored (Dec 6, 2026), its callers are all host-confirmed:
 // dashboard adds (manual, add-from-history, send-to-player),
 // inbox accepts, and pending-request accepts, the last with
-// the track the host picked in the dashboard picker. A raw
+// the track the host picked in the dashboard picker. A fresh
 // singer submission never calls this at submission time any
-// more; it waits in pendingRequests for the host. The insert
+// more; it waits in pendingRequests for the host. The one
+// exception is a verified history re-request (see
+// /api/request), which Bruce exempted from the pen. The insert
 // runs through the player's own queue module seeded from the
 // file (the PR #117 pattern), so rotation placement is the
 // player's placement, not a port of it; the 5-song cap and
@@ -4350,9 +4352,10 @@ function directInsertPlayerQueue(h, venue, item) {
 }
 // Direct insert into the host's LOCAL queue (player-off
 // venues): the same direct-insert meaning in the local
-// model, for host-confirmed adds only (singer submissions
-// park in the local inbox since the holding pen was
-// restored). The row lands in st.queue at once, rotation
+// model, for host-confirmed adds and verified history
+// re-requests (fresh singer submissions park in the local
+// inbox since the holding pen was restored). The row lands
+// in st.queue at once, rotation
 // from the local assignRotation rule, the track silently
 // auto-attached in the same order, and an attached insert
 // records its history entry at once (keyed by the local row
@@ -5421,7 +5424,7 @@ app.post('/api/request', publicLimiter, (req, res) => {
     if (!st.requestsEnabled) {
         return res.status(400).json({ error: "Song requests are currently paused by the host." });
     }
-    const { name, singers, pitch, artist, title, trackId } = req.body || {};
+    const { name, singers, pitch, artist, title, trackId, fromHistory } = req.body || {};
     let { initials } = req.body || {};
     if (!name || !artist || !title ||
         typeof name !== 'string' ||
@@ -5485,8 +5488,10 @@ app.post('/api/request', publicLimiter, (req, res) => {
     // New Requests holding pen (restored Dec 6, 2026, reversing
     // the v3.9.64 direct insert after live use: Bruce found
     // submissions landing straight in Tonight's Queue, with no
-    // host say, "a problem"). A request NEVER enters a queue at
-    // submission. For a player venue it parks in the venue's
+    // host say, "a problem"). A fresh request NEVER enters a
+    // queue at submission; the one exception is the verified
+    // history re-request directly below, which Bruce exempted
+    // the same day. For a player venue it parks in the venue's
     // pendingRequests, in the shared player-state file, where
     // it survives with no dashboard or player open until the
     // host accepts it (with a track, from the dashboard track
@@ -5505,6 +5510,33 @@ app.post('/api/request', publicLimiter, (req, res) => {
         artist: cleanArtist, title: cleanTitle,
         trackId: cleanTrackId
     };
+    // History re-request exemption (Bruce, Dec 6, 2026: "I'm
+    // okay with songs from the history going straight to
+    // tonight's rotation"). A Sing Again from the singer's own
+    // history carries the remembered track and bypasses the
+    // pen, inserting directly into Tonight's Queue exactly as
+    // a host add does. The exemption is verified, not trusted:
+    // the submitted trackId must BE the remembered pick for
+    // this singer+song (the same lookup the insert's
+    // auto-attach uses), so a fresh catalog pick or a forged
+    // flag still parks below. The cap and duplicate guards
+    // above have already run against the pen and both queues,
+    // and the insert re-checks them against the live queue;
+    // either refusal is returned to the singer as an error,
+    // never parked silently.
+    if (fromHistory && cleanTrackId) {
+        const pick = rememberedPickFor(host, cleanName, initials, cleanArtist, cleanTitle);
+        if (pick && String(pick.trackId).slice(0, 100) === cleanTrackId) {
+            if (venue && browserPlayerOn(venue, host.accountId)) {
+                const result = directInsertPlayerQueue(host, venue, item);
+                if (result.error) return res.status(400).json({ error: result.error });
+                return res.json({ success: true, status: 'queued', via: 'player', queueId: result.queueItem.queueId, trackId: result.trackId });
+            }
+            const row = insertLocalQueue(host, venue, item);
+            saveHost(host.accountId);
+            return res.json({ success: true, status: 'queued', via: 'local', queueId: String(row.id), trackId: row.trackId });
+        }
+    }
     if (venue && browserPlayerOn(venue, host.accountId)) {
         const ps = loadPlayerState(venue);
         // Safety valve: an unmoderated pen can't grow without
@@ -6158,6 +6190,17 @@ app.get('/api/my-history', (req, res) => {
             s.lastPitch = h.pitch || '0';
             s.lastSingers = h.singers || 1;
         }
+    });
+    // Carry the remembered track for each song (the same
+    // remembered-pick lookup the insert's auto-attach uses):
+    // the singer page's Sing Again sends it back, and
+    // /api/request verifies it against this very lookup
+    // before letting the re-request bypass the New Requests
+    // pen. Songs whose entries carry no track get none and
+    // their re-requests park like fresh submissions.
+    Object.values(songs).forEach(s => {
+        const pick = rememberedPickFor(host, name, initials, s.artist, s.title);
+        if (pick && pick.trackId) s.trackId = String(pick.trackId).slice(0, 100);
     });
     const list = Object.values(songs).sort((a, b) => b.totalCount - a.totalCount);
     res.json({ found: list.length > 0, songs: list });

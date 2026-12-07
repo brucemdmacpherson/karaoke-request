@@ -1,6 +1,11 @@
 // New Requests holding pen (restored Dec 6, 2026, reversing
-// the v3.9.64 direct-insert redesign after live use): a singer
-// request NEVER enters a queue at submission. For a player
+// the v3.9.64 direct-insert redesign after live use): a fresh
+// singer request NEVER enters a queue at submission. The one
+// exemption is a verified history re-request (Sing Again with
+// the remembered track), which Bruce exempted the same day:
+// it inserts directly, and the tests below pin both the
+// bypass and the verification that keeps fresh picks parked.
+// For a player
 // venue it parks in the venue's pendingRequests, inside the
 // shared player-state file, so it survives with no dashboard
 // or player open; the server's silent auto-attach runs only
@@ -232,6 +237,87 @@ test('accept with no body pick uses the stored suggestion', async () => {
     assert.equal(r.status, 200, 'accept: ' + JSON.stringify(r.data));
     assert.equal(r.data.trackId, 'lib:unique', 'the suggestion became the attach');
     assert.equal(queueRow('Unique Song', 'Sugg Singer').trackId, 'lib:unique');
+});
+
+test('a history re-request with the remembered track bypasses the pen into the queue', async () => {
+    // Seed the singer's history the way a performed song
+    // leaves it: an entry carrying the track, and no queue
+    // row (the player-history attach event records the entry
+    // without queueing anything).
+    let r = await api('POST', venuePath('player-history'), {
+        token: ownerToken,
+        body: { type: 'attach', queueId: 'q-hist-seed', name: 'Hist Singer', initials: 'HS', artist: 'Unique Artist', title: 'Unique Song', pitch: 0, trackId: 'lib:unique' }
+    });
+    assert.equal(r.status, 200);
+    assert.equal(r.data.recorded, true);
+    // The public history lookup carries the remembered track
+    // back to the singer page, whose Sing Again sends it.
+    r = await api('GET', '/api/my-history?name=Hist%20Singer&initials=HS&venueId=' + encodeURIComponent(venueId));
+    assert.equal(r.status, 200);
+    assert.equal(r.data.found, true, 'my-history: ' + JSON.stringify(r.data));
+    const mine = (r.data.songs || []).find(s => s.title === 'Unique Song');
+    assert.ok(mine);
+    assert.equal(mine.trackId, 'lib:unique', 'the remembered track rides the history listing');
+    // The Sing Again submission: straight into Tonight's
+    // Queue with the remembered track, no pen stop.
+    r = await request({ name: 'Hist Singer', initials: 'HS', artist: 'Unique Artist', title: 'Unique Song', trackId: 'lib:unique', fromHistory: true });
+    assert.equal(r.status, 200, 're-request: ' + JSON.stringify(r.data));
+    assert.equal(r.data.status, 'queued', 'the singer is told they are in, not waiting');
+    assert.equal(r.data.via, 'player');
+    assert.equal(r.data.trackId, 'lib:unique');
+    assert.ok(!pendingEntry('Unique Song', 'Hist Singer'), 'the re-request never touched the pen');
+    const row = queueRow('Unique Song', 'Hist Singer');
+    assert.ok(row, 'the song is in Tonight\'s Queue at submission');
+    assert.equal(row.trackId, 'lib:unique', 'with the remembered track attached');
+    assert.equal(row.queueId, r.data.queueId);
+    // A refused history add surfaces the refusal: the same
+    // re-request again is a duplicate, answered with an
+    // error, and it does NOT quietly park in the pen instead.
+    r = await request({ name: 'Hist Singer', initials: 'HS', artist: 'Unique Artist', title: 'Unique Song', trackId: 'lib:unique', fromHistory: true });
+    assert.equal(r.status, 400, 'duplicate re-request refused: ' + JSON.stringify(r.data));
+    assert.match(r.data.error, /already have that song in the queue/);
+    assert.ok(!pendingEntry('Unique Song', 'Hist Singer'), 'the refused re-request is not parked either');
+});
+
+test('a history marker that does not check out still parks in the pen', async () => {
+    // No history at all: the marker plus a real trackId is
+    // not enough, the exemption is verified against the
+    // singer's own history.
+    let r = await request({ name: 'Forge Singer', initials: 'FS', artist: 'Unique Artist', title: 'Unique Song', trackId: 'lib:unique', fromHistory: true });
+    assert.equal(r.status, 200, 'request: ' + JSON.stringify(r.data));
+    assert.equal(r.data.status, 'pending', 'an unverifiable history claim parks like a fresh submission');
+    assert.ok(pendingEntry('Unique Song', 'Forge Singer'));
+    assert.ok(!queueRow('Unique Song', 'Forge Singer'));
+    const forged = pendingEntry('Unique Song', 'Forge Singer');
+    r = await api('POST', venuePath('pending/' + encodeURIComponent(forged.id) + '/dismiss'), { token: ownerToken, body: {} });
+    assert.equal(r.status, 200, 'cleanup dismiss');
+    // A remembered pick exists but the submitted track is a
+    // DIFFERENT version: also parks (the exemption is for
+    // the remembered track, not for any track).
+    r = await api('POST', venuePath('player-history'), {
+        token: ownerToken,
+        body: { type: 'attach', queueId: 'q-hist-seed-2', name: 'Hist Singer', initials: 'HS', artist: 'Dup Artist', title: 'Dup Song', pitch: 0, trackId: 'lib:dup1' }
+    });
+    assert.equal(r.status, 200);
+    assert.equal(r.data.recorded, true);
+    r = await request({ name: 'Hist Singer', initials: 'HS', artist: 'Dup Artist', title: 'Dup Song', trackId: 'lib:dup2', fromHistory: true });
+    assert.equal(r.status, 200, 'mismatched re-request: ' + JSON.stringify(r.data));
+    assert.equal(r.data.status, 'pending', 'a different version than the remembered one parks');
+    assert.ok(pendingEntry('Dup Song', 'Hist Singer'));
+    assert.ok(!queueRow('Dup Song', 'Hist Singer'));
+    const mismatched = pendingEntry('Dup Song', 'Hist Singer');
+    r = await api('POST', venuePath('pending/' + encodeURIComponent(mismatched.id) + '/dismiss'), { token: ownerToken, body: {} });
+    assert.equal(r.status, 200, 'cleanup dismiss');
+    // And the same song WITH the remembered track but no
+    // history marker is a fresh submission: it parks too.
+    r = await request({ name: 'Hist Singer', initials: 'HS', artist: 'Dup Artist', title: 'Dup Song', trackId: 'lib:dup1' });
+    assert.equal(r.status, 200);
+    assert.equal(r.data.status, 'pending', 'no marker, no bypass, even with the remembered trackId');
+    assert.ok(pendingEntry('Dup Song', 'Hist Singer'));
+    assert.ok(!queueRow('Dup Song', 'Hist Singer'));
+    const fresh = pendingEntry('Dup Song', 'Hist Singer');
+    r = await api('POST', venuePath('pending/' + encodeURIComponent(fresh.id) + '/dismiss'), { token: ownerToken, body: {} });
+    assert.equal(r.status, 200, 'cleanup dismiss');
 });
 
 test('reject removes the request; it never reaches the queue and earns no history', async () => {
