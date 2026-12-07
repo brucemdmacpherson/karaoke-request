@@ -63,7 +63,7 @@ test('the ticker size is defined once, as shared :root variables', () => {
     const fontDefs = singerHtml.match(/--ticker-font-size:/g) || [];
     assert.strictEqual(barDefs.length, 1, 'exactly one --ticker-bar-height definition');
     assert.strictEqual(fontDefs.length, 1, 'exactly one --ticker-font-size definition');
-    assert.ok(singerHtml.includes(':root { --ticker-bar-height: calc(var(--ticker-font-size) + 6px); --ticker-font-size: max(24px, 3.4vw); }'),
+    assert.ok(singerHtml.includes(':root { --ticker-bar-height: calc(var(--ticker-font-size) + 6px); --ticker-font-size: max(24px, 3.4vw); --ticker-bottom-inset: 5px; }'),
         'the shared definition: the bar is the font size plus 6 px; the font keeps its 24 px floor and 3.4vw growth');
 });
 
@@ -137,10 +137,10 @@ test('the ticker content is vertically centered within the bar at any bar height
 });
 
 test('the layout pieces that depend on the bar height read the same definition', () => {
-    assert.ok(rule('#content').includes('height: calc(100vh - var(--ticker-bar-height))'),
-        'the content area reserves exactly the shared bar height');
-    assert.ok(rule('#fsStatus').includes('bottom: calc(var(--ticker-bar-height) + 16px)'),
-        'the full-screen status floats the same 16 px above the shared bar height');
+    assert.ok(rule('#content').includes('height: calc(100vh - var(--ticker-bar-height) - var(--ticker-bottom-inset))'),
+        'the content area reserves the shared bar height plus its bottom inset (Dec 7, 2026)');
+    assert.ok(rule('#fsStatus').includes('bottom: calc(var(--ticker-bar-height) + var(--ticker-bottom-inset) + 16px)'),
+        'the full-screen status floats the same 16 px above the floated bar (bar height plus bottom inset)');
 });
 
 test('settled ticker behaviour: half-black background, borderless, seamless loop', () => {

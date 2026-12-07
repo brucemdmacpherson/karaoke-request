@@ -50,7 +50,7 @@ function rule(selector) {
 }
 
 test('the static bar definition hugs the text: font size plus 6 px', () => {
-    assert.ok(singerHtml.includes(':root { --ticker-bar-height: calc(var(--ticker-font-size) + 6px); --ticker-font-size: max(24px, 3.4vw); }'),
+    assert.ok(singerHtml.includes(':root { --ticker-bar-height: calc(var(--ticker-font-size) + 6px); --ticker-font-size: max(24px, 3.4vw); --ticker-bottom-inset: 5px; }'),
         'the :root bar height is the font size plus 6 px');
     assert.ok(!singerHtml.includes('--ticker-bar-height: max(48px, 6.8vw)'),
         'the old twice-the-text bar definition is gone');
