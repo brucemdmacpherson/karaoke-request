@@ -2581,14 +2581,51 @@ async function fileForTrack(track) {
 
 async function siblingFile(track, fileName) {
     if (!resolver || !track._rel) return null;
-    const key = track.id + '|' + String(fileName).toLowerCase();
+    // The name to look for: the caller's stored name when there
+    // is one (a track's graphicsPath, an .lrc sidecar name). A
+    // record that came back through the server library file may
+    // have lost its stored name entirely (the backup cleaner
+    // dropped graphicsPath, and the server file still holds
+    // records cleaned that way), so a missing name is derived
+    // from the track's own mp3 instead of giving up: the sibling
+    // of "X.mp3" is "X.cdg", in the same folder.
+    const mp3Name = String(track._rel[track._rel.length - 1] || '');
+    const want = String(fileName || '').trim()
+        ? String(fileName)
+        : mp3Name.replace(/\.[^.]+$/, '.cdg');
+    const key = track.id + '|' + want.toLowerCase();
     const cached = siblingHandleCache.get(key);
     if (cached) {
         try { return await cached.getFile(); } catch (e) { siblingHandleCache.delete(key); }
     }
     const parent = await resolver.listDir(track._rel.slice(0, -1));
     if (!parent) return null;
-    const entry = parent.get(String(fileName).toLowerCase());
+    let entry = parent.get(want.toLowerCase());
+    if (!entry || entry.kind !== 'file') {
+        // Stem scan: the stored name can be stale as well as
+        // missing (the .cdg was renamed on the drive after the
+        // record was written). A pair is defined by the mp3
+        // itself: a file in the same folder with the mp3's stem
+        // and the wanted extension is the sibling, whatever case
+        // either name uses. This is the same derivation the
+        // import scan applies when it first classifies the pair
+        // (resolveTrackFiles checks the mp3's stem in this same
+        // listing), so a pair the scan found is a pair the load
+        // finds. The listing is already cached by the resolver,
+        // so the scan costs no extra drive reads.
+        const dot = want.lastIndexOf('.');
+        const ext = dot > 0 ? want.slice(dot).toLowerCase() : '.cdg';
+        const stem = mp3Name.replace(/\.[^.]+$/, '').toLowerCase();
+        entry = null;
+        if (stem) {
+            for (const candidate of parent.values()) {
+                if (!candidate || candidate.kind !== 'file') continue;
+                const cName = String(candidate.name || '');
+                if (!cName.toLowerCase().endsWith(ext)) continue;
+                if (cName.replace(/\.[^.]+$/, '').toLowerCase() === stem) { entry = candidate; break; }
+            }
+        }
+    }
     if (!entry || entry.kind !== 'file') return null;
     siblingHandleCache.set(key, entry.handle);
     return entry.handle.getFile();
