@@ -295,6 +295,17 @@
                 state.lastAddedQueueId = null;
             },
 
+            // Empty tonight's sung list only: the queue, the
+            // rotation and what is on stage are untouched. The
+            // dashboard's Clear sung list reaches the player
+            // as a sung-clear command (the server has already
+            // emptied the shared file's copy at command time;
+            // this empties the player's own, so its next sync
+            // does not write the old entries back).
+            clearSung: function () {
+                state.sung = [];
+            },
+
             play: function (queueId) {
                 var entry = state.queue.find(function (q) { return q.queueId === queueId; });
                 if (!entry) return null;
