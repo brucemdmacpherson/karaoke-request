@@ -153,15 +153,21 @@ test('creator pipeline: extract, remove vocals, genius, songbook append', async 
     r = await srv.request('POST', vp('creator/genius/lyrics'), { url: 'https://example.com/anything' }, { token: owner });
     assert.equal(r.status, 400);
 
-    // Songbook append: with no curated songbook set the
-    // venue's catalog is the library, so the answer says
-    // singers already reach the track.
+    // Songbook append: since the Dec 7, 2026 unification the
+    // append always lands in the ONE shared songbook (the same
+    // songs.json the Songs dialog edits), even before any CSV
+    // upload, so a created track is requestable right away.
+    const bookBefore = await srv.request('GET', vp('songbook'), undefined, { token: owner });
+    const baseCount = bookBefore.json.count || 0;
     r = await srv.request('POST', vp('songbook/append'), { artist: 'Test Artist', title: 'Test Song' }, { token: owner });
     assert.equal(r.status, 200);
-    assert.equal(r.json.added, false);
-    assert.equal(r.json.songbookSet, false);
+    assert.equal(r.json.added, true);
+    assert.equal(r.json.songbookSet, true);
+    assert.equal(r.json.count, baseCount + 1);
 
-    // Set a curated songbook, then appends land and dedupe.
+    // Uploading a curated songbook REPLACES the shared book
+    // (the appended song goes with the rest), then appends
+    // land and dedupe against the new book.
     r = await srv.request('POST', vp('songbook'), { csv: 'Artist,Title\nExisting Artist,Existing Song\n' }, { token: owner });
     assert.equal(r.status, 200);
     r = await srv.request('POST', vp('songbook/append'), { artist: 'Test Artist', title: 'Test Song' }, { token: owner });
