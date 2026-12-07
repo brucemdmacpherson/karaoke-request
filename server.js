@@ -14,8 +14,10 @@
 //    /queue?venue=<id>. No venue param falls back to the
 //    owner's active venue, so existing links keep working.
 //  - MIGRATION: first v3 boot creates the owner account from
-//    OWNER_USERNAME / OWNER_PASSWORD (or ADMIN_PASSWORD, or
-//    'admin' with a loud warning) and moves the v2 files
+//    OWNER_USERNAME / OWNER_PASSWORD (or ADMIN_PASSWORD) and
+//    moves the v2 files. There is no fallback owner password:
+//    with no password in the environment, no owner is created
+//    from the environment and owner login fails closed.
 //    (state.json, venues.json, polls.json, history.json) into
 //    the owner's folder. Legacy files are left in place.
 // v2.4 features carried over unchanged in behavior:
@@ -751,37 +753,39 @@ function migrateLegacyInto(ownerId) {
 }
 
 // --- FIRST BOOT: create owner from .env, migrate v2 files ---
-// If no owner credentials are supplied (no OWNER_USERNAME /
-// OWNER_PASSWORD / ADMIN_PASSWORD in the environment), no owner is
-// created here: the first-run setup wizard creates one in the
-// browser instead. That keeps fresh installs from shipping with a
-// default 'admin' password.
+// If no owner password is supplied (no OWNER_PASSWORD or
+// ADMIN_PASSWORD in the environment / server .env), no owner is
+// created here and owner login fails closed: there is deliberately
+// no hardcoded fallback password. The server keeps serving; only
+// owner login is disabled until a password is set. If no owner
+// credentials are supplied at all, the first-run setup wizard can
+// still create the owner in the browser instead.
 function ensureOwnerAndMigrate() {
     if (accounts) return; // already set up
     const envUser = process.env.OWNER_USERNAME;
     const envPass = process.env.OWNER_PASSWORD || process.env.ADMIN_PASSWORD;
-    if (!envUser && !envPass) {
+    if (!envPass) {
         accounts = [];
-        console.log('ℹ️  No owner account yet. Open the setup page in a browser to create one.');
+        console.warn('⚠️  Owner password is not set: no owner account was created and owner login is disabled. Set OWNER_PASSWORD in the server .env file (or set ADMIN_PASSWORD) and restart the server to create the owner account.');
+        if (!envUser) {
+            console.log('ℹ️  No owner account yet. Open the setup page in a browser to create one.');
+        }
         return;
     }
+    // The username default below is a username only, never a
+    // password: envPass is guaranteed set at this point.
     const ownerUsername = (envUser || 'admin').trim().toLowerCase();
-    const ownerPassword = envPass || 'admin';
     const ownerId = 'owner-' + crypto.randomBytes(6).toString('hex');
     accounts = [{
         id: ownerId,
         username: ownerUsername,
-        passwordHash: hashPassword(ownerPassword),
+        passwordHash: hashPassword(envPass),
         role: 'owner',
         displayName: 'Owner',
         createdAt: new Date().toISOString()
     }];
     saveJson(accountsFile, accounts);
-    if (ownerPassword === 'admin') {
-        console.warn('⚠️  Owner account "' + ownerUsername + '" created with the DEFAULT password "admin". Change it in the admin dashboard (Account section) immediately.');
-    } else {
-        console.log(`✅ Owner account "${ownerUsername}" created.`);
-    }
+    console.log(`✅ Owner account "${ownerUsername}" created.`);
     migrateLegacyInto(ownerId);
     rebuildVenueIndex();
 }
@@ -1927,8 +1931,13 @@ function defaultPlayerState(venue) {
         // so it is server-side and per-venue.
         showMode: '',
         // The one-time no-player prompt latches here: it fires
-        // once per mode-unset period, and setting the mode back
-        // to unset (via the show-mode endpoint) re-arms it.
+        // once per prompt period, and explicitly setting the
+        // show mode (via the show-mode endpoint, any value)
+        // starts a fresh period and re-arms it. Without the
+        // re-arm on 'player', a latch set by an earlier prompt
+        // (whose No answer sets built-in player mode) stayed
+        // latched forever and suppressed every later prompt
+        // in built-in player mode (Dec 7, 2026 live failure).
         showPromptLatched: false,
         queue: [],
         // Library convergence (Ken v3.9.67 P1 #2): records
@@ -3842,8 +3851,12 @@ app.get('/api/admin/venues/:id/player', requireAdmin, (req, res) => {
 // server-side in the venue's player state. GET reports the
 // mode plus fresh-heartbeat presence; POST sets the mode
 // ('player', 'dashboard', or ''/'unset' to unset it).
-// Setting the mode back to unset re-arms the one-time
-// no-player prompt (a new mode-unset period).
+// Explicitly setting the mode (any value) re-arms the
+// one-time no-player prompt: choosing a mode is the host
+// setting up a show, so a latch left over from an earlier
+// show must not suppress the new show's prompt. The prompt's
+// own answer goes through the show-prompt endpoint, not
+// this one, so answering never re-arms what it just set.
 app.get('/api/admin/venues/:id/show-mode', requireAdmin, (req, res) => {
     const found = ownPlayerVenue(req, res);
     if (!found) return;
@@ -3859,7 +3872,7 @@ app.post('/api/admin/venues/:id/show-mode', requireAdmin, (req, res) => {
     }
     const state = loadPlayerState(found.venue);
     state.showMode = normalizeShowMode(raw);
-    if (!state.showMode) state.showPromptLatched = false;
+    state.showPromptLatched = false;
     savePlayerState(state);
     res.json({ success: true, ...showModeView(state) });
 });

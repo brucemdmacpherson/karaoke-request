@@ -1462,8 +1462,9 @@
 
     <!-- SHOW MODE PROMPT (PR 2 of the queue redesign): shown
          once, the first time an unattached song is added while
-         the show mode is unset and no fresh player heartbeat
-         exists. Yes = dashboard only for the show; No = built-in
+         the show expects the built-in player (mode unset or
+         built-in player) and no fresh player heartbeat exists.
+         Yes = dashboard only for the show; No = built-in
          player. -->
     <div id="showModePromptModal" class="fixed inset-0 bg-black bg-opacity-50 hidden flex items-center justify-center p-4 z-50">
         <div class="bg-white rounded-xl shadow-xl p-6 w-full max-w-md">
@@ -3604,11 +3605,18 @@
         let showPromptCtx = null;
         let showPromptInFlight = false;
         // The decision, kept pure so it can be tested without a
-        // browser: prompt only when the mode is unset, no fresh
-        // player heartbeat exists, and the prompt has not
-        // already fired this mode-unset period (latched).
+        // browser: prompt when the show expects the built-in
+        // player (mode unset, or explicitly built-in player),
+        // no fresh player heartbeat exists, and the prompt has
+        // not already fired this prompt period (latched).
+        // Dashboard-only mode is the one mode that never
+        // prompts: the host already said the show runs without
+        // the player. (Dec 7, 2026 live failure: the venue was
+        // in built-in player mode with the player closed, a pen
+        // submission arrived, and the old "any mode set means
+        // no prompt" gate suppressed the prompt forever.)
         function decideUnattachedPrompt(input) {
-            if (!input || input.mode) return 'none';
+            if (!input || input.mode === 'dashboard') return 'none';
             if (input.playerPresent) return 'none';
             if (input.promptLatched) return 'none';
             return 'prompt';
@@ -3670,10 +3678,11 @@
             renderShowMode(data);
             return data;
         }
-        // First unattached add of a mode-unset, no-player show:
-        // latch server-side at once (so a second tab or the
-        // queue poll cannot fire it again), then show the
-        // prompt. ctx: { queueId, hostInitiated, item }.
+        // First unattached add of a no-player show whose mode
+        // is unset or built-in player: latch server-side at
+        // once (so a second tab or the queue poll cannot fire
+        // it again), then show the prompt. ctx: { queueId,
+        // hostInitiated, item }.
         async function maybePromptForUnattached(ctx) {
             if (!ctx || showPromptInFlight) return;
             showPromptInFlight = true;
