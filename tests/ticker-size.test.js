@@ -20,16 +20,25 @@
 // stage grew around it.
 //
 // Fix: one shared size definition on :root in singer.html,
-// --ticker-bar-height: max(48px, 6.8vw) and
-// --ticker-font-size: max(24px, 3.4vw). The growth term is the
-// stage width: inside singer.html, vw is the surface's own
-// width on both surfaces (the preview iframe's viewport width
-// IS the preview width), so the one definition is the size
-// source for both and they cannot drift apart. The max() floor
-// keeps the old pixel size as the minimum, so the ticker never
-// renders smaller than the original fixed sizes, while wider
-// stages grow it in proportion: 43.5 px text at 1280 px wide,
-// 65.3 px at 1920 px wide (bar exactly double, as before).
+// --ticker-font-size: max(24px, 3.4vw), with the bar height
+// derived from it. The growth term is the stage width: inside
+// singer.html, vw is the surface's own width on both surfaces
+// (the preview iframe's viewport width IS the preview width),
+// so the one definition is the size source for both and they
+// cannot drift apart. The max() floor keeps the old pixel size
+// as the minimum text size, so the ticker text never renders
+// smaller than the original fixed size, while wider stages
+// grow it in proportion: 43.5 px text at 1280 px wide,
+// 65.3 px at 1920 px wide.
+//
+// Dec 7, 2026 (Bruce): the bar no longer doubles the text.
+// The original bar definition (max(48px, 6.8vw)) was exactly
+// twice the font size and left a wide band of empty background
+// above and below the line; the bar now hugs the text at the
+// font size plus 6 px (3 px above, 3 px below), so the same
+// widths give a 49.5 px bar at 1280 px and a 71.3 px bar at
+// 1920 px. The padding itself is pinned in
+// tests/ticker-bar-padding.test.js.
 // Run with: npm test
 'use strict';
 const test = require('node:test');
@@ -54,36 +63,40 @@ test('the ticker size is defined once, as shared :root variables', () => {
     const fontDefs = singerHtml.match(/--ticker-font-size:/g) || [];
     assert.strictEqual(barDefs.length, 1, 'exactly one --ticker-bar-height definition');
     assert.strictEqual(fontDefs.length, 1, 'exactly one --ticker-font-size definition');
-    assert.ok(singerHtml.includes(':root { --ticker-bar-height: max(48px, 6.8vw); --ticker-font-size: max(24px, 3.4vw); }'),
-        'the shared definition: old pixel sizes as floors, 6.8vw / 3.4vw growth above them');
+    assert.ok(singerHtml.includes(':root { --ticker-bar-height: calc(var(--ticker-font-size) + 6px); --ticker-font-size: max(24px, 3.4vw); }'),
+        'the shared definition: the bar is the font size plus 6 px; the font keeps its 24 px floor and 3.4vw growth');
 });
 
 test('the width-based definition resolves to the stage-proportioned sizes, floored at the old pixels', () => {
-    // Resolve max(px, vw) the way the browser does at a given
-    // surface width, straight from the :root definition.
-    const m = singerHtml.match(/--ticker-bar-height: max\((\d+)px, ([\d.]+)vw\); --ticker-font-size: max\((\d+)px, ([\d.]+)vw\)/);
-    assert.ok(m, 'the :root definition parses as max(px floor, vw growth) for both variables');
-    const barPx = Number(m[1]), barVw = Number(m[2]);
-    const fontPx = Number(m[3]), fontVw = Number(m[4]);
-    const at = (width) => ({
-        bar: Math.max(barPx, barVw * width / 100),
-        font: Math.max(fontPx, fontVw * width / 100)
-    });
+    // Resolve the definition the way the browser does at a
+    // given surface width: the font is max(px, vw) straight
+    // from the :root definition, and the bar is that resolved
+    // font size plus the constant 6 px.
+    assert.ok(singerHtml.includes('--ticker-bar-height: calc(var(--ticker-font-size) + 6px)'),
+        'the bar height is the font size plus 6 px');
+    const m = singerHtml.match(/--ticker-font-size: max\((\d+)px, ([\d.]+)vw\)/);
+    assert.ok(m, 'the :root font definition parses as max(px floor, vw growth)');
+    const fontPx = Number(m[1]), fontVw = Number(m[2]);
+    const at = (width) => {
+        const font = Math.max(fontPx, fontVw * width / 100);
+        return { bar: font + 6, font };
+    };
     const round2 = (n) => Math.round(n * 100) / 100;
     // Narrow surfaces (the embedded preview included) keep the
-    // old fixed sizes exactly: the ticker never shrinks below
-    // them, it just stops being pinned there on wider stages.
-    assert.deepStrictEqual(at(590), { bar: 48, font: 24 },
-        'at preview width the floors hold, exactly the old fixed sizes');
+    // old fixed text size exactly: the text never shrinks below
+    // it, it just stops being pinned there on wider stages, and
+    // the bar hugs it (24 px of text in a 30 px bar).
+    assert.deepStrictEqual(at(590), { bar: 30, font: 24 },
+        'at preview width the font floor holds and the bar is the font plus 6 px');
     assert.deepStrictEqual(
         { bar: round2(at(720).bar), font: round2(at(720).font) },
-        { bar: 48.96, font: 24.48 },
+        { bar: 30.48, font: 24.48 },
         'even a 720 px-wide surface is already off the floor');
     // The singer display at the sizes Bruce runs.
     assert.strictEqual(round2(at(1280).font), 43.52, '1280 px wide: 43.5 px text (was pinned at 24 px)');
-    assert.strictEqual(round2(at(1280).bar), 87.04, '1280 px wide: the bar stays exactly double the text');
+    assert.strictEqual(round2(at(1280).bar), 49.52, '1280 px wide: the bar is the text plus 6 px (was 87 px, exactly double the text)');
     assert.strictEqual(round2(at(1920).font), 65.28, '1920 px wide: 65.3 px text (was 32.4 px under the vh term)');
-    assert.strictEqual(round2(at(1920).bar), 130.56, '1920 px wide: the bar stays exactly double the text');
+    assert.strictEqual(round2(at(1920).bar), 71.28, '1920 px wide: the bar is the text plus 6 px (was 130.6 px, exactly double the text)');
 });
 
 test('the ticker bar and text consume the shared definition, not fixed pixels', () => {
