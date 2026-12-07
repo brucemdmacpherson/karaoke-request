@@ -1,31 +1,35 @@
 // Ticker size on the singer screen (Bruce, Dec 6, 2026, from his
-// screen recording): the ticker in the player's preview looked
-// bigger than the ticker on the singer screen, and the preview
-// size is the one he likes.
+// screen recordings): the ticker in the player's preview looked
+// bigger than the ticker on the singer screen, and even after
+// PR #140 it stayed significantly smaller than the stage it
+// sits under.
 //
-// Root cause: the preview and the singer screen are the SAME
-// page (the preview is singer.html embedded as singer.html?
-// embed=1 in the operator tab; the Singer display button opens
-// the same singer.html in its own window). Every other text
-// element on that page is sized in vh units, so it scales with
-// the viewport height and keeps its proportions between the
-// small preview frame and the full-screen singer display. The
-// ticker alone was fixed pixels (bar 48 px, text 24 px), which
-// never scale: on the tall singer display the same 24 px is a
-// much smaller fraction of the screen than in the short
-// preview, so the ticker looked shrunk on the singer screen.
+// Root cause, in two steps. The preview and the singer screen
+// are the SAME page (the preview is singer.html embedded as
+// singer.html?embed=1 in the operator tab; the Singer display
+// button opens the same singer.html in its own window). The
+// ticker was originally fixed pixels (bar 48 px, text 24 px),
+// which never scale, so on the big singer display the same
+// 24 px was a much smaller fraction of the screen than in the
+// small preview. PR #140 scaled it with the viewport HEIGHT
+// (max(48px, 6vh) / max(24px, 3vh)), but the stage scales with
+// its WIDTH (the CDG canvas is width: 100%), and the vh terms
+// fall below the pixel floors in the short preview iframe and
+// even at 720p full screen (3vh = 21.6 px < the 24 px floor),
+// so the ticker sat pinned at its fixed minimums while the
+// stage grew around it.
 //
 // Fix: one shared size definition on :root in singer.html,
-// --ticker-bar-height: max(48px, 6vh) and --ticker-font-size:
-// max(24px, 3vh). 3vh / 6vh are the vh rates of the old pixel
-// values at the 800 px viewport height where this page's other
-// vh/px pairs meet (72 px = 9vh, 48 px = 6vh, 32 px = 4vh,
-// 28 px = 3.5vh), and the max() floor keeps the old pixel size
-// as the minimum, so at or below 800 px tall (the preview
-// included) the ticker renders exactly as before, while taller
-// screens grow it with the viewport like everything else on
-// the page. Both surfaces load this page, so the one definition
-// is the size source for both and they cannot drift apart.
+// --ticker-bar-height: max(48px, 6.8vw) and
+// --ticker-font-size: max(24px, 3.4vw). The growth term is the
+// stage width: inside singer.html, vw is the surface's own
+// width on both surfaces (the preview iframe's viewport width
+// IS the preview width), so the one definition is the size
+// source for both and they cannot drift apart. The max() floor
+// keeps the old pixel size as the minimum, so the ticker never
+// renders smaller than the original fixed sizes, while wider
+// stages grow it in proportion: 43.5 px text at 1280 px wide,
+// 65.3 px at 1920 px wide (bar exactly double, as before).
 // Run with: npm test
 'use strict';
 const test = require('node:test');
@@ -35,6 +39,7 @@ const path = require('node:path');
 
 const PLAYER = path.join(__dirname, '..', 'public', 'player');
 const singerHtml = fs.readFileSync(path.join(PLAYER, 'singer.html'), 'utf8');
+const singerJs = fs.readFileSync(path.join(PLAYER, 'singer.js'), 'utf8');
 const indexHtml = fs.readFileSync(path.join(PLAYER, 'index.html'), 'utf8');
 const appJs = fs.readFileSync(path.join(PLAYER, 'app.js'), 'utf8');
 
@@ -49,8 +54,36 @@ test('the ticker size is defined once, as shared :root variables', () => {
     const fontDefs = singerHtml.match(/--ticker-font-size:/g) || [];
     assert.strictEqual(barDefs.length, 1, 'exactly one --ticker-bar-height definition');
     assert.strictEqual(fontDefs.length, 1, 'exactly one --ticker-font-size definition');
-    assert.ok(singerHtml.includes(':root { --ticker-bar-height: max(48px, 6vh); --ticker-font-size: max(24px, 3vh); }'),
-        'the shared definition: old pixel sizes as floors, 6vh / 3vh growth above them');
+    assert.ok(singerHtml.includes(':root { --ticker-bar-height: max(48px, 6.8vw); --ticker-font-size: max(24px, 3.4vw); }'),
+        'the shared definition: old pixel sizes as floors, 6.8vw / 3.4vw growth above them');
+});
+
+test('the width-based definition resolves to the stage-proportioned sizes, floored at the old pixels', () => {
+    // Resolve max(px, vw) the way the browser does at a given
+    // surface width, straight from the :root definition.
+    const m = singerHtml.match(/--ticker-bar-height: max\((\d+)px, ([\d.]+)vw\); --ticker-font-size: max\((\d+)px, ([\d.]+)vw\)/);
+    assert.ok(m, 'the :root definition parses as max(px floor, vw growth) for both variables');
+    const barPx = Number(m[1]), barVw = Number(m[2]);
+    const fontPx = Number(m[3]), fontVw = Number(m[4]);
+    const at = (width) => ({
+        bar: Math.max(barPx, barVw * width / 100),
+        font: Math.max(fontPx, fontVw * width / 100)
+    });
+    const round2 = (n) => Math.round(n * 100) / 100;
+    // Narrow surfaces (the embedded preview included) keep the
+    // old fixed sizes exactly: the ticker never shrinks below
+    // them, it just stops being pinned there on wider stages.
+    assert.deepStrictEqual(at(590), { bar: 48, font: 24 },
+        'at preview width the floors hold, exactly the old fixed sizes');
+    assert.deepStrictEqual(
+        { bar: round2(at(720).bar), font: round2(at(720).font) },
+        { bar: 48.96, font: 24.48 },
+        'even a 720 px-wide surface is already off the floor');
+    // The singer display at the sizes Bruce runs.
+    assert.strictEqual(round2(at(1280).font), 43.52, '1280 px wide: 43.5 px text (was pinned at 24 px)');
+    assert.strictEqual(round2(at(1280).bar), 87.04, '1280 px wide: the bar stays exactly double the text');
+    assert.strictEqual(round2(at(1920).font), 65.28, '1920 px wide: 65.3 px text (was 32.4 px under the vh term)');
+    assert.strictEqual(round2(at(1920).bar), 130.56, '1920 px wide: the bar stays exactly double the text');
 });
 
 test('the ticker bar and text consume the shared definition, not fixed pixels', () => {
@@ -62,10 +95,32 @@ test('the ticker bar and text consume the shared definition, not fixed pixels', 
     const text = rule('#tickerText');
     assert.ok(text.includes('font-size: var(--ticker-font-size)'),
         'ticker text size reads the shared definition: ' + text);
-    assert.ok(text.includes('line-height: var(--ticker-bar-height)'),
-        'ticker line-height tracks the bar height: ' + text);
     assert.ok(!text.includes('font-size: 24px') && !text.includes('line-height: 48px'),
         'no fixed pixel sizes left on the ticker text: ' + text);
+});
+
+test('the ticker content is vertically centered within the bar at any bar height', () => {
+    // Dec 6, 2026 (Bruce): the scrolling line sits in the middle
+    // of the bar, not hung off the top or drifting with the
+    // baseline. The centering is structural, not size-derived:
+    // the bar is a flex container with align-items: center
+    // (singer.js shows it as display: flex), and the text span
+    // carries a font-relative line-height of 1, so the centering
+    // holds at every bar height the slider (50-200%) and the
+    // width-based sizing produce. This replaces the old
+    // line-height-equals-bar-height trick.
+    const bar = rule('#tickerBar');
+    assert.ok(bar.includes('align-items: center'),
+        'the bar centers its content vertically: ' + bar);
+    const text = rule('#tickerText');
+    assert.ok(text.includes('line-height: 1;'),
+        'the ticker text line-height is font-relative, not the bar height: ' + text);
+    assert.ok(!text.includes('line-height: var(--ticker-bar-height)'),
+        'the line-height-equals-bar-height trick is gone: ' + text);
+    assert.ok(text.includes('flex: none'),
+        'the ticker span never shrinks below its content width as a flex item: ' + text);
+    assert.ok(singerJs.includes("bar.style.display = 'flex';"),
+        'singer.js shows the ticker bar as flex so the centering applies');
 });
 
 test('the layout pieces that depend on the bar height read the same definition', () => {
@@ -75,10 +130,12 @@ test('the layout pieces that depend on the bar height read the same definition',
         'the full-screen status floats the same 16 px above the shared bar height');
 });
 
-test('settled ticker behaviour is unchanged: transparent, borderless, seamless loop', () => {
+test('settled ticker behaviour: half-black background, borderless, seamless loop', () => {
     const bar = rule('#tickerBar');
-    assert.ok(bar.includes('background: transparent') && bar.includes('border-top: none'),
-        'transparent background and no top border stay');
+    assert.ok(bar.includes('background: rgba(0,0,0,0.5)') && bar.includes('border-top: none'),
+        'the 50% black background (Dec 6, 2026) and no top border stay');
+    assert.ok(!bar.includes('background: transparent'),
+        'the fully transparent background from v3.9.40 is superseded');
     const text = rule('#tickerText');
     assert.ok(text.includes('animation: ticker-scroll 30s linear infinite'),
         'the seamless scroll animation stays');
