@@ -503,6 +503,13 @@ function makeWarmEngine(busy) {
         'const AUDIO_END_MIN_TAIL_S = 1.0;',
         extractFn(APP_JS, 'clampSyncMs', false),
         extractFn(APP_JS, 'sanitiseTrack', false),
+        // markTrackCorrupted classifies through zipErrorKind,
+        // and buildWarmCache opens zips through
+        // openZipArchive; extract the helpers too (the warm
+        // track below is a loose pair, so neither runs here).
+        extractFn(APP_JS, 'zipErrorKind', false),
+        extractFn(APP_JS, 'loadZipJsFallback', false),
+        extractFn(APP_JS, 'openZipArchive', true),
         extractFn(APP_JS, 'markTrackCorrupted', true),
         extractFn(APP_JS, 'noteAudioEnd', false),
         extractFn(APP_JS, 'buildWarmCache', true),

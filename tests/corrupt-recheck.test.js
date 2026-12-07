@@ -85,6 +85,15 @@ function makeEngine(opts) {
         extractFn(APP_JS, 'sanitiseTrack', false),
         extractFn(APP_JS, 'zipErrorKind', false),
         extractFn(APP_JS, 'markTrackCorrupted', true),
+        // The recheck opens zips through openZipArchive (the
+        // Deflate64 fallback helper); extract it and its
+        // loader too. This engine provides no window.zip, so
+        // the fallback is unavailable here: the cases below
+        // pin the behavior when only JSZip can be tried.
+        // tests/deflate64-fallback.test.js covers the same
+        // recheck with the real zip.js present.
+        extractFn(APP_JS, 'loadZipJsFallback', false),
+        extractFn(APP_JS, 'openZipArchive', true),
         extractFn(APP_JS, 'mp3HeaderParses', false),
         extractFn(APP_JS, 'cdgParses', false),
         extractFn(APP_JS, 'recheckCorruptedTrack', true),
