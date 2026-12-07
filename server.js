@@ -1927,8 +1927,13 @@ function defaultPlayerState(venue) {
         // so it is server-side and per-venue.
         showMode: '',
         // The one-time no-player prompt latches here: it fires
-        // once per mode-unset period, and setting the mode back
-        // to unset (via the show-mode endpoint) re-arms it.
+        // once per prompt period, and explicitly setting the
+        // show mode (via the show-mode endpoint, any value)
+        // starts a fresh period and re-arms it. Without the
+        // re-arm on 'player', a latch set by an earlier prompt
+        // (whose No answer sets built-in player mode) stayed
+        // latched forever and suppressed every later prompt
+        // in built-in player mode (Dec 7, 2026 live failure).
         showPromptLatched: false,
         queue: [],
         // Library convergence (Ken v3.9.67 P1 #2): records
@@ -3842,8 +3847,12 @@ app.get('/api/admin/venues/:id/player', requireAdmin, (req, res) => {
 // server-side in the venue's player state. GET reports the
 // mode plus fresh-heartbeat presence; POST sets the mode
 // ('player', 'dashboard', or ''/'unset' to unset it).
-// Setting the mode back to unset re-arms the one-time
-// no-player prompt (a new mode-unset period).
+// Explicitly setting the mode (any value) re-arms the
+// one-time no-player prompt: choosing a mode is the host
+// setting up a show, so a latch left over from an earlier
+// show must not suppress the new show's prompt. The prompt's
+// own answer goes through the show-prompt endpoint, not
+// this one, so answering never re-arms what it just set.
 app.get('/api/admin/venues/:id/show-mode', requireAdmin, (req, res) => {
     const found = ownPlayerVenue(req, res);
     if (!found) return;
@@ -3859,7 +3868,7 @@ app.post('/api/admin/venues/:id/show-mode', requireAdmin, (req, res) => {
     }
     const state = loadPlayerState(found.venue);
     state.showMode = normalizeShowMode(raw);
-    if (!state.showMode) state.showPromptLatched = false;
+    state.showPromptLatched = false;
     savePlayerState(state);
     res.json({ success: true, ...showModeView(state) });
 });
