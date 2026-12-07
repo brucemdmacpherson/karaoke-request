@@ -3640,10 +3640,22 @@
         }
         async function setShowMode(mode) {
             if (!currentActiveVenueData) return;
-            const res = await adminFetch(`/api/admin/venues/${encodeURIComponent(currentActiveVenueData.id)}/show-mode`, {
-                method: 'POST', headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ showMode: mode || '' })
-            });
+            let res;
+            try {
+                res = await adminFetch(`/api/admin/venues/${encodeURIComponent(currentActiveVenueData.id)}/show-mode`, {
+                    method: 'POST', headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ showMode: mode || '' })
+                });
+            } catch (e) {
+                // A rejected fetch (network down, server
+                // restarting) used to escape as an unhandled
+                // rejection: the toggle looked completely dead
+                // and the select snapped back on the next poll
+                // with no explanation. Surface it with the
+                // same alert as the server-refused case below.
+                alert('Could not set the show mode.');
+                return;
+            }
             if (res.ok) renderShowMode(await res.json());
             else { const err = await res.json().catch(() => ({})); alert(err.error || 'Could not set the show mode.'); }
         }
