@@ -89,13 +89,18 @@ test('changing the toggle issues the /show-mode POST and repaints from the respo
     assert.match(elements.showModePresence.innerText, /not detected/, 'the presence line repaints too');
 });
 
-test('a mode set with the toggle is authoritative over the prompt decision', async () => {
+test('the toggle mode feeds the prompt decision: dashboard-only silences it, built-in does not', async () => {
     const { api } = makeDashboard(okWithMode('player'));
     await api.setShowMode('player');
     const after = api.decideUnattachedPrompt({
         mode: api.getState().showMode, playerPresent: false, promptLatched: false, hostInitiated: false
     });
-    assert.equal(after, 'none', 'with a manual mode set, the automatic prompt never fires');
+    assert.equal(after, 'prompt', 'built-in player mode with the player absent fires the prompt (Dec 7, 2026 live failure: the manual mode set used to suppress it)');
+    const dash = makeDashboard(okWithMode('dashboard'));
+    await dash.api.setShowMode('dashboard');
+    assert.equal(dash.api.decideUnattachedPrompt({
+        mode: dash.api.getState().showMode, playerPresent: false, promptLatched: false, hostInitiated: false
+    }), 'none', 'dashboard-only mode is the one set mode that never prompts');
     const unset = api.decideUnattachedPrompt({
         mode: '', playerPresent: false, promptLatched: false, hostInitiated: false
     });
