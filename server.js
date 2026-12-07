@@ -2157,10 +2157,13 @@ function playerCatalogMetadata(venue) {
     }) || { songbookSet: false, songbookCount: 0, songbookUpdatedAt: null };
 }
 function playerBackupMetadata(venue) {
-    return cachedPlayerMetadata(playerBackupFile(venue.id), () => {
-        const backup = loadPlayerBackup(venue);
-        return backup ? { backupUpdatedAt: backup.updatedAt, backupCount: backup.count } : null;
-    }) || { backupUpdatedAt: null, backupCount: 0 };
+    // The effective library (base + journal), through the
+    // picker search cache: a journaled edit moves the saved
+    // count and timestamp without the base file being touched.
+    const cached = cachedLibraryBackup(venue);
+    return cached
+        ? { backupUpdatedAt: cached.updatedAt || null, backupCount: cached.library.length }
+        : { backupUpdatedAt: null, backupCount: 0 };
 }
 function savePlayerCatalog(venue, catalogVersion, catalog, source, songbookCount) {
     saveJson(playerCatalogFile(venue.id), {
@@ -2357,10 +2360,20 @@ function cleanLibraryBackupRecord(t) {
 // replaces the queued copy, so the player always adopts the
 // newest published version.
 function queueLibraryUpsert(venue, record) {
+    queueLibraryUpserts(venue, [record]);
+}
+// Batch form: a delta sync can publish many records at once,
+// and the player state file must be loaded and saved once for
+// the whole batch, not once per record.
+function queueLibraryUpserts(venue, records) {
+    if (!Array.isArray(records) || !records.length) return;
     const state = loadPlayerState(venue);
     const list = Array.isArray(state.pendingLibraryUpserts) ? state.pendingLibraryUpserts : [];
-    const at = list.findIndex(r => r && String(r.id || '') === String(record.id || ''));
-    if (at >= 0) list[at] = record; else list.push(record);
+    for (const record of records) {
+        if (!record) continue;
+        const at = list.findIndex(r => r && String(r.id || '') === String(record.id || ''));
+        if (at >= 0) list[at] = record; else list.push(record);
+    }
     state.pendingLibraryUpserts = list;
     savePlayerState(state);
 }
@@ -2388,6 +2401,192 @@ function loadPlayerBackup(venue) {
     const saved = loadJson(playerBackupFile(venue.id), null);
     if (saved && typeof saved === 'object' && Array.isArray(saved.library)) return saved;
     return null;
+}
+
+// === Library backup journal (delta sync) =====================
+// The base backup file above is the whole library (373k
+// records, ~262 MB). Rewriting it costs a full parse, a full
+// stringify and a full write, and doing that for EVERY change
+// is what OOM-killed the live server mid-show on Dec 7, 2026
+// (3.3 GB peak in this unit): a full snapshot push holds
+// several whole-library copies at once, and the per-track
+// endpoints (player-backup-track, player-backup-duration)
+// used to load and re-save the entire file for one record.
+// Routine changes now land in a small per-venue journal next
+// to the base file instead:
+//   upserts:   { "<id>": <cleaned record> }  full records,
+//              cleaned + provenance-stamped exactly like
+//              player-backup-track publishes them;
+//   durations: { "<id>": <ms> }              duration fills
+//              (applied only while the effective record's
+//              duration is still unknown, the duration
+//              endpoint's standing rule);
+//   deletes:   [ "<id>", ... ]               tombstones.
+// The effective library is base + journal, applied by
+// applyPlayerJournal: deletes remove, upserts replace in
+// place (library order is search order) or append in journal
+// order, duration fills land last on records still missing a
+// duration. Every read that must see the current library (the
+// restore GET, the picker search cache, the full-snapshot
+// convergence merge) goes through the effective view; the
+// per-record write paths touch ONLY the journal. When the
+// journal grows past LIBRARY_JOURNAL_MAX_ENTRIES it is folded
+// back into the base file (compaction), triggered after a
+// write response completes or at server start, never inside a
+// show-critical request. A full snapshot push supersedes the
+// journal and clears it.
+function playerJournalFile(venueId) { return path.join(playersRoot, String(venueId), 'library-journal.json'); }
+const LIBRARY_JOURNAL_MAX_ENTRIES = 2000;
+function emptyPlayerJournal(venue) {
+    return {
+        venueId: venue.id,
+        venueCode: venue.code || '',
+        updatedAt: null,
+        upserts: {},
+        durations: {},
+        deletes: []
+    };
+}
+function loadPlayerJournal(venue) {
+    const saved = loadJson(playerJournalFile(venue.id), null);
+    const journal = emptyPlayerJournal(venue);
+    if (!saved || typeof saved !== 'object') return journal;
+    if (saved.updatedAt) journal.updatedAt = String(saved.updatedAt);
+    if (saved.upserts && typeof saved.upserts === 'object' && !Array.isArray(saved.upserts)) journal.upserts = saved.upserts;
+    if (saved.durations && typeof saved.durations === 'object' && !Array.isArray(saved.durations)) {
+        for (const id of Object.keys(saved.durations)) {
+            const ms = parseInt(saved.durations[id], 10);
+            if (!isNaN(ms) && ms > 0) journal.durations[id] = ms;
+        }
+    }
+    if (Array.isArray(saved.deletes)) {
+        journal.deletes = [...new Set(saved.deletes.map(id => String(id || '')).filter(Boolean))];
+    }
+    return journal;
+}
+function savePlayerJournal(venue, journal) {
+    journal.updatedAt = new Date().toISOString();
+    saveJson(playerJournalFile(venue.id), journal);
+}
+function playerJournalEntryCount(journal) {
+    if (!journal) return 0;
+    return Object.keys(journal.upserts || {}).length +
+        Object.keys(journal.durations || {}).length +
+        (Array.isArray(journal.deletes) ? journal.deletes.length : 0);
+}
+// One record published into the journal: it replaces any
+// pending tombstone for its id (a re-added track is back).
+function journalUpsertRecord(journal, record) {
+    const id = String(record.id || '');
+    if (!id) return;
+    journal.upserts[id] = record;
+    const at = journal.deletes.indexOf(id);
+    if (at >= 0) journal.deletes.splice(at, 1);
+}
+// One tombstone: the record and any pending duration fill for
+// it leave the journal's upserts, and the id is remembered so
+// the merge (and compaction) drops it from the base.
+function journalDeleteRecord(journal, id) {
+    id = String(id || '');
+    if (!id) return;
+    delete journal.upserts[id];
+    delete journal.durations[id];
+    if (!journal.deletes.includes(id)) journal.deletes.push(id);
+}
+// One duration fill: when a full upsert for the track is
+// already journaled, the fill lands on that record (the
+// caller has verified the effective duration is unknown);
+// otherwise it waits in durations, where the merge applies it
+// only while the record's duration is still unknown, so a
+// later full record carrying a known duration always wins.
+function journalFillDuration(journal, id, durationMs) {
+    id = String(id || '');
+    if (!id) return;
+    const up = journal.upserts[id];
+    if (up) { up.durationMs = durationMs; return; }
+    journal.durations[id] = durationMs;
+}
+// The effective library: a base library array with the
+// journal applied. Base records are never mutated (a duration
+// fill copies the record it lands on), so a caller may pass a
+// cached base array and reuse it for the next journal state.
+function applyPlayerJournal(library, journal) {
+    const lib = Array.isArray(library) ? library : [];
+    if (!playerJournalEntryCount(journal)) return lib.slice();
+    const deleted = new Set((journal.deletes || []).map(id => String(id || '')));
+    const upserts = journal.upserts || {};
+    const durations = journal.durations || {};
+    const indexById = new Map();
+    const out = [];
+    for (const rec of lib) {
+        const id = String((rec && rec.id) || '');
+        if (id && deleted.has(id)) continue;
+        if (id && !indexById.has(id)) indexById.set(id, out.length);
+        out.push(rec);
+    }
+    for (const id of Object.keys(upserts)) {
+        const rec = upserts[id];
+        if (!rec) continue;
+        if (indexById.has(id)) out[indexById.get(id)] = rec;
+        else { indexById.set(id, out.length); out.push(rec); }
+    }
+    for (const id of Object.keys(durations)) {
+        if (!indexById.has(id)) continue;
+        const at = indexById.get(id);
+        const rec = out[at];
+        const known = parseInt(rec && rec.durationMs, 10);
+        if (isNaN(known) || known <= 0) {
+            out[at] = Object.assign({}, rec, { durationMs: durations[id] });
+        }
+    }
+    return out;
+}
+// The stored library as every reader must see it: the base
+// file with the journal applied, same shape as the base file.
+function loadEffectivePlayerBackup(venue) {
+    const base = loadPlayerBackup(venue);
+    if (!base) return null;
+    const journal = loadPlayerJournal(venue);
+    if (!playerJournalEntryCount(journal)) return base;
+    const library = applyPlayerJournal(base.library, journal);
+    return {
+        venueId: base.venueId,
+        venueCode: base.venueCode,
+        updatedAt: (journal.updatedAt && String(journal.updatedAt) > String(base.updatedAt || '')) ? journal.updatedAt : base.updatedAt,
+        libraryVersion: base.libraryVersion,
+        count: library.length,
+        library
+    };
+}
+// Fold the journal into the base file and start the journal
+// over empty. All file work here is synchronous, like every
+// other handler in this file, so a compaction can never
+// interleave with a delta write halfway through either one.
+function compactPlayerJournal(venue) {
+    const journal = loadPlayerJournal(venue);
+    if (!playerJournalEntryCount(journal)) return false;
+    const base = loadPlayerBackup(venue);
+    if (!base) return false;
+    base.library = applyPlayerJournal(base.library, journal);
+    base.count = base.library.length;
+    base.updatedAt = new Date().toISOString();
+    saveJson(playerBackupFile(venue.id), base);
+    try { fs.rmSync(playerJournalFile(venue.id), { force: true }); } catch (e) {}
+    return true;
+}
+// Compaction is maintenance, not show work: it is scheduled
+// after a write response has completed (and once at server
+// start), and only runs when the journal is over the cap.
+function schedulePlayerJournalCompaction(venue) {
+    setImmediate(() => {
+        try {
+            if (playerJournalEntryCount(loadPlayerJournal(venue)) > LIBRARY_JOURNAL_MAX_ENTRIES) {
+                compactPlayerJournal(venue);
+            }
+        } catch (e) {
+            console.error('Library journal compaction failed for venue ' + venue.id + ':', e.message);
+        }
+    });
 }
 // Bound + clean what a player sync may store. Queue and catalog
 // entries are metadata only; anything else in the payload is
@@ -3636,7 +3835,11 @@ app.post('/api/admin/venues/:id/player-backup', requireAdmin, (req, res) => {
     // Records that only ever lived in snapshots carry no
     // stamp, so a snapshot that drops one still removes it:
     // the snapshot stays authoritative for its own records.
-    const existing = loadPlayerBackup(found.venue);
+    // The merge reads the EFFECTIVE library (base + journal):
+    // a record published into the journal since the base file
+    // was written carries the same provenance and is preserved
+    // (or stamp-matched) exactly as if it were in the file.
+    const existing = loadEffectivePlayerBackup(found.venue);
     const preserved = [];
     if (existing && Array.isArray(existing.library)) {
         const snapshotById = new Map(cleaned.map(t => [String(t.id || ''), t]));
@@ -3659,6 +3862,11 @@ app.post('/api/admin/venues/:id/player-backup', requireAdmin, (req, res) => {
         count: cleaned.length,
         library: cleaned
     });
+    // The snapshot supersedes the delta journal: every
+    // journaled change is either in the snapshot or was
+    // preserved into it by the merge above, so the journal
+    // starts over empty.
+    try { fs.rmSync(playerJournalFile(found.venue.id), { force: true }); } catch (e) {}
     // A snapshot that already carries a queued upsert's id has
     // adopted that record (or a newer copy of it), so its
     // pending delivery is done; preserved records stay queued
@@ -3687,10 +3895,11 @@ app.post('/api/admin/venues/:id/player-backup', requireAdmin, (req, res) => {
 // (an ~8 hour job) or a full backup re-upload. Only a record
 // whose stored duration is unknown is touched, and only with
 // a measured duration, so a later fill can never clobber a
-// known value and a bogus value can never land. The backup
-// file's mtime changes on save, so the picker's search cache
-// (keyed by mtime) picks the new value up on the next search.
-// Body: { trackId, durationMs }.
+// known value and a bogus value can never land. The fill is
+// journaled (see the library journal above): the journal's
+// mtime changes on save, so the picker's search cache (keyed
+// by the base and journal mtimes) picks the new value up on
+// the next search. Body: { trackId, durationMs }.
 app.post('/api/admin/venues/:id/player-backup-duration', requireAdmin, (req, res) => {
     const found = ownPlayerVenue(req, res);
     if (!found) return;
@@ -3700,15 +3909,23 @@ app.post('/api/admin/venues/:id/player-backup-duration', requireAdmin, (req, res
     if (!trackId || trackId.length > 100 || isNaN(durationMs) || durationMs <= 0 || durationMs > 86400000) {
         return res.status(400).json({ error: 'Bad duration update: trackId and a durationMs of 1..86400000 are required.' });
     }
-    const saved = loadPlayerBackup(found.venue);
-    if (!saved) return res.status(404).json({ error: 'No library backup yet for this venue.' });
-    const track = saved.library.find(t => String(t.id || '') === trackId);
+    // Delta sync: the fill lands in the library journal, not
+    // the base file. The lookup reads the effective library
+    // through the search cache (base + journal, kept current
+    // by both files' mtimes), so the fill-only-when-unknown
+    // rule is checked against the same values the pickers
+    // see, and the base file is never loaded or rewritten
+    // for one track's duration.
+    const cached = cachedLibraryBackup(found.venue);
+    if (!cached) return res.status(404).json({ error: 'No library backup yet for this venue.' });
+    const track = cached.library.find(t => String(t.id || '') === trackId);
     if (!track) return res.status(404).json({ error: 'Track not in the library backup.' });
     const existing = parseInt(track.durationMs, 10);
     if (!isNaN(existing) && existing > 0) return res.json({ success: true, updated: false, durationMs: existing });
-    track.durationMs = durationMs;
-    saved.updatedAt = new Date().toISOString();
-    saveJson(playerBackupFile(found.venue.id), saved);
+    const journal = loadPlayerJournal(found.venue);
+    journalFillDuration(journal, trackId, durationMs);
+    savePlayerJournal(found.venue, journal);
+    schedulePlayerJournalCompaction(found.venue);
     res.json({ success: true, updated: true, durationMs });
 });
 
@@ -3725,15 +3942,19 @@ app.post('/api/admin/venues/:id/player-backup-duration', requireAdmin, (req, res
 // the player now writes each changed record through at once
 // with this endpoint: the record is cleaned with the same
 // cleaner the full upload uses, replaced in place when its
-// id is already in the file (library order is search order,
-// so an edit must not move the row), and appended when it is
-// new. The file's mtime changes on save, so the picker's
-// search cache (keyed by mtime) picks the change up on the
-// very next search from either side. Like the duration
-// endpoint, a venue with no library file yet gets a 404: the
-// first full backup upload creates the file, and the player's
-// dirty flag keeps the change for that upload. Body:
-// { track: {...} }.
+// id is already in the library (library order is search
+// order, so an edit must not move the row), and appended when
+// it is new. Delta sync: the record lands in the library
+// JOURNAL, not the base file (this endpoint used to load and
+// re-save the whole 262 MB file for one record). The
+// journal's mtime changes on save, so the picker's search
+// cache (keyed by the base and journal mtimes) picks the
+// change up on the very next search from either side, and
+// the merge preserves the in-place/append order above. Like
+// the duration endpoint, a venue with no library file yet
+// gets a 404: the first full backup upload creates the file,
+// and the player's dirty flag keeps the change for that
+// upload. Body: { track: {...} }.
 app.post('/api/admin/venues/:id/player-backup-track', requireAdmin, (req, res) => {
     const found = ownPlayerVenue(req, res);
     if (!found) return;
@@ -3743,8 +3964,9 @@ app.post('/api/admin/venues/:id/player-backup-track', requireAdmin, (req, res) =
     if (!raw || !trackId || trackId.length > 100) {
         return res.status(400).json({ error: 'Bad track update: a track object with an id is required.' });
     }
-    const saved = loadPlayerBackup(found.venue);
-    if (!saved) return res.status(404).json({ error: 'No library backup yet for this venue.' });
+    if (!fs.existsSync(playerBackupFile(found.venue.id))) {
+        return res.status(404).json({ error: 'No library backup yet for this venue.' });
+    }
     const record = cleanLibraryBackupRecord(raw);
     // Library convergence provenance: every record published
     // through this endpoint is stamped server-side, so a later
@@ -3754,24 +3976,91 @@ app.post('/api/admin/venues/:id/player-backup-track', requireAdmin, (req, res) =
     // player through its inbox poll, so an already-open player
     // can find, attach, and play it without a reload.
     record.serverUpsertedAt = new Date().toISOString();
-    const at = saved.library.findIndex(t => String(t.id || '') === trackId);
-    const created = at < 0;
-    if (created) saved.library.push(record);
-    else saved.library[at] = record;
-    saved.updatedAt = new Date().toISOString();
-    saved.count = saved.library.length;
-    saveJson(playerBackupFile(found.venue.id), saved);
+    // created is judged against the effective library (base +
+    // journal) through the search cache, so it stays exact
+    // (an existing id replaces in place, a new id appends)
+    // without loading the base file for one record.
+    const cached = cachedLibraryBackup(found.venue);
+    const created = !(cached && cached.idSet && cached.idSet.has(trackId));
+    const journal = loadPlayerJournal(found.venue);
+    journalUpsertRecord(journal, record);
+    savePlayerJournal(found.venue, journal);
     queueLibraryUpsert(found.venue, record);
-    res.json({ success: true, created, count: saved.count });
+    schedulePlayerJournalCompaction(found.venue);
+    res.json({ success: true, created, count: cached ? cached.library.length + (created ? 1 : 0) : undefined });
+});
+
+// Delta library sync: the player's routine backup traffic.
+// The player tracks the records it changed since its last
+// acknowledged sync (its dirty set) and pushes ONLY those:
+// { upserts: [records], deletes: [ids], libraryVersion }.
+// Each upsert is cleaned and provenance-stamped exactly like
+// a player-backup-track publish and queued for delivery to
+// linked players; deletes become journal tombstones. All of
+// it lands in the venue's library journal (see the journal
+// block above): the 262 MB base file is neither loaded nor
+// rewritten, so a sync of a handful of records costs a small
+// file write instead of a whole-library parse and rewrite.
+// Batches are idempotent (upserts replace by id, tombstones
+// repeat harmlessly), so a partially delivered batch is safe
+// to re-send whole. A venue with no base backup yet gets a
+// 404 with needsFullBackup, so the player falls back to the
+// chunked full snapshot push, which stays the first-sync,
+// recovery and manual path.
+app.post('/api/admin/venues/:id/player-backup-delta', requireAdmin, (req, res) => {
+    const found = ownPlayerVenue(req, res);
+    if (!found) return;
+    const body = req.body || {};
+    const upserts = body.upserts === undefined ? [] : body.upserts;
+    const deletes = body.deletes === undefined ? [] : body.deletes;
+    if (!Array.isArray(upserts) || upserts.length > UPLOAD_CHUNK_RECORDS ||
+        !Array.isArray(deletes) || deletes.length > UPLOAD_CHUNK_RECORDS) {
+        return res.status(400).json({ error: 'Bad backup delta: upserts and deletes must be arrays of at most ' + UPLOAD_CHUNK_RECORDS + ' entries.' });
+    }
+    if (!fs.existsSync(playerBackupFile(found.venue.id))) {
+        return res.status(404).json({ error: 'No library backup yet for this venue.', needsFullBackup: true });
+    }
+    const journal = loadPlayerJournal(found.venue);
+    const published = [];
+    let skipped = 0;
+    for (const raw of upserts) {
+        const record = cleanLibraryBackupRecord(raw);
+        if (!record.id) { skipped++; continue; }
+        record.serverUpsertedAt = new Date().toISOString();
+        journalUpsertRecord(journal, record);
+        published.push(record);
+    }
+    let deleted = 0;
+    for (const rawId of deletes) {
+        const id = String(rawId || '').slice(0, 100);
+        if (!id) { skipped++; continue; }
+        journalDeleteRecord(journal, id);
+        deleted++;
+    }
+    if (published.length || deleted) savePlayerJournal(found.venue, journal);
+    if (published.length) queueLibraryUpserts(found.venue, published);
+    res.json({
+        success: true,
+        applied: published.length,
+        deleted,
+        skipped,
+        journalEntries: playerJournalEntryCount(journal)
+    });
+    if (playerJournalEntryCount(journal) > LIBRARY_JOURNAL_MAX_ENTRIES) {
+        schedulePlayerJournalCompaction(found.venue);
+    }
 });
 
 // Fetch the stored library backup (null when none exists yet).
 // The browser player restores from this when its local library
-// is lost.
+// is lost. The response is the EFFECTIVE library: the base
+// file with the delta journal applied (upserts replace by id,
+// tombstones remove), in the base file's shape, so a restore
+// loses nothing that only ever reached the journal.
 app.get('/api/admin/venues/:id/player-backup', requireAdmin, (req, res) => {
     const found = ownPlayerVenue(req, res);
     if (!found) return;
-    res.json(loadPlayerBackup(found.venue) || { library: null });
+    res.json(loadEffectivePlayerBackup(found.venue) || { library: null });
 });
 
 // --- ADMIN: player link management (the venue must belong to
@@ -3906,23 +4195,53 @@ app.post('/api/admin/venues/:id/show-prompt', requireAdmin, (req, res) => {
 // pickers), and the per-track write-through endpoint
 // (player-backup-track) bumps the file's mtime on every edit,
 // so the cache invalidation below covers both sides.
+// Delta sync: the cache is now keyed by the base file's mtime
+// AND the journal's mtime, and the cached library is the
+// EFFECTIVE library (base + journal). A journal write (a
+// per-track edit, a duration fill, a delta sync) invalidates
+// the entry, but the rebuild re-applies the small journal onto
+// the already-parsed base array the entry keeps, so an edit
+// shows in the next search from either side without re-reading
+// or re-parsing the 262 MB base file.
 const librarySearchCache = {};
 function cachedLibraryBackup(venue) {
     const file = playerBackupFile(venue.id);
     let mtime = 0;
-    try { mtime = fs.statSync(file).mtimeMs; } catch (e) { return null; }
+    try { mtime = fs.statSync(file).mtimeMs; } catch (e) { delete librarySearchCache[venue.id]; return null; }
+    let journalMtime = 0;
+    try { journalMtime = fs.statSync(playerJournalFile(venue.id)).mtimeMs; } catch (e) {}
     const hit = librarySearchCache[venue.id];
-    if (hit && hit.mtime === mtime) return hit;
-    const saved = loadPlayerBackup(venue);
-    if (!saved) return null;
-    const lib = Array.isArray(saved.library) ? saved.library : [];
+    if (hit && hit.mtime === mtime && hit.journalMtime === journalMtime) return hit;
+    const journal = loadPlayerJournal(venue);
+    let baseLibrary = null;
+    let baseUpdatedAt = null;
+    if (hit && hit.mtime === mtime && Array.isArray(hit.baseLibrary)) {
+        baseLibrary = hit.baseLibrary;
+        baseUpdatedAt = hit.baseUpdatedAt;
+    } else {
+        const saved = loadPlayerBackup(venue);
+        if (!saved) { delete librarySearchCache[venue.id]; return null; }
+        baseLibrary = Array.isArray(saved.library) ? saved.library : [];
+        baseUpdatedAt = saved.updatedAt || null;
+    }
+    const lib = applyPlayerJournal(baseLibrary, journal);
     const folds = lib.map(t => ({
         foldArtist: foldText(t.artist),
         foldTitle: foldText(t.title),
         lowerTitle: String(t.title || '').trim().toLowerCase()
     }));
-    librarySearchCache[venue.id] = { mtime, library: lib, folds };
-    return librarySearchCache[venue.id];
+    const entry = {
+        mtime,
+        journalMtime,
+        baseLibrary,
+        baseUpdatedAt,
+        library: lib,
+        folds,
+        idSet: new Set(lib.map(t => String(t.id || ''))),
+        updatedAt: (journal.updatedAt && String(journal.updatedAt) > String(baseUpdatedAt || '')) ? journal.updatedAt : baseUpdatedAt
+    };
+    librarySearchCache[venue.id] = entry;
+    return entry;
 }
 
 // v3.9.17: dashboard track picker search. Searches the server's
@@ -6982,4 +7301,18 @@ const server = app.listen(port, bindHost, () => {
     console.log(`🎤 Karaoke server v${VERSION} running on ${bindHost}:${server.address().port} (${songs.length} songs loaded)`);
     console.log(`   Accounts: ${accounts.length} (${accounts.filter(a => a.role === 'owner').length} owner, ${accounts.filter(a => a.role === 'host').length} hosts)`);
     if (!isSetupComplete()) console.log('   Setup wizard: open http://<this-server>:12345/ to finish first-run setup.');
+    // Library journals left over the compaction cap by the
+    // previous run (a crash or kill mid-show can strand one)
+    // are folded into their base files once, off the request
+    // path, shortly after startup.
+    setImmediate(() => {
+        try {
+            if (!fs.existsSync(playersRoot)) return;
+            for (const dir of fs.readdirSync(playersRoot)) {
+                if (fs.existsSync(playerJournalFile(dir))) {
+                    schedulePlayerJournalCompaction({ id: dir, code: '' });
+                }
+            }
+        } catch (e) { /* best effort: the post-write checks keep journals bounded */ }
+    });
 });

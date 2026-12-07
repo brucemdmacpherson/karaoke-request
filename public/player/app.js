@@ -2545,9 +2545,11 @@ async function importXml() {
         (missing ? ' Missing tracks stay in the library and can be revived by a re-import.' : ''));
     setStatus(tracks.length + ' tracks in the library (' + missing + ' missing).');
     // The library changed: the singer catalog and the server
-    // backup are due for a push.
+    // backup are due for a push. An import replaces the whole
+    // library, so the backup push is a full snapshot, not a
+    // delta.
     bumpCatalogVersion();
-    markBackupDirty();
+    noteBackupFullDue();
     await searchLibrary('');
     // Background fallback pass: walk the whole folder once and
     // revive tracks whose files moved (basename match). Runs after
@@ -4580,6 +4582,14 @@ async function flushDeferredLibraryUpserts() {
 async function pushTrackToServer(track) {
     try {
         if (!track || !track.id) return;
+        // Delta sync: every per-record change funnels through
+        // here, so this is where the record joins the backup
+        // dirty set. Noted BEFORE the link check and the
+        // write-through attempt: a change made while the link
+        // is down or logged out is still owed to the server,
+        // and the persisted dirty set carries it to the next
+        // delta sync instead of waiting for a full snapshot.
+        noteBackupRecordChanged(track);
         if (!state.link || typeof state.link.pushTrack !== 'function') return;
         const res = await state.link.pushTrack(sanitiseTrack(track));
         if (!res || !res.ok) {
@@ -6548,9 +6558,127 @@ function catalogForPush() {
 let backupCache = null;
 let backupCacheVersion = -1;
 let backupForce = false;
+let backupFullPushSeq = 0;
 function markBackupDirty() {
     state.backupVersion = Math.max(Date.now(), state.backupVersion + 1);
     state.backupDirty = true;
+}
+
+// --- delta library sync --------------------------------------
+// Routine backup sync is changes-only. Every record change
+// that goes through the write-through funnel
+// (pushTrackToServer) is also noted here, in a dirty set that
+// persists in IndexedDB meta, so it survives a page reload: a
+// record changed while the server was unreachable, logged
+// out, or missing its base backup is still owed to the server
+// and rides the next delta sync instead of waiting for a full
+// snapshot. Entries carry a sequence number from a counter
+// that only ever grows; a successful push (delta or full)
+// clears exactly the entries its payload covered (seq <= the
+// captured counter), so a change made WHILE a push was in
+// flight is never cleared by it. backupFullDue means the next
+// sync must be a full snapshot: first sync (the server has no
+// base backup yet, which the delta endpoint answers with
+// needsFullBackup), a whole-library replace (import), or a
+// dirty set grown past the point where a delta is cheaper
+// than a snapshot. The manual "Back up now" stays a full
+// snapshot too (it sets backupForce, which suppresses the
+// delta job). Server-adopted records are NOT noted here: they
+// came from the server, and markBackupDirty alone keeps the
+// standing full-snapshot reconciliation for them.
+const BACKUP_DELTA_MAX_RECORDS = 5000;
+let backupDirtyMap = new Map();
+let backupDirtySeq = 0;
+let backupFullDue = false;
+let backupDirtySaveTimer = null;
+function saveBackupDirtyNow() {
+    if (backupDirtySaveTimer) { clearTimeout(backupDirtySaveTimer); backupDirtySaveTimer = null; }
+    const entries = [];
+    backupDirtyMap.forEach((entry, id) => entries.push([id, entry.rec, entry.seq]));
+    try {
+        const p = DB.setMeta('backupDirty', { seq: backupDirtySeq, fullDue: backupFullDue, entries });
+        if (p && typeof p.catch === 'function') p.catch(() => {});
+    } catch (e) {}
+}
+function persistBackupDirtySoon() {
+    if (backupDirtySaveTimer) return;
+    backupDirtySaveTimer = setTimeout(() => { backupDirtySaveTimer = null; saveBackupDirtyNow(); }, 250);
+}
+async function loadBackupDirty() {
+    try {
+        const saved = await DB.getMeta('backupDirty');
+        if (!saved || !Array.isArray(saved.entries)) return;
+        backupDirtySeq = parseInt(saved.seq, 10) || 0;
+        backupFullDue = !!saved.fullDue;
+        backupDirtyMap = new Map();
+        for (const item of saved.entries) {
+            if (!Array.isArray(item) || !item[0]) continue;
+            backupDirtyMap.set(String(item[0]), { rec: item[1] || null, seq: parseInt(item[2], 10) || 0 });
+        }
+        if (backupDirtyMap.size || backupFullDue) markBackupDirty();
+    } catch (e) {}
+}
+function noteBackupRecordChanged(track) {
+    if (!track || !track.id) return;
+    backupDirtySeq += 1;
+    backupDirtyMap.set(String(track.id), { rec: sanitiseTrack(track), seq: backupDirtySeq });
+    markBackupDirty();
+    persistBackupDirtySoon();
+}
+function noteBackupRecordDeleted(id) {
+    if (!id) return;
+    backupDirtySeq += 1;
+    backupDirtyMap.set(String(id), { rec: null, seq: backupDirtySeq });
+    markBackupDirty();
+    persistBackupDirtySoon();
+}
+// The whole local library was replaced (import) or the
+// server has no base to delta against: the next sync is a
+// full snapshot, and per-record entries are meaningless.
+function noteBackupFullDue() {
+    backupFullDue = true;
+    backupDirtyMap.clear();
+    markBackupDirty();
+    saveBackupDirtyNow();
+}
+function clearBackupDirtyThrough(seq) {
+    let changed = false;
+    backupDirtyMap.forEach((entry, id) => {
+        if (entry.seq <= seq) { backupDirtyMap.delete(id); changed = true; }
+    });
+    if (changed) saveBackupDirtyNow();
+}
+// The link's routine backup job: the dirty set, under the
+// same gates as the full push (deferred while a karaoke song
+// plays, at most once a minute). Null when a full snapshot is
+// the sync that is due (manual, first sync, import, oversized
+// dirty set) or when nothing is owed.
+function backupDeltaForPush() {
+    if (backupForce || backupFullDue) return null;
+    if (!backupDirtyMap.size) return null;
+    if (karaokeSongPlaying()) return null;
+    if (Date.now() - state.lastBackupPushAt < 60000) return null;
+    if (backupDirtyMap.size > BACKUP_DELTA_MAX_RECORDS) { noteBackupFullDue(); return null; }
+    const upserts = [];
+    const deletes = [];
+    backupDirtyMap.forEach((entry, id) => {
+        if (entry.rec) upserts.push(entry.rec); else deletes.push(id);
+    });
+    state.lastBackupPushAt = Date.now();
+    return { upserts, deletes, seq: backupDirtySeq, version: state.backupVersion };
+}
+function handleBackupDeltaPushed(job) {
+    clearBackupDirtyThrough(job.seq);
+    if (!backupDirtyMap.size && !backupFullDue) state.backupDirty = false;
+    DB.setMeta('backupPushedAt', new Date().toISOString()).catch(() => {});
+    setBackupStatus(state.backupDirty
+        ? 'Backup saved. Newer library changes are waiting to back up.'
+        : 'Library backup saved to the server.');
+}
+function handleBackupDeltaNeedsFull() {
+    backupFullDue = true;
+    state.lastBackupPushAt = 0;
+    saveBackupDirtyNow();
 }
 function backupForPush() {
     if (!state.backupDirty) return null;
@@ -6562,13 +6690,19 @@ function backupForPush() {
     // it. A manual "Back up now" (backupForce) is the host's
     // explicit click and still goes at once.
     if (!backupForce && karaokeSongPlaying()) return null;
-    if (!backupForce && Date.now() - state.lastBackupPushAt < 60000) return null;
+    // A full snapshot that is due (first sync, import, an
+    // oversized dirty set) is not throttled: it is the sync
+    // the library is waiting on, and deferring it behind the
+    // minute that a delta just consumed would leave the
+    // server without its base backup for another cycle.
+    if (!backupForce && !backupFullDue && Date.now() - state.lastBackupPushAt < 60000) return null;
     backupForce = false;
     if (!backupCache || backupCacheVersion !== state.backupVersion) {
         backupCache = state.library.map(t => sanitiseTrack(t));
         backupCacheVersion = state.backupVersion;
     }
     state.lastBackupPushAt = Date.now();
+    backupFullPushSeq = backupDirtySeq;
     return { library: backupCache, version: state.backupVersion };
 }
 
@@ -8985,6 +9119,10 @@ async function writeBackXml() {
             if (updatedIds.has(t.id) && t.edited) {
                 t.edited = false;
                 await DB.putTrack(sanitiseTrack(t));
+                // The write-back is the one edit path that
+                // does not go through pushTrackToServer, so
+                // note the record for the delta backup here.
+                noteBackupRecordChanged(t);
             }
         }
         bumpCatalogVersion();
@@ -9021,6 +9159,12 @@ async function restoreBackup() {
     indexLibrary();
     bumpCatalogVersion();
     state.backupDirty = false;
+    // The local library IS the server's now: any delta entries
+    // owed from before the restore describe a library that no
+    // longer exists here, so the dirty set starts over empty.
+    backupDirtyMap.clear();
+    backupFullDue = false;
+    saveBackupDirtyNow();
     await searchLibrary('');
     setStatus('Restored ' + tracks.length + ' tracks from the server backup. Re-import to re-check the files against the folder.');
 }
@@ -9087,10 +9231,21 @@ async function initServerLink() {
             if (Array.isArray(preservedTracks) && preservedTracks.length) {
                 adoptOrDeferLibraryUpserts(preservedTracks, 'backup push').catch(() => {});
             }
-            if (version === state.backupVersion) state.backupDirty = false;
+            // The snapshot carried the whole library, so
+            // every delta entry it was built from is
+            // delivered: clear the dirty set through the
+            // sequence the snapshot captured (entries noted
+            // while the push was in flight survive) and drop
+            // the full-due flag the snapshot just satisfied.
+            clearBackupDirtyThrough(backupFullPushSeq);
+            if (backupFullDue) { backupFullDue = false; saveBackupDirtyNow(); }
+            state.backupDirty = (version !== state.backupVersion) || backupDirtyMap.size > 0 || backupFullDue;
             DB.setMeta('backupPushedAt', new Date().toISOString()).catch(() => {});
             setBackupStatus(state.backupDirty ? 'Backup saved. Newer library changes are waiting to back up.' : 'Library backup saved to the server.');
-        }
+        },
+        getBackupDelta: backupDeltaForPush,
+        onBackupDeltaPushed: handleBackupDeltaPushed,
+        onBackupDeltaNeedsFull: handleBackupDeltaNeedsFull
     });
     state.link = link;
     // v3.9.20: the dashboard posts a 'player-poll-now' message
@@ -10435,8 +10590,12 @@ async function init() {
             await DB.setMeta('catalogVersion', state.catalogVersion);
             await DB.setMeta('catalogAudioFiltered', true);
         }
+        // The backup dirty set (delta sync) is restored before
+        // the never-backed-up check: pending record changes
+        // from the last session are owed to the server again.
+        await loadBackupDirty();
         const backedUp = await DB.getMeta('backupPushedAt');
-        if (count && !backedUp) markBackupDirty();
+        if (count && !backedUp) noteBackupFullDue();
     } catch (e) {}
     const attached = await restoreFolder();
     // Filler folder (v3.9.12): re-attach it the same way, so the
@@ -10539,6 +10698,14 @@ async function init() {
         openChangeFileDialog, applyChangeFile, openEditSingerDialog, saveEditSinger,
         isUnattachedItem, holdUnattached, mergeDirectInsertRows, adoptDirectInsertRows, playQueueItem,
         syncBody, catalogForPush, backupForPush, updateServerSongbookSet,
+        // Delta library sync: the dirty-set API, so tests can
+        // drive a change and read the job the link would send.
+        backupDeltaForPush, noteBackupRecordChanged, noteBackupRecordDeleted,
+        handleBackupDeltaPushed, handleBackupDeltaNeedsFull,
+        getBackupDirtyState: () => ({
+            size: backupDirtyMap.size, seq: backupDirtySeq, fullDue: backupFullDue,
+            entries: [...backupDirtyMap.entries()].map(([id, e]) => ({ id, rec: e.rec, seq: e.seq }))
+        }),
         setFiller, startFillerTrack, karaokeBusy, writeBackXml, restoreBackup,
         backupNow, resumePlayback, bumpCatalogVersion,
         loadOverlays, saveOverlays, migrateLogoOverlay, broadcastOverlays,
