@@ -285,6 +285,12 @@ function makeWarmEngine(opts) {
         extractFn(APP_JS, 'zipErrorKind', false),
         extractFn(APP_JS, 'markTrackCorrupted', true),
         extractFn(APP_JS, 'noteAudioEnd', false),
+        // The stall-log enrichment: buildWarmCache now also
+        // ends with noteAudioStart (the music-start marker
+        // rides the prefetch like the audio end). Extract it
+        // too; with AudioEndLib absent it is the same no-op
+        // noteAudioEnd is here.
+        extractFn(APP_JS, 'noteAudioStart', false),
         // buildWarmCache opens zips through openZipArchive
         // (the Deflate64 fallback helper); extract it and its
         // loader too. This engine provides no window.zip, so

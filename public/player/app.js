@@ -656,6 +656,129 @@ function noteAudioEnd(holder, label) {
     if (track) persistDetectedAudioEnd(track, info.audioEndSec);
 }
 
+// The audio start stored on a track's library record, in
+// seconds, or null when the record carries none. The record
+// field is audioStartMs (integer milliseconds, the
+// durationMs convention). Unlike the audio END, zero is a
+// real stored value here: a track whose music starts with
+// the file was detected, and the stored 0 is what keeps the
+// next load from scanning the buffer again.
+function trackStoredAudioStartSec(track) {
+    if (!track) return null;
+    const ms = Number(track.audioStartMs);
+    if (!isFinite(ms) || ms < 0) return null;
+    return ms / 1000;
+}
+
+// Save a freshly DETECTED audio start onto the track record
+// (persistDetectedAudioEnd mirrored): IndexedDB through
+// sanitiseTrack, the per-track write-through to the one
+// server library file, and the backup marked dirty.
+// Fire-and-forget and never throws: the value is a cache of
+// a computation, and a failed save only means the next load
+// detects again.
+function persistDetectedAudioStart(track, audioStartSec) {
+    if (!track) return;
+    track.audioStartMs = Math.round(audioStartSec * 1000);
+    try {
+        const p = DB.putTrack(sanitiseTrack(track));
+        if (p && typeof p.catch === 'function') p.catch(() => {});
+    } catch (e) {}
+    pushTrackToServer(track);
+    markBackupDirty();
+}
+
+// Resolve a load's (or a warm cache entry's) audio start
+// onto the holder object as audioStartSec / audioHeadSec,
+// the head's mirror of noteAudioEnd: the value already on
+// the holder (computed by the prefetch that decoded this
+// same buffer) wins, then a STORED detection on the record
+// (applied as-is, logged as 'audio start from library'),
+// then a fresh detection from the decoded buffer (logged
+// as 'audio start detected' and saved onto the record for
+// every later load). There is no manual override: no host
+// control sets the start. Undetermined (unreadable samples,
+// or no audible audio in the buffer) leaves the fields
+// unset, and stall classification then treats every stall
+// as a stutter candidate, exactly as before this marker
+// existed. A stored value that overruns this buffer's
+// duration is stale (the file under the record changed) and
+// falls through to detection.
+function noteAudioStart(holder, label) {
+    if (!holder || !holder.audioBuffer || !AudioEndLib || !AudioEndLib.computeAudioStart) return;
+    if (typeof holder.audioStartSec === 'number') return;
+    const holderIsFiller = !!(holder.item &&
+        String(holder.item.queueId || '').indexOf('filler-') === 0);
+    const track = (!holderIsFiller && holder.trackId && state.libraryById)
+        ? state.libraryById.get(holder.trackId) : null;
+    const durationSec = holder.audioBuffer.duration;
+    if (track) {
+        const storedSec = trackStoredAudioStartSec(track);
+        if (storedSec !== null && storedSec <= durationSec + 0.05) {
+            holder.audioStartSec = storedSec;
+            holder.audioHeadSec = storedSec;
+            loadLog('audio start from library',
+                'audioStart=' + fmtTime(storedSec) + ' (' + storedSec.toFixed(2) + 's); duration=' + durationSec.toFixed(2) +
+                's; source=stored detection; detection does not run again' +
+                (label ? '; track=' + label : ''));
+            return;
+        }
+    }
+    let info = null;
+    try { info = AudioEndLib.computeAudioStart(holder.audioBuffer); } catch (e) { info = null; }
+    if (!info) return;
+    holder.audioStartSec = info.audioStartSec;
+    holder.audioHeadSec = info.headSec;
+    loadLog('audio start detected',
+        'audioStart=' + fmtTime(info.audioStartSec) + ' (' + info.audioStartSec.toFixed(2) + 's); duration=' + info.durationSec.toFixed(2) +
+        's; head=' + info.headSec.toFixed(2) + 's of silence before the music starts' +
+        (label ? '; track=' + label : ''));
+    if (track) persistDetectedAudioStart(track, info.audioStartSec);
+}
+
+// The first timed lyric of a loaded track, in seconds: the
+// earliest parsed LRC entry that carries text. Line timing
+// is what the player has (lib/lrc.js); the first line's tag
+// is the first word's moment for this check's purpose.
+// Null when the track has no timed lyric file, or none of
+// its entries carry text.
+function firstTimedLyricSec(current) {
+    if (!current) return null;
+    let lines = current.lyrics;
+    if ((!lines || !lines.length) && current.lyricsText && window.Lrc) {
+        try { lines = window.Lrc.parseLrc(current.lyricsText); } catch (e) { lines = null; }
+    }
+    if (!lines) return null;
+    for (const line of lines) {
+        if (line && isFinite(line.time) && String(line.text || '').trim()) return line.time;
+    }
+    return null;
+}
+
+// The lyric cross-check on the audio start marker (Dec 7,
+// 2026): the first timed lyric should fall at or after the
+// marker, an instrumental intro aside. A first lyric well
+// BEFORE the marker means the scan missed real sound (a
+// quiet opening under the -50 dBFS threshold scans as
+// silence), so the marker is flagged suspect in the log.
+// Runs once per load (finishLoad), only when both a marker
+// and a timed lyric file exist; a clean check logs nothing.
+function checkAudioStartLyrics(current) {
+    if (!current || current.audioStartLyricChecked) return;
+    current.audioStartLyricChecked = true;
+    if (typeof current.audioStartSec !== 'number' || !isFinite(current.audioStartSec)) return;
+    if (!StallWatchLib || !StallWatchLib.lyricPrecedesMarker) return;
+    const firstLyric = firstTimedLyricSec(current);
+    if (firstLyric === null) return;
+    if (!StallWatchLib.lyricPrecedesMarker(current.audioStartSec, firstLyric)) return;
+    loadLog('audio start suspect',
+        'the first timed lyric at ' + fmtTime(firstLyric) + ' (' + firstLyric.toFixed(2) + 's) is ' +
+        (current.audioStartSec - firstLyric).toFixed(1) + 's before the detected audio start ' +
+        fmtTime(current.audioStartSec) + ' (' + current.audioStartSec.toFixed(2) + 's); the marker may be wrong ' +
+        '(a quiet opening under the detection threshold would scan as silence)' +
+        '; track=' + (current.artist ? current.artist + ' - ' : '') + current.title);
+}
+
 // One onset sample. Called from tick() (visible tab) and
 // from the AUDIO_END interval (hidden tab).
 function checkAudioEndOnset() {
@@ -2341,6 +2464,13 @@ async function importXml() {
                 rec.audioEndMs = Math.round(prevEndMs);
                 rec.audioEndManual = !!prevAny.audioEndManual;
             }
+            // The stored audio start carries the same way
+            // (the XML has no audio-start field either); zero
+            // is a real detected value here, so >= 0.
+            const prevStartMs = Number(prevAny.audioStartMs);
+            if (isFinite(prevStartMs) && prevStartMs >= 0) {
+                rec.audioStartMs = Math.round(prevStartMs);
+            }
             if (prevAny.autoAnalysed) rec.autoAnalysed = true;
             const prevVer = Number(prevAny.analysisVersion);
             if (isFinite(prevVer) && prevVer > 0) rec.analysisVersion = Math.floor(prevVer);
@@ -2520,6 +2650,19 @@ function sanitiseTrack(rec) {
     } else {
         delete out.audioEndMs;
         delete out.audioEndManual;
+    }
+    // The stored audio start (lib/audioend.js head
+    // detection): integer milliseconds, the same convention.
+    // Unlike the end, ZERO is a real value here (the music
+    // starts with the file), so the keep test is >= 0; an
+    // absent field means never detected, and dropping it
+    // here would send the track back through detection on
+    // every restore.
+    const audioStartVal = Number(rec ? rec.audioStartMs : NaN);
+    if (isFinite(audioStartVal) && audioStartVal >= 0) {
+        out.audioStartMs = Math.round(audioStartVal);
+    } else {
+        delete out.audioStartMs;
     }
     // Custom title card (Karaoke Creator): the host's own
     // text for the singer display's song-title line, set when
@@ -3250,8 +3393,9 @@ function checkCdgData(current) {
 function loadLog(event, detail) {
     // The stall watch (below) attributes a freeze to whatever
     // the player logged most recently, so every entry but the
-    // stall line itself refreshes the activity marker.
-    if (event !== 'playback stall') {
+    // stall lines themselves (stutter and header alike)
+    // refreshes the activity marker.
+    if (event !== 'playback stall' && event !== 'playback header stall') {
         lastPlayerActivity = { event: event, at: Date.now() };
     }
     try {
@@ -3276,9 +3420,110 @@ function loadLog(event, detail) {
 // gap is attributable from the log alone. Sampling is two
 // clock reads and a compare; the watch never touches the
 // audio path itself.
+//
+// Enrichment (Dec 7, 2026): Bruce's capture analysis showed
+// the head of a track is intentional silence (the title
+// card plays before the music starts), so a stall inside
+// that header is not a stutter: stalls are now classified
+// against the track's music-start marker (noteAudioStart)
+// and pre-marker stalls log as "playback header stall", a
+// separate event that never counts toward a stutter tally.
+// Post-start stall lines also carry the browser-side
+// context that can point at a cause (JS heap, the long-task
+// roll-up since the last stall, tab visibility/focus, and
+// the AudioContext state and clock; see stallContextText).
 let lastPlayerActivity = null;
 const stallWatch = StallWatchLib ? StallWatchLib.create({ thresholdMs: 100 }) : null;
 let stallWatchArmedFor = null; // the current-track object the watch is baselined on
+
+// --- long-task roll-up (stall-log enrichment, Dec 7, 2026) --
+// What the stall line can say about WHY the main thread
+// froze, from inside the page. A PerformanceObserver on
+// 'longtask' entries accumulates every main-thread task
+// over 50 ms; each stall line takes the roll-up SINCE THE
+// LAST STALL (count, total ms, longest single task) and
+// resets it, so the numbers belong to the window that
+// produced this stall. A stall whose window holds heap
+// growth or a fat long task points inside the player
+// (decode, analysis, garbage collection); a stall with a
+// quiet roll-up points outside it. Where the browser has
+// no longtask entries (not Chrome), the observer never
+// starts and the line reports n/a instead of inventing
+// numbers. System CPU and overall RAM are NOT visible to
+// a web page and are deliberately not approximated here.
+const longTaskRollup = { count: 0, totalMs: 0, maxMs: 0 };
+let longTaskWatchLive = false;
+
+function initLongTaskWatch() {
+    if (longTaskWatchLive) return;
+    try {
+        if (typeof PerformanceObserver === 'undefined') return;
+        const obs = new PerformanceObserver((list) => {
+            try {
+                for (const entry of list.getEntries()) {
+                    const d = Number(entry && entry.duration) || 0;
+                    longTaskRollup.count++;
+                    longTaskRollup.totalMs += d;
+                    if (d > longTaskRollup.maxMs) longTaskRollup.maxMs = d;
+                }
+            } catch (e) {}
+        });
+        obs.observe({ entryTypes: ['longtask'] });
+        longTaskWatchLive = true;
+    } catch (e) { /* longtask unsupported here: the roll-up stays dark */ }
+}
+
+// Snapshot the roll-up and reset it: the next stall line
+// reports only what happens after this one.
+function takeLongTaskRollup() {
+    const snap = {
+        live: longTaskWatchLive,
+        count: longTaskRollup.count,
+        totalMs: longTaskRollup.totalMs,
+        maxMs: longTaskRollup.maxMs
+    };
+    longTaskRollup.count = 0;
+    longTaskRollup.totalMs = 0;
+    longTaskRollup.maxMs = 0;
+    return snap;
+}
+
+// The browser-side context a post-start stall line carries
+// (the stall-log enrichment): JS heap where Chrome exposes
+// it, the long-task roll-up since the last stall, the tab's
+// visibility and focus, and the AudioContext's state and
+// clock. Every source degrades to n/a or 'unknown' where
+// the browser does not expose it; nothing here can throw
+// into the sampling path.
+function stallContextText(lt) {
+    let heapText = 'n/a';
+    try {
+        if (typeof performance !== 'undefined' && performance.memory &&
+            isFinite(performance.memory.usedJSHeapSize)) {
+            heapText = (performance.memory.usedJSHeapSize / 1048576).toFixed(1) + 'MB';
+        }
+    } catch (e) {}
+    const ltText = lt.live
+        ? lt.count + ' tasks, ' + Math.round(lt.totalMs) + 'ms total, longest ' + Math.round(lt.maxMs) + 'ms'
+        : 'n/a';
+    let visText = 'unknown';
+    let focusText = 'focus unknown';
+    try {
+        if (typeof document !== 'undefined' && document) {
+            if (document.visibilityState) visText = String(document.visibilityState);
+            if (typeof document.hasFocus === 'function') {
+                focusText = document.hasFocus() ? 'focused' : 'not focused';
+            }
+        }
+    } catch (e) {}
+    const ctxText = audioCtx
+        ? String(audioCtx.state) + '@' + Number(audioCtx.currentTime || 0).toFixed(1)
+        : 'n/a';
+    return '; heap=' + heapText +
+        '; longTasks=' + ltText +
+        '; tab=' + visText + ', ' + focusText +
+        '; audioCtx=' + ctxText;
+}
 
 function samplePlaybackStall() {
     if (!stallWatch) return;
@@ -3294,16 +3539,41 @@ function samplePlaybackStall() {
     }
     const hit = stallWatch.sample(performance.now(), currentPosition() * 1000);
     if (!hit) return;
+    const posSec = currentPosition();
     const act = lastPlayerActivity;
     const actText = act
         ? act.event + ' (' + Math.max(0, Date.now() - act.at) + 'ms before the sample)'
         : 'none logged';
+    // The roll-up belongs to whichever stall line comes
+    // first, header or stutter: taking it here keeps "since
+    // the last stall" literal for both.
+    const lt = takeLongTaskRollup();
+    // Classification (Dec 7, 2026): a stall before the
+    // track's music-start marker happened inside the
+    // intentional silent header, where nothing was sounding
+    // and nothing could be heard to break. It is logged as
+    // its own event and never counts as a stutter.
+    const markerSec = (typeof c.audioStartSec === 'number' && isFinite(c.audioStartSec))
+        ? c.audioStartSec : null;
+    const kind = (StallWatchLib && StallWatchLib.classifyStall)
+        ? StallWatchLib.classifyStall(posSec, markerSec) : 'stutter';
+    if (kind === 'header') {
+        loadLog('playback header stall',
+            'stallMs=' + Math.round(hit.stallMs) +
+            '; position=' + posSec.toFixed(1) + 's' +
+            '; audioStart=' + fmtTime(markerSec) + ' (' + markerSec.toFixed(2) + 's)' +
+            '; track=' + (c.artist ? c.artist + ' - ' : '') + c.title +
+            '; last activity: ' + actText +
+            (state.loadingQueueId ? '; a track load is in flight' : ''));
+        return;
+    }
     loadLog('playback stall',
         'stallMs=' + Math.round(hit.stallMs) +
-        '; position=' + currentPosition().toFixed(1) + 's' +
+        '; position=' + posSec.toFixed(1) + 's' +
         '; track=' + (c.artist ? c.artist + ' - ' : '') + c.title +
         '; last activity: ' + actText +
-        (state.loadingQueueId ? '; a track load is in flight' : ''));
+        (state.loadingQueueId ? '; a track load is in flight' : '') +
+        stallContextText(lt));
 }
 
 // Filler diagnostics (2026-12-05): Bruce asked for the load log
@@ -3738,6 +4008,12 @@ async function loadTrackLoad(item, autoplay, depth, fadeInMs, fadeOutMs, gen) {
                     current.audioEndSec = warmCache.audioEndSec;
                     current.audioTailSec = warmCache.audioTailSec;
                 }
+                // The music-start marker the prefetch computed
+                // from this same buffer rides along with it.
+                if (typeof warmCache.audioStartSec === 'number') {
+                    current.audioStartSec = warmCache.audioStartSec;
+                    current.audioHeadSec = warmCache.audioHeadSec;
+                }
                 warmCache = null;
                 loadLog('decode skipped', 'warm cache holds the decoded audio');
             } else {
@@ -3760,6 +4036,10 @@ async function loadTrackLoad(item, autoplay, depth, fadeInMs, fadeOutMs, gen) {
                 if (typeof warmCache.audioEndSec === 'number') {
                     current.audioEndSec = warmCache.audioEndSec;
                     current.audioTailSec = warmCache.audioTailSec;
+                }
+                if (typeof warmCache.audioStartSec === 'number') {
+                    current.audioStartSec = warmCache.audioStartSec;
+                    current.audioHeadSec = warmCache.audioHeadSec;
                 }
                 warmCache = null;
                 loadLog('decode skipped', 'warm cache holds the decoded audio');
@@ -4505,6 +4785,14 @@ function finishLoad(current, autoplay) {
     // fields are already set or the buffer cannot be scanned.
     if (current.audioBuffer) noteAudioEnd(current,
         (current.artist ? current.artist + ' - ' : '') + current.title);
+    // Music-start marker: the same treatment at the head
+    // (prefetch-computed, stored, or freshly detected), then
+    // the lyric cross-check on it. The marker is what stall
+    // classification reads: a stall before it is a header
+    // stall, not a stutter candidate.
+    if (current.audioBuffer) noteAudioStart(current,
+        (current.artist ? current.artist + ' - ' : '') + current.title);
+    checkAudioStartLyrics(current);
     decoder.reset();
     lastCdgPacket = 0;
     decoder.render(cdgCtx);
@@ -9664,6 +9952,10 @@ async function buildWarmCache(track) {
     // already knows where its audio stops when Play takes the
     // cache (loadTrack copies the fields onto the load).
     noteAudioEnd(cache, (track.artist ? track.artist + ' - ' : '') + track.title);
+    // The music-start marker rides the prefetch the same
+    // way, so a prefetched track already knows where its
+    // music begins when Play takes the cache.
+    noteAudioStart(cache, (track.artist ? track.artist + ' - ' : '') + track.title);
     // Tempo + key detection rides the prefetch (see
     // maybeAnalyseTrack): it is scheduled, not run inline, so
     // the cache above is not delayed by it, and a Play waiting
@@ -9809,6 +10101,7 @@ async function init() {
     // no bar". Each boot stage now reports its own progress.
     setWarmupProgress(5, 'Starting the player...');
     loadLog('warm-up stage start', 'player boot');
+    initLongTaskWatch();
     state.queue = QueueLib.createQueue({ placement: 'bottom' });
     wireUI();
     fetchServerVersion();
@@ -9984,6 +10277,7 @@ async function init() {
         checkSilenceCutover, onSilenceCutover, fillerLooksStartable,
         // Trailing-silence onset transition (lib/audioend.js).
         checkAudioEndOnset, noteAudioEnd,
+        noteAudioStart, checkAudioStartLyrics, takeLongTaskRollup,
         // Auto-mark sung at 90% of the effective audio end
         // (v3.9.38; audio-end basis Dec 6, 2026).
         autoMarkSungAt90,
