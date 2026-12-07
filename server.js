@@ -2223,6 +2223,17 @@ function cleanLibraryBackupRecord(t) {
             at: String(t.corrupted.at || '').slice(0, 40),
             reason: String(t.corrupted.reason || '').slice(0, 200)
         };
+        // The unsupported-compression verdict: the zip may be
+        // valid but the player's reader cannot inflate its
+        // compression method (e.g. Deflate64), so the pickers
+        // must not call the file corrupt. Carried only when it
+        // is that verdict; an absent kind means corrupt.
+        if (t.corrupted.kind === 'unsupported-compression') out.corrupted.kind = 'unsupported-compression';
+        // The last Recheck attempt (the player's Recheck
+        // refreshes the reason and stamps when it ran); without
+        // this the server file would drop the stamp on every
+        // upsert and full upload.
+        if (t.corrupted.lastCheckedAt) out.corrupted.lastCheckedAt = String(t.corrupted.lastCheckedAt).slice(0, 40);
     }
     // Detected / manual BPM (the player's sanitiseTrack shape:
     // a finite value above zero, two decimals; bpmManual marks
@@ -3884,7 +3895,11 @@ app.get('/api/admin/venues/:id/library-search', requireAdmin, (req, res) => {
         // shows it as a badge. Marking only: the row stays
         // pickable.
         corrupted: !!t.corrupted,
-        corruptedReason: t.corrupted ? String(t.corrupted.reason || '') : ''
+        corruptedReason: t.corrupted ? String(t.corrupted.reason || '') : '',
+        // The verdict kind ('unsupported-compression', or ''
+        // for a genuine corruption): the pickers badge the two
+        // differently, because an unsupported file may be fine.
+        corruptedKind: t.corrupted ? String(t.corrupted.kind || '') : ''
     });
     if (String(req.query.mode || 'search') === 'versions') {
         const artist = String(req.query.artist || '');

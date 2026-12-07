@@ -279,6 +279,10 @@ function makeWarmEngine(opts) {
         'const AUDIO_END_MIN_TAIL_S = 1.0;',
         extractFn(APP_JS, 'clampSyncMs', false),
         extractFn(APP_JS, 'sanitiseTrack', false),
+        // markTrackCorrupted now classifies the error through
+        // zipErrorKind (the unsupported-compression verdict);
+        // extract it too or the mark call throws in this engine.
+        extractFn(APP_JS, 'zipErrorKind', false),
         extractFn(APP_JS, 'markTrackCorrupted', true),
         extractFn(APP_JS, 'noteAudioEnd', false),
         extractFn(APP_JS, 'buildWarmCache', true),
@@ -357,8 +361,8 @@ test('picker surfaces carry the corrupted marker', async () => {
     assert.ok(SERVER_JS.includes('corrupted: !!t.corrupted'), 'the library-search row carries the flag to the dashboard picker');
     assert.ok(SERVER_JS.includes('corruptedReason'), 'the row carries the reason for the badge tooltip');
     assert.ok(ADMIN_HTML.includes('t.corrupted') && ADMIN_HTML.includes('Corrupted</span>'), 'the dashboard accept picker renders a Corrupted badge');
-    assert.strictEqual((APP_JS.match(/\(track\.corrupted \? ' \(corrupted zip\)' : ''\)/g) || []).length, 1,
-        'the library browser still suffixes the row (the change-file dialog moved to the badge, below)');
+    assert.ok(APP_JS.includes("track.corrupted.kind === 'unsupported-compression' ? ' (unsupported compression)' : ' (corrupted zip)'"),
+        'the library browser suffixes the row with the mark verdict: (unsupported compression) for that kind, (corrupted zip) otherwise (the change-file dialog uses the badge, below)');
     assert.ok(APP_JS.includes("badge.className = 'corrupt-badge'") && APP_JS.includes("badge.textContent = 'Corrupted'"),
         'the player change-file dialog shows the dashboard-style Corrupted badge (Dec 5, 2026 layout copy)');
     assert.ok(APP_JS.includes("Marked corrupted in the library."), 'the load path reports the mark in the status line');
