@@ -6398,9 +6398,12 @@ app.post('/api/queue/:id/edit', requireAdmin, (req, res) => {
 // the local shape, flagged fromPlayer) after the local ones.
 // Read-only: Undo still only restores locally-marked songs
 // (see /api/sung/undo), and the dashboard only shows the Undo
-// button when a local entry exists; clearing the list in the
-// dashboard clears the local entries, the player's own list is
-// cleared from the player tab.
+// button when a local entry exists. Clearing is not read-only
+// and covers both halves (see /api/sung/clear below): the
+// local list empties, the shared file's sung list empties at
+// the same moment, and a queued sung-clear command makes the
+// player empty its own copy, without which its next sync
+// would write the old entries straight back.
 app.get('/api/sung', requireAdmin, (req, res) => {
     const h = req.hostEntry;
     const local = Array.isArray(h.state.sung) ? h.state.sung : [];
@@ -6427,6 +6430,33 @@ app.post('/api/sung/clear', requireAdmin, (req, res) => {
     const h = req.hostEntry;
     h.state.sung = [];
     saveHost(h.accountId);
+    // The merged Sung Tonight list (see GET /api/sung) has a
+    // second half: the browser player's sung list in the
+    // shared player-state file. Clearing only the local half
+    // left every player-marked entry in place, so for a
+    // player-run show Clear looked like it did nothing
+    // (Bruce's live report, Dec 7, 2026: the Village Idiot
+    // file held 34 sung entries and the list never emptied;
+    // an earlier comment here claimed the player's list "is
+    // cleared from the player tab", but no such control
+    // exists in the player). Clear both halves the way the
+    // other dashboard queue mutations work (see the
+    // player-command handler): the file empties HERE, at
+    // command time, and a sung-clear command queues through
+    // the same pendingCommands mechanism (same id shape) so
+    // the player empties its own list when it picks the
+    // command up. Until it does, a sync from that player can
+    // write its old list back into the file for one poll
+    // cycle; its first sync after applying the command
+    // settles the file empty for good.
+    const venue = activeVenueOf(h);
+    if (browserPlayerOn(venue, h.accountId)) {
+        const state = loadPlayerState(venue);
+        state.sung = [];
+        state.pendingCommands.push({ id: 'cmd-' + Date.now().toString(36) + crypto.randomBytes(4).toString('hex'), type: 'sung-clear' });
+        state.updatedAt = new Date().toISOString();
+        savePlayerState(state);
+    }
     res.json({ success: true });
 });
 
