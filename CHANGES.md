@@ -1,5 +1,7 @@
 ## Unreleased
 
+- **Node version pins bumped to 24.** The Dockerfile base image moves from `node:22-alpine` to `node:24-alpine`, and the Release workflow's setup-node step moves from Node 20 to Node 24, so the versions the repo names match the current LTS the suite already runs on (the full test suite passes on Node v24.22.1). No code, dependency, or test-setup changes: package.json still carries no engines pin, and install.sh's "Node 20 or newer" minimum stays as the floor it installs against.
+
 # Karaoke Request System v3.9.72 - Changes (2026-12-07)
 
 Change record: `2026-12-07 | Release | GitHub Actions | workflow | v3.9.72: Round two on the [cdg] failures: a zip record that lost its `source` heals its routing from its own file name, and the player's dead-token 401s recover through the dashboard; Filler stop landing: the Spotify fade-out stays, a start pressed during a stop can no longer restart the filler, and a dashboard start queued while the player was closed is named as queued.`
