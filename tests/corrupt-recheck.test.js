@@ -62,6 +62,7 @@ function makeEngine(opts) {
         console,
         setTimeout, clearTimeout,
         JSZip: o.jszip,
+        Files: require(path.join(ROOT, 'public', 'player', 'lib', 'files.js')),
         ResolveLib: {
             findZipPairForTrack: () => ({ audioEntry: 'a.mp3', graphicsEntry: 'a.cdg' }),
             zipPairMatchesTrack: () => true
@@ -82,6 +83,12 @@ function makeEngine(opts) {
     const src = [
         'const SyncLib = window.KaraokeSync || null;',
         extractFn(APP_JS, 'clampSyncMs', false),
+        // sanitiseTrack heals a degraded record's routing
+        // through healTrackSource (round two); extract it and
+        // its file-name helper too, with the real Files lib in
+        // the sandbox above.
+        extractFn(APP_JS, 'trackFileName', false),
+        extractFn(APP_JS, 'healTrackSource', false),
         extractFn(APP_JS, 'sanitiseTrack', false),
         extractFn(APP_JS, 'zipErrorKind', false),
         extractFn(APP_JS, 'markTrackCorrupted', true),

@@ -73,6 +73,10 @@
         var venueId = String(opts.venueId || '');
         var getToken = opts.getToken || function () { return null; };
         var setToken = opts.setToken || function () {};
+        // Optional: async (failedToken) -> a fresher token, or
+        // null. Consulted once per request on a 401 before the
+        // 401 is surfaced (see adminFetch).
+        var refreshToken = opts.refreshToken || null;
         var onStatus = opts.onStatus || function () {};
         var onUnauthorized = opts.onUnauthorized || function () {};
         var getSyncBody = opts.getSyncBody || function () { return null; };
@@ -122,10 +126,20 @@
             return '/api/admin/venues/' + encodeURIComponent(venueId) + suffix;
         }
 
-        // Admin fetch with the stored token. A 401 means the token
-        // is gone (server restarted or logged out elsewhere): tell
-        // the player to show its login form.
-        async function adminFetch(path, init) {
+        // Admin fetch with the stored token. A 401 means the
+        // token is gone (server restarted or logged out
+        // elsewhere). Tokens live only in the server's memory,
+        // so EVERY install (which restarts the service) kills
+        // the token this tab holds, while the dashboard in the
+        // same browser may already hold a fresh one from its
+        // re-login. Before surfacing the 401, one refresh is
+        // attempted through the app's refreshToken hook (the
+        // dashboard handoff): a genuinely different token earns
+        // exactly one retry of this request. Only when no hook
+        // is set, the hook yields nothing new, or the retry is
+        // also refused does the 401 surface and the player is
+        // told to show its login form, as before.
+        async function adminFetch(path, init, retried) {
             var token = getToken();
             var headers = { 'Content-Type': 'application/json' };
             if (token) headers['Authorization'] = 'Bearer ' + token;
@@ -137,7 +151,17 @@
             }
             var data = null;
             try { data = await res.json(); } catch (e) { /* non-JSON body */ }
-            if (res.status === 401) onUnauthorized();
+            if (res.status === 401) {
+                if (!retried && refreshToken) {
+                    var fresh = null;
+                    try { fresh = await refreshToken(token); } catch (e) { fresh = null; }
+                    if (fresh && String(fresh) !== String(token || '')) {
+                        setToken(String(fresh));
+                        return adminFetch(path, init, true);
+                    }
+                }
+                onUnauthorized();
+            }
             return { status: res.status, data: data };
         }
 
