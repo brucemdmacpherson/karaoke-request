@@ -194,19 +194,40 @@
         var winSamples = Math.max(1, Math.round(sr * WINDOW_MS / 1000));
         var winCount = Math.ceil(len / winSamples);
         var sustainWins = Math.max(1, Math.round(SUSTAIN_MS / WINDOW_MS));
-        // Peak of every window, once: the sustain test looks
-        // ahead, and a few thousand window peaks is cheap.
+        // Window peaks are computed LAZILY, memoised in
+        // `peaks`, and the walk below stops at the first
+        // sustained audible window: the sustain test only ever
+        // looks sustainWins windows ahead of a candidate, so
+        // the samples past that point are never read. The
+        // first version peaked EVERY window up front, a full
+        // pass over every sample of every channel (~18M
+        // samples for a stereo 3.5-minute track) even when
+        // the music starts seconds in; measured at 115-200 ms
+        // in Node for such a buffer, and it runs on the main
+        // thread inside the prefetch warm build while another
+        // song is playing (buildWarmCache calls noteAudioStart
+        // right after its last pacing yield), which is the
+        // ~300 ms long task the v3.9.71 stall log kept
+        // pairing with Pokemon Theme's stutters. The lazy
+        // walk returns exactly the same marker: peaks are the
+        // same deterministic values, only computed on demand.
+        // A buffer with no sustained sound still scans to the
+        // end (every window is a candidate's lookahead at
+        // most once, memoised), exactly as before.
         var peaks = new Array(winCount);
-        for (var w = 0; w < winCount; w++) {
-            peaks[w] = peakInRange(buffer, chans, w * winSamples, Math.min(len, (w + 1) * winSamples));
+        function windowPeak(w) {
+            if (peaks[w] === undefined) {
+                peaks[w] = peakInRange(buffer, chans, w * winSamples, Math.min(len, (w + 1) * winSamples));
+            }
+            return peaks[w];
         }
         // Walk windows from the start until one is audible
         // AND sustained.
         for (var c = 0; c < winCount; c++) {
-            if (peaks[c] <= THRESHOLD) continue;
+            if (windowPeak(c) <= THRESHOLD) continue;
             var sustained = (winCount - 1 - c) < sustainWins;
             for (var k = c + 1; !sustained && k < winCount && k - c <= sustainWins; k++) {
-                if (peaks[k] > THRESHOLD) sustained = true;
+                if (windowPeak(k) > THRESHOLD) sustained = true;
             }
             if (!sustained) continue; // a lone blip in the header, not the music
             // The first sustained audible window: refine to
