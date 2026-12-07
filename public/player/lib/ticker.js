@@ -74,18 +74,28 @@
 
     // --- ticker size (the size slider in the player settings) ------
     // The size is a percentage of the shared base definition in
-    // singer.html (PR #140): bar max(48px, 6vh), text max(24px,
-    // 3vh). The slider scales BOTH terms of both values by the
-    // same factor, so the vh scaling #140 added is preserved at
-    // every size: on a taller screen the ticker still grows with
-    // the viewport, just from a bigger base, and the bar and the
-    // text stay in their 2:1 proportion because one factor drives
-    // both. 100 is the default and reproduces the #140 rendering
-    // exactly, string for string.
+    // singer.html: bar max(48px, 6.8vw), text max(24px, 3.4vw).
+    // PR #140 sized the ticker from the viewport HEIGHT (vh), but
+    // the stage scales with its WIDTH (the CDG canvas is
+    // width: 100%), so the vh terms fell below the pixel floors
+    // in the short preview iframe and even at 720p full screen
+    // (3vh = 21.6px < the 24px floor) and the ticker sat pinned
+    // at its 24px / 48px minimums while the stage grew around
+    // it. The growth term is now vw: inside singer.html, vw is
+    // the surface's own width on both surfaces (the preview
+    // iframe's viewport width IS the preview width), so the one
+    // definition still covers both and they cannot drift. The
+    // pixel floors are unchanged, so the ticker never renders
+    // smaller than the old fixed sizes. The slider scales BOTH
+    // terms of both values by the same factor, so the width
+    // growth is preserved at every size, and the bar and the
+    // text stay in their 2:1 proportion because one factor
+    // drives both. 100 is the default and reproduces the base
+    // definition exactly, string for string.
     var SIZE_MIN = 50;
     var SIZE_MAX = 200;
     var SIZE_DEFAULT = 100;
-    var BAR_PX = 48, BAR_VH = 6, FONT_PX = 24, FONT_VH = 3;
+    var BAR_PX = 48, BAR_VW = 6.8, FONT_PX = 24, FONT_VW = 3.4;
 
     // The stored slider value, cleaned: a finite number rounded
     // and clamped to the slider range; anything else is the
@@ -100,15 +110,15 @@
     }
 
     // The two CSS variable values for a slider percentage, e.g.
-    // sizeVars(150) -> { barHeight: 'max(72px, 9vh)',
-    // fontSize: 'max(36px, 4.5vh)' }. Numbers are rounded to two
-    // decimals so float noise (6 * 1.05) never leaks into the CSS.
+    // sizeVars(150) -> { barHeight: 'max(72px, 10.2vw)',
+    // fontSize: 'max(36px, 5.1vw)' }. Numbers are rounded to two
+    // decimals so float noise (6.8 * 1.05) never leaks into the CSS.
     function sizeVars(value) {
         var f = clampSize(value) / 100;
         var fmt = function (n) { return String(Math.round(n * 100) / 100); };
         return {
-            barHeight: 'max(' + fmt(BAR_PX * f) + 'px, ' + fmt(BAR_VH * f) + 'vh)',
-            fontSize: 'max(' + fmt(FONT_PX * f) + 'px, ' + fmt(FONT_VH * f) + 'vh)'
+            barHeight: 'max(' + fmt(BAR_PX * f) + 'px, ' + fmt(BAR_VW * f) + 'vw)',
+            fontSize: 'max(' + fmt(FONT_PX * f) + 'px, ' + fmt(FONT_VW * f) + 'vw)'
         };
     }
 

@@ -1147,11 +1147,13 @@ const DEFAULT_SETTINGS = {
     tickerIncludeNext: true,
     tickerCount: 3,
     // Ticker size (Bruce, Dec 6, 2026): a percentage of the
-    // shared base definition in singer.html (bar max(48px, 6vh),
-    // text max(24px, 3vh), PR #140), driven by the size slider in
-    // the Ticker settings. 100 reproduces the #140 rendering
+    // shared base definition in singer.html (bar max(48px,
+    // 6.8vw), text max(24px, 3.4vw); PR #140's vh growth term
+    // was rebased to the stage width, which is what the stage
+    // itself scales with), driven by the size slider in the
+    // Ticker settings. 100 reproduces the base definition
     // exactly; lib/ticker.js clamps to 50..200 and scales both
-    // variables with it, so the vh growth and the bar/text
+    // variables with it, so the width growth and the bar/text
     // proportion hold at every size. Per venue like the other
     // ticker settings.
     tickerSize: 100,
@@ -5864,13 +5866,18 @@ async function applyServerCommands(commands) {
     return acked;
 }
 
-// Singer requests no longer arrive here as a pending list:
-// the server direct-inserts them into the shared queue file
-// at submission (PR 1 of the queue redesign), and this player
-// adopts those rows on every poll (see adoptDirectInsertRows).
-// The inbox therefore carries no requests for the player; this
-// stub stays so the poll loop's shape and the test hook are
-// unchanged, and it acks nothing.
+// Singer requests arrive in the inbox poll as the venue's
+// New Requests holding pen (restored Dec 6, 2026): they wait
+// in the shared player state for the host, who accepts one
+// from the dashboard (picking its track there) or rejects it.
+// The player itself never adds a waiting request and never
+// acks one away: an entry leaves the pen only through the
+// dashboard's accept/dismiss, server-side. A song the host
+// accepts is written into the shared queue file by the
+// server, and this player adopts that row on the same poll
+// (see adoptDirectInsertRows). This stub stays so the poll
+// loop's shape and the test hook are unchanged, and it acks
+// nothing.
 async function applyServerRequests(requests) {
     return [];
 }
