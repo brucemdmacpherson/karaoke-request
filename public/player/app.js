@@ -6672,9 +6672,24 @@ async function applyServerCommand(cmd) {
             // Dashboard track picker pick (v3.9.17 Change file):
             // swap the karaoke track attached to a queued song.
             // The singer, pitch, rotation, and position are kept.
+            // Dec 7, 2026 (Bruce): this path now matches the
+            // player's own change-track picker (applyChangeFile)
+            // exactly. The swap is metadata-only, even when the
+            // edited item is the one ON STAGE: the performance
+            // keeps the file it started with and plays to its
+            // end, undisturbed (the old code stopped it and
+            // restarted it from the new file mid-song), while
+            // the queue item and its history entry carry the new
+            // track from now on. The swap itself is light (four
+            // fields, one history event, one sync), so nothing
+            // here can jank playback; the one heavier consequence
+            // for a NON-playing item is the rewarm, which paces
+            // itself in yielding slices while a song is on stage
+            // (see rewarmChangedFile), per the settled
+            // change-track rule that the playing track has
+            // absolute priority.
             const item = state.queue.state.queue.find(q => q.queueId === cmd.queueId);
             if (item) {
-                const wasPlaying = state.queue.state.nowPlaying === cmd.queueId;
                 item.trackId = cmd.trackId;
                 item.artist = cmd.artist;
                 item.title = cmd.title;
@@ -6684,16 +6699,18 @@ async function applyServerCommand(cmd) {
                 sendHistoryEvent('track-changed', item, state.libraryById.get(String(cmd.trackId)));
                 saveQueueSession();
                 refreshQueue();
+                syncNow();
+                // If the edited item is the one on stage, the
+                // swap is record-only: no reload, and no warm
+                // work aimed at the item being performed (the
+                // same on-stage test applyChangeFile uses).
+                // Otherwise re-aim any stale prefetch / warm
+                // cache at the new track, exactly as the
+                // player's picker does.
+                const onStage = !!((state.current && state.current.item === item) ||
+                    (state.queue && state.queue.state && state.queue.state.nowPlaying === item.queueId));
+                if (!onStage) rewarmChangedFile(item);
                 setStatus('Changed the file for ' + (item.singer || '') + ' to ' + cmd.title + '.');
-                if (wasPlaying) {
-                    // The song on stage just changed file: restart
-                    // it from the new file instead of finishing the
-                    // old one. v3.9.43: an explicit host action, so
-                    // the filler (if any) fades over PLAY_FADE_MS.
-                    stopPlayback();
-                    state.current = null;
-                    await loadTrack(item, true, 0, undefined, PLAY_FADE_MS);
-                }
             }
         } else if (cmd.type === 'queue-move-boundary') {
             // Dashboard rotation divider arrows (v3.9.17 queue
