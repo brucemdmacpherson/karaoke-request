@@ -101,6 +101,9 @@ function makeEngine(opts) {
     sandbox.window = sandbox;
     vm.createContext(sandbox);
     const src = [
+        // The stop-landing flag updateFillerToggleBtn reads
+        // (Dec 7, 2026); nothing is stopping in these scenarios.
+        'let fillerStopping = false;',
         extractFunction(APP_JS, 'autoMusicOn', false),
         extractFunction(APP_JS, 'fillerConfigured', false),
         extractFunction(APP_JS, 'updateFillerToggleBtn', false),

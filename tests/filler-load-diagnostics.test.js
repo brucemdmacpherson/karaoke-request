@@ -243,6 +243,11 @@ function makeSetFillerHarness(o) {
         "let fillerStartSource = '';",
         "let fillerStopReason = '';",
         "let fillerStartGen = 0;",
+        // The stop-landing state setFiller reads and writes
+        // (Dec 7, 2026): declared so the extracted function
+        // runs against the same module state as in app.js.
+        "let fillerStopping = false;",
+        "let fillerPromptStop = false;",
         extractFunction(APP_JS, 'fillerKindForLog', false),
         extractFunction(APP_JS, 'fillerSourceForLog', false),
         extractFunction(APP_JS, 'isFillerCurrent', false),
@@ -312,6 +317,10 @@ function makeFadeHarness(o) {
         "let fillerStartSource = '';",
         "let fillerStopReason = '';",
         "let fillerStartGen = 0;",
+        // The prompt-stop flag fadeOutFillerInner consumes at
+        // entry (Dec 7, 2026); it stays false in these fade
+        // scenarios, so the faded paths run exactly as before.
+        "let fillerPromptStop = false;",
         extractFunction(APP_JS, 'fillerKindForLog', false),
         extractFunction(APP_JS, 'isFillerCurrent', false),
         extractFunction(APP_JS, 'fillerPlayingKindForLog', false),
@@ -404,6 +413,10 @@ function makeEndHarness(o) {
         "let fillerStartSource = '';",
         "let fillerStopReason = '';",
         "let fillerStartGen = 0;",
+        // The stop-landing flag updateFillerToggleBtn reads
+        // (Dec 7, 2026); nothing is stopping in these song-end
+        // scenarios.
+        "let fillerStopping = false;",
         extractFunction(APP_JS, 'fillerKindForLog', false),
         extractFunction(APP_JS, 'fillerSourceForLog', false),
         extractFunction(APP_JS, 'fillerLog', false, 'event, detail'),
