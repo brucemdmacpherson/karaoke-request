@@ -1148,11 +1148,13 @@ const DEFAULT_SETTINGS = {
     tickerIncludeNext: true,
     tickerCount: 3,
     // Ticker size (Bruce, Dec 6, 2026): a percentage of the
-    // shared base definition in singer.html (bar max(48px, 6vh),
-    // text max(24px, 3vh), PR #140), driven by the size slider in
-    // the Ticker settings. 100 reproduces the #140 rendering
+    // shared base definition in singer.html (bar max(48px,
+    // 6.8vw), text max(24px, 3.4vw); PR #140's vh growth term
+    // was rebased to the stage width, which is what the stage
+    // itself scales with), driven by the size slider in the
+    // Ticker settings. 100 reproduces the base definition
     // exactly; lib/ticker.js clamps to 50..200 and scales both
-    // variables with it, so the vh growth and the bar/text
+    // variables with it, so the width growth and the bar/text
     // proportion hold at every size. Per venue like the other
     // ticker settings.
     tickerSize: 100,
@@ -2846,6 +2848,24 @@ function stopPlayback() {
     broadcastState();
 }
 
+// The one zip failure that is NOT corruption: JSZip reports
+// an entry whose compression method it does not implement
+// (Deflate64 is method 9; bzip2 and others exist too) as
+// "Corrupted zip : compression <magic> unknown (inner file :
+// ...)". The vendored JSZip inflates store and deflate only,
+// so such an archive may be perfectly valid; this reader just
+// cannot read it. Returns the distinct verdict for that
+// error, or null for a genuine corruption error, so marks and
+// rechecks can say "unsupported compression" instead of
+// parroting the reader's error as "corrupt" (Bruce, Dec 6
+// 2026: the Weezer SC8562-02 mark from his session-3 log was
+// exactly this case, branded during prefetch on a file that
+// was never tried in playback).
+function zipErrorKind(err) {
+    const msg = (err && err.message) ? String(err.message) : String(err || '');
+    return /compression .* unknown \(inner file/.test(msg) ? 'unsupported-compression' : null;
+}
+
 // v3.9.57: mark a track whose zip is corrupt (Bruce, Dec 5
 // 2026: "if during load, a file is found to have a corrupted
 // zip, it gets marked as corrupted in the track picker"). Only
@@ -2860,15 +2880,166 @@ function stopPlayback() {
 // record), so it survives reloads and the dashboard track
 // picker can show it. Marking only: the track is not deleted,
 // not hidden, and not blocked; the host can still pick it.
+// The mark carries a `kind` when the failure was the
+// unsupported-compression case above (absent kind means a
+// genuine corruption verdict), and a host Recheck
+// (recheckCorruptedTrack) can clear it: before the recheck
+// existed a mark was effectively permanent, because prefetch
+// skips marked tracks and nothing ever re-read the file.
 async function markTrackCorrupted(track, err) {
     const reason = (err && err.message) ? err.message : String(err || 'unknown error');
     track.corrupted = { at: new Date().toISOString(), reason: String(reason).slice(0, 200) };
+    const kind = zipErrorKind(err);
+    if (kind) track.corrupted.kind = kind;
     track.zipUnverified = false;
     try { await DB.putTrack(sanitiseTrack(track)); } catch (e) {}
     pushTrackToServer(track);
     bumpCatalogVersion();
     markBackupDirty();
     loadLog('track marked corrupted', (track.artist ? track.artist + ' - ' : '') + track.title + ': ' + track.corrupted.reason);
+}
+
+// Content checks for the recheck below: the archive opening
+// and its entries inflating (with JSZip's CRC verification)
+// prove the zip is intact; these prove the entries are what
+// they claim to be. An mp3 parses when it opens with an ID3
+// tag or an MPEG audio frame sync (a valid version and layer)
+// inside its first bytes; a cdg parses when the packet stream
+// yields at least one graphics packet.
+function mp3HeaderParses(buf) {
+    if (!buf || buf.byteLength < 4) return false;
+    const head = new Uint8Array(buf, 0, Math.min(buf.byteLength, 4096));
+    if (head[0] === 0x49 && head[1] === 0x44 && head[2] === 0x33) return true;
+    for (let i = 0; i + 1 < head.length; i++) {
+        if (head[i] === 0xFF && (head[i + 1] & 0xE0) === 0xE0) {
+            const version = (head[i + 1] >> 3) & 0x03;
+            const layer = (head[i + 1] >> 1) & 0x03;
+            if (version !== 1 && layer !== 0) return true;
+        }
+    }
+    return false;
+}
+
+function cdgParses(buf) {
+    if (!buf || buf.byteLength < 24) return false;
+    try { return window.CdgDecoder.countGraphicsPackets(new Uint8Array(buf)) > 0; } catch (e) { return false; }
+}
+
+// Recheck a corrupt-marked track (Bruce, Dec 6 2026): a mark
+// just parrots whatever the zip reader threw, possibly during
+// a background prefetch, and until now nothing ever re-read
+// the file, so a transient read error or a reader limitation
+// branded a working file forever. The recheck performs a
+// FRESH FULL read from the drive (never the throttled
+// prefetch path that may have produced the mark): the archive
+// opens, both entries inflate in full, the mp3 header parses
+// and the cdg packets parse. While a karaoke track is on
+// stage the read paces itself in yielded slices between
+// phases, per the settled change-track rule (the playing
+// track has absolute priority); idle, it runs at full speed.
+// On success the mark is cleared entirely and written through
+// to the server library file like every other library write;
+// on failure the mark stays, with the reason refreshed, the
+// verdict reclassified, and lastCheckedAt stamped. Returns
+// true when the track reads clean.
+async function recheckCorruptedTrack(track) {
+    if (!track || !track.corrupted) return true;
+    const label = (track.artist ? track.artist + ' - ' : '') + track.title;
+    loadLog('track recheck start', label);
+    const pace = async () => { if (karaokeBusy()) await new Promise(r => setTimeout(r, 0)); };
+    let failure = null;
+    let resolved = null;
+    try {
+        await pace();
+        const file = await fileForTrack(track);
+        if (!file) {
+            failure = new Error('File is no longer on the drive.');
+        } else if (track.kind === 'cdg' && track.source === 'zip') {
+            let zip = null;
+            try { zip = await JSZip.loadAsync(file); } catch (e) { failure = e; }
+            if (zip) {
+                let aE = track.audioEntry ? zip.file(track.audioEntry) : null;
+                let cE = track.graphicsEntry ? zip.file(track.graphicsEntry) : null;
+                const matched = ResolveLib.findZipPairForTrack(Object.keys(zip.files), track);
+                if (matched && ResolveLib.zipPairMatchesTrack(matched, track)) {
+                    aE = zip.file(matched.audioEntry); cE = zip.file(matched.graphicsEntry);
+                    resolved = matched;
+                } else if ((!aE || !cE) && matched) {
+                    aE = zip.file(matched.audioEntry); cE = zip.file(matched.graphicsEntry);
+                    resolved = matched;
+                }
+                if (!aE || !cE) {
+                    failure = new Error('That zip has no mp3+cdg pair inside.');
+                } else {
+                    await pace();
+                    let audioBuf = null, cdgBuf = null;
+                    try {
+                        audioBuf = await aE.async('arraybuffer');
+                        await pace();
+                        cdgBuf = await cE.async('arraybuffer');
+                    } catch (e) { failure = e; }
+                    if (!failure && !mp3HeaderParses(audioBuf)) failure = new Error('The mp3 entry does not start with a readable audio header.');
+                    if (!failure && !cdgParses(cdgBuf)) failure = new Error('The cdg entry has no readable graphics packets.');
+                }
+            }
+        } else if (track.kind === 'cdg') {
+            const cdgFile = await siblingFile(track, track.graphicsPath);
+            if (!cdgFile) {
+                failure = new Error('The .cdg file next to the mp3 is missing.');
+            } else {
+                const audioBuf = await file.arrayBuffer();
+                await pace();
+                const cdgBuf = await cdgFile.arrayBuffer();
+                if (!mp3HeaderParses(audioBuf)) failure = new Error('The mp3 file does not start with a readable audio header.');
+                else if (!cdgParses(cdgBuf)) failure = new Error('The cdg file has no readable graphics packets.');
+            }
+        } else {
+            // No mark is ever set on a non-cdg track today; a
+            // full read of the file is the whole check if one
+            // ever appears.
+            await file.arrayBuffer();
+        }
+    } catch (e) {
+        failure = e;
+    }
+    if (!failure) {
+        if (resolved && (track.audioEntry !== resolved.audioEntry || track.graphicsEntry !== resolved.graphicsEntry)) {
+            track.audioEntry = resolved.audioEntry;
+            track.graphicsEntry = resolved.graphicsEntry;
+        }
+        delete track.corrupted;
+        track.zipUnverified = false;
+        try { await DB.putTrack(sanitiseTrack(track)); } catch (e) {}
+        pushTrackToServer(track);
+        bumpCatalogVersion();
+        markBackupDirty();
+        loadLog('track recheck passed', label + ': the file reads clean, the mark is cleared');
+        return true;
+    }
+    const reason = (failure && failure.message) ? failure.message : String(failure || 'unknown error');
+    const prev = track.corrupted || {};
+    track.corrupted = { at: prev.at || new Date().toISOString(), reason: String(reason).slice(0, 200), lastCheckedAt: new Date().toISOString() };
+    const kind = zipErrorKind(failure) || prev.kind;
+    if (kind) track.corrupted.kind = kind;
+    try { await DB.putTrack(sanitiseTrack(track)); } catch (e) {}
+    pushTrackToServer(track);
+    bumpCatalogVersion();
+    markBackupDirty();
+    loadLog('track recheck failed', label + ': ' + track.corrupted.reason);
+    return false;
+}
+
+// Recheck every marked track in the library, in order. The
+// per-track pacing keeps the whole sweep polite while a song
+// is on stage; it still finishes, just in yielded slices.
+async function recheckAllCorruptedTracks() {
+    const marked = state.library.filter(t => t.corrupted);
+    let cleared = 0;
+    for (const track of marked) {
+        if (await recheckCorruptedTrack(track)) cleared++;
+    }
+    if (marked.length) loadLog('track recheck all', cleared + ' of ' + marked.length + ' marks cleared');
+    return { total: marked.length, cleared };
 }
 
 // A zip track whose contents fail the lazy check at playback
@@ -5242,8 +5413,10 @@ async function searchLibrary(q) {
             (track.missing ? ' (missing from disk)' : '') +
             // v3.9.57: same corrupted marker as the change-file
             // dialog; the Add button stays enabled (it is only
-            // disabled for missing tracks).
-            (track.corrupted ? ' (corrupted zip)' : '');
+            // disabled for missing tracks). The unsupported-
+            // compression verdict says so instead of calling
+            // the file corrupt (see zipErrorKind).
+            (track.corrupted ? (track.corrupted.kind === 'unsupported-compression' ? ' (unsupported compression)' : ' (corrupted zip)') : '');
         // v3.9.52: the Album (the LYRX albm field: the disc, e.g.
         // SC10039) replaces the file-type badge in the library
         // list. The host tells karaoke creators apart by the
@@ -5257,6 +5430,26 @@ async function searchLibrary(q) {
         edit.type = 'button';
         edit.textContent = 'Edit';
         edit.addEventListener('click', () => openEdit(track));
+        // A marked track gets a Recheck button: one fresh full
+        // read of the file (recheckCorruptedTrack) either
+        // clears the mark or refreshes it with today's reason.
+        let recheck = null;
+        if (track.corrupted) {
+            recheck = document.createElement('button');
+            recheck.type = 'button';
+            recheck.textContent = 'Recheck';
+            recheck.title = (track.corrupted.reason || 'This zip failed to open or read') +
+                ' Recheck re-reads the file from the drive and clears the mark if it reads clean.';
+            recheck.addEventListener('click', async () => {
+                recheck.disabled = true;
+                recheck.textContent = 'Checking...';
+                const ok = await recheckCorruptedTrack(track);
+                setStatus(ok
+                    ? 'Recheck passed: ' + (track.artist ? track.artist + ' - ' : '') + track.title + ' reads clean, the mark is cleared.'
+                    : 'Recheck failed: ' + (track.artist ? track.artist + ' - ' : '') + track.title + ' is still marked. ' + (track.corrupted ? track.corrupted.reason : ''));
+                await searchLibrary();
+            });
+        }
         const add = document.createElement('button');
         add.type = 'button';
         add.textContent = 'Add';
@@ -5274,11 +5467,20 @@ async function searchLibrary(q) {
         li.appendChild(title);
         li.appendChild(badge);
         li.appendChild(edit);
+        if (recheck) li.appendChild(recheck);
         li.appendChild(add);
         list.appendChild(li);
     }
     $('libraryCount').textContent = total + ' tracks match' +
         (total > 100 ? ' (showing first 100)' : '');
+    // The Recheck All row shows only while the library holds
+    // at least one marked track, and counts them.
+    const markedCount = state.library.filter(t => t.corrupted).length;
+    const recheckRow = $('recheckAllRow');
+    if (recheckRow) {
+        recheckRow.style.display = markedCount ? '' : 'none';
+        $('recheckAllBtn').textContent = 'Recheck all marked tracks (' + markedCount + ')';
+    }
 }
 
 function openEdit(track) {
@@ -5286,8 +5488,34 @@ function openEdit(track) {
     $('editArtist').value = track.artist || '';
     $('editTitle').value = track.title || '';
     $('editAlbum').value = track.lyrxAlbum || '';
+    // A marked track shows its verdict and reason here, with
+    // the same Recheck the library row offers.
+    const corruptRow = $('editCorruptRow');
+    if (corruptRow) {
+        if (track.corrupted) {
+            corruptRow.style.display = '';
+            $('editCorruptInfo').textContent = corruptMarkSummary(track.corrupted);
+        } else {
+            corruptRow.style.display = 'none';
+        }
+    }
     $('editPanel').style.display = 'block';
     $('editPanel').scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+}
+
+// One-line human summary of a corrupted mark for the Edit
+// panel: the verdict (a genuine corruption, or the distinct
+// unsupported-compression case), when it was marked, the
+// reader's reason, and when a recheck last re-ran.
+function corruptMarkSummary(corrupted) {
+    if (!corrupted) return '';
+    const head = corrupted.kind === 'unsupported-compression'
+        ? 'Unsupported compression: this zip uses a compression method the player cannot read, so the file itself may be fine.'
+        : 'Marked corrupted.';
+    let out = head + (corrupted.at ? ' Marked ' + String(corrupted.at).slice(0, 10) + '.' : '');
+    if (corrupted.reason) out += ' Reader said: ' + corrupted.reason;
+    if (corrupted.lastCheckedAt) out += ' Last rechecked ' + String(corrupted.lastCheckedAt).slice(0, 10) + '.';
+    return out;
 }
 
 async function saveEdit() {
@@ -5640,6 +5868,14 @@ function syncBody() {
             return Object.assign({}, item, { filePath: track ? (track.lyrxPath || '') : '' });
         }),
         fillerOn: state.filler,
+        // Whether filler audio is actually sounding right now
+        // (the local deck, or a Spotify track playing: both
+        // sources). The dashboard's filler button keys off
+        // this, not the mode above: the mode persists across
+        // sessions, so a mode left on by a previous show made
+        // the dashboard offer "Stop filler" on first open
+        // while the room was silent (Bruce, Dec 6 2026).
+        fillerPlaying: !!(state.spotifyFillerPlaying || isFillerCurrent()),
         // v3.9.12: the dashboard filler controls read these on
         // every poll, so they always show the player's current
         // filler state (source, auto toggle, status, folder,
@@ -6047,13 +6283,18 @@ async function applyServerCommands(commands) {
     return acked;
 }
 
-// Singer requests no longer arrive here as a pending list:
-// the server direct-inserts them into the shared queue file
-// at submission (PR 1 of the queue redesign), and this player
-// adopts those rows on every poll (see adoptDirectInsertRows).
-// The inbox therefore carries no requests for the player; this
-// stub stays so the poll loop's shape and the test hook are
-// unchanged, and it acks nothing.
+// Singer requests arrive in the inbox poll as the venue's
+// New Requests holding pen (restored Dec 6, 2026): they wait
+// in the shared player state for the host, who accepts one
+// from the dashboard (picking its track there) or rejects it.
+// The player itself never adds a waiting request and never
+// acks one away: an entry leaves the pen only through the
+// dashboard's accept/dismiss, server-side. A song the host
+// accepts is written into the shared queue file by the
+// server, and this player adopts that row on the same poll
+// (see adoptDirectInsertRows). This stub stays so the poll
+// loop's shape and the test hook are unchanged, and it acks
+// nothing.
 async function applyServerRequests(requests) {
     return [];
 }
@@ -6368,7 +6609,7 @@ function pickerRowToTrack(row) {
         lyrxPitchKey: (row.key === undefined || row.key === null) ? '' : row.key,
         durationMs: (typeof row.timeMs === 'number') ? row.timeMs : -1,
         kind: row.kind || '',
-        corrupted: row.corrupted ? { reason: row.corruptedReason || '' } : undefined
+        corrupted: row.corrupted ? { reason: row.corruptedReason || '', kind: row.corruptedKind || undefined } : undefined
     };
 }
 
@@ -6558,7 +6799,12 @@ function renderChangeFileList(precomputed) {
             const badge = document.createElement('span');
             badge.className = 'corrupt-badge';
             badge.textContent = 'Corrupted';
+            // The unsupported-compression verdict gets its own
+            // badge word: the file may be fine, this reader
+            // cannot inflate its compression method.
+            if (track.corrupted.kind === 'unsupported-compression') badge.textContent = 'Unsupported';
             badge.title = (track.corrupted && track.corrupted.reason) || 'This zip failed to open or read';
+            if (track.corrupted.kind === 'unsupported-compression') badge.title = 'Unsupported compression: ' + badge.title;
             titleCell.appendChild(document.createTextNode(' '));
             titleCell.appendChild(badge);
         }
@@ -8733,6 +8979,36 @@ function wireUI() {
         });
     }
     $('editSaveBtn').addEventListener('click', saveEdit);
+    // Recheck (corrupt-mark recheck): the Edit panel's button
+    // re-reads the edited track's file; the library's Recheck
+    // All sweeps every marked track. Both repaint the library
+    // list afterwards so cleared badges disappear at once.
+    $('editRecheckBtn').addEventListener('click', async () => {
+        if (!editingTrackId) return;
+        const track = state.libraryById.get(editingTrackId);
+        if (!track || !track.corrupted) return;
+        const btn = $('editRecheckBtn');
+        btn.disabled = true;
+        const ok = await recheckCorruptedTrack(track);
+        btn.disabled = false;
+        if (ok) {
+            $('editCorruptRow').style.display = 'none';
+            setStatus('Recheck passed: ' + (track.artist ? track.artist + ' - ' : '') + track.title + ' reads clean, the mark is cleared.');
+        } else {
+            $('editCorruptInfo').textContent = corruptMarkSummary(track.corrupted);
+            setStatus('Recheck failed: ' + (track.artist ? track.artist + ' - ' : '') + track.title + ' is still marked. ' + (track.corrupted ? track.corrupted.reason : ''));
+        }
+        await searchLibrary();
+    });
+    $('recheckAllBtn').addEventListener('click', async () => {
+        const btn = $('recheckAllBtn');
+        btn.disabled = true;
+        const res = await recheckAllCorruptedTracks();
+        btn.disabled = false;
+        setStatus('Rechecked ' + res.total + ' marked track' + (res.total === 1 ? '' : 's') + ': ' +
+            res.cleared + ' cleared, ' + (res.total - res.cleared) + ' still marked.');
+        await searchLibrary();
+    });
     // v3.9.52: the queue row's pencil button (edit singer).
     $('editSingerSaveBtn').addEventListener('click', saveEditSinger);
     $('editSingerCancelBtn').addEventListener('click', () => {
@@ -9549,6 +9825,9 @@ async function init() {
             return true;
         },
         loadLibraryFromDb, searchLibrary, loadTrack,
+        // Corrupt-mark recheck: a fresh full read that clears
+        // or refreshes a mark (see recheckCorruptedTrack).
+        recheckCorruptedTrack, recheckAllCorruptedTracks, zipErrorKind,
         // v3.9.52: warm-up state for tests.
         warmUpPlayer, getWarmupInfo: () => warmupInfo, getWarmCache: () => warmCache,
         resolver: function () { return resolver; },
