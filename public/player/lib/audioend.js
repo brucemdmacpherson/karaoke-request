@@ -30,6 +30,21 @@
 // A buffer with no audible window at all (pure silence), or
 // one whose samples cannot be read (a test double without
 // channel data), reports null: undetermined, never a guess.
+//
+// The HEAD mirror (Dec 7, 2026, the stall-log enrichment):
+// computeAudioStart scans the same buffer from the START,
+// with the same -50 dBFS threshold and the same 50 ms
+// windows, for the first SUSTAINED sound: the moment the
+// music actually begins after the track's intentional
+// silent header (the title-card stretch, where the lyrics
+// display is already up but nothing sounds yet). "Sustained"
+// is what separates the music from a lone click or pop in
+// the header: a candidate window only counts when another
+// audible window starts within SUSTAIN_MS of it, or when it
+// sits inside the buffer's final SUSTAIN_MS (a track that
+// is all header until one last hit). The marker is refined
+// to the first sample above the threshold inside the
+// candidate window, exactly as the end refines to the last.
 (function (root, factory) {
     if (typeof module !== 'undefined' && module.exports) module.exports = factory();
     else root.KaraokeAudioEnd = factory();
@@ -62,6 +77,12 @@
     // audible length is under this has no room to stage and
     // skips the pre-load.
     var PRELOAD_LEAD_S = 10.0;
+    // Head detection only (computeAudioStart): a candidate
+    // first window is the music start only when the sound is
+    // sustained, meaning another audible window starts within
+    // this span of it. A shorter blip alone in the header (a
+    // click, a pop) is not the music starting.
+    var SUSTAIN_MS = 250;
 
     // Channel data from a real AudioBuffer (getChannelData) or
     // from a plain test double ({ channelData: [...] } or
@@ -154,6 +175,65 @@
         return null; // no audible audio anywhere in the buffer
     }
 
+    // The audio start of a decoded buffer:
+    //   { audioStartSec, durationSec, headSec }
+    // or null when it cannot be determined (no readable
+    // samples, no sample rate, or no audible audio at all).
+    // headSec is the length of the intentional silent header
+    // before the music, the head's mirror of tailSec; it is
+    // the same number as audioStartSec, named for its use.
+    function computeAudioStart(buffer) {
+        var sr = sampleRate(buffer);
+        var len = sampleLength(buffer);
+        var chans = channelCount(buffer);
+        if (!sr || !len || !chans) return null;
+        var durationSec = len / sr;
+        if (typeof buffer.duration === 'number' && isFinite(buffer.duration) && buffer.duration > 0) {
+            durationSec = buffer.duration;
+        }
+        var winSamples = Math.max(1, Math.round(sr * WINDOW_MS / 1000));
+        var winCount = Math.ceil(len / winSamples);
+        var sustainWins = Math.max(1, Math.round(SUSTAIN_MS / WINDOW_MS));
+        // Peak of every window, once: the sustain test looks
+        // ahead, and a few thousand window peaks is cheap.
+        var peaks = new Array(winCount);
+        for (var w = 0; w < winCount; w++) {
+            peaks[w] = peakInRange(buffer, chans, w * winSamples, Math.min(len, (w + 1) * winSamples));
+        }
+        // Walk windows from the start until one is audible
+        // AND sustained.
+        for (var c = 0; c < winCount; c++) {
+            if (peaks[c] <= THRESHOLD) continue;
+            var sustained = (winCount - 1 - c) < sustainWins;
+            for (var k = c + 1; !sustained && k < winCount && k - c <= sustainWins; k++) {
+                if (peaks[k] > THRESHOLD) sustained = true;
+            }
+            if (!sustained) continue; // a lone blip in the header, not the music
+            // The first sustained audible window: refine to
+            // its first sample above the threshold.
+            var start = c * winSamples;
+            var end = Math.min(len, start + winSamples);
+            var first = -1;
+            for (var ch = 0; ch < chans; ch++) {
+                var data = channelData(buffer, ch);
+                if (!data) continue;
+                for (var i = start; i < Math.min(end, data.length); i++) {
+                    var v = data[i];
+                    if (v < 0) v = -v;
+                    if (v > THRESHOLD) { if (first < 0 || i < first) first = i; break; }
+                }
+            }
+            if (first < 0) first = start; // unreachable in practice; stay safe
+            var audioStartSec = first / sr;
+            return {
+                audioStartSec: audioStartSec,
+                durationSec: durationSec,
+                headSec: audioStartSec
+            };
+        }
+        return null; // no audible audio anywhere in the buffer
+    }
+
     // Has playback reached the onset FIRE point (the audio
     // end minus FIRE_LEAD_S), and is the tail long enough for
     // the onset transition to replace the natural ending?
@@ -176,7 +256,9 @@
         MIN_TAIL_S: MIN_TAIL_S,
         FIRE_LEAD_S: FIRE_LEAD_S,
         PRELOAD_LEAD_S: PRELOAD_LEAD_S,
+        SUSTAIN_MS: SUSTAIN_MS,
         computeAudioEnd: computeAudioEnd,
+        computeAudioStart: computeAudioStart,
         onsetReached: onsetReached
     };
 });

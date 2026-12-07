@@ -473,6 +473,12 @@ test('player: a track missing both values is analysed once and the results persi
     try {
         const track = await seedTrack(engine, {});
         await engine.loadTrack(engine.state.queue.state.queue[0], true);
+        // Playback deferral (Dec 6, 2026): the pass now holds
+        // while the loaded song plays (pinned in
+        // tests/playback-deferral.test.js), so stop the song
+        // to let it run; the detection assertions below are
+        // unchanged.
+        engine.stopPlayback();
         assert.ok(await waitAnalysed(engine, track), 'the deferred pass ran');
         assert.ok(Math.abs(track.bpm - 120) <= 3, 'detected bpm ~120 saved, got ' + track.bpm);
         assert.strictEqual(track.bpmManual, false, 'a detected bpm is not flagged manual');
@@ -500,6 +506,9 @@ test('player: an imported pitch_key is never re-analyzed or overwritten', async 
         // The audio is in A; the import says C (4). The import wins.
         const track = await seedTrack(engine, { lyrxPitchKey: '4' });
         await engine.loadTrack(engine.state.queue.state.queue[0], true);
+        // Playback deferral (Dec 6, 2026): stop the song so
+        // the held pass can run, as in the test above.
+        engine.stopPlayback();
         assert.ok(await waitAnalysed(engine, track), 'the pass ran (for the missing bpm)');
         assert.strictEqual(String(track.lyrxPitchKey), '4', 'the imported key is untouched');
         assert.ok(Math.abs(track.bpm - 120) <= 3, 'the missing bpm was still filled, got ' + track.bpm);
@@ -514,6 +523,9 @@ test('player: a manual BPM wins over detection, and a manual key edit saves', as
         const track = await seedTrack(engine, {});
         assert.strictEqual(await engine.analysis.setManualBpm('t1', 95), true, 'manual bpm accepted');
         await engine.loadTrack(engine.state.queue.state.queue[0], true);
+        // Playback deferral (Dec 6, 2026): stop the song so
+        // the held pass can run, as in the tests above.
+        engine.stopPlayback();
         assert.ok(await waitAnalysed(engine, track), 'the pass ran (for the missing key)');
         assert.strictEqual(track.bpm, 95, 'the manual bpm was not replaced by the detected ~120');
         assert.strictEqual(track.bpmManual, true, 'still flagged manual');

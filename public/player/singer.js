@@ -474,7 +474,10 @@
             pendingTickerElapsed = null;
             return;
         }
-        bar.style.display = 'block';
+        // Dec 6, 2026: flex, not block, so the bar's
+        // align-items: center vertically centers the ticker
+        // line within the bar (see singer.html #tickerBar).
+        bar.style.display = 'flex';
         if (unit === lastTickerUnit) return;
         lastTickerUnit = unit;
         var elapsed = pendingTickerElapsed || 0;

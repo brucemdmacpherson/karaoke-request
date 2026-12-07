@@ -313,6 +313,13 @@
         <input type="search" id="librarySearch" placeholder="Search artist, title, or album..." autocomplete="off">
         <ul class="list" id="libraryList"></ul>
         <p class="hint" id="libraryCount"></p>
+        <!-- Corrupt-mark recheck: shown only while the library
+             holds marked tracks. One fresh full read per track
+             from the drive; marks that read clean are cleared. -->
+        <div class="row" id="recheckAllRow" style="display:none; margin-top:8px">
+            <button id="recheckAllBtn" type="button">Recheck all marked tracks</button>
+            <span class="hint">Re-reads every track marked corrupted or unsupported from the drive and clears the marks that read clean.</span>
+        </div>
         <!-- v3.9.52: Add to Karaoke Track DB. Pick files or a
              folder on the karaoke drive; the names are parsed
              and every song is shown for editing before it is
@@ -327,6 +334,10 @@
             <div class="field"><label>Artist <input type="text" id="editArtist"></label></div>
             <div class="field"><label>Title <input type="text" id="editTitle"></label></div>
             <div class="field"><label>Album <input type="text" id="editAlbum"></label></div>
+            <div class="field" id="editCorruptRow" style="display:none">
+                <span id="editCorruptInfo"></span>
+                <button id="editRecheckBtn" type="button">Recheck this file</button>
+            </div>
             <div class="row">
                 <button id="editSaveBtn" type="button" class="primary">Save</button>
                 <button id="editCancelBtn" type="button">Cancel</button>
@@ -713,6 +724,7 @@
 <script src="lib/lrc.js"></script>
 <script src="lib/ticker.js"></script>
 <script src="lib/loadlog.js"></script>
+<script src="lib/stallwatch.js"></script>
 <script src="lib/xml.js"></script>
 <script src="lib/search.js"></script>
 <script src="lib/picker.js"></script>

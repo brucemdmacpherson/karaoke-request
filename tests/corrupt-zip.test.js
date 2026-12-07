@@ -237,6 +237,7 @@ function makeWarmEngine(opts) {
     const sandbox = {
         console,
         JSZip: o.jszip,
+        Files: require(path.join(ROOT, 'public', 'player', 'lib', 'files.js')),
         ResolveLib: { findZipPairForTrack: () => null, zipPairMatchesTrack: () => false },
         DB: { putTrack: async (t) => { putTracks.push(t); } },
         fileForTrack: async () => { fileCalls++; return o.fileNull ? null : o.file; },
@@ -278,9 +279,33 @@ function makeWarmEngine(opts) {
         'const AudioEndLib = window.KaraokeAudioEnd || null;',
         'const AUDIO_END_MIN_TAIL_S = 1.0;',
         extractFn(APP_JS, 'clampSyncMs', false),
+        // sanitiseTrack heals a degraded record's routing
+        // through healTrackSource (round two); extract it and
+        // its file-name helper too, with the real Files lib in
+        // the sandbox above.
+        extractFn(APP_JS, 'trackFileName', false),
+        extractFn(APP_JS, 'healTrackSource', false),
         extractFn(APP_JS, 'sanitiseTrack', false),
+        // markTrackCorrupted now classifies the error through
+        // zipErrorKind (the unsupported-compression verdict);
+        // extract it too or the mark call throws in this engine.
+        extractFn(APP_JS, 'zipErrorKind', false),
         extractFn(APP_JS, 'markTrackCorrupted', true),
         extractFn(APP_JS, 'noteAudioEnd', false),
+        // The stall-log enrichment: buildWarmCache now also
+        // ends with noteAudioStart (the music-start marker
+        // rides the prefetch like the audio end). Extract it
+        // too; with AudioEndLib absent it is the same no-op
+        // noteAudioEnd is here.
+        extractFn(APP_JS, 'noteAudioStart', false),
+        // buildWarmCache opens zips through openZipArchive
+        // (the Deflate64 fallback helper); extract it and its
+        // loader too. This engine provides no window.zip, so
+        // the fallback is unavailable here and an
+        // unsupported-compression error would rethrow as-is;
+        // no case below produces one.
+        extractFn(APP_JS, 'loadZipJsFallback', false),
+        extractFn(APP_JS, 'openZipArchive', true),
         extractFn(APP_JS, 'buildWarmCache', true),
         'this.__warm = buildWarmCache; this.__san = sanitiseTrack;'
     ].join('\n');
@@ -357,8 +382,8 @@ test('picker surfaces carry the corrupted marker', async () => {
     assert.ok(SERVER_JS.includes('corrupted: !!t.corrupted'), 'the library-search row carries the flag to the dashboard picker');
     assert.ok(SERVER_JS.includes('corruptedReason'), 'the row carries the reason for the badge tooltip');
     assert.ok(ADMIN_HTML.includes('t.corrupted') && ADMIN_HTML.includes('Corrupted</span>'), 'the dashboard accept picker renders a Corrupted badge');
-    assert.strictEqual((APP_JS.match(/\(track\.corrupted \? ' \(corrupted zip\)' : ''\)/g) || []).length, 1,
-        'the library browser still suffixes the row (the change-file dialog moved to the badge, below)');
+    assert.ok(APP_JS.includes("track.corrupted.kind === 'unsupported-compression' ? ' (unsupported compression)' : ' (corrupted zip)'"),
+        'the library browser suffixes the row with the mark verdict: (unsupported compression) for that kind, (corrupted zip) otherwise (the change-file dialog uses the badge, below)');
     assert.ok(APP_JS.includes("badge.className = 'corrupt-badge'") && APP_JS.includes("badge.textContent = 'Corrupted'"),
         'the player change-file dialog shows the dashboard-style Corrupted badge (Dec 5, 2026 layout copy)');
     assert.ok(APP_JS.includes("Marked corrupted in the library."), 'the load path reports the mark in the status line');

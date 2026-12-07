@@ -352,7 +352,30 @@
         if (!resolver || !track._rel) return null;
         var parent = await resolver.listDir(track._rel.slice(0, -1));
         if (!parent) return null;
-        var entry = parent.get(String(fileName).toLowerCase());
+        // Same resolution as the player's siblingFile: the
+        // stored name first, then the sibling derived from the
+        // track's own mp3 (same folder, same stem, wanted
+        // extension, case-insensitive), so a record whose stored
+        // graphicsPath was lost still finds its .cdg here too.
+        var mp3Name = String(track._rel[track._rel.length - 1] || '');
+        var want = String(fileName || '').trim()
+            ? String(fileName)
+            : mp3Name.replace(/\.[^.]+$/, '.cdg');
+        var entry = parent.get(want.toLowerCase());
+        if (!entry || entry.kind !== 'file') {
+            var dot = want.lastIndexOf('.');
+            var ext = dot > 0 ? want.slice(dot).toLowerCase() : '.cdg';
+            var stem = mp3Name.replace(/\.[^.]+$/, '').toLowerCase();
+            entry = null;
+            if (stem) {
+                for (var candidate of parent.values()) {
+                    if (!candidate || candidate.kind !== 'file') continue;
+                    var cName = String(candidate.name || '');
+                    if (!cName.toLowerCase().endsWith(ext)) continue;
+                    if (cName.replace(/\.[^.]+$/, '').toLowerCase() === stem) { entry = candidate; break; }
+                }
+            }
+        }
         if (!entry || entry.kind !== 'file') return null;
         return entry.handle.getFile();
     }

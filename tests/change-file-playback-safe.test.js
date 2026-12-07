@@ -482,6 +482,7 @@ function makeWarmEngine(busy) {
     const sandbox = {
         console,
         JSZip: { loadAsync: async () => { throw new Error('not a zip path'); } },
+        Files: require(path.join(ROOT, 'public', 'player', 'lib', 'files.js')),
         ResolveLib: { findZipPairForTrack: () => null, zipPairMatchesTrack: () => false },
         DB: { putTrack: async () => {} },
         fileForTrack: async () => fakeFile,
@@ -502,9 +503,28 @@ function makeWarmEngine(busy) {
         'const AudioEndLib = window.KaraokeAudioEnd || null;',
         'const AUDIO_END_MIN_TAIL_S = 1.0;',
         extractFn(APP_JS, 'clampSyncMs', false),
+        // sanitiseTrack heals a degraded record's routing
+        // through healTrackSource (round two); extract it and
+        // its file-name helper too, with the real Files lib in
+        // the sandbox above.
+        extractFn(APP_JS, 'trackFileName', false),
+        extractFn(APP_JS, 'healTrackSource', false),
         extractFn(APP_JS, 'sanitiseTrack', false),
+        // markTrackCorrupted classifies through zipErrorKind,
+        // and buildWarmCache opens zips through
+        // openZipArchive; extract the helpers too (the warm
+        // track below is a loose pair, so neither runs here).
+        extractFn(APP_JS, 'zipErrorKind', false),
+        extractFn(APP_JS, 'loadZipJsFallback', false),
+        extractFn(APP_JS, 'openZipArchive', true),
         extractFn(APP_JS, 'markTrackCorrupted', true),
         extractFn(APP_JS, 'noteAudioEnd', false),
+        // The stall-log enrichment: buildWarmCache now also
+        // ends with noteAudioStart (the music-start marker
+        // rides the prefetch like the audio end). Extract it
+        // too; AudioEndLib is absent here, so it is the same
+        // no-op noteAudioEnd is in this engine.
+        extractFn(APP_JS, 'noteAudioStart', false),
         extractFn(APP_JS, 'buildWarmCache', true),
         'this.__warm = buildWarmCache;'
     ].join('\n');
