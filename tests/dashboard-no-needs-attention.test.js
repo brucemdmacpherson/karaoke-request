@@ -78,9 +78,11 @@ test('decideUnattachedPrompt fires once and latches (decision logic, no browser)
     const d = sandbox.__decide;
     assert.equal(d({ mode: '', playerPresent: false, promptLatched: false, hostInitiated: true }), 'prompt', 'unset + no player + unlatched fires');
     assert.equal(d({ mode: '', playerPresent: false, promptLatched: false, hostInitiated: false }), 'prompt', 'the singer-request case fires the prompt too');
-    assert.equal(d({ mode: '', playerPresent: false, promptLatched: true, hostInitiated: true }), 'none', 'latched: never again this unset period');
+    assert.equal(d({ mode: '', playerPresent: false, promptLatched: true, hostInitiated: true }), 'none', 'latched: never again this prompt period');
     assert.equal(d({ mode: 'dashboard', playerPresent: false, promptLatched: false, hostInitiated: true }), 'none', 'dashboard-only mode set: no prompt');
-    assert.equal(d({ mode: 'player', playerPresent: false, promptLatched: false, hostInitiated: true }), 'none', 'built-in mode set: no prompt');
+    assert.equal(d({ mode: 'player', playerPresent: false, promptLatched: false, hostInitiated: true }), 'prompt', 'built-in mode set with the player absent: the prompt fires (Dec 7, 2026 live failure)');
+    assert.equal(d({ mode: 'player', playerPresent: false, promptLatched: true, hostInitiated: false }), 'none', 'built-in mode but latched: no second prompt this period');
+    assert.equal(d({ mode: 'player', playerPresent: true, promptLatched: false, hostInitiated: false }), 'none', 'built-in mode with the player present: no prompt');
     assert.equal(d({ mode: '', playerPresent: true, promptLatched: false, hostInitiated: true }), 'none', 'a fresh heartbeat means the player is there: no prompt');
 });
 

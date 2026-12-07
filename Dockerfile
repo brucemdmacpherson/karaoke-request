@@ -6,7 +6,7 @@
 # docker-entrypoint.sh copies the code into /app on every start (data is
 # never touched), so rebuilding the image updates the app and keeps data.
 # The entrypoint requires a writable mount at /app.
-FROM node:22-alpine
+FROM node:24-alpine
 
 ENV NODE_ENV=production \
     NODE_PATH=/opt/dist/node_modules
