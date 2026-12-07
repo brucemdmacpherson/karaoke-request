@@ -5449,6 +5449,14 @@ function syncBody() {
             return Object.assign({}, item, { filePath: track ? (track.lyrxPath || '') : '' });
         }),
         fillerOn: state.filler,
+        // Whether filler audio is actually sounding right now
+        // (the local deck, or a Spotify track playing: both
+        // sources). The dashboard's filler button keys off
+        // this, not the mode above: the mode persists across
+        // sessions, so a mode left on by a previous show made
+        // the dashboard offer "Stop filler" on first open
+        // while the room was silent (Bruce, Dec 6 2026).
+        fillerPlaying: !!(state.spotifyFillerPlaying || isFillerCurrent()),
         // v3.9.12: the dashboard filler controls read these on
         // every poll, so they always show the player's current
         // filler state (source, auto toggle, status, folder,

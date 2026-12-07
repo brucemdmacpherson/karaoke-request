@@ -232,8 +232,10 @@
                  player's synced state for the active venue,
                  refreshed every 10 seconds. This panel is the
                  operator control surface for the whole show:
-                 playback, pitch, add songs, rotation, filler,
-                 ticker, and the queue. The player itself is a
+                 add songs, rotation, filler, ticker, and the
+                 queue (playback controls live in the player tab
+                 itself; the dashboard's Play / Pause / Pitch
+                 buttons were removed Dec 6, 2026). The player itself is a
                  Chrome tab served by this server (/player/): it
                  reads the karaoke folder and the LYRX database
                  straight from the Mac's drive, plays the songs,
@@ -300,17 +302,17 @@
                             <p id="playerFillerStatus" class="text-xs text-gray-500"></p>
                         </div>
                         <div>
-                            <div class="flex flex-wrap items-center gap-2 mb-3">
-                                <button data-pc onclick="playerCommand('resume')" class="px-4 py-2 bg-green-600 hover:bg-green-500 text-white rounded-lg font-bold text-sm shadow-sm disabled:opacity-40">▶️ Play</button>
-                                <button data-pc onclick="playerCommand('pause')" class="px-4 py-2 bg-amber-500 hover:bg-amber-600 text-white rounded-lg font-bold text-sm shadow-sm disabled:opacity-40">⏸️ Pause</button>
-                                <span class="text-sm text-gray-500 ml-2">Pitch:</span>
-                                <button data-pc onclick="playerPitchStep(-1)" class="px-3 py-2 bg-gray-200 hover:bg-gray-300 text-gray-800 rounded-lg font-bold text-sm disabled:opacity-40">-</button>
-                                <span id="playerPitchLabel" class="text-sm font-bold text-gray-800 w-8 text-center">0</span>
-                                <button data-pc onclick="playerPitchStep(1)" class="px-3 py-2 bg-gray-200 hover:bg-gray-300 text-gray-800 rounded-lg font-bold text-sm disabled:opacity-40">+</button>
-                                <span id="playerLastSeen" class="text-xs text-gray-400 ml-auto"></span>
-                            </div>
+                            <!-- Playback controls (Play / Pause /
+                                 Pitch) removed at Bruce's direction
+                                 (Dec 6, 2026): they only did anything
+                                 with the player tab open, and the
+                                 player keeps its own. Start Next
+                                 Rotation and the Now Playing line
+                                 stay: the dashboard still runs the
+                                 show's rotation from here. -->
                             <div class="flex flex-wrap items-center gap-2 mb-4">
                                 <button data-pc onclick="playerCommand('rotation-next')" class="px-3 py-2 bg-purple-600 hover:bg-purple-500 text-white rounded-lg font-bold text-sm shadow-sm disabled:opacity-40">▶️ Start Next Rotation</button>
+                                <span id="playerLastSeen" class="text-xs text-gray-400 ml-auto"></span>
                             </div>
                             <div id="playerNowPlaying" class="mb-4"></div>
                         </div>
@@ -3551,6 +3553,42 @@
         // failed to start).
         let playerFillerStarting = false;
         let playerFillerStartingPolls = 0;
+        // Whether filler audio is actually sounding in the
+        // player right now, as the dashboard learns it from the
+        // poll. The player reports it as fillerPlaying, with
+        // both sources folded into the one flag (the local deck
+        // sounding, or a Spotify track playing). fillerOn is
+        // only the persisted filler MODE, which a previous show
+        // can leave on: keying the button off the mode made
+        // every first open of the dashboard offer "Stop filler"
+        // while the room was silent (Bruce, Dec 6 2026). An
+        // older player build reports no fillerPlaying; fall
+        // back to the mode there, the best it can say.
+        function fillerIsPlaying(data) {
+            if (!data) return false;
+            if (data.fillerPlaying !== undefined) return !!data.fillerPlaying;
+            return !!data.fillerOn;
+        }
+        // The filler button's view for one poll, kept pure so
+        // it can be tested without a browser: playing -> Stop;
+        // a start in flight -> Starting until the playing state
+        // confirms it, or a few polls pass (then recover to
+        // Start, so the button never sticks on Starting when
+        // the filler failed to start); anything else -> Start.
+        function decideFillerButton(input) {
+            const online = !!input.online;
+            if (fillerIsPlaying(input.data)) {
+                return { label: '⏹️ Stop filler', disabled: !online, starting: false, startingPolls: 0 };
+            }
+            if (input.starting) {
+                const polls = (input.startingPolls || 0) + 1;
+                if (polls >= 3) {
+                    return { label: '🎵 Start filler', disabled: !online, starting: false, startingPolls: 0 };
+                }
+                return { label: '⏳ Starting filler', disabled: true, starting: true, startingPolls: polls };
+            }
+            return { label: '🎵 Start filler', disabled: !online, starting: false, startingPolls: 0 };
+        }
         function scrollToPlayerPanel() { document.getElementById('playerPanel').scrollIntoView({ behavior: 'smooth', block: 'start' }); }
         function setPlayerControlsDisabled(disabled) {
             document.querySelectorAll('#playerPanelLinked [data-pc]').forEach(el => { el.disabled = disabled; });
@@ -3724,37 +3762,19 @@
             document.getElementById('playerLastSeen').innerText = data.lastSeen
                 ? 'Last seen ' + new Date(data.lastSeen).toLocaleTimeString()
                 : 'Player has not synced yet';
-            const pitch = data.pitch || 0;
-            document.getElementById('playerPitchLabel').innerText = pitch > 0 ? '+' + pitch : String(pitch);
-            const fillerOn = !!data.fillerOn;
-            // v3.9.35: the filler button is poll-driven, except
-            // while a start is in flight (playerToggleFiller sets
-            // "Starting" on click). Filler confirmed on: show
-            // "Stop filler", enabled. Still off after a few polls
-            // since the start: the filler did not start, so
-            // recover to "Start filler" instead of sticking.
+            const fillerPlayingNow = fillerIsPlaying(data);
+            // The filler button is poll-driven, except while a
+            // start is in flight (playerToggleFiller sets
+            // "Starting" on click). It keys off the filler
+            // actually sounding (fillerPlaying), not the
+            // persisted mode: see decideFillerButton.
             const fillerBtn = document.getElementById('playerFillerBtn');
-            if (fillerOn) {
-                playerFillerStarting = false;
-                playerFillerStartingPolls = 0;
-                fillerBtn.innerText = '⏹️ Stop filler';
-                fillerBtn.disabled = !online;
-            } else if (playerFillerStarting) {
-                playerFillerStartingPolls += 1;
-                if (playerFillerStartingPolls >= 3) {
-                    playerFillerStarting = false;
-                    playerFillerStartingPolls = 0;
-                    fillerBtn.innerText = '🎵 Start filler';
-                    fillerBtn.disabled = !online;
-                } else {
-                    fillerBtn.innerText = '⏳ Starting filler';
-                    fillerBtn.disabled = true;
-                }
-            } else {
-                fillerBtn.innerText = '🎵 Start filler';
-                fillerBtn.disabled = !online;
-            }
-            document.getElementById('playerFillerState').innerText = fillerOn ? 'Filler music is on.' : 'Filler music is off.';
+            const fb = decideFillerButton({ data, starting: playerFillerStarting, startingPolls: playerFillerStartingPolls, online });
+            playerFillerStarting = fb.starting;
+            playerFillerStartingPolls = fb.startingPolls;
+            fillerBtn.innerText = fb.label;
+            fillerBtn.disabled = fb.disabled;
+            document.getElementById('playerFillerState').innerText = fillerPlayingNow ? 'Filler music is on.' : 'Filler music is off.';
             // v3.9.12: filler controls (left half). The source
             // selector, playlist picker, and auto toggle are only
             // written when the host is not touching them, so a poll
@@ -3799,7 +3819,7 @@
                 document.getElementById('playerFillerVolumeLabel').innerText = Math.round(fillerVol * 100) + '%';
             }
             document.getElementById('playerFillerStatus').innerText = data.fillerStatus ||
-                (fillerOn ? 'Filler music is on.' : 'Filler music is off.');
+                (fillerPlayingNow ? 'Filler music is on.' : 'Filler music is off.');
             const np = (data.queue || []).find(q => String(q.queueId) === String(data.nowPlaying));
             document.getElementById('playerNowPlaying').innerHTML = np
                 ? '<div class="p-3 bg-indigo-50 border border-indigo-200 rounded-lg text-sm"><span class="font-bold text-indigo-800">Now playing: </span>' + escapeHTML(np.title) + ' - ' + escapeHTML(np.artist) + ' <span class="text-gray-500">(' + escapeHTML(np.singer || '') + ')</span></div>'
@@ -3857,8 +3877,7 @@
         }
         // Sends one command to the player via the server queue.
         // `extra` carries the command payload (filler,
-        // pause-singer, ticker, ...). Play is resume:
-        // there is no separate 'play' command type. Returns
+        // pause-singer, ticker, ...). Returns
         // whether the server accepted the command, so a caller
         // (v3.9.35: the filler toggle) can undo its optimistic
         // button state at once when the command never went out.
@@ -3879,10 +3898,6 @@
                 return false;
             }
         }
-        function playerPitchStep(delta) {
-            const current = playerPanelState ? (playerPanelState.pitch || 0) : 0;
-            playerCommand('set-pitch', Math.max(-5, Math.min(5, current + delta)));
-        }
         // v3.9.35: starting the filler shows the click at once.
         // The button goes to "Starting" and is disabled before
         // the command round-trips; the poll (loadPlayerPanel)
@@ -3891,7 +3906,7 @@
         // comes on. A command the server rejects restores the
         // button at once instead of waiting out the polls.
         async function playerToggleFiller() {
-            const on = !(playerPanelState && playerPanelState.fillerOn);
+            const on = !fillerIsPlaying(playerPanelState);
             if (!on) {
                 playerCommand('filler', undefined, { on });
                 return;
