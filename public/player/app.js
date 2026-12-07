@@ -33,6 +33,7 @@ const Waveform = window.KaraokeWaveform;
 const AudioEndLib = window.KaraokeAudioEnd || null;
 const AddTracks = window.KaraokeAddTracks;
 const AnalysisLib = window.KaraokeAnalysis || null;
+const StallWatchLib = window.KaraokeStallWatch || null;
 
 // --- state -------------------------------------------------------------
 const state = {
@@ -2697,6 +2698,16 @@ function pausePlayback() {
     videoEl.pause();
     updatePlayButton();
     broadcastState();
+    // Playback deferral (Dec 6, 2026): the stage just went
+    // quiet (pause, and stop / track end both route through
+    // here), so any library upserts held during the song can
+    // land now. Fire-and-forget: the flush re-checks that no
+    // song is playing before it starts.
+    flushDeferredLibraryUpserts().catch(() => {});
+    // Same moment for BPM/key analysis passes held during
+    // the song: each held run re-checks the stage itself, so
+    // this is a no-op if a new song has already started.
+    flushDeferredAnalysis();
 }
 
 function seekTo(t) {
@@ -2938,9 +2949,62 @@ function checkCdgData(current) {
 // there was no way to see which step ate the time; this is the
 // instrumentation that shows it. Never throws.
 function loadLog(event, detail) {
+    // The stall watch (below) attributes a freeze to whatever
+    // the player logged most recently, so every entry but the
+    // stall line itself refreshes the activity marker.
+    if (event !== 'playback stall') {
+        lastPlayerActivity = { event: event, at: Date.now() };
+    }
     try {
         if (window.KaraokeLoadLog) window.KaraokeLoadLog.log(event, detail || '');
     } catch (e) {}
+}
+
+// --- playback stall watch (Dec 6, 2026) -----------------------
+// The karaoke path runs through a ScriptProcessorNode (the
+// SoundTouch pitch pipe), so its audio callback lives on the
+// main thread: any main-thread block longer than one processor
+// buffer (~93 ms) starves the output and the room hears a
+// digital-zero gap, even with the track fully decoded in
+// memory. Bruce's session-3 recording held two such gaps
+// (0.17 s, 0.14 s) that aligned with nothing in the log. This
+// watch samples the consumed position (currentPosition, which
+// only advances when the audio callback pulls the pipeline)
+// against the wall clock from tick() and from the hidden-tab
+// interval, and logs a "playback stall" line with the stall
+// size, the song position, and the most recent logged activity
+// whenever the drift grows past the threshold, so the next
+// gap is attributable from the log alone. Sampling is two
+// clock reads and a compare; the watch never touches the
+// audio path itself.
+let lastPlayerActivity = null;
+const stallWatch = StallWatchLib ? StallWatchLib.create({ thresholdMs: 100 }) : null;
+let stallWatchArmedFor = null; // the current-track object the watch is baselined on
+
+function samplePlaybackStall() {
+    if (!stallWatch) return;
+    const c = state.current;
+    if (!state.playing || !c || !c.audioBuffer || isFillerCurrent()) {
+        stallWatch.reset();
+        stallWatchArmedFor = null;
+        return;
+    }
+    if (stallWatchArmedFor !== c) {
+        stallWatch.reset();
+        stallWatchArmedFor = c;
+    }
+    const hit = stallWatch.sample(performance.now(), currentPosition() * 1000);
+    if (!hit) return;
+    const act = lastPlayerActivity;
+    const actText = act
+        ? act.event + ' (' + Math.max(0, Date.now() - act.at) + 'ms before the sample)'
+        : 'none logged';
+    loadLog('playback stall',
+        'stallMs=' + Math.round(hit.stallMs) +
+        '; position=' + currentPosition().toFixed(1) + 's' +
+        '; track=' + (c.artist ? c.artist + ' - ' : '') + c.title +
+        '; last activity: ' + actText +
+        (state.loadingQueueId ? '; a track load is in flight' : ''));
 }
 
 // Filler diagnostics (2026-12-05): Bruce asked for the load log
@@ -3715,6 +3779,63 @@ async function adoptLibraryUpserts(records) {
     return ids;
 }
 
+// --- playback deferral of library upserts (Dec 6, 2026) -------
+// Adopting a batch is not free: a changed record means an
+// IndexedDB write per record and, on any change, an
+// indexLibrary() pass that rebuilds the search haystack for
+// every one of the ~373k library records, on the main thread
+// the ScriptProcessor audio callback also lives on. Mid-song
+// adoptions are therefore held while a karaoke song plays
+// (Bruce's standing rule: the playing track has absolute
+// priority) and flushed when the stage clears. Held records
+// are NOT acked: the server keeps them in its pending queue
+// and redelivers them on the next poll, where the stamp check
+// in adoptLibraryUpserts finds them already current and the
+// normal path acks them, so deferral can delay a record by at
+// most the rest of the current song and can never lose one
+// (a closed tab simply never adopted them, and they arrive
+// again next boot). Commands and singer requests are NOT
+// deferred: they are the show running, not background work.
+let deferredLibraryUpserts = [];
+let deferredUpsertFlushRunning = false;
+
+async function adoptOrDeferLibraryUpserts(records, source) {
+    if (!Array.isArray(records) || !records.length) return [];
+    if (!karaokeSongPlaying()) return adoptLibraryUpserts(records);
+    const byId = new Map();
+    for (const held of deferredLibraryUpserts) byId.set(String(held.id), held);
+    for (const raw of records) {
+        if (raw && raw.id) byId.set(String(raw.id), raw);
+    }
+    deferredLibraryUpserts = Array.from(byId.values());
+    loadLog('library upsert deferred',
+        records.length + ' record(s) held until the song ends (' + deferredLibraryUpserts.length +
+        ' now held); source=' + (source || 'inbox'));
+    return [];
+}
+
+async function flushDeferredLibraryUpserts() {
+    if (deferredUpsertFlushRunning) return;
+    if (!deferredLibraryUpserts.length) return;
+    if (karaokeSongPlaying()) return;
+    deferredUpsertFlushRunning = true;
+    const batch = deferredLibraryUpserts;
+    deferredLibraryUpserts = [];
+    try {
+        await adoptLibraryUpserts(batch);
+        loadLog('library upsert flush', batch.length + ' deferred record(s) adopted now the stage is clear');
+    } catch (e) {
+        // Adoption is best-effort per record and does not
+        // throw in practice; if it ever does, put the batch
+        // back rather than dropping records on the floor (the
+        // server redelivery would still recover them, but the
+        // local library should not have to wait for it).
+        deferredLibraryUpserts = batch.concat(deferredLibraryUpserts);
+    } finally {
+        deferredUpsertFlushRunning = false;
+    }
+}
+
 async function pushTrackToServer(track) {
     try {
         if (!track || !track.id) return;
@@ -3807,6 +3928,21 @@ function trackHasKey(track) {
     return isFinite(n) && n >= 1 && n <= 12;
 }
 
+// Analysis passes held by the playback deferral in
+// maybeAnalyseTrack, flushed when the stage clears (the
+// pause/stop funnel in pausePlayback, the same point that
+// flushes deferred library upserts). Each held run re-checks
+// the stage itself, so flushing is always safe: if a new song
+// has already started, the run simply holds again.
+const deferredAnalysisRuns = new Set();
+
+function flushDeferredAnalysis() {
+    if (!deferredAnalysisRuns.size) return;
+    const pending = Array.from(deferredAnalysisRuns);
+    deferredAnalysisRuns.clear();
+    for (const run of pending) run();
+}
+
 function maybeAnalyseTrack(track, audioBuffer) {
     if (!AnalysisLib || !track || !audioBuffer) return;
     if (trackHasBpm(track) && trackHasKey(track)) return;
@@ -3816,7 +3952,41 @@ function maybeAnalyseTrack(track, audioBuffer) {
     if (track.autoAnalysed && trackAnalysisVersion(track) >= ANALYSIS_DETECTOR_VERSION) return;
     if (analysisInFlight.has(track.id)) return;
     analysisInFlight.add(track.id);
+    let analysisDeferLogged = false;
+    let analysisStarted = false;
     const run = async () => {
+        // Playback deferral (Dec 6, 2026): analyse() is one
+        // synchronous pass over the whole decoded buffer, and
+        // the requestIdleCallback timeout used to force it to
+        // run mid-song on a busy machine, on the same main
+        // thread as the ScriptProcessor audio callback. While
+        // a karaoke song plays, hold the pass: it is flushed
+        // the moment the stage clears (pausePlayback), with a
+        // one-second re-check as backstop for any clear path
+        // that bypasses that funnel; BPM and key are display
+        // metadata, never worth a stutter. The id stays in
+        // analysisInFlight across the hold, so no duplicate
+        // pass is ever scheduled. The backstop timer is
+        // unref'd where the platform supports it (Node test
+        // harnesses): a held pass is background work and must
+        // never keep a process alive on its own.
+        if (karaokeSongPlaying()) {
+            if (!analysisDeferLogged) {
+                analysisDeferLogged = true;
+                loadLog('track analysis deferred', 'a song is on stage; track=' +
+                    (track.artist ? track.artist + ' - ' : '') + track.title);
+            }
+            deferredAnalysisRuns.add(run);
+            const recheck = setTimeout(() => { run(); }, 1000);
+            if (recheck && typeof recheck.unref === 'function') recheck.unref();
+            return;
+        }
+        deferredAnalysisRuns.delete(run);
+        // The stage-clear flush and a backstop re-check can
+        // both reach this point for the same held pass; the
+        // pass itself must still run only once.
+        if (analysisStarted) return;
+        analysisStarted = true;
         try {
             let result = null;
             try { result = AnalysisLib.analyse(audioBuffer); } catch (e) { result = null; }
@@ -4039,6 +4209,21 @@ function finishLoad(current, autoplay) {
     decoder.reset();
     lastCdgPacket = 0;
     decoder.render(cdgCtx);
+    // Playback memory residency (Dec 6, 2026): the load fully
+    // decoded this track's audio into an in-memory AudioBuffer
+    // before this point, and that buffer is what every start,
+    // seek and resume plays from for the life of the track:
+    // nothing is streamed, re-read or re-decoded while a song
+    // plays. The line states the residency (and its size) in
+    // the log so a future stutter report can rule the file
+    // path in or out at a glance.
+    if (current.audioBuffer) {
+        const approxMB = (current.audioBuffer.length || 0) * (current.audioBuffer.numberOfChannels || 0) * 4 / 1048576;
+        loadLog('playback memory resident',
+            'decoded buffer held in memory for the life of the track; duration=' +
+            current.audioBuffer.duration.toFixed(2) + 's; channels=' + (current.audioBuffer.numberOfChannels || 0) +
+            '; sampleRate=' + current.audioBuffer.sampleRate + '; approxMB=' + approxMB.toFixed(1));
+    }
     loadLog('first frame rendered', 'the stage painted its first frame for this track');
     if (current.kind === 'video') {
         cdgCanvas.style.display = 'none';
@@ -4270,6 +4455,12 @@ function tick() {
     const c = state.current;
     if (c) {
         const pos = currentPosition();
+        // Playback stall watch: sample the consumed position
+        // against the wall clock (see samplePlaybackStall).
+        // Called on every tick, playing or not, so a pause
+        // disarms the watch instead of reading as a stall when
+        // playback resumes.
+        samplePlaybackStall();
         if (state.playing) {
             if (c.kind === 'cdg' && c.cdgData) {
                 const target = Math.floor(graphicsPositionSeconds(pos) * decoder.packetsPerSecond);
@@ -7979,7 +8170,7 @@ async function initServerLink() {
             // backup snapshot is built, so a record published
             // while this player was open (or while it was
             // offline) is in the local library in this round.
-            const libraryUpsertIds = await adoptLibraryUpserts(inbox.libraryUpserts || []);
+            const libraryUpsertIds = await adoptOrDeferLibraryUpserts(inbox.libraryUpserts || [], 'inbox');
             const commandIds = await applyServerCommands(inbox.commands || []);
             const requestIds = await applyServerRequests(inbox.requests || []);
             return { requestIds: requestIds, commandIds: commandIds, libraryUpsertIds: libraryUpsertIds };
@@ -7994,7 +8185,7 @@ async function initServerLink() {
             // locally at once, so the next snapshot carries
             // them from this player too.
             if (Array.isArray(preservedTracks) && preservedTracks.length) {
-                adoptLibraryUpserts(preservedTracks).catch(() => {});
+                adoptOrDeferLibraryUpserts(preservedTracks, 'backup push').catch(() => {});
             }
             if (version === state.backupVersion) state.backupDirty = false;
             DB.setMeta('backupPushedAt', new Date().toISOString()).catch(() => {});
@@ -9335,7 +9526,7 @@ async function init() {
     // so a song that crosses 90% in a hidden tab is still
     // marked sung on time instead of waiting for the tab to
     // become visible again.
-    if (!silenceCheckTimer) silenceCheckTimer = setInterval(() => { checkSilenceCutover(); autoMarkSungAt90(); }, SILENCE_CHECK_MS);
+    if (!silenceCheckTimer) silenceCheckTimer = setInterval(() => { checkSilenceCutover(); autoMarkSungAt90(); samplePlaybackStall(); }, SILENCE_CHECK_MS);
     // The trailing-silence onset check rides the same 500 ms
     // cadence for a hidden tab (tick covers the visible one),
     // and the filler pre-load window check rides with it.
@@ -9374,6 +9565,12 @@ async function init() {
         // Tempo + key auto-detection (lib/analysis.js).
         analysis: { analyse: (buf) => AnalysisLib ? AnalysisLib.analyse(buf) : null, maybeAnalyseTrack, setManualBpm, setManualKey, setManualAudioEnd, clearManualAudioEnd, trackHasBpm, trackHasKey },
         isFillerCurrent, onTrackEnded, karaokeSongPlaying,
+        // Playback stutter hardening (Dec 6, 2026): the upsert
+        // deferral and the stall watch, so tests can drive a
+        // mid-song inbox delivery and a frozen pipeline.
+        adoptOrDeferLibraryUpserts, flushDeferredLibraryUpserts,
+        getDeferredLibraryUpserts: () => deferredLibraryUpserts.slice(),
+        samplePlaybackStall, getStallWatch: () => stallWatch,
         // v3.9.29: silence / dead-air cutover.
         checkSilenceCutover, onSilenceCutover, fillerLooksStartable,
         // Trailing-silence onset transition (lib/audioend.js).

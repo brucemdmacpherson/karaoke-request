@@ -266,9 +266,9 @@ test('wiring: the player adopts inbox upserts and backup-preserved records', () 
     const body = adopt.slice(0, adopt.indexOf('\n}\n'));
     assert.ok(body.includes('DB.putTrack'), 'adoption writes the record to IndexedDB (the playback library)');
     assert.ok(body.includes('markBackupDirty()'), 'adoption marks the backup dirty, so the next snapshot carries the record');
-    assert.ok(APP_JS.includes('adoptLibraryUpserts(inbox.libraryUpserts || [])'), 'the inbox handler adopts delivered records');
+    assert.ok(APP_JS.includes('adoptOrDeferLibraryUpserts(inbox.libraryUpserts || [], \'inbox\')'), 'the inbox handler adopts delivered records (through the playback deferral gate)');
     assert.ok(APP_JS.includes('libraryUpsertIds: libraryUpsertIds'), 'the inbox handler returns the ids for the ack');
-    assert.ok(APP_JS.includes('adoptLibraryUpserts(preservedTracks)'), 'a backup push adopts the records the server preserved');
+    assert.ok(APP_JS.includes('adoptOrDeferLibraryUpserts(preservedTracks, \'backup push\')'), 'a backup push adopts the records the server preserved (through the playback deferral gate)');
     assert.ok(SERVERLINK_JS.includes('libraryUpsertIds: libIds'), 'the link posts the upsert ack');
     assert.ok(SERVERLINK_JS.includes('preservedTracks'), 'the link surfaces preserved records from the backup response');
 });
