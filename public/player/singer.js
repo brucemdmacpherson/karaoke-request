@@ -103,6 +103,74 @@
     function updatePlayingClass() {
         document.body.classList.toggle('playing-visual', !!(playing && hasVisual()));
     }
+    // --- title card fit -------------------------------------------------
+    // The title card is #singerName + #songTitle (see singer.html).
+    // Their base sizes are viewport-relative, so a long
+    // artist/title, custom title card, or singer name wraps to
+    // more lines than the content area (above all the short
+    // embedded preview frame) has room for and overflows it
+    // (Dec 6-7, 2026: "Bop To The Top" in the dashboard preview).
+    // Measure-and-shrink: reset to the base sizes, measure the
+    // rendered card against the content area, and shrink both
+    // lines by the pure ratio from lib/titlecard.js, re-measuring
+    // until it fits (wrapping is not linear in font size, so one
+    // computed step is not trusted on its own). The loop is
+    // bounded (8 passes, TitleCard's pixel floor) and a card that
+    // already fits keeps scale 1: no inline size is set and it
+    // renders exactly as before. Runs on this page only, which is
+    // both surfaces (singer window and embedded preview mirror).
+    function computedFontPx(el) {
+        try {
+            if (!window.getComputedStyle) return 0;
+            var v = parseFloat(window.getComputedStyle(el).fontSize);
+            return (isFinite(v) && v > 0) ? v : 0;
+        } catch (e) { return 0; }
+    }
+    function fitTitleCard() {
+        var TC = window.TitleCard;
+        var nameEl = $('singerName');
+        var titleEl = $('songTitle');
+        var content = $('content');
+        if (!nameEl || !titleEl) return;
+        // Always reset first, even without the lib: a previous
+        // song's shrink must never carry into the next card.
+        nameEl.style.fontSize = '';
+        titleEl.style.fontSize = '';
+        if (!TC || !content) return;
+        if (!nameEl.textContent && !titleEl.textContent) return;
+        for (var iter = 0; iter < 8; iter++) {
+            var availW = content.clientWidth || 0;
+            var availH = content.clientHeight || 0;
+            if (!(availW > 0) || !(availH > 0)) return;
+            // Audio tracks share the content area with the lyrics
+            // box below the card; reserve its rendered height.
+            var lyricsBox = $('lyricsBox');
+            if (lyricsBox && lyricsBox.style.display !== 'none' && lyricsBox.clientHeight > 0) {
+                availH -= lyricsBox.clientHeight;
+            }
+            if (availH <= 0) return;
+            var lineW = Math.min(
+                nameEl.clientWidth || availW,
+                titleEl.clientWidth || availW);
+            var neededW = Math.max(nameEl.scrollWidth || 0, titleEl.scrollWidth || 0);
+            var neededH = (nameEl.clientHeight || 0) + (titleEl.clientHeight || 0);
+            var scale = TC.fitScale(neededW, lineW, neededH, availH);
+            if (scale >= 1) return;
+            var namePx = computedFontPx(nameEl);
+            var titlePx = computedFontPx(titleEl);
+            if (!namePx && !titlePx) return;
+            var changed = false;
+            if (namePx) {
+                var nextName = TC.scaledSize(namePx, scale);
+                if (nextName > 0 && nextName < namePx) { nameEl.style.fontSize = nextName + 'px'; changed = true; }
+            }
+            if (titlePx) {
+                var nextTitle = TC.scaledSize(titlePx, scale);
+                if (nextTitle > 0 && nextTitle < titlePx) { titleEl.style.fontSize = nextTitle + 'px'; changed = true; }
+            }
+            if (!changed) return; // at the floor: as small as it gets
+        }
+    }
     // --- local clock -----------------------------------------------------
     // BC state messages arrive on operator actions, not continuously,
     // so the singer window keeps its own clock: wall time since the
@@ -427,6 +495,7 @@
         $('lyricsBox').style.display = 'none';
         $('singerName').textContent = '';
         $('songTitle').textContent = '';
+        fitTitleCard(); // clears any shrink the last card needed
         // v3.9.52: idle shows NOTHING but the ticker. The old
         // idle screen listed the next singers separately and,
         // with an empty queue, showed a "Waiting for the next
@@ -536,6 +605,10 @@
     // strip and rebuilds it for the SAME text.
     if (typeof window !== 'undefined' && window.addEventListener) {
         window.addEventListener('resize', function () {
+            // A resize changes the content area the title card
+            // must fit (and the vh-based base sizes), so refit it
+            // even when the ticker bar itself did not move.
+            fitTitleCard();
             var bar = $('tickerBar');
             var w = (bar && bar.clientWidth) || window.innerWidth || 0;
             if (w && lastTickerBarWidth && w !== lastTickerBarWidth) {
@@ -689,6 +762,7 @@
             canvas.style.display = 'none';
             loadLyrics(msg.lyricsText);
         }
+        fitTitleCard();
         updateTicker();
         updatePlayingClass();
     }
@@ -750,6 +824,7 @@
         if (msg.singer !== undefined) {
             currentSinger = msg.singer ? msg.singer : '';
             $('singerName').textContent = currentSinger;
+            fitTitleCard();
         }
         if (kind === 'cdg' && cdgData) {
             // v3.9.52: a Play after a Stop repaints the stage the

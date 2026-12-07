@@ -31,8 +31,23 @@
        all read these two variables. */
     :root { --ticker-bar-height: max(48px, 6.8vw); --ticker-font-size: max(24px, 3.4vw); }
     #content { position: relative; z-index: 1; height: calc(100vh - var(--ticker-bar-height)); display: flex; flex-direction: column; }
-    #singerName { font-size: min(9vh, 72px); font-weight: bold; color: #ffd23f; padding: 2vh 10px 0; min-height: 11vh; }
-    #songTitle { font-size: min(4vh, 32px); color: #ccc; padding: 0 10px; }
+    /* Title card fit (Dec 7, 2026): the singer name and the song
+       line are the title card shown before the lyrics. Their base
+       sizes are viewport-relative, which says nothing about the
+       text: a long artist/title wrapped to more lines than the
+       short embedded preview frame has room for and overflowed
+       its container ("Bop To The Top", Dec 6-7, 2026). Both lines
+       now wrap anywhere (a long unbroken word cannot spill
+       sideways) and singer.js shrinks the two font sizes via
+       lib/titlecard.js until the measured card fits the content
+       area. The base sizes, fonts, colours and position here are
+       unchanged, and text that already fits renders exactly as
+       before (the shrink only ever sets a smaller inline size).
+       This page is both surfaces (standalone singer window and
+       the dashboard's embedded preview), so the one fix covers
+       both. */
+    #singerName { font-size: min(9vh, 72px); font-weight: bold; color: #ffd23f; padding: 2vh 10px 0; min-height: 11vh; max-width: 100%; overflow-wrap: break-word; }
+    #songTitle { font-size: min(4vh, 32px); color: #ccc; padding: 0 10px; max-width: 100%; overflow-wrap: break-word; }
     #cdgCanvas { position: fixed; inset: 0; width: 100%; height: 100%; background: #000; image-rendering: pixelated; }
     #videoEl { position: fixed; inset: 0; width: 100%; height: 100%; background: #000; display: none; object-fit: fill; }
     #lyricsBox { margin: 3vh auto 0; width: min(90vw, 900px); display: none; }
@@ -131,6 +146,7 @@
 <script src="lib/sync.js"></script>
 <script src="lib/lrc.js"></script>
 <script src="lib/ticker.js"></script>
+<script src="lib/titlecard.js"></script>
 <script src="lib/db.js"></script>
 <script src="lib/overlays.js"></script>
 <script src="singer.js"></script>
