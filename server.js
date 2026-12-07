@@ -2281,6 +2281,17 @@ function cleanLibraryBackupRecord(t) {
         out.audioEndMs = Math.round(audioEndVal);
         out.audioEndManual = !!t.audioEndManual;
     }
+    // The stored audio start (the player's head detection,
+    // the mirror field): integer milliseconds like
+    // audioEndMs, except ZERO is a real value (the music
+    // starts with the file), so the keep test is >= 0.
+    // Without this the server file would drop the persisted
+    // start on every upsert and full upload, and a much-used
+    // song would be re-detected on every load.
+    const audioStartVal = Number(t.audioStartMs);
+    if (isFinite(audioStartVal) && audioStartVal >= 0) {
+        out.audioStartMs = Math.round(audioStartVal);
+    }
     // Per-track sync offset, clamped to the slider range the
     // player's lib/sync.js enforces (-3000..+3000 ms).
     const syncVal = Number(t.syncOffsetMs);

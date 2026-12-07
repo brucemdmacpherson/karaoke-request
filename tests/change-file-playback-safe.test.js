@@ -512,6 +512,12 @@ function makeWarmEngine(busy) {
         extractFn(APP_JS, 'openZipArchive', true),
         extractFn(APP_JS, 'markTrackCorrupted', true),
         extractFn(APP_JS, 'noteAudioEnd', false),
+        // The stall-log enrichment: buildWarmCache now also
+        // ends with noteAudioStart (the music-start marker
+        // rides the prefetch like the audio end). Extract it
+        // too; AudioEndLib is absent here, so it is the same
+        // no-op noteAudioEnd is in this engine.
+        extractFn(APP_JS, 'noteAudioStart', false),
         extractFn(APP_JS, 'buildWarmCache', true),
         'this.__warm = buildWarmCache;'
     ].join('\n');
