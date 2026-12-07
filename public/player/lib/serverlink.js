@@ -13,6 +13,13 @@
 // would push its JSON past ~1.5 MB, well under the limit even
 // with the request envelope around it. The record count stays
 // as a secondary ceiling.
+// Routine library backup sync is NOT the chunked snapshot:
+// the app tracks the records it changed since the last
+// acknowledged sync and this link pushes only those to the
+// server's player-backup-delta endpoint (which journals them
+// server-side without touching the base backup file). The
+// chunked full snapshot remains for first sync, recovery and
+// the host's manual "Back up now".
 // Pure JS + fetch; UMD like the other libs so the Node harness
 // can load it (fetch/BroadcastChannel are only touched at run
 // time, behind typeof guards).
@@ -25,6 +32,12 @@
     var POLL_MS = 2000;
     var CHUNK_RECORDS = 5000;
     var CHUNK_BYTES = 1500000;
+    // Delta library sync batches: upserts are full records, so
+    // they batch smaller than a backup chunk (the shared byte
+    // cap in splitIntoChunks still applies on top); deletes are
+    // bare ids and ride in much larger slices.
+    var DELTA_CHUNK_RECORDS = 1000;
+    var DELTA_DELETE_BATCH = 5000;
     var LINK_CHANNEL = 'karaoke-player-link';
 
     // Byte length of a string as UTF-8 (what the server counts
@@ -87,6 +100,17 @@
         var getBackup = opts.getBackup || function () { return null; };
         var onBackupPushed = opts.onBackupPushed || function () {};
         var onBackupProgress = opts.onBackupProgress || function () {};
+        // Delta library sync (optional): getBackupDelta returns
+        // the records changed since the last acknowledged sync
+        // ({upserts, deletes, seq, version}) or null when no
+        // delta is due; onBackupDeltaPushed(job) fires once the
+        // server has acknowledged every batch, and
+        // onBackupDeltaNeedsFull(job) fires when the server has
+        // no base backup yet, just before the push falls back
+        // to the full snapshot below.
+        var getBackupDelta = opts.getBackupDelta || null;
+        var onBackupDeltaPushed = opts.onBackupDeltaPushed || function () {};
+        var onBackupDeltaNeedsFull = opts.onBackupDeltaNeedsFull || function () {};
 
         var timer = null;
         var running = false;
@@ -271,8 +295,71 @@
             }
         }
 
+        // One delta library sync: the changed records only,
+        // in idempotent batches (upserts replace by id on the
+        // server, tombstones repeat harmlessly), so a batch
+        // that fails halfway leaves the rest safe to re-send
+        // whole on the next round; the app's dirty set is only
+        // cleared when EVERY batch is acknowledged. A 404
+        // with needsFullBackup means the server holds no base
+        // backup for the venue yet and the caller must fall
+        // back to the full snapshot push.
+        async function pushBackupDelta(job) {
+            var upserts = Array.isArray(job.upserts) ? job.upserts : [];
+            var deletes = (Array.isArray(job.deletes) ? job.deletes : []).map(function (id) { return String(id); });
+            var upBatches = splitIntoChunks(upserts, DELTA_CHUNK_RECORDS);
+            var delBatches = [];
+            for (var i = 0; i < deletes.length; i += DELTA_DELETE_BATCH) {
+                delBatches.push(deletes.slice(i, i + DELTA_DELETE_BATCH));
+            }
+            var rounds = Math.max(upBatches.length, delBatches.length);
+            var lastData = null;
+            for (var r = 0; r < rounds; r++) {
+                if (stopped) return { ok: false, error: 'link stopped' };
+                var body = {
+                    upserts: upBatches[r] || [],
+                    deletes: delBatches[r] || [],
+                    libraryVersion: job.version || 0
+                };
+                var res = await adminFetch(venuePath('/player-backup-delta'), { method: 'POST', body: JSON.stringify(body) });
+                if (res.status === 401) return { ok: false, error: 'unauthorized' };
+                if (res.status === 404 && res.data && res.data.needsFullBackup) {
+                    return { ok: false, needsFullBackup: true, error: 'no server backup yet' };
+                }
+                if (res.status !== 200) {
+                    return { ok: false, error: (res.data && res.data.error) || ('Delta sync failed (' + res.status + ').') };
+                }
+                lastData = res.data || null;
+            }
+            return { ok: true, data: lastData };
+        }
+
+        // The routine backup sync is the delta (changes only:
+        // a handful of records on a show night, not the whole
+        // 373k library). The chunked full snapshot below stays
+        // for first sync (the server's needsFullBackup answer),
+        // recovery, and the app's explicit manual push, which
+        // suppresses the delta job itself.
         async function pushBackup() {
             if (backupInFlight) return { ok: true, skipped: true, inFlight: true };
+            var job = null;
+            try { job = typeof getBackupDelta === 'function' ? getBackupDelta() : null; } catch (e) { job = null; }
+            if (job && ((job.upserts && job.upserts.length) || (job.deletes && job.deletes.length))) {
+                backupInFlight = true;
+                try {
+                    var dres = await pushBackupDelta(job);
+                    if (dres.ok) {
+                        try { onBackupDeltaPushed(job, dres.data); } catch (e) {}
+                        return { ok: true, delta: true, count: (job.upserts || []).length };
+                    }
+                    if (!dres.needsFullBackup) return dres;
+                    try { onBackupDeltaNeedsFull(job); } catch (e) {}
+                    // No base backup on the server yet: fall
+                    // through to the full snapshot push.
+                } finally {
+                    backupInFlight = false;
+                }
+            }
             var b = getBackup();
             if (!b) return { ok: true, skipped: true };
             backupInFlight = true;
@@ -478,6 +565,7 @@
             requestTokenHandoff: requestTokenHandoff,
             pushCatalogNow: pushCatalog,
             pushBackupNow: pushBackup,
+            pushBackupDeltaNow: pushBackupDelta,
             pushDuration: pushDuration,
             pushTrack: pushTrack,
             appendSongbook: appendSongbook,
@@ -493,6 +581,8 @@
         POLL_MS: POLL_MS,
         CHUNK_RECORDS: CHUNK_RECORDS,
         CHUNK_BYTES: CHUNK_BYTES,
+        DELTA_CHUNK_RECORDS: DELTA_CHUNK_RECORDS,
+        DELTA_DELETE_BATCH: DELTA_DELETE_BATCH,
         LINK_CHANNEL: LINK_CHANNEL
     };
 });
