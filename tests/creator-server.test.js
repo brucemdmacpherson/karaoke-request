@@ -197,9 +197,16 @@ test('creator pipeline: extract, remove vocals, genius, songbook append', async 
         edited: false, _rel: null, titleCard: 'Test Artist - Test Song (Creator)'
     } }, { token: owner });
     assert.equal(r.status, 200);
-    const backup = JSON.parse(fs.readFileSync(path.join(srv.dir, 'players', String(venueId), 'library-backup.json'), 'utf8'));
-    const rec = (backup.library || backup.tracks || []).find(x => x.id === 'local:creator-test');
-    assert.ok(rec, 'created record present in the server library file');
+    // Delta sync: the write-through journals the record, so the
+    // stored library is read through the effective view (GET
+    // player-backup: base + journal), which is what every
+    // consumer sees; the raw base file gains the record only
+    // when the journal compacts (tests/library-delta-backup
+    // .test.js pins that split).
+    r = await srv.request('GET', vp('player-backup'), undefined, { token: owner });
+    assert.equal(r.status, 200);
+    const rec = (r.json.library || []).find(x => x.id === 'local:creator-test');
+    assert.ok(rec, 'created record present in the server library');
     assert.equal(rec.titleCard, 'Test Artist - Test Song (Creator)');
 
     // Job cleanup removes the job.
