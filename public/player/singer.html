@@ -9,25 +9,27 @@
     * { box-sizing: border-box; }
     body { margin: 0; background: #000; color: #fff; font-family: -apple-system, "Segoe UI", Helvetica, Arial, sans-serif; text-align: center; overflow: hidden; }
     /* Ticker size, one shared definition (Bruce, Dec 6, 2026):
-       the ticker was the only fixed-pixel element on this page.
-       Everything else scales with the viewport height (the vh
-       sizes above and below), so it keeps its proportions
-       between the small embedded preview (singer.html?embed=1 in
-       the operator tab) and the full-screen singer display; the
-       fixed 48 px bar and 24 px text did not, so the ticker
-       looked smaller on the big screen than in the preview. The
-       size is now defined once, here, at the vh rate this page's
-       own sizes use (24 px is 3vh and 48 px is 6vh at the 800 px
-       viewport height where the page's vh/px pairs meet),
-       floored at the old pixel values: at or below 800 px tall,
-       the preview included, the ticker renders exactly as
-       before, and on taller screens it grows with the viewport
-       like everything else on the page. Both surfaces load this
-       same page, so the one definition covers both and they
-       cannot drift apart. The bar height, the text size and
-       line-height, the content area's bottom reserve, and the
-       full-screen status offset all read these two variables. */
-    :root { --ticker-bar-height: max(48px, 6vh); --ticker-font-size: max(24px, 3vh); }
+       the ticker was the only fixed-pixel element on this page,
+       so it shrank proportionally on the big singer display.
+       PR #140 first scaled it with the viewport HEIGHT (vh),
+       but the stage itself scales with its WIDTH (the CDG
+       canvas is width: 100%), and the vh terms fell below the
+       pixel floors in the short embedded preview
+       (singer.html?embed=1 in the operator tab) and even at
+       720p full screen (3vh = 21.6 px < the 24 px floor), so
+       the ticker sat pinned at 48 px / 24 px while the stage
+       grew around it. The growth term is now the stage width
+       (vw): inside this page, vw is the surface's own width on
+       both surfaces (the preview iframe's viewport width is
+       the preview width), so the one definition still covers
+       both and they cannot drift apart. The old pixel values
+       stay as floors, so the ticker never renders smaller than
+       the original fixed sizes: at 1280 px wide the text is
+       43.5 px in an 87 px bar, at 1920 px wide 65.3 px in a
+       130.6 px bar. The bar height, the text size, the content
+       area's bottom reserve, and the full-screen status offset
+       all read these two variables. */
+    :root { --ticker-bar-height: max(48px, 6.8vw); --ticker-font-size: max(24px, 3.4vw); }
     #content { position: relative; z-index: 1; height: calc(100vh - var(--ticker-bar-height)); display: flex; flex-direction: column; }
     #singerName { font-size: min(9vh, 72px); font-weight: bold; color: #ffd23f; padding: 2vh 10px 0; min-height: 11vh; }
     #songTitle { font-size: min(4vh, 32px); color: #ccc; padding: 0 10px; }
@@ -39,19 +41,29 @@
     #messageBar { position: relative; z-index: 2; background: rgba(20,20,20,0.85); color: #ffd23f; font-size: min(3.2vh, 26px); padding: 1vh 10px; display: none; }
     /* v3.9.52: the ticker bar hugs the bottom of the screen with
        no top margin, and its sides are inset 10 px so the graphic
-       overlay never touches the left/right screen edges. Height,
-       transparency, and the missing top border are unchanged. */
-    #tickerBar { position: fixed; left: 10px; right: 10px; bottom: 0; margin-top: 0; height: var(--ticker-bar-height); z-index: 3; background: transparent; border-top: none; overflow: hidden; display: none; }
-    /* v3.9.40: the ticker background is transparent on BOTH the
+       overlay never touches the left/right screen edges. Height
+       and the missing top border are unchanged; the background
+       changed later (see the Dec 6, 2026 note below). */
+    #tickerBar { position: fixed; left: 10px; right: 10px; bottom: 0; margin-top: 0; height: var(--ticker-bar-height); z-index: 3; background: rgba(0,0,0,0.5); border-top: none; overflow: hidden; display: none; align-items: center; }
+    /* v3.9.40: the ticker background was transparent on BOTH the
        standalone singer window and the embedded dashboard preview
        (same page, singer.html?embed=1), so the lyrics and the
-       background graphic show through behind the scrolling text
-       in either place instead of sitting on a black bar. */
+       background graphic showed through behind the scrolling
+       text in either place instead of sitting on a black bar.
+       Dec 6, 2026 (Bruce): that is superseded. The bar now sits
+       on a 50% black background (rgba(0,0,0,0.5)) on both
+       surfaces, and the ticker content is vertically centered
+       within the bar: the bar is a flex container
+       (align-items: center, shown as display: flex by singer.js)
+       and the text span's line-height is 1, replacing the old
+       line-height-equals-bar-height trick, so the scrolling line
+       sits in the middle of the bar at every size the slider
+       and the width-based sizing produce. */
     /* v3.9.45: no top border on the ticker bar; the gold line above
        the ticker text is gone on both the singer display and the
-       embedded preview (same page). Text, size, position, and the
-       transparent background are unchanged. */
-    #tickerText { display: inline-block; white-space: nowrap; line-height: var(--ticker-bar-height); font-size: var(--ticker-font-size); color: #fff; padding-left: 0; animation: ticker-scroll 30s linear infinite; will-change: transform; }
+       embedded preview (same page). Text, size, and position are
+       unchanged. */
+    #tickerText { display: inline-block; white-space: nowrap; line-height: 1; flex: none; font-size: var(--ticker-font-size); color: #fff; padding-left: 0; animation: ticker-scroll 30s linear infinite; will-change: transform; }
     @keyframes ticker-scroll { from { transform: translateX(0); } to { transform: translateX(-50%); } }
     /* Singer-display background + logo (v3.9.3): the background sits
        behind the stage (the CDG canvas and video keep their own

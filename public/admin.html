@@ -215,7 +215,7 @@
             <div class="grid lg:grid-cols-2 gap-8 items-start">
                 <div>
                     <h2 class="text-xl font-bold mb-2 text-gray-800">📥 New Requests <span id="inboxCount" class="text-sm font-semibold text-gray-500"></span></h2>
-                    <p class="text-sm text-gray-500 mb-3">New requests go straight into Tonight's Rotation. Anything still listed here (from before, or while the player is off) can be accepted into the rotation from here.</p>
+                    <p class="text-sm text-gray-500 mb-3">Singer requests wait here for you. Nothing reaches Tonight's Rotation on its own: Accept opens the track picker, and the song joins the rotation with the version you pick. Reject removes the request.</p>
                     <div id="inboxList" class="space-y-3"></div>
                 </div>
                 <div>
@@ -232,8 +232,10 @@
                  player's synced state for the active venue,
                  refreshed every 10 seconds. This panel is the
                  operator control surface for the whole show:
-                 playback, pitch, add songs, rotation, filler,
-                 ticker, and the queue. The player itself is a
+                 add songs, rotation, filler, ticker, and the
+                 queue (playback controls live in the player tab
+                 itself; the dashboard's Play / Pause / Pitch
+                 buttons were removed Dec 6, 2026). The player itself is a
                  Chrome tab served by this server (/player/): it
                  reads the karaoke folder and the LYRX database
                  straight from the Mac's drive, plays the songs,
@@ -300,17 +302,17 @@
                             <p id="playerFillerStatus" class="text-xs text-gray-500"></p>
                         </div>
                         <div>
-                            <div class="flex flex-wrap items-center gap-2 mb-3">
-                                <button data-pc onclick="playerCommand('resume')" class="px-4 py-2 bg-green-600 hover:bg-green-500 text-white rounded-lg font-bold text-sm shadow-sm disabled:opacity-40">▶️ Play</button>
-                                <button data-pc onclick="playerCommand('pause')" class="px-4 py-2 bg-amber-500 hover:bg-amber-600 text-white rounded-lg font-bold text-sm shadow-sm disabled:opacity-40">⏸️ Pause</button>
-                                <span class="text-sm text-gray-500 ml-2">Pitch:</span>
-                                <button data-pc onclick="playerPitchStep(-1)" class="px-3 py-2 bg-gray-200 hover:bg-gray-300 text-gray-800 rounded-lg font-bold text-sm disabled:opacity-40">-</button>
-                                <span id="playerPitchLabel" class="text-sm font-bold text-gray-800 w-8 text-center">0</span>
-                                <button data-pc onclick="playerPitchStep(1)" class="px-3 py-2 bg-gray-200 hover:bg-gray-300 text-gray-800 rounded-lg font-bold text-sm disabled:opacity-40">+</button>
-                                <span id="playerLastSeen" class="text-xs text-gray-400 ml-auto"></span>
-                            </div>
+                            <!-- Playback controls (Play / Pause /
+                                 Pitch) removed at Bruce's direction
+                                 (Dec 6, 2026): they only did anything
+                                 with the player tab open, and the
+                                 player keeps its own. Start Next
+                                 Rotation and the Now Playing line
+                                 stay: the dashboard still runs the
+                                 show's rotation from here. -->
                             <div class="flex flex-wrap items-center gap-2 mb-4">
                                 <button data-pc onclick="playerCommand('rotation-next')" class="px-3 py-2 bg-purple-600 hover:bg-purple-500 text-white rounded-lg font-bold text-sm shadow-sm disabled:opacity-40">▶️ Start Next Rotation</button>
+                                <span id="playerLastSeen" class="text-xs text-gray-400 ml-auto"></span>
                             </div>
                             <div id="playerNowPlaying" class="mb-4"></div>
                         </div>
@@ -3551,6 +3553,42 @@
         // failed to start).
         let playerFillerStarting = false;
         let playerFillerStartingPolls = 0;
+        // Whether filler audio is actually sounding in the
+        // player right now, as the dashboard learns it from the
+        // poll. The player reports it as fillerPlaying, with
+        // both sources folded into the one flag (the local deck
+        // sounding, or a Spotify track playing). fillerOn is
+        // only the persisted filler MODE, which a previous show
+        // can leave on: keying the button off the mode made
+        // every first open of the dashboard offer "Stop filler"
+        // while the room was silent (Bruce, Dec 6 2026). An
+        // older player build reports no fillerPlaying; fall
+        // back to the mode there, the best it can say.
+        function fillerIsPlaying(data) {
+            if (!data) return false;
+            if (data.fillerPlaying !== undefined) return !!data.fillerPlaying;
+            return !!data.fillerOn;
+        }
+        // The filler button's view for one poll, kept pure so
+        // it can be tested without a browser: playing -> Stop;
+        // a start in flight -> Starting until the playing state
+        // confirms it, or a few polls pass (then recover to
+        // Start, so the button never sticks on Starting when
+        // the filler failed to start); anything else -> Start.
+        function decideFillerButton(input) {
+            const online = !!input.online;
+            if (fillerIsPlaying(input.data)) {
+                return { label: '⏹️ Stop filler', disabled: !online, starting: false, startingPolls: 0 };
+            }
+            if (input.starting) {
+                const polls = (input.startingPolls || 0) + 1;
+                if (polls >= 3) {
+                    return { label: '🎵 Start filler', disabled: !online, starting: false, startingPolls: 0 };
+                }
+                return { label: '⏳ Starting filler', disabled: true, starting: true, startingPolls: polls };
+            }
+            return { label: '🎵 Start filler', disabled: !online, starting: false, startingPolls: 0 };
+        }
         function scrollToPlayerPanel() { document.getElementById('playerPanel').scrollIntoView({ behavior: 'smooth', block: 'start' }); }
         function setPlayerControlsDisabled(disabled) {
             document.querySelectorAll('#playerPanelLinked [data-pc]').forEach(el => { el.disabled = disabled; });
@@ -3602,10 +3640,22 @@
         }
         async function setShowMode(mode) {
             if (!currentActiveVenueData) return;
-            const res = await adminFetch(`/api/admin/venues/${encodeURIComponent(currentActiveVenueData.id)}/show-mode`, {
-                method: 'POST', headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ showMode: mode || '' })
-            });
+            let res;
+            try {
+                res = await adminFetch(`/api/admin/venues/${encodeURIComponent(currentActiveVenueData.id)}/show-mode`, {
+                    method: 'POST', headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ showMode: mode || '' })
+                });
+            } catch (e) {
+                // A rejected fetch (network down, server
+                // restarting) used to escape as an unhandled
+                // rejection: the toggle looked completely dead
+                // and the select snapped back on the next poll
+                // with no explanation. Surface it with the
+                // same alert as the server-refused case below.
+                alert('Could not set the show mode.');
+                return;
+            }
             if (res.ok) renderShowMode(await res.json());
             else { const err = await res.json().catch(() => ({})); alert(err.error || 'Could not set the show mode.'); }
         }
@@ -3724,37 +3774,19 @@
             document.getElementById('playerLastSeen').innerText = data.lastSeen
                 ? 'Last seen ' + new Date(data.lastSeen).toLocaleTimeString()
                 : 'Player has not synced yet';
-            const pitch = data.pitch || 0;
-            document.getElementById('playerPitchLabel').innerText = pitch > 0 ? '+' + pitch : String(pitch);
-            const fillerOn = !!data.fillerOn;
-            // v3.9.35: the filler button is poll-driven, except
-            // while a start is in flight (playerToggleFiller sets
-            // "Starting" on click). Filler confirmed on: show
-            // "Stop filler", enabled. Still off after a few polls
-            // since the start: the filler did not start, so
-            // recover to "Start filler" instead of sticking.
+            const fillerPlayingNow = fillerIsPlaying(data);
+            // The filler button is poll-driven, except while a
+            // start is in flight (playerToggleFiller sets
+            // "Starting" on click). It keys off the filler
+            // actually sounding (fillerPlaying), not the
+            // persisted mode: see decideFillerButton.
             const fillerBtn = document.getElementById('playerFillerBtn');
-            if (fillerOn) {
-                playerFillerStarting = false;
-                playerFillerStartingPolls = 0;
-                fillerBtn.innerText = '⏹️ Stop filler';
-                fillerBtn.disabled = !online;
-            } else if (playerFillerStarting) {
-                playerFillerStartingPolls += 1;
-                if (playerFillerStartingPolls >= 3) {
-                    playerFillerStarting = false;
-                    playerFillerStartingPolls = 0;
-                    fillerBtn.innerText = '🎵 Start filler';
-                    fillerBtn.disabled = !online;
-                } else {
-                    fillerBtn.innerText = '⏳ Starting filler';
-                    fillerBtn.disabled = true;
-                }
-            } else {
-                fillerBtn.innerText = '🎵 Start filler';
-                fillerBtn.disabled = !online;
-            }
-            document.getElementById('playerFillerState').innerText = fillerOn ? 'Filler music is on.' : 'Filler music is off.';
+            const fb = decideFillerButton({ data, starting: playerFillerStarting, startingPolls: playerFillerStartingPolls, online });
+            playerFillerStarting = fb.starting;
+            playerFillerStartingPolls = fb.startingPolls;
+            fillerBtn.innerText = fb.label;
+            fillerBtn.disabled = fb.disabled;
+            document.getElementById('playerFillerState').innerText = fillerPlayingNow ? 'Filler music is on.' : 'Filler music is off.';
             // v3.9.12: filler controls (left half). The source
             // selector, playlist picker, and auto toggle are only
             // written when the host is not touching them, so a poll
@@ -3799,7 +3831,7 @@
                 document.getElementById('playerFillerVolumeLabel').innerText = Math.round(fillerVol * 100) + '%';
             }
             document.getElementById('playerFillerStatus').innerText = data.fillerStatus ||
-                (fillerOn ? 'Filler music is on.' : 'Filler music is off.');
+                (fillerPlayingNow ? 'Filler music is on.' : 'Filler music is off.');
             const np = (data.queue || []).find(q => String(q.queueId) === String(data.nowPlaying));
             document.getElementById('playerNowPlaying').innerHTML = np
                 ? '<div class="p-3 bg-indigo-50 border border-indigo-200 rounded-lg text-sm"><span class="font-bold text-indigo-800">Now playing: </span>' + escapeHTML(np.title) + ' - ' + escapeHTML(np.artist) + ' <span class="text-gray-500">(' + escapeHTML(np.singer || '') + ')</span></div>'
@@ -3807,10 +3839,12 @@
             // v3.9.11: the player queue display is gone from this
             // panel (the queue lives in the player tab). The Now
             // playing line above stays.
-            // PR 2: requests direct-insert into Tonight's
-            // Rotation (PR 1), and unattached rows there carry
-            // a "no track" marker; there is no separate pending
-            // panel in this dashboard any more.
+            // New Requests pen (restored Dec 6, 2026): singer
+            // requests wait in the venue's pendingRequests,
+            // rendered by fetchInbox in the New Requests panel
+            // from this same state read; unattached rows in
+            // Tonight's Rotation (host adds with no version)
+            // carry a "no track" marker there.
             // v3.9.17: a Change file tap in the player asks the
             // dashboard to open the track picker for that queued
             // song. Open it once (and clear the request so it does
@@ -3857,8 +3891,7 @@
         }
         // Sends one command to the player via the server queue.
         // `extra` carries the command payload (filler,
-        // pause-singer, ticker, ...). Play is resume:
-        // there is no separate 'play' command type. Returns
+        // pause-singer, ticker, ...). Returns
         // whether the server accepted the command, so a caller
         // (v3.9.35: the filler toggle) can undo its optimistic
         // button state at once when the command never went out.
@@ -3879,10 +3912,6 @@
                 return false;
             }
         }
-        function playerPitchStep(delta) {
-            const current = playerPanelState ? (playerPanelState.pitch || 0) : 0;
-            playerCommand('set-pitch', Math.max(-5, Math.min(5, current + delta)));
-        }
         // v3.9.35: starting the filler shows the click at once.
         // The button goes to "Starting" and is disabled before
         // the command round-trips; the poll (loadPlayerPanel)
@@ -3891,7 +3920,7 @@
         // comes on. A command the server rejects restores the
         // button at once instead of waiting out the polls.
         async function playerToggleFiller() {
-            const on = !(playerPanelState && playerPanelState.fillerOn);
+            const on = !fillerIsPlaying(playerPanelState);
             if (!on) {
                 playerCommand('filler', undefined, { on });
                 return;
@@ -3942,12 +3971,38 @@
                 : '/player/?venue=' + encodeURIComponent(currentActiveVenueData.id);
             window.open(url, '_blank');
         }
-        async function fetchInbox() {
-            const inbox = await (await adminFetch('/api/inbox')).json();
-            document.getElementById('inboxCount').innerText = inbox.length ? `(${inbox.length} waiting)` : '';
-            document.getElementById('inboxList').innerHTML = inbox.length === 0
-                ? '<div class="p-5 bg-white rounded-xl text-center text-gray-400 border border-dashed border-gray-300 text-sm">No new requests right now.</div>'
-                : inbox.map(req => `
+        // New Requests holding pen (restored Dec 6, 2026):
+        // singer submissions wait here for a host decision.
+        // For a player venue they live in the venue's shared
+        // player state (pendingRequests, read via GET /player);
+        // for a player-off venue they live in the host inbox
+        // (/api/inbox). Both lists render in this one panel.
+        // Accept opens the track picker (the host confirms the
+        // track; nothing joins Tonight's Rotation before that),
+        // Reject/Dismiss removes the request for good.
+        let pendingRequestsCache = [];
+        let lastInboxCache = [];
+        function pendingReqCard(req) {
+            const suggested = req.suggestedTrackId || req.trackId;
+            return `
+                    <div class="p-4 bg-amber-50 rounded-xl shadow-sm border-l-4 border-amber-400 flex justify-between items-center">
+                        <div class="flex-1">
+                            <div class="flex items-center gap-3 mb-1">
+                                <span class="bg-amber-200 text-amber-800 text-xs font-bold px-2 py-1 rounded">NEW</span>
+                                <h3 class="font-bold text-lg">${escapeHTML(req.name)} <span class="text-gray-400 font-normal">(${escapeHTML(req.initials)})</span></h3>
+                            </div>
+                            <p class="text-gray-900 font-medium text-lg">${escapeHTML(req.title)}</p>
+                            <p class="text-sm text-gray-500">${escapeHTML(req.artist)} • Singers: ${escapeHTML(String(req.singers))} • Pitch: ${escapeHTML(String(req.pitch))}${suggested ? ' • <span class="text-green-700 font-semibold">Suggested version marked in the picker</span>' : ''}</p>
+                        </div>
+                        <div class="flex flex-col space-y-2 ml-4">
+                            <button onclick="acceptPendingReq('${escapeHTML(String(req.id))}')" class="py-1.5 px-3 bg-green-500 hover:bg-green-600 text-white rounded text-sm font-bold shadow-sm">✓ Accept</button>
+                            <button onclick="dismissPendingReq('${escapeHTML(String(req.id))}')" class="py-1.5 px-3 bg-gray-200 hover:bg-gray-300 text-gray-700 rounded text-sm font-bold">Reject</button>
+                        </div>
+                    </div>
+                `;
+        }
+        function inboxReqCard(req) {
+            return `
                     <div class="p-4 bg-amber-50 rounded-xl shadow-sm border-l-4 border-amber-400 flex justify-between items-center">
                         <div class="flex-1">
                             <div class="flex items-center gap-3 mb-1">
@@ -3962,7 +4017,70 @@
                             <button onclick="dismissReq(${req.id})" class="py-1.5 px-3 bg-gray-200 hover:bg-gray-300 text-gray-700 rounded text-sm font-bold">Dismiss</button>
                         </div>
                     </div>
-                `).join('');
+                `;
+        }
+        // Prompt detection for the pen: a request that appears
+        // between inbox polls arrived with no host click behind
+        // it, so it feeds the one-time no-player prompt as not
+        // host-initiated (the request itself waits in the pen
+        // whatever the host answers). The first fetch for a
+        // venue only seeds the known set: requests already
+        // waiting when the dashboard opened are not "new".
+        let knownPendingIds = null;
+        let knownPendingVenueId = null;
+        function noteNewPendingRequests(pending) {
+            const venueKey = currentActiveVenueData ? String(currentActiveVenueData.id) : '';
+            const ids = (pending || []).map(r => String(r.id));
+            if (knownPendingIds === null || knownPendingVenueId !== venueKey) {
+                knownPendingIds = new Set(ids);
+                knownPendingVenueId = venueKey;
+                return;
+            }
+            const fresh = (pending || []).filter(r => !knownPendingIds.has(String(r.id)));
+            knownPendingIds = new Set(ids);
+            if (fresh.length) {
+                maybePromptForUnattached({ requestId: String(fresh[0].id), hostInitiated: false });
+            }
+        }
+        async function fetchInbox() {
+            const inbox = await (await adminFetch('/api/inbox')).json();
+            lastInboxCache = Array.isArray(inbox) ? inbox : [];
+            let pending = [];
+            if (currentActiveVenueData) {
+                try {
+                    const res = await adminFetch(`/api/admin/venues/${encodeURIComponent(currentActiveVenueData.id)}/player`);
+                    const data = res.ok ? await res.json() : null;
+                    if (data && Array.isArray(data.pendingRequests)) pending = data.pendingRequests;
+                } catch (e) { /* keep the last known pen on a failed poll */ pending = pendingRequestsCache; }
+            }
+            pendingRequestsCache = pending;
+            noteNewPendingRequests(pending);
+            const waiting = pending.length + lastInboxCache.length;
+            document.getElementById('inboxCount').innerText = waiting ? `(${waiting} waiting)` : '';
+            document.getElementById('inboxList').innerHTML = waiting === 0
+                ? '<div class="p-5 bg-white rounded-xl text-center text-gray-400 border border-dashed border-gray-300 text-sm">No new requests right now.</div>'
+                : pending.map(pendingReqCard).join('') + lastInboxCache.map(inboxReqCard).join('');
+        }
+        // Accept a pen entry: open the track picker so the host
+        // confirms the version (the server's submission-time
+        // suggestion is badged in the list). The pick itself
+        // posts the accept (see pickTrack's pending branch).
+        function acceptPendingReq(id) {
+            const req = pendingRequestsCache.find(r => String(r.id) === String(id));
+            if (!req || !currentActiveVenueData) return;
+            openTrackPicker({
+                mode: 'request', pendingId: String(req.id),
+                name: req.name || '', initials: req.initials || '',
+                artist: req.artist || '', title: req.title || '',
+                pitch: req.pitch || '0', singers: req.singers || 1,
+                trackId: req.trackId || '',
+                suggestedTrackId: req.suggestedTrackId || req.trackId || ''
+            });
+        }
+        async function dismissPendingReq(id) {
+            if (!currentActiveVenueData) return;
+            await adminFetch(`/api/admin/venues/${encodeURIComponent(currentActiveVenueData.id)}/pending/${encodeURIComponent(id)}/dismiss`, { method: 'POST' });
+            refreshDashboard();
         }
 
         // --- TRACK PICKER (v3.9.17) ----------------------------------------
@@ -4007,7 +4125,7 @@
             list.innerHTML = items.map(t => `
                 <tr class="border-b hover:bg-indigo-50 cursor-pointer" data-trackid="${escapeHTML(String(t.trackId || ''))}">
                     <td class="py-2 pr-3 font-medium text-gray-800">${escapeHTML(t.artist || '')}</td>
-                    <td class="py-2 pr-3 text-gray-800">${escapeHTML(t.title || '')}${t.corrupted ? (t.corruptedKind === 'unsupported-compression' ? ` <span class="px-1.5 py-0.5 rounded bg-amber-100 text-amber-700 text-xs font-semibold" title="Unsupported compression: ${escapeHTML(t.corruptedReason || 'This zip uses a compression method the player cannot read')}">Unsupported</span>` : ` <span class="px-1.5 py-0.5 rounded bg-red-100 text-red-700 text-xs font-semibold" title="${escapeHTML(t.corruptedReason || 'This zip failed to open or read')}">Corrupted</span>`) : ''}</td>
+                    <td class="py-2 pr-3 text-gray-800">${escapeHTML(t.title || '')}${t.corrupted ? (t.corruptedKind === 'unsupported-compression' ? ` <span class="px-1.5 py-0.5 rounded bg-amber-100 text-amber-700 text-xs font-semibold" title="Unsupported compression: ${escapeHTML(t.corruptedReason || 'This zip uses a compression method the player cannot read')}">Unsupported</span>` : ` <span class="px-1.5 py-0.5 rounded bg-red-100 text-red-700 text-xs font-semibold" title="${escapeHTML(t.corruptedReason || 'This zip failed to open or read')}">Corrupted</span>`) : ''}${(trackPickerCtx && trackPickerCtx.suggestedTrackId && String(t.trackId) === String(trackPickerCtx.suggestedTrackId)) ? ' <span class="px-1.5 py-0.5 rounded bg-green-100 text-green-700 text-xs font-semibold" title="The version the server would auto-attach for this request">Suggested</span>' : ''}</td>
                     <td class="py-2 pr-3 text-gray-500">${escapeHTML(t.album || '')}</td>
                     <td class="py-2 pr-3 text-gray-500">${escapeHTML(pickerKeyName(t.key))}</td>
                     <td class="py-2 text-gray-500">${escapeHTML(fmtPickerTime(t.timeMs))}</td>
@@ -4155,6 +4273,27 @@
                 refreshDashboard();
                 return;
             }
+            if (ctx.pendingId) {
+                // Accept from the New Requests pen (player
+                // venue): the host picked the track here, and
+                // the accept moves the request into Tonight's
+                // Rotation with that track attached. A refusal
+                // (the singer hit the queue cap meanwhile) keeps
+                // the request in the pen; say so instead of
+                // closing silently.
+                const accRes = await adminFetch(`/api/admin/venues/${encodeURIComponent(venueId)}/pending/${encodeURIComponent(ctx.pendingId)}/accept`, {
+                    method: 'POST', headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ trackId: track.trackId })
+                });
+                if (accRes.ok) afterAccept();
+                else {
+                    const err = await accRes.json().catch(() => ({}));
+                    alert(err.error || 'Could not accept that request.');
+                }
+                closeTrackPicker();
+                refreshDashboard();
+                return;
+            }
             {
                 // Accept from New Requests: the dashboard picks the
                 // track first, then the server routes it to the
@@ -4175,25 +4314,42 @@
             const ctx = trackPickerCtx;
             if (!ctx) { closeTrackPicker(); return; }
             if (ctx.mode === 'change-file') { closeTrackPicker(); return; }
-            if (ctx.inboxId) {
+            if (ctx.pendingId) {
+                await dismissPendingReq(ctx.pendingId);
+            } else if (ctx.inboxId) {
                 await dismissReq(ctx.inboxId);
             }
             closeTrackPicker();
             refreshDashboard();
         }
-        // PR 2: an inbox item that is still sitting here (a
-        // legacy request, or one held while the player was off)
-        // Accepts by direct insert: the venue endpoint writes
-        // it straight into Tonight's Rotation (the shared queue
-        // file when the player is on, the local queue when it
-        // is off), with the server's silent auto-attach. No
-        // picker opens on Accept; if the row lands unattached,
-        // the one-time show-mode prompt logic runs instead
-        // (host-initiated, so a No answer may open the player).
+        // Accept an inbox item (the player-off pen, or a legacy
+        // request still sitting here). With a venue active the
+        // Accept opens the track picker first, like a pen
+        // Accept: the host confirms the version, and the pick
+        // posts the venue accept with that trackId (the shared
+        // queue file when the player is on, the local rotation
+        // when it is off). With no venue active there is no
+        // picker to open, so the local accept runs as it always
+        // did. If the row somehow lands in the player queue
+        // unattached (the fallback path below), the one-time
+        // show-mode prompt logic runs (host-initiated, so a No
+        // answer may open the player).
         async function acceptReq(id) {
             if (!currentActiveVenueData) {
                 await adminFetch(`/api/inbox/${id}/accept`, { method: 'POST' });
                 refreshDashboard();
+                return;
+            }
+            const req = lastInboxCache.find(r => String(r.id) === String(id));
+            if (req) {
+                openTrackPicker({
+                    mode: 'request', inboxId: id,
+                    name: req.name || '', initials: req.initials || '',
+                    artist: req.artist || '', title: req.title || '',
+                    pitch: req.pitch || '0', singers: req.singers || 1,
+                    trackId: req.trackId || '',
+                    suggestedTrackId: req.trackId || ''
+                });
                 return;
             }
             const res = await adminFetch(`/api/admin/venues/${encodeURIComponent(currentActiveVenueData.id)}/inbox/${encodeURIComponent(id)}/accept`, { method: 'POST' });
@@ -4255,29 +4411,12 @@
         // itself (flagged localOrphan), each with Send to player
         // and Remove controls in its rotation row.
         let localOrphanQueue = [];
-        // PR 2: queue-poll detection of NEW unattached rows.
-        // A row that appears between polls with no track and
-        // was not there before arrived without a host click
-        // (a singer request, direct-inserted by PR 1), so it
-        // feeds the one-time show-mode prompt as not
-        // host-initiated. The first fetch for a venue only
-        // seeds the known set: rows already in the queue when
-        // the dashboard opened are not "new".
-        let knownQueueRowIds = null;
-        let knownQueueVenueId = null;
-        function noteUnattachedQueueRows(queue) {
-            const venueKey = currentActiveVenueData ? String(currentActiveVenueData.id) : '';
-            if (knownQueueRowIds === null || knownQueueVenueId !== venueKey) {
-                knownQueueRowIds = new Set(queue.map(q => String(q.id)));
-                knownQueueVenueId = venueKey;
-                return;
-            }
-            const fresh = queue.filter(q => !knownQueueRowIds.has(String(q.id)) && !q.trackId && !q.localOrphan);
-            knownQueueRowIds = new Set(queue.map(q => String(q.id)));
-            if (fresh.length) {
-                maybePromptForUnattached({ queueId: fresh[0].id, hostInitiated: false });
-            }
-        }
+        // The no-player prompt's singer-request trigger moved
+        // with the holding pen: a submission no longer appears
+        // in this queue at all, so the arrival detection runs
+        // on the New Requests pen instead (noteNewPendingRequests
+        // in fetchInbox). Host adds that land unattached still
+        // prompt from their own click handlers.
         function deriveInitials(name) {
             const parts = String(name || '').trim().split(/\s+/).filter(Boolean);
             if (!parts.length) return '';
@@ -4355,7 +4494,6 @@
                 currentRotation = status.currentRotation || 1;
             }
             currentQueueItems = queue;
-            noteUnattachedQueueRows(queue);
 
             document.getElementById('queueCount').innerText = queue.length ? `(${queue.length} in line)` : '';
 
