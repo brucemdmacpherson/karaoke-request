@@ -5553,20 +5553,41 @@ app.get('/api/update-check', requireAdmin, (req, res) => {
     res.json(UpdateCheck.buildUpdateStatus(updateCheckCache, VERSION, !!updateCheckToken()));
 });
 
+// The effective Spotify redirect URI for this instance, and where
+// it came from. An explicit SPOTIFY_REDIRECT_URI in the server .env
+// wins. Otherwise the URI is derived from SITE_URL, because it is
+// always the player page on the instance's own public address
+// (SITE_URL + /player/): a deploy that sets SITE_URL, the normal
+// case, needs no second setting. The Dec 7, 2026 turnitupent.us
+// install proved the need: SITE_URL was set but the Spotify URI
+// was not, and the player panel could only say "not configured"
+// without naming the URI the install actually required. Both
+// unset: '' here, and the player derives the candidate from its
+// own address and names it in the hint instead.
+function spotifyRedirectConfig() {
+    const explicit = (process.env.SPOTIFY_REDIRECT_URI || '').trim();
+    if (explicit) return { uri: explicit, source: 'env' };
+    const site = (process.env.SITE_URL || '').trim().replace(/\/+$/, '');
+    if (site) return { uri: site + '/player/', source: 'siteUrl' };
+    return { uri: '', source: '' };
+}
+
 // Public config for one venue: theme, requests on/off, live poll.
 // venueId or code query param selects the venue; without either,
 // the owner's active venue is used. spotifyRedirectUri is instance
-// config from the server .env (SPOTIFY_REDIRECT_URI): the player
-// needs it for the Spotify link flow, and it is not a secret (it
-// must match the URI registered in the operator's Spotify app).
+// config (see spotifyRedirectConfig): the player needs it for the
+// Spotify link flow, and it is not a secret (it must match the URI
+// registered in the operator's Spotify app).
 app.get('/api/config', (req, res) => {
     const { host, venue } = resolvePublicHost(req);
+    const redirect = spotifyRedirectConfig();
     res.json({
         ...publicVenue(venue),
         requestsEnabled: host.state.requestsEnabled,
         activePoll: publicPoll(activePollFor(host, venue.id)),
         version: VERSION,
-        spotifyRedirectUri: (process.env.SPOTIFY_REDIRECT_URI || '').trim()
+        spotifyRedirectUri: redirect.uri,
+        spotifyRedirectUriSource: redirect.source
     });
 });
 

@@ -8195,7 +8195,7 @@ async function linkSpotify() {
     }
     const redirectUri = window.KaraokeSpotify ? window.KaraokeSpotify.getRedirectUri() : '';
     if (!redirectUri) {
-        spotifySetStatus('Spotify is not configured on this server. Set SPOTIFY_REDIRECT_URI in the server .env to the exact redirect URI registered in your Spotify developer app, then reload this page.');
+        spotifySetStatus('Spotify is not configured on this server. This installation\u2019s redirect URI should be ' + window.location.origin + '/player/' + ': register it in your Spotify developer app and set SPOTIFY_REDIRECT_URI in the server .env (or set SITE_URL to this address) to match, then reload this page.');
         return;
     }
     const verifier = window.KaraokeSpotify.generateVerifier();
@@ -10197,6 +10197,25 @@ async function fetchServerVersion() {
         }
         const uriEl = $('spotifyRedirectUriText');
         if (uriEl) uriEl.textContent = data.spotifyRedirectUri || 'not configured on this server';
+        // Name the URI this installation needs, derived from the
+        // address in use, so a fresh install is never left guessing
+        // what to register (Bruce, Dec 7, 2026: the URI changes
+        // with every install's URL, and the panel only echoed the
+        // configured value or "not configured").
+        const derivedEl = $('spotifyRedirectDerived');
+        if (derivedEl) {
+            const own = window.location.origin + '/player/';
+            const configured = data.spotifyRedirectUri || '';
+            if (!configured) {
+                derivedEl.textContent = 'This installation\u2019s redirect URI should be ' + own + ': register that exact URI in your Spotify app, and set SPOTIFY_REDIRECT_URI in the server .env (or set SITE_URL to this address) to match.';
+            } else if (data.spotifyRedirectUriSource === 'siteUrl') {
+                derivedEl.textContent = 'Derived from SITE_URL in the server .env; set SPOTIFY_REDIRECT_URI only if this instance needs a different one.';
+            } else if (configured !== own) {
+                derivedEl.textContent = 'Note: this page is open at ' + window.location.origin + ', whose player URI would be ' + own + '. Spotify will send you to the configured URI above.';
+            } else {
+                derivedEl.textContent = '';
+            }
+        }
     } catch (e) { /* offline or unreachable: leave the placeholder */ }
 }
 // --- Warm-up (v3.9.52) -------------------------------------------------------
