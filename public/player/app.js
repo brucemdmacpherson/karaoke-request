@@ -3608,6 +3608,12 @@ function samplePlaybackStall() {
 //                           takes the stage, not at load start)
 //   filler stop skipped     reason=fade-out superseded by a
 //                           newer action; filler=<kind>
+//   filler queued start     a dashboard Start filler command
+//                           that was already queued when this
+//                           player opened (the first command
+//                           batch the link delivers): it is
+//                           starting now the player is open,
+//                           not when the host pressed it
 //   filler track changed    filler=spotify; track=<label>;
 //                           uri=<spotify uri> (a local start is
 //                           itself a new track, so local filler
@@ -3652,6 +3658,32 @@ let fillerStopReason = '';
 // source switch calls it and then starts the new source
 // itself, which would cancel its own start.
 let fillerStartGen = 0;
+// Filler stop landing (Dec 7, 2026): fillerStopping is set
+// the moment a host stop (setFiller(false)) begins and clears
+// when the stop lands, which for a faded stop is when the
+// fade completes and the pause lands. While it is set, the
+// toggle button shows the stop landing, and a start pressed
+// in the window is dropped by setFiller, never queued behind
+// the stop: the shipped shape waited out the fade-out inside
+// setFiller(true) and then started, so a press during the
+// ~3 s Spotify fade restarted the filler the host had just
+// stopped (Bruce live, Dec 7 2026: the start fired the same
+// millisecond the stop completed, and the track resumed).
+// The fade-out itself is deliberate and stays (Bruce's
+// ruling, Dec 7 2026): a host stop ramps the volume over the
+// fade and pauses when the ramp completes, exactly as
+// before; only the restart race and the button's premature
+// flip to Start are fixed.
+let fillerStopping = false;
+// Dashboard command batches (Dec 7, 2026): the first batch
+// applyServerCommands applies after this player opened was
+// queued while the player was closed (commands are acked as
+// they apply, so whatever is waiting at link time waited for
+// the player). applyingBootBatch is true while that batch
+// runs, so a dashboard filler start inside it can be logged
+// as a queued start instead of looking like a live press.
+let serverCommandBatchSeen = false;
+let applyingBootBatch = false;
 function fillerKindForLog() {
     return (state.settings && state.settings.fillerSource) === 'spotify' ? 'spotify' : 'local file';
 }
@@ -6607,6 +6639,9 @@ async function applyServerCommand(cmd) {
             applySettingsToUI();
         } else if (cmd.type === 'filler') {
             fillerStartSource = 'dashboard command';
+            if (cmd.on && applyingBootBatch) {
+                fillerLog('queued start', 'reason=a dashboard Start filler command was queued while the player was closed; it is starting now the player is open; filler=' + fillerKindForLog());
+            }
             await setFiller(!!cmd.on);
         } else if (cmd.type === 'filler-source') {
             // Dashboard filler source selector (v3.9.12). The
@@ -6683,18 +6718,30 @@ async function applyServerCommand(cmd) {
 
 async function applyServerCommands(commands) {
     const acked = [];
-    for (const cmd of commands || []) {
-        // A command the boot adoption already reflected in
-        // the queue this tab adopted (see adoptServerQueueState)
-        // is acked without being applied again, so its effect
-        // lands exactly once.
-        if (cmd.id && adoptedCommandIds.has(String(cmd.id))) {
-            adoptedCommandIds.delete(String(cmd.id));
-            acked.push(String(cmd.id));
-            continue;
+    // The first batch this player applies was queued while
+    // the player was closed: commands are acked as they
+    // apply, so whatever is waiting when the link starts
+    // waited for the player. The flag lets a dashboard
+    // filler start in that batch log itself as a queued
+    // start (see applyingBootBatch).
+    applyingBootBatch = !serverCommandBatchSeen;
+    serverCommandBatchSeen = true;
+    try {
+        for (const cmd of commands || []) {
+            // A command the boot adoption already reflected in
+            // the queue this tab adopted (see adoptServerQueueState)
+            // is acked without being applied again, so its effect
+            // lands exactly once.
+            if (cmd.id && adoptedCommandIds.has(String(cmd.id))) {
+                adoptedCommandIds.delete(String(cmd.id));
+                acked.push(String(cmd.id));
+                continue;
+            }
+            await applyServerCommand(cmd);
+            if (cmd.id) acked.push(String(cmd.id));
         }
-        await applyServerCommand(cmd);
-        if (cmd.id) acked.push(String(cmd.id));
+    } finally {
+        applyingBootBatch = false;
     }
     return acked;
 }
@@ -7427,10 +7474,12 @@ function fillerVolumeLevel() {
 // faded out. A newer fade supersedes this one: the fade returns
 // false and the caller must not stop anything, because the newer
 // action owns the state now. Concurrent callers share one
-// in-flight fade-out, so two of them never both stop the filler,
-// and so setFiller(true) can wait for a fade-out to finish
-// before starting again (otherwise the mode is on but nothing
-// plays when the host toggles off and straight back on).
+// in-flight fade-out, so two of them never both stop the filler.
+// (setFiller(true) used to wait this promise out before
+// starting; since Dec 7, 2026 it does not, because the wait
+// replayed a press made during a stop as a restart when the
+// fade landed. Starts during a stop are dropped instead; see
+// fillerStopping.)
 let fillerFadeOutPromise = null;
 async function fadeOutFiller(ms) {
     if (fillerFadeOutPromise) return fillerFadeOutPromise;
@@ -7622,6 +7671,17 @@ async function startFillerTrack(fadeMs, forLoadWindow) {
 function updateFillerToggleBtn() {
     const btn = $('fillerToggleBtn');
     if (!btn) return;
+    // While a stop is landing the button says so and cannot
+    // be pressed back into a start (Dec 7, 2026): the shipped
+    // label flipped to Start the moment the mode flipped, a
+    // full fade before the music actually stopped, so a
+    // second press inside the window read as a fresh start.
+    if (fillerStopping) {
+        btn.textContent = '■ Stopping filler…';
+        btn.disabled = true;
+        return;
+    }
+    btn.disabled = false;
     btn.textContent = state.filler ? '■ Stop filler' : '▶ Start filler';
 }
 
@@ -7652,6 +7712,23 @@ async function armFillerMode() {
 async function setFiller(on) {
     const requestSource = fillerStartSource || 'manual';
     fillerStartSource = requestSource;
+    // Dec 7, 2026: a start pressed while a stop is still
+    // landing is dropped, never queued behind the stop. The
+    // shipped toggle read the already-flipped mode and waited
+    // out the fade in the on branch below, so the press fired
+    // as a restart the moment the stop completed (Bruce live:
+    // the start and the stopped line landed in the same
+    // millisecond, and the track resumed). The mode stays
+    // off; the host presses Start again once the stop has
+    // landed, which for Spotify is when the fade completes.
+    if (on && fillerStopping) {
+        fillerLog('start skipped', 'reason=a filler stop is still landing; a start pressed during a stop is dropped, not queued; source=' + requestSource + '; filler=' + fillerKindForLog());
+        fillerStartSource = '';
+        return;
+    }
+    // The stop's landing window opens now, before the persist
+    // below, so a press that lands during it is already gated.
+    if (!on) fillerStopping = true;
     state.filler = !!on;
     // v3.9.37: persist the mode, so a tab reload restores it
     // (see the filler setting). Every path that changes the
@@ -7669,10 +7746,14 @@ async function setFiller(on) {
         // who asks again after a failed heal gets the heal
         // with the new start.
         spotifyHealAttempted = false;
-        // If a filler track is fading out (a recent Stop), wait
-        // for it to finish, then start; otherwise the mode is on
-        // but nothing plays.
-        if (fillerFadeOutPromise) await fillerFadeOutPromise;
+        // Dec 7, 2026: a start no longer waits out a fade-out
+        // in flight. The shipped wait replayed the press when
+        // the fade landed, which is exactly how a press during
+        // a stop restarted the filler; a start pressed while a
+        // stop is landing is dropped at the gate above instead,
+        // and once the stop has landed nothing is fading (the
+        // faded stop handed the level back at full), so a
+        // fresh start proceeds directly.
         // v3.9.57: a karaoke load in flight blocks the immediate
         // start too (the mode still turns on, and the filler
         // takes the gap when that song ends).
@@ -7721,7 +7802,16 @@ async function setFiller(on) {
         // flight (decoding, staging, waiting on Spotify): it
         // must not produce audio after this stop.
         fillerStartGen++;
-        fadeOutFiller().catch(() => {});
+        // The fade-out below is the stop (Bruce's ruling,
+        // Dec 7 2026: the fade-out stays): it ramps the volume
+        // over the fade and pauses when the ramp completes.
+        // The landing window closes when the fade-out settles,
+        // which is that same moment.
+        const stopFade = fadeOutFiller().catch(() => {});
+        stopFade.finally(() => {
+            fillerStopping = false;
+            updateFillerToggleBtn();
+        });
         setFillerStatus('Filler music is off.');
     }
     fillerStartSource = '';

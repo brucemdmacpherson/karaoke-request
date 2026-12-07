@@ -389,6 +389,10 @@ function makeSpotifyStopHarness() {
         "let fillerStartSource = '';",
         "let fillerStopReason = '';",
         "let fillerStartGen = 0;",
+        // The stop-landing state setFiller reads and writes
+        // (Dec 7, 2026): declared so the extracted function
+        // runs against the same module state as in app.js.
+        "let fillerStopping = false;",
         "let spotifyHealAttempted = false;",
         "let fillerFadeOutPromise = null;",
         "let spotifyFadeLevel = 1;",

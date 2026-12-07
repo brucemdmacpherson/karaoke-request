@@ -447,6 +447,9 @@ function makeEndEngine(opts) {
     const src = [
         'let fillerStartSource = "";',
         'let fillerStopReason = "";',
+        // The stop-landing flag updateFillerToggleBtn reads
+        // (Dec 7, 2026); nothing is stopping in these scenarios.
+        'let fillerStopping = false;',
         extractFunction(APP_JS, 'isFillerCurrent', false),
         extractFunction(APP_JS, 'karaokeBusy', false),
         extractFunction(APP_JS, 'autoMusicOn', false),
