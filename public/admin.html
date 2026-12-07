@@ -3925,6 +3925,20 @@
                 playerCommand('filler', undefined, { on });
                 return;
             }
+            // The player is not there (no fresh sync): the
+            // command still queues on the server and the filler
+            // will start when the player opens, but say that
+            // instead of showing "Starting" as if it were
+            // starting now (Dec 7, 2026: a queued start that
+            // fired on player open looked like the button had
+            // done nothing, then music from nowhere).
+            const lastSeenMs = playerPanelState && playerPanelState.lastSeen ? Date.parse(playerPanelState.lastSeen) : NaN;
+            const playerOnline = !!(playerPanelState && playerPanelState.browserPlayer) && !isNaN(lastSeenMs) && (Date.now() - lastSeenMs) <= PLAYER_OFFLINE_MS;
+            if (!playerOnline) {
+                document.getElementById('playerFillerState').innerText = 'Player not detected. This start is queued and the filler will begin when the player opens.';
+                playerCommand('filler', undefined, { on });
+                return;
+            }
             playerFillerStarting = true;
             playerFillerStartingPolls = 0;
             const btn = document.getElementById('playerFillerBtn');

@@ -87,6 +87,11 @@ function bootSandbox({ localData, localSavedAt, serverData }) {
     // and the adopted-id set; declare the real ones.
     vm.runInContext(extractConst(APP_JS, 'QUEUE_MUTATING_COMMAND_TYPES'), sandbox);
     vm.runInContext(extractConst(APP_JS, 'adoptedCommandIds'), sandbox);
+    // applyServerCommands (extracted by a test below) reads
+    // and writes the boot-batch state (Dec 7, 2026); declare
+    // it at its initial values.
+    vm.runInContext('let serverCommandBatchSeen = false;', sandbox);
+    vm.runInContext('let applyingBootBatch = false;', sandbox);
     vm.runInContext(extractFn(APP_JS, 'adoptServerQueueState', true), sandbox);
     const link = {
         adminFetch: async (p, init) => {
