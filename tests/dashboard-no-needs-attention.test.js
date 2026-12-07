@@ -1,18 +1,25 @@
 // PR 2 of the queue redesign (dashboard): the Needs
-// Attention panel is gone from public/admin.html (requests
-// direct-insert into Tonight's Rotation, PR 1; unattached
-// rows carry a small "no track" marker there instead), the
-// dead accept-request player command call is gone, a
-// per-venue show mode (unset / built-in player / dashboard
-// only) is stored server-side with a dashboard toggle,
-// player presence is a FRESH HEARTBEAT stamped server-side
-// on the player's existing polls (never the sticky
-// browserPlayer flag), and the one-time no-player prompt
-// latches: it fires once per mode-unset period, its Yes sets
-// dashboard-only mode, its No sets built-in player mode.
-// The track picker never opens on request arrival: it opens
-// only on an explicit host action on a queue row (or the
-// prompt's No path for a host-initiated add).
+// Attention panel is gone from public/admin.html (unattached
+// rows carry a small "no track" marker in Tonight's Rotation
+// instead), the dead accept-request player command call is
+// gone, a per-venue show mode (unset / built-in player /
+// dashboard only) is stored server-side with a dashboard
+// toggle, player presence is a FRESH HEARTBEAT stamped
+// server-side on the player's existing polls (never the
+// sticky browserPlayer flag), and the one-time no-player
+// prompt latches: it fires once per mode-unset period, its
+// Yes sets dashboard-only mode, its No sets built-in player
+// mode. The track picker never opens on request arrival: it
+// opens only on an explicit host action (a queue row action,
+// or Accept on a waiting request).
+//
+// New Requests restore (Dec 6, 2026): singer submissions
+// wait in the New Requests pen again instead of
+// direct-inserting, so the no-player prompt detection moved
+// from fetchQueue (new unattached queue rows) to fetchInbox
+// (new pen arrivals), and an inbox Accept now opens the
+// track picker for the host to confirm the track before the
+// song joins the rotation.
 // Run with: npm test
 'use strict';
 const test = require('node:test');
@@ -77,27 +84,35 @@ test('decideUnattachedPrompt fires once and latches (decision logic, no browser)
     assert.equal(d({ mode: '', playerPresent: true, promptLatched: false, hostInitiated: true }), 'none', 'a fresh heartbeat means the player is there: no prompt');
 });
 
-test('no picker-auto-open path remains on request arrival', () => {
-    // fetchInbox only renders the inbox; fetchQueue only runs
-    // the prompt detection for new unattached rows. Neither
-    // may open the track picker.
+test('the picker opens only on an explicit host action, never on request arrival', () => {
+    // fetchInbox renders the waiting requests and runs the
+    // no-player prompt detection for new pen arrivals;
+    // fetchQueue renders the rotation. Neither may open the
+    // track picker on its own.
     const inbox = ADMIN_HTML.match(/async function fetchInbox\(\) \{[\s\S]*?\n {8}\}/);
     assert.ok(inbox, 'fetchInbox found');
     assert.ok(!inbox[0].includes('openTrackPicker'), 'fetchInbox never opens the picker');
+    assert.ok(inbox[0].includes('noteNewPendingRequests(pending)'), 'fetchInbox runs the pen-arrival prompt detection');
     const queue = ADMIN_HTML.match(/async function fetchQueue\(\) \{[\s\S]*?\n {8}async function removeLocalQueueItem/);
     assert.ok(queue, 'fetchQueue found');
     assert.ok(!queue[0].includes('openTrackPicker'), 'fetchQueue never opens the picker on arrival');
-    assert.ok(queue[0].includes('noteUnattachedQueueRows(queue)'), 'fetchQueue runs the new-unattached detection instead');
+    assert.ok(!queue[0].includes('noteUnattachedQueueRows'), 'the queue-row arrival detection is gone with direct insert');
+    // Accept is the explicit host action that opens it: an
+    // inbox Accept (venue active) and a pen Accept both route
+    // through the picker so the host confirms the track.
     const accept = ADMIN_HTML.match(/async function acceptReq\(id\) \{[\s\S]*?\n {8}\}/);
     assert.ok(accept, 'acceptReq found');
-    assert.ok(!accept[0].includes('openTrackPicker'), 'an inbox Accept direct-inserts, no picker');
-    // The picker opens from the explicit row action.
+    assert.ok(accept[0].includes('openTrackPicker'), 'an inbox Accept opens the picker for the host to confirm the track');
+    const penStart = ADMIN_HTML.indexOf('function acceptPendingReq');
+    assert.ok(penStart >= 0, 'acceptPendingReq found');
+    assert.ok(ADMIN_HTML.slice(penStart, penStart + 900).includes('openTrackPicker'), 'a pen Accept opens the picker too');
+    // The picker also opens from the explicit row action.
     assert.ok(ADMIN_HTML.includes('onclick="openChangeFilePicker(${rowId})"'), 'Attach/Change Track stays an explicit row action');
 });
 
-test('singer page toast says the request goes straight into the queue', () => {
-    assert.ok(INDEX_HTML.includes('You are in the queue!'), 'the toast matches the direct-insert flow');
-    assert.ok(!INDEX_HTML.includes('Once you are added'), 'no "once the host accepts" style wording remains');
+test('singer page toast says the request waits for the host', () => {
+    assert.ok(INDEX_HTML.includes('Request sent to the host! Once you are added'), 'the toast matches the holding-pen flow');
+    assert.ok(!INDEX_HTML.includes('You are in the queue!'), 'no direct-insert toast wording remains');
 });
 
 // --- Live server checks: mode storage + heartbeat -----------

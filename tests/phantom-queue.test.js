@@ -25,7 +25,11 @@
 // writes straight into the shared player queue file at
 // submission, with the remembered pick silently attached; the
 // assertions below follow that model (visible in the player
-// queue at once, no pending entry, no accept command).
+// queue at once, no pending entry, no accept command). That
+// is still the model for HOST adds like this one; singer
+// submissions went back to waiting in the New Requests pen
+// (Dec 6, 2026), which the duplicate/re-add test below now
+// asserts.
 //
 // v3.9.50 correction: there is NO separate dashboard section
 // for those local-queue entries. fetchQueue() in admin.html
@@ -209,13 +213,16 @@ test('the singer duplicate check agrees with the visible queue, and the song can
         body: { name: 'Dave Allen', initials: 'DA', singers: 1, pitch: 0, artist: 'ABBA', title: 'Dancing Queen', venueId, code: venueCode },
     });
     assert.equal(r.status, 200, 're-adding after removal works: ' + JSON.stringify(r.data));
-    assert.equal(r.data.status, 'queued', 'the re-add direct-inserts: ' + JSON.stringify(r.data));
-    // Clean up the re-added row and the other direct-inserted
-    // request so later tests start clean (both live in the
-    // shared player queue now, not the inbox).
+    assert.equal(r.data.status, 'pending', 'the re-add waits in New Requests (the holding pen is back): ' + JSON.stringify(r.data));
+    // Clean up the re-added request and the other singer
+    // request so later tests start clean (both wait in the
+    // pen now, not the queue).
     r = await api('GET', playerPath(), { token: ownerToken });
     for (const q of (r.data.queue || []).filter((x) => x.singer === 'Dave Allen')) {
         await api('POST', venuePath('player-command'), { token: ownerToken, body: { type: 'queue-remove', queueId: q.queueId } });
+    }
+    for (const x of (r.data.pendingRequests || []).filter((x) => x.name === 'Dave Allen')) {
+        await api('POST', venuePath('pending/' + encodeURIComponent(x.id) + '/dismiss'), { token: ownerToken, body: {} });
     }
 });
 
