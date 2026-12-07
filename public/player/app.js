@@ -5589,7 +5589,9 @@ function restoreQueueSession() {
 
 // The dashboard queue mutations the server applies to the
 // shared queue file at command time (see the player-command
-// handler in server.js). When boot adoption takes the file's
+// handler in server.js; sung-clear joins from /api/sung/clear,
+// which applies the same command-time file clear to the sung
+// list). When boot adoption takes the file's
 // queue, the file already reflects every one of these that is
 // still pending, so their ids are remembered here and the
 // first poll acks them WITHOUT applying them again: the
@@ -5598,7 +5600,7 @@ function restoreQueueSession() {
 // queue-move-boundary, rotation-next) would double-apply.
 // Playback commands are never in this set: they are not
 // reflected in the file's queue and must apply.
-const QUEUE_MUTATING_COMMAND_TYPES = ['queue-remove', 'queue-mark-sung', 'queue-clear', 'queue-move', 'queue-move-to', 'queue-change-file', 'queue-move-boundary', 'queue-move-boundary-to', 'queue-edit', 'pause-singer', 'rotation-next', 'rotation-add'];
+const QUEUE_MUTATING_COMMAND_TYPES = ['queue-remove', 'queue-mark-sung', 'queue-clear', 'queue-move', 'queue-move-to', 'queue-change-file', 'queue-move-boundary', 'queue-move-boundary-to', 'queue-edit', 'pause-singer', 'rotation-next', 'rotation-add', 'sung-clear'];
 const adoptedCommandIds = new Set();
 
 // Shared queue file (Bruce's architecture, Dec 5, 2026): the
@@ -6910,6 +6912,19 @@ async function applyServerCommand(cmd) {
                 state.current = null;
                 $('nowLine').textContent = 'Nothing playing';
             }
+        } else if (cmd.type === 'sung-clear') {
+            // Dashboard Clear sung list (POST /api/sung/clear):
+            // the server emptied the shared file's sung list at
+            // command time; empty this player's own list and
+            // push at once, so the next sync carries the empty
+            // list instead of writing the old entries back into
+            // the file (and the dashboard's Sung Tonight). The
+            // queue itself, the rotation and the stage are
+            // untouched, and nothing in the player renders the
+            // sung list, so there is nothing to re-render.
+            state.queue.clearSung();
+            saveQueueSession();
+            syncNow();
         } else if (cmd.type === 'ticker') {
             if (cmd.enabled !== undefined) await saveSetting('tickerEnabled', !!cmd.enabled);
             if (cmd.text !== undefined) await saveSetting('tickerText', cmd.text);
