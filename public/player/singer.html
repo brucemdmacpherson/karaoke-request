@@ -9,25 +9,27 @@
     * { box-sizing: border-box; }
     body { margin: 0; background: #000; color: #fff; font-family: -apple-system, "Segoe UI", Helvetica, Arial, sans-serif; text-align: center; overflow: hidden; }
     /* Ticker size, one shared definition (Bruce, Dec 6, 2026):
-       the ticker was the only fixed-pixel element on this page.
-       Everything else scales with the viewport height (the vh
-       sizes above and below), so it keeps its proportions
-       between the small embedded preview (singer.html?embed=1 in
-       the operator tab) and the full-screen singer display; the
-       fixed 48 px bar and 24 px text did not, so the ticker
-       looked smaller on the big screen than in the preview. The
-       size is now defined once, here, at the vh rate this page's
-       own sizes use (24 px is 3vh and 48 px is 6vh at the 800 px
-       viewport height where the page's vh/px pairs meet),
-       floored at the old pixel values: at or below 800 px tall,
-       the preview included, the ticker renders exactly as
-       before, and on taller screens it grows with the viewport
-       like everything else on the page. Both surfaces load this
-       same page, so the one definition covers both and they
-       cannot drift apart. The bar height, the text size and
+       the ticker was the only fixed-pixel element on this page,
+       so it shrank proportionally on the big singer display.
+       PR #140 first scaled it with the viewport HEIGHT (vh),
+       but the stage itself scales with its WIDTH (the CDG
+       canvas is width: 100%), and the vh terms fell below the
+       pixel floors in the short embedded preview
+       (singer.html?embed=1 in the operator tab) and even at
+       720p full screen (3vh = 21.6 px < the 24 px floor), so
+       the ticker sat pinned at 48 px / 24 px while the stage
+       grew around it. The growth term is now the stage width
+       (vw): inside this page, vw is the surface's own width on
+       both surfaces (the preview iframe's viewport width is
+       the preview width), so the one definition still covers
+       both and they cannot drift apart. The old pixel values
+       stay as floors, so the ticker never renders smaller than
+       the original fixed sizes: at 1280 px wide the text is
+       43.5 px in an 87 px bar, at 1920 px wide 65.3 px in a
+       130.6 px bar. The bar height, the text size and
        line-height, the content area's bottom reserve, and the
        full-screen status offset all read these two variables. */
-    :root { --ticker-bar-height: max(48px, 6vh); --ticker-font-size: max(24px, 3vh); }
+    :root { --ticker-bar-height: max(48px, 6.8vw); --ticker-font-size: max(24px, 3.4vw); }
     #content { position: relative; z-index: 1; height: calc(100vh - var(--ticker-bar-height)); display: flex; flex-direction: column; }
     #singerName { font-size: min(9vh, 72px); font-weight: bold; color: #ffd23f; padding: 2vh 10px 0; min-height: 11vh; }
     #songTitle { font-size: min(4vh, 32px); color: #ccc; padding: 0 10px; }

@@ -48,8 +48,8 @@ test('only the border changed: text, size source, position, and transparency are
         singerHtml.includes('font-size: var(--ticker-font-size)') &&
         singerHtml.includes('color: #fff'),
         'ticker text is still white, sized by the shared --ticker-font-size definition');
-    assert.ok(singerHtml.includes('--ticker-bar-height: max(48px, 6vh)') &&
-        singerHtml.includes('--ticker-font-size: max(24px, 3vh)'),
+    assert.ok(singerHtml.includes('--ticker-bar-height: max(48px, 6.8vw)') &&
+        singerHtml.includes('--ticker-font-size: max(24px, 3.4vw)'),
         'the old 48 px / 24 px sizes survive as the floors of the shared definition');
     assert.ok(singerHtml.includes('@keyframes ticker-scroll') &&
         singerHtml.includes('transform: translateX(-50%)'),

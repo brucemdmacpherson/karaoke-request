@@ -1147,11 +1147,13 @@ const DEFAULT_SETTINGS = {
     tickerIncludeNext: true,
     tickerCount: 3,
     // Ticker size (Bruce, Dec 6, 2026): a percentage of the
-    // shared base definition in singer.html (bar max(48px, 6vh),
-    // text max(24px, 3vh), PR #140), driven by the size slider in
-    // the Ticker settings. 100 reproduces the #140 rendering
+    // shared base definition in singer.html (bar max(48px,
+    // 6.8vw), text max(24px, 3.4vw); PR #140's vh growth term
+    // was rebased to the stage width, which is what the stage
+    // itself scales with), driven by the size slider in the
+    // Ticker settings. 100 reproduces the base definition
     // exactly; lib/ticker.js clamps to 50..200 and scales both
-    // variables with it, so the vh growth and the bar/text
+    // variables with it, so the width growth and the bar/text
     // proportion hold at every size. Per venue like the other
     // ticker settings.
     tickerSize: 100,

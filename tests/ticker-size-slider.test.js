@@ -5,14 +5,19 @@
 //
 // Design under test:
 //   - The setting is tickerSize, a PERCENTAGE of the shared
-//     base definition PR #140 put on :root in singer.html
-//     (bar max(48px, 6vh), text max(24px, 3vh)). 100 is the
-//     default and reproduces that rendering exactly, string
-//     for string; the range is 50..200.
+//     base definition on :root in singer.html (bar
+//     max(48px, 6.8vw), text max(24px, 3.4vw)). PR #140's
+//     original base grew with the viewport height (vh); the
+//     growth term was rebased to the stage width (vw), which
+//     is what the stage itself scales with, after the vh terms
+//     proved to sit below the pixel floors in the preview and
+//     at 720p. 100 is the default and reproduces the base
+//     rendering exactly, string for string; the range is
+//     50..200.
 //   - lib/ticker.js owns the math: clampSize cleans the stored
 //     value, sizeVars scales BOTH terms of BOTH variables by
-//     the same factor, so the vh growth #140 added survives at
-//     every size and the bar/text proportion (2:1) never moves.
+//     the same factor, so the width growth survives at every
+//     size and the bar/text proportion (2:1) never moves.
 //   - singer.js applies the variables as inline properties on
 //     the root element wherever settings land (the settings
 //     broadcast and the queue broadcast), so the singer window
@@ -52,34 +57,34 @@ test('clampSize: default, rounding, and clamping to the slider range', () => {
     assert.strictEqual(Ticker.clampSize('150'), 150, 'numeric strings are accepted');
 });
 
-test('sizeVars at 100 percent reproduces the #140 base definition exactly', () => {
+test('sizeVars at 100 percent reproduces the base definition exactly', () => {
     const vars = Ticker.sizeVars(100);
-    assert.strictEqual(vars.barHeight, 'max(48px, 6vh)');
-    assert.strictEqual(vars.fontSize, 'max(24px, 3vh)');
-    assert.strictEqual(Ticker.sizeVars(undefined).barHeight, 'max(48px, 6vh)',
+    assert.strictEqual(vars.barHeight, 'max(48px, 6.8vw)');
+    assert.strictEqual(vars.fontSize, 'max(24px, 3.4vw)');
+    assert.strictEqual(Ticker.sizeVars(undefined).barHeight, 'max(48px, 6.8vw)',
         'an unset size is the base definition');
     // And that is the same pair singer.html carries as its static
     // :root default, so the default setting changes nothing.
-    assert.ok(singerHtml.includes(':root { --ticker-bar-height: max(48px, 6vh); --ticker-font-size: max(24px, 3vh); }'),
+    assert.ok(singerHtml.includes(':root { --ticker-bar-height: max(48px, 6.8vw); --ticker-font-size: max(24px, 3.4vw); }'),
         'singer.html static default matches sizeVars(100)');
 });
 
 test('sizeVars scales both terms of both variables by the one factor', () => {
     assert.deepStrictEqual(Ticker.sizeVars(200), {
-        barHeight: 'max(96px, 12vh)', fontSize: 'max(48px, 6vh)'
+        barHeight: 'max(96px, 13.6vw)', fontSize: 'max(48px, 6.8vw)'
     });
     assert.deepStrictEqual(Ticker.sizeVars(50), {
-        barHeight: 'max(24px, 3vh)', fontSize: 'max(12px, 1.5vh)'
+        barHeight: 'max(24px, 3.4vw)', fontSize: 'max(12px, 1.7vw)'
     });
     assert.deepStrictEqual(Ticker.sizeVars(150), {
-        barHeight: 'max(72px, 9vh)', fontSize: 'max(36px, 4.5vh)'
+        barHeight: 'max(72px, 10.2vw)', fontSize: 'max(36px, 5.1vw)'
     });
     // Out-of-range requests land on the clamped extremes.
     assert.deepStrictEqual(Ticker.sizeVars(1000), Ticker.sizeVars(200));
     assert.deepStrictEqual(Ticker.sizeVars(1), Ticker.sizeVars(50));
     // No float noise in the CSS at awkward percentages.
     assert.deepStrictEqual(Ticker.sizeVars(105), {
-        barHeight: 'max(50.4px, 6.3vh)', fontSize: 'max(25.2px, 3.15vh)'
+        barHeight: 'max(50.4px, 7.14vw)', fontSize: 'max(25.2px, 3.57vw)'
     });
 });
 
@@ -87,10 +92,10 @@ test('bar and text stay in the 2:1 proportion at every size', () => {
     for (const pct of [50, 75, 100, 125, 160, 200]) {
         const vars = Ticker.sizeVars(pct);
         const nums = s => s.match(/[\d.]+/g).map(Number);
-        const [barPx, barVh] = nums(vars.barHeight);
-        const [fontPx, fontVh] = nums(vars.fontSize);
+        const [barPx, barVw] = nums(vars.barHeight);
+        const [fontPx, fontVw] = nums(vars.fontSize);
         assert.strictEqual(barPx, fontPx * 2, pct + '%: bar px is twice the font px');
-        assert.strictEqual(barVh, fontVh * 2, pct + '%: bar vh is twice the font vh');
+        assert.strictEqual(barVw, fontVw * 2, pct + '%: bar vw is twice the font vw');
     }
 });
 
