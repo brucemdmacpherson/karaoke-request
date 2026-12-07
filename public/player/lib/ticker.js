@@ -74,7 +74,8 @@
 
     // --- ticker size (the size slider in the player settings) ------
     // The size is a percentage of the shared base definition in
-    // singer.html: bar max(48px, 6.8vw), text max(24px, 3.4vw).
+    // singer.html: text max(24px, 3.4vw), bar the text size
+    // plus 6 px.
     // PR #140 sized the ticker from the viewport HEIGHT (vh), but
     // the stage scales with its WIDTH (the CDG canvas is
     // width: 100%), so the vh terms fell below the pixel floors
@@ -85,17 +86,27 @@
     // the surface's own width on both surfaces (the preview
     // iframe's viewport width IS the preview width), so the one
     // definition still covers both and they cannot drift. The
-    // pixel floors are unchanged, so the ticker never renders
-    // smaller than the old fixed sizes. The slider scales BOTH
-    // terms of both values by the same factor, so the width
-    // growth is preserved at every size, and the bar and the
-    // text stay in their 2:1 proportion because one factor
-    // drives both. 100 is the default and reproduces the base
-    // definition exactly, string for string.
+    // pixel floor is unchanged, so the text never renders
+    // smaller than the old fixed size. The slider scales BOTH
+    // terms of the text value by the same factor, so the width
+    // growth is preserved at every size; the bar is then
+    // derived from the scaled text, calc(<text> + 6px), so
+    // the padding around the line stays constant at every
+    // size. (Until Dec 7, 2026 the bar was its own max() at
+    // exactly twice the text, a 2:1 proportion; Bruce found
+    // the empty band of background above and below the line
+    // too tall, so the bar now hugs the text instead.) 100 is
+    // the default and reproduces the base definition exactly.
     var SIZE_MIN = 50;
     var SIZE_MAX = 200;
     var SIZE_DEFAULT = 100;
-    var BAR_PX = 48, BAR_VW = 6.8, FONT_PX = 24, FONT_VW = 3.4;
+    var FONT_PX = 24, FONT_VW = 3.4;
+    // The bar's total padding around the text line: 3 px above
+    // and 3 px below, constant at every slider size. The text
+    // span's line-height is 1, so the line is exactly the font
+    // size tall, and the flex-centered bar (align-items:
+    // center in singer.html) splits the 6 px evenly.
+    var BAR_PAD_PX = 6;
 
     // The stored slider value, cleaned: a finite number rounded
     // and clamped to the slider range; anything else is the
@@ -110,15 +121,16 @@
     }
 
     // The two CSS variable values for a slider percentage, e.g.
-    // sizeVars(150) -> { barHeight: 'max(72px, 10.2vw)',
+    // sizeVars(150) -> { barHeight: 'calc(max(36px, 5.1vw) + 6px)',
     // fontSize: 'max(36px, 5.1vw)' }. Numbers are rounded to two
-    // decimals so float noise (6.8 * 1.05) never leaks into the CSS.
+    // decimals so float noise (3.4 * 1.05) never leaks into the CSS.
     function sizeVars(value) {
         var f = clampSize(value) / 100;
         var fmt = function (n) { return String(Math.round(n * 100) / 100); };
+        var fontSize = 'max(' + fmt(FONT_PX * f) + 'px, ' + fmt(FONT_VW * f) + 'vw)';
         return {
-            barHeight: 'max(' + fmt(BAR_PX * f) + 'px, ' + fmt(BAR_VW * f) + 'vw)',
-            fontSize: 'max(' + fmt(FONT_PX * f) + 'px, ' + fmt(FONT_VW * f) + 'vw)'
+            barHeight: 'calc(' + fontSize + ' + ' + BAR_PAD_PX + 'px)',
+            fontSize: fontSize
         };
     }
 
@@ -144,6 +156,7 @@
     return {
         buildSegment: buildSegment, buildItems: buildItems, buildText: buildText,
         SIZE_MIN: SIZE_MIN, SIZE_MAX: SIZE_MAX, SIZE_DEFAULT: SIZE_DEFAULT,
+        BAR_PAD_PX: BAR_PAD_PX,
         clampSize: clampSize, sizeVars: sizeVars,
         COPIES_MAX: COPIES_MAX, copiesForWidth: copiesForWidth
     };
