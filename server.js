@@ -2214,7 +2214,28 @@ function cleanLibraryBackupRecord(t) {
         missing: !!t.missing,
         pathResolved: (t.pathResolved === undefined || t.pathResolved === null) ? '' : String(t.pathResolved).slice(0, 40),
         edited: !!t.edited,
-        _rel: Array.isArray(t._rel) ? t._rel.slice(0, 20).map(s => String(s).slice(0, 200)) : null
+        _rel: Array.isArray(t._rel) ? t._rel.slice(0, 20).map(s => String(s).slice(0, 200)) : null,
+        // The playback fields (Dec 7, 2026): source says whether
+        // the track plays from a zip or a loose file, and
+        // audioPath/graphicsPath (loose pairs) and
+        // audioEntry/graphicsEntry (zips) say which files. This
+        // cleaner used to drop them all while keeping _rel and
+        // kind, so every record that round-tripped through this
+        // file (an upsert adoption, a backup restore) came back
+        // unable to find its own .cdg: the player looked the
+        // missing graphicsPath up, found nothing, and reported
+        // "The .cdg file next to the mp3 is missing" for a file
+        // that was there. The player now also derives the
+        // sibling from the mp3 as a fallback, but the canonical
+        // file must not degrade the records it stores.
+        source: (t.source === undefined || t.source === null) ? '' : String(t.source).slice(0, 40),
+        dir: (t.dir === undefined || t.dir === null) ? '' : String(t.dir).slice(0, 500),
+        path: (t.path === undefined || t.path === null) ? '' : String(t.path).slice(0, 300),
+        audioPath: (t.audioPath === undefined || t.audioPath === null) ? '' : String(t.audioPath).slice(0, 300),
+        graphicsPath: (t.graphicsPath === undefined || t.graphicsPath === null) ? '' : String(t.graphicsPath).slice(0, 300),
+        audioEntry: (t.audioEntry === undefined || t.audioEntry === null) ? '' : String(t.audioEntry).slice(0, 300),
+        graphicsEntry: (t.graphicsEntry === undefined || t.graphicsEntry === null) ? '' : String(t.graphicsEntry).slice(0, 300),
+        zipUnverified: !!t.zipUnverified
     };
     // The corrupted-zip mark (v3.9.57): an object with when it
     // was marked and why; anything else is not a mark.
