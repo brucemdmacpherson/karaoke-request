@@ -22,14 +22,24 @@
        (vw): inside this page, vw is the surface's own width on
        both surfaces (the preview iframe's viewport width is
        the preview width), so the one definition still covers
-       both and they cannot drift apart. The old pixel values
-       stay as floors, so the ticker never renders smaller than
-       the original fixed sizes: at 1280 px wide the text is
-       43.5 px in an 87 px bar, at 1920 px wide 65.3 px in a
-       130.6 px bar. The bar height, the text size, the content
-       area's bottom reserve, and the full-screen status offset
-       all read these two variables. */
-    :root { --ticker-bar-height: max(48px, 6.8vw); --ticker-font-size: max(24px, 3.4vw); }
+       both and they cannot drift apart. The font keeps the old
+       24 px value as its floor, so the text never renders
+       smaller than the original fixed size.
+       Dec 7, 2026 (Bruce): the bar no longer doubles the text.
+       The old bar definition (max(48px, 6.8vw), exactly twice
+       the font size) left a wide band of empty background
+       above and below the scrolling line (at 1920 px wide,
+       65.3 px of text sat in a 130.6 px bar). The bar now
+       hugs the text: its height is the font size plus 6 px,
+       and because the text span's line-height is 1 and the
+       bar centers it (align-items: center), that leaves 3 px
+       of background above the line and 3 px below, at every
+       width: at 1280 px wide the text is 43.5 px in a 49.5 px
+       bar, at 1920 px wide 65.3 px in a 71.3 px bar. The bar
+       height, the text size, the content area's bottom
+       reserve, and the full-screen status offset all read
+       these two variables. */
+    :root { --ticker-bar-height: calc(var(--ticker-font-size) + 6px); --ticker-font-size: max(24px, 3.4vw); }
     #content { position: relative; z-index: 1; height: calc(100vh - var(--ticker-bar-height)); display: flex; flex-direction: column; }
     /* Title card fit (Dec 7, 2026): the singer name and the song
        line are the title card shown before the lyrics. Their base

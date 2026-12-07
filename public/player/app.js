@@ -1273,14 +1273,15 @@ const DEFAULT_SETTINGS = {
     tickerIncludeNext: true,
     tickerCount: 3,
     // Ticker size (Bruce, Dec 6, 2026): a percentage of the
-    // shared base definition in singer.html (bar max(48px,
-    // 6.8vw), text max(24px, 3.4vw); PR #140's vh growth term
-    // was rebased to the stage width, which is what the stage
-    // itself scales with), driven by the size slider in the
-    // Ticker settings. 100 reproduces the base definition
-    // exactly; lib/ticker.js clamps to 50..200 and scales both
-    // variables with it, so the width growth and the bar/text
-    // proportion hold at every size. Per venue like the other
+    // shared base definition in singer.html (text max(24px,
+    // 3.4vw), bar the text size plus 6 px; PR #140's vh growth
+    // term was rebased to the stage width, which is what the
+    // stage itself scales with), driven by the size slider in
+    // the Ticker settings. 100 reproduces the base definition
+    // exactly; lib/ticker.js clamps to 50..200 and scales the
+    // text with it, deriving the bar from the scaled text, so
+    // the width growth and the 3 px padding above and below
+    // the line hold at every size. Per venue like the other
     // ticker settings.
     tickerSize: 100,
     tickerFormat: 'name-song',
