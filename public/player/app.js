@@ -3794,6 +3794,35 @@ function releaseLoadingQueue(gen, queueId) {
         loadingOwnerGen = 0;
     }
 }
+// The warm cache a zip load may consume INSTEAD of reading
+// the archive again (Dec 7 2026, zip load slowness): a
+// prefetch (buildWarmCache) has already read the whole zip
+// file end-to-end once, inflated the mp3+cdg pair and
+// decoded the audio. loadTrack's zip branch used to call
+// openZipArchive(file) unconditionally BEFORE consulting
+// the cache, and JSZip.loadAsync reads the entire file
+// (File.arrayBuffer / readAsArrayBuffer in the vendored
+// JSZip) just to enumerate the entries and resolve the
+// pair, so every prefetched zip track paid a SECOND full
+// drive read of a multi-MB archive on a slow external
+// drive, for information the cache already carries (the
+// entry names it inflated). The cache is only trusted when
+// it holds both inflated byte buffers for THIS track and
+// its entry names do not contradict the record's stored
+// entries (a record corrected or swapped since the
+// prefetch falls back to the full open, which re-derives
+// the pair from the archive itself). Returns the cache or
+// null; a null result is exactly the old cold path.
+function warmZipCacheFor(track) {
+    if (!track || typeof warmCache === 'undefined' || !warmCache) return null;
+    if (warmCache.trackId !== track.id) return null;
+    if (!warmCache.audioBuf || !warmCache.cdgBuf) return null;
+    if (!warmCache.audioEntry || !warmCache.cdgEntry) return null;
+    if (track.audioEntry && track.audioEntry !== warmCache.audioEntry) return null;
+    if (track.graphicsEntry && track.graphicsEntry !== warmCache.cdgEntry) return null;
+    return warmCache;
+}
+
 async function loadTrack(item, autoplay, depth, fadeInMs, fadeOutMs) {
     // PR 3: an unattached row is not loadable. Every load path
     // (row Play, Next, auto-advance, loadNowPlaying) funnels
@@ -3949,11 +3978,26 @@ async function loadTrackLoad(item, autoplay, depth, fadeInMs, fadeOutMs, gen) {
         if (track.kind === 'cdg') {
             let audioBuf, cdgBuf;
             if (track.source === 'zip') {
+                const label = (track.artist ? track.artist + ' - ' : '') + track.title;
+                // Warm-cache zip hit: the prefetch already read
+                // this archive end-to-end, inflated the pair and
+                // decoded the audio, so the load must not open
+                // the zip again just to resolve the entries
+                // (see warmZipCacheFor). The blob URLs and the
+                // decode step below consume the cached bytes
+                // and the cached decoded buffer exactly as the
+                // old inflate-skip / decode-skip checks did.
+                const warmZip = warmZipCacheFor(track);
+                if (warmZip) {
+                    audioBuf = warmZip.audioBuf;
+                    cdgBuf = warmZip.cdgBuf;
+                    loadLog('unzip skipped', 'warm cache holds the inflated bytes for ' + label + '; the zip file is not read again');
+                    loadLog('inflate skipped', 'warm cache holds the inflated bytes');
+                } else {
                 loadLog('drive file read start', 'resolving the zip file on the drive');
                 const file = await fileForTrack(track);
                 if (!file) throw new Error('File is no longer on the drive.');
                 loadLog('drive file read end', file.name + ' (' + file.size + ' bytes)');
-                const label = (track.artist ? track.artist + ' - ' : '') + track.title;
                 let zip;
                 loadLog('unzip start', label);
                 try {
@@ -4070,6 +4114,7 @@ async function loadTrackLoad(item, autoplay, depth, fadeInMs, fadeOutMs, gen) {
                     }
                     loadLog('inflate end', 'audio ' + audioBuf.byteLength + ' bytes, cdg ' + cdgBuf.byteLength + ' bytes');
                 }
+                } // end of the cold zip path (no warm cache to consume)
                 current.audioUrl = trackBlobUrl(new Blob([audioBuf]));
                 current.cdgUrl = trackBlobUrl(new Blob([cdgBuf]));
             } else {
@@ -6651,9 +6696,24 @@ async function applyServerCommand(cmd) {
             // Dashboard track picker pick (v3.9.17 Change file):
             // swap the karaoke track attached to a queued song.
             // The singer, pitch, rotation, and position are kept.
+            // Dec 7, 2026 (Bruce): this path now matches the
+            // player's own change-track picker (applyChangeFile)
+            // exactly. The swap is metadata-only, even when the
+            // edited item is the one ON STAGE: the performance
+            // keeps the file it started with and plays to its
+            // end, undisturbed (the old code stopped it and
+            // restarted it from the new file mid-song), while
+            // the queue item and its history entry carry the new
+            // track from now on. The swap itself is light (four
+            // fields, one history event, one sync), so nothing
+            // here can jank playback; the one heavier consequence
+            // for a NON-playing item is the rewarm, which paces
+            // itself in yielding slices while a song is on stage
+            // (see rewarmChangedFile), per the settled
+            // change-track rule that the playing track has
+            // absolute priority.
             const item = state.queue.state.queue.find(q => q.queueId === cmd.queueId);
             if (item) {
-                const wasPlaying = state.queue.state.nowPlaying === cmd.queueId;
                 item.trackId = cmd.trackId;
                 item.artist = cmd.artist;
                 item.title = cmd.title;
@@ -6663,16 +6723,18 @@ async function applyServerCommand(cmd) {
                 sendHistoryEvent('track-changed', item, state.libraryById.get(String(cmd.trackId)));
                 saveQueueSession();
                 refreshQueue();
+                syncNow();
+                // If the edited item is the one on stage, the
+                // swap is record-only: no reload, and no warm
+                // work aimed at the item being performed (the
+                // same on-stage test applyChangeFile uses).
+                // Otherwise re-aim any stale prefetch / warm
+                // cache at the new track, exactly as the
+                // player's picker does.
+                const onStage = !!((state.current && state.current.item === item) ||
+                    (state.queue && state.queue.state && state.queue.state.nowPlaying === item.queueId));
+                if (!onStage) rewarmChangedFile(item);
                 setStatus('Changed the file for ' + (item.singer || '') + ' to ' + cmd.title + '.');
-                if (wasPlaying) {
-                    // The song on stage just changed file: restart
-                    // it from the new file instead of finishing the
-                    // old one. v3.9.43: an explicit host action, so
-                    // the filler (if any) fades over PLAY_FADE_MS.
-                    stopPlayback();
-                    state.current = null;
-                    await loadTrack(item, true, 0, undefined, PLAY_FADE_MS);
-                }
             }
         } else if (cmd.type === 'queue-move-boundary') {
             // Dashboard rotation divider arrows (v3.9.17 queue

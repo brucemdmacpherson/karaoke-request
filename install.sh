@@ -296,7 +296,7 @@ setup_env() {
             echo "back to your old ADMIN_PASSWORD. Recommended: set an owner password now."
             read -r -p "Set an owner password now? [Y/n]: " answer
             case "$answer" in
-                n|N|no|NO) echo "ℹ️  Keeping the ADMIN_PASSWORD fallback. Change the password later in the dashboard (account menu > Change Password)."; return;;
+                n|N|no|NO) echo "ℹ️  Keeping the ADMIN_PASSWORD fallback. If ADMIN_PASSWORD is not set either, no owner account is created and owner login stays disabled until you set OWNER_PASSWORD in the server .env and restart. Change the password later in the dashboard (account menu > Change Password)."; return;;
             esac
             username="admin"
         else
@@ -317,7 +317,7 @@ setup_env() {
         fi
     else
         if [ -f "$env_file" ]; then
-            echo "ℹ️  Keeping your existing .env. The owner account will use your ADMIN_PASSWORD. Change it later in the dashboard (account menu > Change Password)."
+            echo "ℹ️  Keeping your existing .env. The owner account will use your ADMIN_PASSWORD; if that is not set either, owner login stays disabled until you set OWNER_PASSWORD in the server .env and restart. Change it later in the dashboard (account menu > Change Password)."
             return
         fi
         # Non-interactive fresh install: generate owner credentials
