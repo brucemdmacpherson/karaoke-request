@@ -2276,6 +2276,16 @@ function indexLibrary() {
 async function loadLibraryFromDb() {
     let tracks = [];
     try { tracks = await DB.getAllTracks(); } catch (e) { tracks = []; }
+    // Round two (see healTrackSource): records already in
+    // IndexedDB in the degraded shape heal as they load, and
+    // the healed routing is written back so it stays healed.
+    for (const t of tracks) {
+        const before = t ? t.source : undefined;
+        healTrackSource(t);
+        if (t && t.source !== before) {
+            try { await DB.putTrack(sanitiseTrack(t)); } catch (e) {}
+        }
+    }
     tracks.sort(function (a, b) {
         const ka = (a.artist || '') + ' ' + (a.title || '');
         const kb = (b.artist || '') + ' ' + (b.title || '');
@@ -2592,10 +2602,60 @@ async function reviveViaBasenameIndex(missingTracks) {
     }
 }
 
+// The file name a record's playback routing can be
+// re-derived from: the resolved path field, else the last
+// segment of the resolved relative path, else the LYRX
+// path's last segment. All three name the same file at
+// different points in a record's life; the first one the
+// record still carries wins.
+function trackFileName(rec) {
+    if (!rec) return '';
+    if (rec.path) return String(rec.path);
+    if (Array.isArray(rec._rel) && rec._rel.length) return String(rec._rel[rec._rel.length - 1] || '');
+    if (rec.lyrxPath) return String(rec.lyrxPath).split('/').filter(Boolean).pop() || '';
+    return '';
+}
+
+// Round two on the degraded-record failures (Dec 7, 2026):
+// PR #168 stopped the server library file's cleaner from
+// dropping the playback fields, but the records it had
+// ALREADY degraded are still what the live file (and this
+// player's IndexedDB, via adoption) holds, and for a CDG
+// track whose file is a ZIP the dropped field that matters
+// is `source`. Load, the prefetch warm build, and the
+// corrupt-mark recheck all route zip-vs-loose on
+// `track.source === 'zip'` alone, so a zip record that lost
+// its source takes the loose-pair branch and reports "The
+// .cdg file next to the mp3 is missing" for a pair that
+// lives inside the archive (the Weezer SC8562-02 mark, set
+// by a prefetch when the record still routed as a zip, has
+// routed loose ever since its own write-through came back
+// cleaned, so its recheck could never reach the zip reader).
+// The routing is therefore re-derived from the record's own
+// file name wherever a record enters or is rewritten: a
+// .zip file is a zip track (never a loose pair, so the
+// extension also corrects a wrong stored source), and an
+// audio file with no stored source is a loose/audio file.
+// Records heal on first contact, no re-import, no manual
+// repair of the server file.
+function healTrackSource(rec) {
+    if (!rec || rec.kind !== 'cdg') return rec;
+    const ext = Files.extOf(trackFileName(rec));
+    if (ext === '.zip') {
+        if (rec.source !== 'zip') rec.source = 'zip';
+    } else if (!rec.source && Files.isAudioExt(ext)) {
+        rec.source = 'file';
+    }
+    return rec;
+}
+
 // Strip in-memory-only fields before IndexedDB writes.
 function sanitiseTrack(rec) {
     const out = Object.assign({}, rec);
     delete out._hay;
+    // Guarded: several test harnesses extract sanitiseTrack
+    // on its own, without the heal helpers in scope.
+    if (typeof healTrackSource === 'function') healTrackSource(out);
     // Per-track sync offset: normalised on every serialize, so
     // it persists through IndexedDB and (via backupForPush, which
     // also goes through this shape) the server library backup.
@@ -8862,7 +8922,7 @@ async function restoreBackup() {
         setStatus('No library backup on the server yet.');
         return;
     }
-    const tracks = backup.library.map(t => Object.assign({}, t));
+    const tracks = backup.library.map(t => healTrackSource(Object.assign({}, t)));
     try {
         await DB.clearTracks();
         await DB.putTracks(tracks);
@@ -8904,6 +8964,7 @@ async function initServerLink() {
             showServerLogin(true);
             setLinkStatus('Logged out. Log in to link this player to the show.');
         },
+        refreshToken: () => refreshLinkToken(),
         getSyncBody: syncBody,
         onInbox: async (inbox) => {
             // v3.9.17: the inbox carries the server's songbook
@@ -8985,6 +9046,49 @@ async function initServerLink() {
         showServerLogin(true);
         setLinkStatus('Log in to link this player to the show.');
     }
+    // Token refresh for the link's 401 recovery (Dec 7, 2026),
+    // wired into the link above as its refreshToken hook (the
+    // hook only runs on a 401, long after this function has
+    // finished, so defining it here is safe): a 401 means the
+    // stored token is dead, most often because installing a
+    // release restarted the server and wiped its token table
+    // while this tab (and the dashboard tab) were open. The
+    // dashboard re-logs in and holds a fresh token; this asks
+    // it for that token over the same handoff the startup path
+    // uses, instead of stranding the player on its login form
+    // with every library search and write-through failing 401
+    // (the Dec 7 live session). Concurrent 401s share one
+    // handoff. When the link was never authed (the startup
+    // handoff found no dashboard ready), a successful refresh
+    // also activates the link, so a dashboard that comes up
+    // later heals the player on its next server call.
+    let linkTokenRefresh = null;
+    const refreshLinkToken = () => {
+        if (linkTokenRefresh) return linkTokenRefresh;
+        linkTokenRefresh = (async () => {
+            try {
+                try { sessionStorage.removeItem('adminToken'); } catch (e) {}
+                let fresh = null;
+                try { fresh = state.link ? await state.link.requestTokenHandoff(3000) : null; } catch (e) { fresh = null; }
+                if (!fresh) return null;
+                try { sessionStorage.setItem('adminToken', fresh); } catch (e) {}
+                if (!state.linkAuthed && state.link) {
+                    state.linkAuthed = true;
+                    showServerLogin(false);
+                    setLinkStatus('Linked to the show. Syncing...');
+                    await adoptServerQueueState(state.link);
+                    state.link.start();
+                    flushHistoryOutbox();
+                }
+                return fresh;
+            } catch (e) {
+                return null;
+            } finally {
+                linkTokenRefresh = null;
+            }
+        })();
+        return linkTokenRefresh;
+    };
 }
 
 // --- waveform progress (feature/waveform-progress) -----------------------------

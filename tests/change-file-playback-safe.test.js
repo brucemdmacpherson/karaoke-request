@@ -482,6 +482,7 @@ function makeWarmEngine(busy) {
     const sandbox = {
         console,
         JSZip: { loadAsync: async () => { throw new Error('not a zip path'); } },
+        Files: require(path.join(ROOT, 'public', 'player', 'lib', 'files.js')),
         ResolveLib: { findZipPairForTrack: () => null, zipPairMatchesTrack: () => false },
         DB: { putTrack: async () => {} },
         fileForTrack: async () => fakeFile,
@@ -502,6 +503,12 @@ function makeWarmEngine(busy) {
         'const AudioEndLib = window.KaraokeAudioEnd || null;',
         'const AUDIO_END_MIN_TAIL_S = 1.0;',
         extractFn(APP_JS, 'clampSyncMs', false),
+        // sanitiseTrack heals a degraded record's routing
+        // through healTrackSource (round two); extract it and
+        // its file-name helper too, with the real Files lib in
+        // the sandbox above.
+        extractFn(APP_JS, 'trackFileName', false),
+        extractFn(APP_JS, 'healTrackSource', false),
         extractFn(APP_JS, 'sanitiseTrack', false),
         // markTrackCorrupted classifies through zipErrorKind,
         // and buildWarmCache opens zips through

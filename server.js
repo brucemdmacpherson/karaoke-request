@@ -2237,6 +2237,29 @@ function cleanLibraryBackupRecord(t) {
         graphicsEntry: (t.graphicsEntry === undefined || t.graphicsEntry === null) ? '' : String(t.graphicsEntry).slice(0, 300),
         zipUnverified: !!t.zipUnverified
     };
+    // Round two (Dec 7, 2026): re-derive the playback routing
+    // from the record's own file name, the same rule the
+    // player applies on its side (healTrackSource). Records
+    // this cleaner degraded before it preserved the playback
+    // fields — `source` above all — are still what the live
+    // file holds, and a zip record that lost its source routes
+    // as a loose pair in the player, so it can never play and
+    // its corrupt-mark recheck never reaches the zip reader.
+    // A .zip file name is a zip track (never a loose pair, so
+    // the extension also corrects a wrong stored source); an
+    // audio file name with no stored source is a loose/audio
+    // file. Deriving it here means the stored file stops
+    // carrying the degraded shape from each record's next
+    // write onward.
+    if (out.kind === 'cdg') {
+        const routeName = out.path
+            || (Array.isArray(out._rel) && out._rel.length ? String(out._rel[out._rel.length - 1] || '') : '')
+            || (String(out.lyrxPath || '').split('/').filter(Boolean).pop() || '');
+        const dotAt = routeName.lastIndexOf('.');
+        const routeExt = dotAt >= 0 ? routeName.slice(dotAt).toLowerCase() : '';
+        if (routeExt === '.zip') out.source = 'zip';
+        else if (!out.source && ['.mp3', '.m4a', '.wav', '.flac', '.ogg'].includes(routeExt)) out.source = 'file';
+    }
     // The corrupted-zip mark (v3.9.57): an object with when it
     // was marked and why; anything else is not a mark.
     if (t.corrupted && typeof t.corrupted === 'object') {
