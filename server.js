@@ -2034,6 +2034,16 @@ function defaultPlayerState(venue) {
         // filler button shows this, not the mode above: the
         // mode persists across sessions and can be left on.
         fillerPlaying: false,
+        // The stage truth the player reports in its sync body
+        // (Dec 7, 2026): 'playing' / 'paused' (a karaoke track
+        // on stage), 'filler', or 'idle', plus the on-stage
+        // track's title/artist/singer. The dashboard's Now
+        // playing line reads THIS, not the queue's nowPlaying
+        // pointer, which outlives the playback it pointed at.
+        playbackState: 'idle',
+        playbackTitle: '',
+        playbackArtist: '',
+        playbackSinger: '',
         // QueueIds the host manually deleted, tombstoned by the
         // player-history endpoint so an in-flight sync cannot
         // resurrect their history entries via the attach
@@ -2342,6 +2352,20 @@ function cleanLibraryBackupRecord(t) {
     // the one fact that makes the re-import merge protect
     // the typed key against the XML pitch_key.
     if (t.keyManual) out.keyManual = true;
+    // The key's mode (keyMode: 'major' | 'minor'), riding
+    // alongside the tonic exactly as the player's
+    // sanitiseTrack carries it: the tonic number alone cannot
+    // say major from minor, so without this the server file
+    // (and every journal upsert cleaned through here) would
+    // drop the mode on every write and a restored library
+    // would show a minor key as its major again. Like the
+    // player's rule, the mode only rides a record that
+    // actually carries a key.
+    const pitchKeyVal = Number(out.lyrxPitchKey);
+    if ((t.keyMode === 'minor' || t.keyMode === 'major') &&
+        isFinite(pitchKeyVal) && pitchKeyVal >= 1 && pitchKeyVal <= 12) {
+        out.keyMode = t.keyMode;
+    }
     // The stored audio end (the player's sanitiseTrack shape:
     // integer milliseconds, like durationMs; audioEndManual
     // marks a host-typed value the detector must never
@@ -2959,6 +2983,14 @@ app.post('/api/admin/venues/:id/player-sync', requireAdmin, (req, res) => {
     // button behaves as it always has.
     if (typeof body.fillerPlaying === 'boolean') state.fillerPlaying = body.fillerPlaying;
     else if (typeof body.fillerOn === 'boolean') state.fillerPlaying = body.fillerOn;
+    // The stage truth (Dec 7, 2026): validated against the
+    // known states; an absent field (an older player build)
+    // leaves the stored value alone, and the dashboard falls
+    // back to the queue pointer for those builds.
+    if (['playing', 'paused', 'filler', 'idle'].includes(body.playbackState)) state.playbackState = body.playbackState;
+    if (typeof body.playbackTitle === 'string') state.playbackTitle = body.playbackTitle.slice(0, 200);
+    if (typeof body.playbackArtist === 'string') state.playbackArtist = body.playbackArtist.slice(0, 200);
+    if (typeof body.playbackSinger === 'string') state.playbackSinger = body.playbackSinger.slice(0, 100);
     // v3.9.12: the dashboard filler controls read these on every
     // poll. Every field is validated and capped here, and an
     // absent field leaves the stored value alone, so an older
@@ -4577,6 +4609,10 @@ app.get('/api/admin/venues/:id/player', requireAdmin, (req, res) => {
         ...playerCatalogMetadata(found.venue),
         fillerOn: !!state.fillerOn,
         fillerPlaying: !!state.fillerPlaying,
+        playbackState: state.playbackState || 'idle',
+        playbackTitle: state.playbackTitle || '',
+        playbackArtist: state.playbackArtist || '',
+        playbackSinger: state.playbackSinger || '',
         fillerSource: state.fillerSource || 'local',
         autoMusic: state.autoMusic !== undefined ? !!state.autoMusic : true,
         fillerVolume: state.fillerVolume !== undefined ? state.fillerVolume : 0.9,
@@ -4726,6 +4762,10 @@ app.get('/api/admin/venues/:id/library-search', requireAdmin, (req, res) => {
         title: String(t.title || ''),
         album: String(t.lyrxAlbum || ''),
         key: String(t.lyrxPitchKey || ''),
+        // The key's mode rides the row too, so both pickers
+        // can render a minor key ('Bm') instead of the bare
+        // tonic ('B'); '' when the record carries no mode.
+        keyMode: (t.keyMode === 'minor' || t.keyMode === 'major') ? t.keyMode : '',
         timeMs: (t.durationMs === undefined || t.durationMs === null) ? -1 : (isNaN(parseInt(t.durationMs)) ? -1 : parseInt(t.durationMs)),
         kind: String(t.kind || ''),
         fileName: String(t.lyrxPath || '').split('/').filter(Boolean).pop() || '',
@@ -4739,7 +4779,14 @@ app.get('/api/admin/venues/:id/library-search', requireAdmin, (req, res) => {
         // The verdict kind ('unsupported-compression', or ''
         // for a genuine corruption): the pickers badge the two
         // differently, because an unsupported file may be fine.
-        corruptedKind: t.corrupted ? String(t.corrupted.kind || '') : ''
+        corruptedKind: t.corrupted ? String(t.corrupted.kind || '') : '',
+        // The mark's timestamps ride the row too, so a picker
+        // Recheck that has to seed its local record from the
+        // row preserves when the track was first marked and
+        // when it was last rechecked, instead of restamping
+        // the mark as new.
+        corruptedAt: t.corrupted ? String(t.corrupted.at || '') : '',
+        corruptedLastCheckedAt: t.corrupted ? String(t.corrupted.lastCheckedAt || '') : ''
     });
     if (String(req.query.mode || 'search') === 'versions') {
         const artist = String(req.query.artist || '');
@@ -5177,7 +5224,7 @@ function directInsertPlayerQueue(h, venue, item) {
     if (mine.length >= 5) return { error: (item.name || 'A singer') + ' already has 5 songs in the queue.' };
     if (mine.some(q => String(q.artist || '').toLowerCase() === String(item.artist || '').toLowerCase() &&
         String(q.title || '').toLowerCase() === String(item.title || '').toLowerCase())) {
-        return { error: (item.name || 'A singer') + ' already has ' + (item.title || '') + ' in the queue.' };
+        return { error: (item.name || 'A singer') + ' already has ' + (item.title || '') + ' in the queue.', duplicate: true };
     }
     const attach = resolveAutoAttach(h, venue, item, item.trackId);
     const track = attach.track;
@@ -6688,7 +6735,12 @@ app.post('/api/queue/add-from-history', requireAdmin, (req, res) => {
     }
     const isDup = q => foldText(q.artist) === foldText(cleanArtist) && foldText(q.title) === foldText(cleanTitle);
     if (mine.some(isDup) || playerMine.some(isDup)) {
-        return res.status(400).json({ error: 'This singer already has that song in the queue.' });
+        // The duplicate marker lets the dashboard phrase the
+        // refusal as what it is (already in Tonight's Rotation)
+        // instead of a generic failure (Dec 7, 2026 live: a
+        // history Add to Queue for a song already in the
+        // rotation appeared to do nothing at all).
+        return res.status(400).json({ error: 'This singer already has that song in the queue.', duplicate: true });
     }
 
     const pitchStr = cleanPitch > 0 ? `+${cleanPitch}` : `${cleanPitch}`;
@@ -6711,7 +6763,7 @@ app.post('/api/queue/add-from-history', requireAdmin, (req, res) => {
         // needsPick says no version resolved, so the row is
         // queued unattached for a host pick.
         const result = directInsertPlayerQueue(h, venue, item);
-        if (result.error) return res.status(400).json({ error: result.error });
+        if (result.error) return res.status(400).json({ error: result.error, ...(result.duplicate ? { duplicate: true } : {}) });
         return res.json({ success: true, via: 'player', queueId: result.queueItem.queueId, trackId: result.trackId, needsPick: !result.trackId });
     }
 
