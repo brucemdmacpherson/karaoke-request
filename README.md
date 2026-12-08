@@ -227,15 +227,15 @@ if they're missing, tapping a song says so instead of adding it.
 ## Dashboard hub: the browser-only karaoke player (v3.9)
 
 The admin dashboard is the hub for the whole show, and the
-player runs entirely in a Chrome tab on the Mac. There is no
+player runs entirely in a Chrome tab on the machine. There is no
 separate player app, no local server, and nothing to install
-on the Mac. The server serves the player pages at `/player/`
+on the machine. The server serves the player pages at `/player/`
 (operator page) and `/player/singer.html` (singer display).
 
 **Chrome only.** The player reads the karaoke drive straight
 from the browser with the File System Access API, which
 Safari and Firefox do not support. On show night, open the
-dashboard in Chrome on the Mac and pick the karaoke drive
+dashboard in Chrome on the machine and pick the karaoke drive
 folder once. The folder is retained: Chrome stores the folder
 handle, so it re-attaches night to night without picking it
 again (at most a one-click permission prompt).
@@ -266,7 +266,7 @@ verified before the original is replaced.
 **What lives in the dashboard (Player panel).** Play, Pause,
 Next, pitch (-5 to +5, current value shown), add songs from
 the mirrored player catalog (search + singer name, only songs
-the Mac player can actually play), rotation controls (Start
+the machine player can actually play), rotation controls (Start
 Next Rotation, Add Rotation, pause/resume per singer in the
 queue), filler music start/stop, the singer-display ticker
 (text, on/off, next singers, count, format), and the queue
@@ -282,11 +282,11 @@ adds them to its queue. When it is off, requests go to the
 local dashboard inbox as before. The singer website is
 unchanged.
 
-**Mac constraint.** Sound still comes from the Mac: the player
-operator page must stay open in a tab on the Mac for sound,
+**Machine constraint.** Sound still comes from the machine: the player
+operator page must stay open in a tab on the machine for sound,
 and the singer display opens as a second window from the
 dashboard. Queue and request management in the dashboard
-works from anywhere; playback is Mac-local. The panel says
+works from anywhere; playback is machine-local. The panel says
 the same thing in a hint above the controls.
 
 **Not linked or offline.** When the browser player is off for

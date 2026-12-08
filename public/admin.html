@@ -243,14 +243,14 @@
                  buttons were removed Dec 6, 2026). The player itself is a
                  Chrome tab served by this server (/player/): it
                  reads the karaoke folder and the LYRX database
-                 straight from the Mac's drive, plays the songs,
+                 straight from the machine's drive, plays the songs,
                  and drives the singer display in a second window.
                  There is no separate player app or token any more
                  (the v3.7 Node player + link token were removed in
-                 v3.9). Mac constraint: the sound still comes from
-                 the Mac. The player tab must stay open on the Mac
+                 v3.9). Machine constraint: the sound still comes from
+                 the machine. The player tab must stay open on the machine
                  for sound, and the player windows below open on
-                 the Mac, so open this dashboard in the Mac's
+                 the machine, so open this dashboard in the machine's
                  browser on show night. Queue and request
                  management in this panel works from anywhere.
                  When the browser player is off for this venue, or
@@ -268,7 +268,7 @@
             <div id="playerSection">
             <h2 class="text-xl font-bold mt-10 mb-3 text-gray-800">🎛️ Player <span id="playerPanelVenue" class="text-sm font-semibold text-gray-500"></span></h2>
             <div id="playerPanel" class="bg-white rounded-xl border border-gray-200 shadow-sm p-5">
-                <p class="text-xs text-gray-500 mb-3">Sound still comes from the Mac: keep the player tab open in the Mac's browser for sound. The player windows below open on the Mac, so open this dashboard in the Mac's browser on show night. Queue and request management here works from anywhere.</p>
+                <p class="text-xs text-gray-500 mb-3">Sound still comes from the machine: keep the player tab open in the machine's browser for sound. The player windows below open on the machine, so open this dashboard in the machine's browser on show night. Queue and request management here works from anywhere.</p>
                 <p id="playerPanelStatus" class="text-sm font-semibold text-gray-700 mb-3">The browser player is not on for this venue.</p>
                 <p id="playerBackupLine" class="text-xs text-gray-500 mb-3 hidden"></p>
                 <div id="playerPanelUnlinked">
@@ -278,17 +278,17 @@
                 <div class="flex flex-wrap items-center gap-2 mb-4">
                     <button id="playerOpenBtn" onclick="openPlayerWindow('')" class="px-3 py-2 bg-gray-800 hover:bg-gray-700 text-white rounded-lg font-bold text-sm shadow-sm">🖥️ Open player</button>
                     <button id="playerSingerBtn" onclick="openPlayerWindow('singer.html')" class="px-3 py-2 bg-gray-800 hover:bg-gray-700 text-white rounded-lg font-bold text-sm shadow-sm">📺 Open singer display</button>
-                    <span id="playerWindowHint" class="text-xs text-gray-500">Opens the player served by this server (Chrome only). The player tab must stay open on the Mac for sound.</span>
+                    <span id="playerWindowHint" class="text-xs text-gray-500">Opens the player served by this server (Chrome only). The player tab must stay open on the machine for sound.</span>
                 </div>
                 <div id="playerPanelLinked" class="hidden">
-                    <p id="playerPanelOfflineHint" class="text-sm text-amber-700 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2 mb-4 hidden">The player has not synced recently, so the controls below are disabled. Open the player on your Mac and check it is linked to this venue.</p>
+                    <p id="playerPanelOfflineHint" class="text-sm text-amber-700 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2 mb-4 hidden">The player has not synced recently, so the controls below are disabled. Open the player on your machine and check it is linked to this venue.</p>
                     <div class="grid grid-cols-1 md:grid-cols-2 gap-4 mb-4">
                         <!-- FILLER CONTROLS (v3.9.12, left half): source,
                              playlist or folder, start/stop, auto music,
                              and what the filler is doing (or why it did
                              not start, including a Spotify link error).
                              The filler folder itself is picked in the
-                             player tab on the Mac, not here. -->
+                             player tab on the machine, not here. -->
                         <div id="playerFillerControls" class="bg-gray-50 border border-gray-200 rounded-lg p-3">
                             <h3 class="font-bold text-gray-700 mb-2">🎵 Filler music</h3>
                             <div class="flex flex-wrap items-center gap-2 mb-2">
@@ -420,7 +420,7 @@
                      turns the browser player on for it. -->
                 <div class="border-t border-gray-200 pt-4" id="playerLinkSection">
                     <h3 class="font-bold text-gray-700 mb-2">🎛️ Browser player</h3>
-                    <p class="text-xs text-gray-400 mb-2">The player runs in a Chrome tab on the Mac and syncs itself to this venue the first time it opens. Singer requests then go to the player instead of the local inbox. Open it from the Player panel on the dashboard.</p>
+                    <p class="text-xs text-gray-400 mb-2">The player runs in a Chrome tab on the machine and syncs itself to this venue the first time it opens. Singer requests then go to the player instead of the local inbox. Open it from the Player panel on the dashboard.</p>
                     <p id="playerLinkStatus" class="text-sm font-semibold text-gray-700 mb-1">Browser player is off for this venue.</p>
                     <p id="playerLinkLastSeen" class="text-xs text-gray-500 mb-3"></p>
                     <div class="flex gap-2">
@@ -4415,9 +4415,9 @@
             if (!data.browserPlayer) {
                 statusEl.innerText = 'The browser player is not on for this venue.';
             } else if (isNaN(lastSeenMs)) {
-                statusEl.innerText = 'Browser player on, but it has not synced yet. Open the player on your Mac.';
+                statusEl.innerText = 'Browser player on, but it has not synced yet. Open the player on your machine.';
             } else if (!online) {
-                statusEl.innerText = 'Browser player on, but offline (last seen ' + new Date(data.lastSeen).toLocaleTimeString() + '). Open the player on your Mac.';
+                statusEl.innerText = 'Browser player on, but offline (last seen ' + new Date(data.lastSeen).toLocaleTimeString() + '). Open the player on your machine.';
             } else {
                 statusEl.innerText = 'Browser player on and online (last seen ' + new Date(data.lastSeen).toLocaleTimeString() + ').';
             }
@@ -4681,7 +4681,7 @@
         // The player is served by this server, so its address is
         // known: /player/ for the operator tab (with this venue),
         // /player/singer.html for the singer display. The player
-        // tab must be open in the Mac's browser on show night.
+        // tab must be open in the machine's browser on show night.
         function openPlayerWindow(page) {
             if (!currentActiveVenueData) return;
             // Both windows carry the venue (Dec 7, 2026 live fix):

@@ -1950,7 +1950,7 @@ app.post('/api/active-venue', requireAdmin, (req, res) => {
 // ROUTES: BROWSER PLAYER (v3.9), karaoke player + request sync
 // ============================================================
 // The browser player (public/player/, served by this server)
-// runs in a Chrome tab on the Mac and talks to the server with
+// runs in a Chrome tab on the machine and talks to the server with
 // the host's own admin token (the same token the dashboard uses),
 // so there is no separate player token any more. The old Node
 // player link/token sync (v3.7, POST /api/player/link and the

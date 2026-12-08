@@ -1439,9 +1439,9 @@ const DEFAULT_SETTINGS = {
 // settings stay global: the Spotify client ID, because the
 // Spotify account (tokens in the 'meta' store) is shared across
 // venues, exactly like the library and the folder handle; and
-// the filler folder name, because the filler folder is one Mac
+// the filler folder name, because the filler folder is one machine
 // folder, not a per-venue choice; and the filler volume
-// (v3.9.28), because it is one Mac's output level, like the
+// (v3.9.28), because it is one machine's output level, like the
 // folder, so the dashboard and the player always share it.
 const GLOBAL_SETTING_KEYS = { spotifyClientId: true, fillerFolderName: true, fillerVolume: true, systemSyncOffsetMs: true };
 
@@ -2909,7 +2909,7 @@ function clearHandleCaches() {
     siblingHandleCache.clear();
 }
 
-// v3.9.82: bounded drive reads (Bruce's Dec 7 2026 show-Mac
+// v3.9.82: bounded drive reads (Bruce's Dec 7 2026 show machine
 // failure). A File System Access read on the external drive
 // can stop answering WITHOUT ever resolving or rejecting:
 // the Dec 7 load log showed a next-track prefetch whose read
@@ -5089,7 +5089,7 @@ function flushDeferredAnalysis() {
 
 // Held-pass cap (Dec 8, 2026): a held run pins its track's
 // whole decoded buffer (80-97 MB each, measured on the show
-// Mac) for as long as it waits out the song on stage, and a
+// machine) for as long as it waits out the song on stage, and a
 // busy stretch can stack several of them up, hundreds of MB
 // held by passes that are pure display metadata. At most
 // MAX_HELD_ANALYSIS_RUNS passes stay held; a new hold beyond
@@ -8370,7 +8370,7 @@ function fillerConfigured() {
 
 // Filler volume (v3.9.28): the filler level, 0..1, clamped.
 // Defaults to 0.9, the same as the karaoke volume. The setting
-// is global (one Mac, one output), so the dashboard slider and
+// is global (one machine, one output), so the dashboard slider and
 // the player slider always read the same value.
 function fillerVolumeLevel() {
     const v = state.settings ? Number(state.settings.fillerVolume) : NaN;
@@ -10797,7 +10797,7 @@ function wireUI() {
     bindSetting('spotifyClientIdInput', 'spotifyClientId');
     bindSetting('spotifyPlaylistSel', 'spotifyPlaylistId');
     // Filler folder (v3.9.12): a separate folder for background
-    // music, picked on this Mac like the karaoke folder.
+    // music, picked on this machine like the karaoke folder.
     const pickFillerFolderBtn = $('pickFillerFolderBtn');
     if (pickFillerFolderBtn) pickFillerFolderBtn.addEventListener('click', () => { pickFillerFolder(); });
     const changeFillerFolderBtn = $('changeFillerFolderBtn');

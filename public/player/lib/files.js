@@ -46,7 +46,7 @@
         return 'cdg';
     }
 
-    // Split an XML fnam (an absolute Mac path like
+    // Split an XML fnam (an absolute machine path like
     // "/Volumes/TOSHIBA EXT/Updates/October 2026/DCK1204-08 - ...zip")
     // into path segments, dropping empty parts.
     function splitFnam(fnam) {

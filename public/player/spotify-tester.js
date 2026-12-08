@@ -15,9 +15,9 @@
 // SDK player's own volume and whether its position is actually
 // advancing. That is the gap Bruce hit: Spotify reported playing
 // on the SDK device ("Karaoke Filler Player") and the tab was not
-// muted and the Mac was on the speakers (karaoke audio plays fine
+// muted and the machine was on the speakers (karaoke audio plays fine
 // in this same tab), yet nothing came out. The SDK device IS the
-// right target, it plays through the browser out of the Mac's
+// right target, it plays through the browser out of the machine's
 // default output, so when it reports playing but renders nothing
 // the fault is inside the Spotify SDK path, and the verdict box
 // in section 2 says exactly that instead of leaving it hidden.
@@ -803,7 +803,7 @@
 
     // The routing verdict: the one box that answers Bruce's
     // question. The SDK device IS the right target, it is this
-    // Chrome tab and Chrome plays out of the Mac's default
+    // Chrome tab and Chrome plays out of the machine's default
     // output (the speakers), so "playing on Karaoke Filler
     // Player" is not the wrong device. When Spotify says
     // playing on the SDK device and the SDK's position never
@@ -829,26 +829,26 @@
         }
         if (!isSdk) {
             box.className = 'bad';
-            box.textContent = 'WRONG DEVICE: Spotify is playing on "' + activeName + '", not on this tab\'s SDK device. The correct target for a show is this tab\'s SDK device ("Karaoke Player Filler" in Spotify\'s device list): it is this Chrome tab, and Chrome plays out of the Mac\'s default output. Hit "Test Play" to move playback here.';
+            box.textContent = 'WRONG DEVICE: Spotify is playing on "' + activeName + '", not on this tab\'s SDK device. The correct target for a show is this tab\'s SDK device ("Karaoke Player Filler" in Spotify\'s device list): it is this Chrome tab, and Chrome plays out of the machine\'s default output. Hit "Test Play" to move playback here.';
             return;
         }
         if (sdkVolume === 0) {
             box.className = 'bad';
-            box.textContent = 'RIGHT DEVICE, MUTED AT THE SDK: Spotify is playing on this tab\'s SDK device, which is the correct target (this Chrome tab, out of the Mac\'s default output), but the SDK volume is 0%. Turn the SDK volume up.';
+            box.textContent = 'RIGHT DEVICE, MUTED AT THE SDK: Spotify is playing on this tab\'s SDK device, which is the correct target (this Chrome tab, out of the machine\'s default output), but the SDK volume is 0%. Turn the SDK volume up.';
             return;
         }
         if (sdkLastState && !sdkLastState.paused && !sdkPositionAdvanced && (sdkPositionSamples >= 3 || sdkStateEvents >= 2)) {
             box.className = 'bad';
-            box.textContent = 'RIGHT DEVICE, SDK IS NOT RENDERING: Spotify is playing on this tab\'s SDK device, which is the correct target (this Chrome tab, out of the Mac\'s default output), and the SDK agrees it is playing, but its position has not advanced (stuck at ' + fmtClock(sdkPositionMs) + '). The SDK is rendering no audio. This tab is not muted and karaoke audio plays fine in this same tab, so the fault is inside the Spotify SDK path, not the Mac, the speakers, or the tab.';
+            box.textContent = 'RIGHT DEVICE, SDK IS NOT RENDERING: Spotify is playing on this tab\'s SDK device, which is the correct target (this Chrome tab, out of the machine\'s default output), and the SDK agrees it is playing, but its position has not advanced (stuck at ' + fmtClock(sdkPositionMs) + '). The SDK is rendering no audio. This tab is not muted and karaoke audio plays fine in this same tab, so the fault is inside the Spotify SDK path, not the machine, the speakers, or the tab.';
             return;
         }
         if (sdkPositionAdvanced) {
             box.className = 'good';
-            box.textContent = 'AUDIO PATH CHECKS OUT: Spotify is playing on this tab\'s SDK device, which is the correct target (this Chrome tab, out of the Mac\'s default output), and the SDK position is advancing, so the SDK is rendering audio. If you still hear nothing, check the SDK volume above and the Mac speaker volume.';
+            box.textContent = 'AUDIO PATH CHECKS OUT: Spotify is playing on this tab\'s SDK device, which is the correct target (this Chrome tab, out of the machine\'s default output), and the SDK position is advancing, so the SDK is rendering audio. If you still hear nothing, check the SDK volume above and the machine speaker volume.';
             return;
         }
         box.className = 'idle';
-        box.textContent = 'Spotify is playing on this tab\'s SDK device, which is the correct target (this Chrome tab, out of the Mac\'s default output). The SDK has not reported enough position samples yet to confirm it is rendering: hit "Refresh SDK state" or run "Test Play" and watch the "SDK rendering audio?" row.';
+        box.textContent = 'Spotify is playing on this tab\'s SDK device, which is the correct target (this Chrome tab, out of the machine\'s default output). The SDK has not reported enough position samples yet to confirm it is rendering: hit "Refresh SDK state" or run "Test Play" and watch the "SDK rendering audio?" row.';
     }
 
     function updatePlaybackUI() {
@@ -916,7 +916,7 @@
             return;
         }
         banner.className = 'good';
-        banner.textContent = 'Playing on THIS tab\'s SDK device ("' + activeName + '"). This is the correct target: the SDK device is this Chrome tab, and Chrome plays out of the Mac\'s default output. If you still hear nothing, check the SDK volume and the "SDK rendering audio?" row in section 2: the SDK can report playing while rendering nothing.';
+        banner.textContent = 'Playing on THIS tab\'s SDK device ("' + activeName + '"). This is the correct target: the SDK device is this Chrome tab, and Chrome plays out of the machine\'s default output. If you still hear nothing, check the SDK volume and the "SDK rendering audio?" row in section 2: the SDK can report playing while rendering nothing.';
     }
 
     // --- init ---------------------------------------------------------
