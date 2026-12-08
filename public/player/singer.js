@@ -41,6 +41,14 @@
     try {
         venueId = new URLSearchParams(location.search).get('venue');
         if (!venueId) venueId = sessionStorage.getItem('playerVenueId') || null;
+        // Last resort (Dec 7, 2026): localStorage, which the
+        // operator tab also writes. sessionStorage does not
+        // survive every open path (a display opened from the
+        // dashboard in a fresh tab inherits the DASHBOARD's
+        // session, which never held the player's venue), and a
+        // display with no venue renders a black idle/filler
+        // screen: no logo, no QR codes, no filler info.
+        if (!venueId) venueId = localStorage.getItem('playerVenueId') || null;
     } catch (e) { venueId = null; }
     function settingKey(name) { return window.KaraokeDB.venueSettingKey(venueId, name); }
     function mediaKey(kind) { return window.KaraokeDB.venueMediaKey(venueId, kind); }
