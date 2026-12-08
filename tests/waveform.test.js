@@ -57,6 +57,41 @@ test('peaks: plain channelData doubles work too', () => {
     assert.deepEqual(Array.from(peaks), [1, 0.5]);
 });
 
+test('envelope: per-bucket RMS energy, normalised to the loudest bucket', () => {
+    // Bucket 0: steady 0.5 amplitude (RMS 0.5). Bucket 1:
+    // steady 1.0 (RMS 1). Normalised: [0.5, 1].
+    const data = new Float32Array([0.5, -0.5, 0.5, -0.5, 1, -1, 1, -1]);
+    const env = Waveform.computeEnvelope(fakeBuffer([data]), 2);
+    assert.equal(env.length, 2);
+    assert.ok(Math.abs(env[0] - 0.5) < 1e-6, 'steady bucket RMS is its amplitude, got ' + env[0]);
+    assert.ok(Math.abs(env[1] - 1) < 1e-6, 'loudest bucket normalises to 1, got ' + env[1]);
+});
+
+test('envelope: a lone transient barely moves its bucket, where the peak reads full', () => {
+    // Bucket 0: one full-scale sample among 99 silent ones
+    // (peak 1, RMS sqrt(1/100) = 0.1). Bucket 1: steady
+    // full-scale (peak 1, RMS 1). Normalised by bucket 1, the
+    // envelope keeps the transient's column at 0.1 while the
+    // peaks draw both columns at full height. This is the
+    // kick-drum case Bruce pointed at.
+    const data = new Float32Array(200);
+    data[0] = 1;
+    for (let i = 100; i < 200; i++) data[i] = (i % 2 === 0) ? 1 : -1;
+    const env = Waveform.computeEnvelope(fakeBuffer([data]), 2);
+    const peaks = Waveform.computePeaks(fakeBuffer([data]), 2);
+    assert.ok(Math.abs(peaks[0] - 1) < 1e-6 && Math.abs(peaks[1] - 1) < 1e-6,
+        'peaks read both buckets at full scale');
+    assert.ok(Math.abs(env[0] - 0.1) < 1e-6, 'envelope reads the transient bucket energy, got ' + env[0]);
+    assert.ok(Math.abs(env[1] - 1) < 1e-6, 'envelope reads the steady bucket at full, got ' + env[1]);
+});
+
+test('envelope: silence and missing buffers give zeros, never NaN', () => {
+    const silent = Waveform.computeEnvelope(fakeBuffer([new Float32Array(16)]), 4);
+    assert.deepEqual(Array.from(silent), [0, 0, 0, 0]);
+    assert.equal(Waveform.computeEnvelope(null, 4).length, 4);
+    assert.equal(Waveform.computeEnvelope(undefined).length, Waveform.DEFAULT_BUCKETS);
+});
+
 test('progress overlay: time maps to an x fraction, clamped', () => {
     assert.equal(Waveform.fractionForTime(0, 200), 0);
     assert.equal(Waveform.fractionForTime(50, 200), 0.25);
@@ -148,7 +183,7 @@ test('player wiring: the waveform replaces the range progress bar in the transpo
     assert.ok(html.includes('lib/waveform.js'), 'waveform lib is loaded');
     assert.ok(!html.includes('id="progress"'), 'the old range progress bar is gone (no competing bars)');
     assert.ok(!app.includes("$('progress')"), 'app.js no longer drives the old range bar');
-    assert.ok(app.includes('Waveform.computePeaks'), 'peaks come from the decoded buffer at load');
+    assert.ok(app.includes('Waveform.computeEnvelope'), 'the drawn waveform is the RMS envelope from the decoded buffer at load (Dec 8, 2026)');
     assert.ok(app.includes('Waveform.bpmLabel'), 'BPM readout goes through the no-invention helper');
     assert.ok(app.includes('Waveform.formatTime(pos)'), 'TIME readout uses the whole-seconds formatter');
     assert.ok(!app.includes('formatTimeTenths'), 'no tenths formatting left in the transport');
