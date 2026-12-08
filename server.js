@@ -322,7 +322,6 @@ const DEFAULT_SETTINGS = {
     tipLabel: 'Tip the Host',
     historyButtonEnabled: true,
     showInitialsOnQueue: false,
-    requestShowInitials: true,
     requestShowSingers: true,
     requestShowPitch: true
 };
@@ -1042,11 +1041,6 @@ const normalizeText = (text) => {
 };
 function singerKey(name, initials) {
     return `${(name || '').trim().toLowerCase()}|${(initials || '').trim().toLowerCase()}`;
-}
-function deriveInitials(name) {
-    const parts = (name || '').trim().split(/\s+/).filter(Boolean);
-    if (parts.length >= 2) return (parts[0][0] + parts[parts.length - 1][0]).toUpperCase();
-    return (parts[0] || 'X').slice(0, 2).toUpperCase();
 }
 function assignRotation(h, name, initials) {
     const inCurrent = h.state.queue.some(q =>
@@ -6114,7 +6108,12 @@ app.get('/api/admin/settings', requireAdmin, (req, res) => {
 app.post('/api/admin/settings', requireAdmin, (req, res) => {
     const h = req.hostEntry;
     const body = req.body || {};
-    const boolKeys = ['tipEnabled', 'historyButtonEnabled', 'showInitialsOnQueue', 'requestShowInitials', 'requestShowSingers', 'requestShowPitch'];
+    // requestShowInitials is gone from the writable keys (Dec 7,
+    // 2026): the initials field always shows on the request dialog
+    // and is always required, so there is no venue option left to
+    // write. A legacy requestShowInitials value in a stored
+    // settings object is simply never read any more.
+    const boolKeys = ['tipEnabled', 'historyButtonEnabled', 'showInitialsOnQueue', 'requestShowSingers', 'requestShowPitch'];
     boolKeys.forEach(k => {
         if (typeof body[k] === 'boolean') h.state.settings[k] = body[k];
     });
@@ -6379,9 +6378,9 @@ app.post('/api/request', publicLimiter, (req, res) => {
     const { name, singers, pitch, artist, title, trackId, fromHistory } = req.body || {};
     let { initials } = req.body || {};
     if (!name || !artist || !title ||
-        typeof name !== 'string' ||
+        typeof name !== 'string' || typeof initials !== 'string' ||
         typeof artist !== 'string' || typeof title !== 'string') {
-        return res.status(400).json({ error: "Name, artist, and title are all required." });
+        return res.status(400).json({ error: "Name, initials, artist, and title are all required." });
     }
     // Clean + bound every field BEFORE the cap/duplicate checks, so
     // the checks and the stored row agree (no case/whitespace
@@ -6390,14 +6389,21 @@ app.post('/api/request', publicLimiter, (req, res) => {
     const cleanArtist = artist.trim().slice(0, 120);
     const cleanTitle = title.trim().slice(0, 120);
     if (!cleanName || !cleanArtist || !cleanTitle) {
-        return res.status(400).json({ error: "Name, artist, and title are all required." });
+        return res.status(400).json({ error: "Name, initials, artist, and title are all required." });
     }
-    // Initials are optional: a host can hide the initials field in
-    // Settings, and the server derives them from the name instead.
-    if (!initials || typeof initials !== 'string' || !initials.trim()) {
-        initials = deriveInitials(cleanName);
+    // Name AND initials are both required (Bruce, Dec 7, 2026):
+    // a singer cannot submit a song without the pair. The pair is
+    // the singer's history lookup key; there is no venue option
+    // to hide or soften the initials field any more, and no
+    // deriving initials from the name. Requests that arrived
+    // without the pair are how history entries with blank keys
+    // were created: nobody could look them up, and the dashboard
+    // could not even delete them.
+    const cleanInitials = initials.trim().slice(0, 3).toUpperCase();
+    if (!cleanInitials) {
+        return res.status(400).json({ error: "Name, initials, artist, and title are all required." });
     }
-    initials = initials.trim().slice(0, 3).toUpperCase();
+    initials = cleanInitials;
 
     // The 5-song cap and the duplicate guard count the inbox
     // (not yet accepted), the rotation (already accepted), and,
@@ -7218,11 +7224,26 @@ app.post('/api/history/hide', requireAdmin, (req, res) => {
 // persists across reloads and devices. Other singers' history, the
 // queue, Tonight's Rotation, and tonight's sung list are untouched.
 // The singer's hidden-from-public flag goes too, so if they sing
-// again later they start from a clean slate.
+// again later they start from a clean slate. The singer may be the
+// blank-key group (empty name and initials, from songs queued
+// with no singer attached): the key still identifies exactly those
+// records, so they are deletable like any other row.
 app.post('/api/history/delete-singer', requireAdmin, (req, res) => {
     const h = req.hostEntry;
-    const { name, initials } = req.body || {};
-    if (!name || !initials) return res.status(400).json({ error: 'Name and initials are required.' });
+    const body = req.body || {};
+    // The dashboard deletes the record it displays (Bruce, Dec 7,
+    // 2026): name + initials are the SINGER-side lookup key, not
+    // an admin credential, so a stored blank name or initials
+    // must not make a row undeletable. The fields must be PRESENT
+    // as strings (a malformed body is still refused), but empty
+    // strings are legitimate stored values: they match the
+    // blank-key records exactly, through the same singerKey every
+    // history view groups by, and non-empty keys match as
+    // precisely as before.
+    if (typeof body.name !== 'string' || typeof body.initials !== 'string') {
+        return res.status(400).json({ error: 'Name and initials fields are required (either may be empty when the record was stored without them).' });
+    }
+    const { name, initials } = body;
     const key = singerKey(name, initials);
     const before = h.history.length;
     h.history = h.history.filter(x => singerKey(x.name, x.initials) !== key);
@@ -7248,8 +7269,18 @@ app.post('/api/history/delete-singer', requireAdmin, (req, res) => {
 // succeeds, so a stale panel can safely re-send the delete.
 app.post('/api/history/delete-song', requireAdmin, (req, res) => {
     const h = req.hostEntry;
-    const { name, initials, artist, title } = req.body || {};
-    if (!name || !initials || !artist || !title) return res.status(400).json({ error: 'Name, initials, artist, and title are required.' });
+    const body = req.body || {};
+    // Same rule as delete-singer (Bruce, Dec 7, 2026): the
+    // dashboard deletes the row it displays, so name and
+    // initials must be present as strings but may be EMPTY when
+    // the stored record has them empty; artist and title name
+    // the song itself and are still required non-empty.
+    if (typeof body.name !== 'string' || typeof body.initials !== 'string' ||
+        typeof body.artist !== 'string' || !body.artist ||
+        typeof body.title !== 'string' || !body.title) {
+        return res.status(400).json({ error: 'Name and initials fields are required (either may be empty when the record was stored without them); artist and title are required.' });
+    }
+    const { name, initials, artist, title } = body;
     const key = singerKey(name, initials);
     const before = h.history.length;
     h.history = h.history.filter(x => !(singerKey(x.name, x.initials) === key

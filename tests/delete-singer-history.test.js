@@ -214,7 +214,11 @@ test('the deletion is persisted in history.json and survives a restart', async (
     assert.equal(hist.data[0].name, 'DJ Bruce');
 });
 
-test('a delete with missing name or initials is refused and changes nothing', async () => {
+test('a delete with a missing name or initials FIELD is refused and changes nothing', async () => {
+    // The fields must be present as strings; what changed on
+    // Dec 7, 2026 is that their VALUES may be empty (see the
+    // blank-key test below). A body missing a field entirely is
+    // malformed and still refused.
     for (const body of [{}, { name: 'DJ Bruce' }, { initials: 'DB' }]) {
         const r = await api('POST', '/api/history/delete-singer', { token: ownerToken, body });
         assert.equal(r.status, 400, 'refused: ' + JSON.stringify(body));
@@ -230,6 +234,71 @@ test('deleting a singer with no history is a no-op success', async () => {
     assert.equal(r.data.removed, 0);
     const hist = await api('GET', '/api/history', { token: ownerToken });
     assert.equal(hist.data.length, 1);
+});
+
+test('blank-key and name-only history rows are listed, and delete by their stored (empty) values', async () => {
+    // Records stored with no singer at all (blank name AND
+    // initials, from songs queued with nobody attached) and with
+    // a name but no initials used to be undeletable: the endpoint
+    // refused any delete without a non-empty name and initials.
+    // Bruce, Dec 7, 2026: the dashboard deletes the record it
+    // displays; name + initials are only the singer-side lookup
+    // key. Seed both shapes through the player's attach events,
+    // plus a second DJ Bruce under different initials to prove
+    // same-name records stay distinct.
+    const seeds = [
+        { queueId: 'q-blank-1', name: '', initials: '', artist: 'ABBA', title: 'Waterloo', pitch: 0 },
+        { queueId: 'q-solo-1', name: 'Solo Name', initials: '', artist: 'Journey', title: 'Open Arms', pitch: 0 },
+        { queueId: 'q-bruce-2', name: 'DJ Bruce', initials: 'DX', artist: 'ABBA', title: 'Fernando', pitch: 0 }
+    ];
+    for (const seed of seeds) {
+        const r = await api('POST', venuePath('player-history'), { token: ownerToken, body: { type: 'attach', ...seed } });
+        assert.equal(r.status, 200, 'seed attach: ' + JSON.stringify(r.data));
+        assert.equal(r.data.recorded, true, 'attach recorded: ' + JSON.stringify(r.data));
+    }
+    let hist = await api('GET', '/api/history', { token: ownerToken });
+    assert.equal(hist.status, 200);
+    const blank = hist.data.find(s => s.name === '' && s.initials === '');
+    assert.ok(blank, 'the blank-key group is listed');
+    assert.equal(blank.totalSings, 1);
+    const solo = hist.data.find(s => s.name === 'Solo Name');
+    assert.ok(solo, 'the name-only singer is listed');
+    assert.equal(solo.initials, '');
+
+    // An empty-initials delete for a name that has no such
+    // record removes nothing: DJ Bruce exists under DB and DX,
+    // never under ''.
+    let r = await api('POST', '/api/history/delete-singer', { token: ownerToken, body: { name: 'DJ Bruce', initials: '' } });
+    assert.equal(r.status, 200);
+    assert.equal(r.data.removed, 0, 'no over-match onto the named singer\'s keyed records');
+
+    // The blank-key group deletes by its stored empty values,
+    // and only that group goes.
+    r = await api('POST', '/api/history/delete-singer', { token: ownerToken, body: { name: '', initials: '' } });
+    assert.equal(r.status, 200, 'blank-key delete succeeds: ' + JSON.stringify(r.data));
+    assert.equal(r.data.removed, 1);
+    hist = await api('GET', '/api/history', { token: ownerToken });
+    assert.equal(hist.data.find(s => s.name === '' && s.initials === ''), undefined, 'blank-key group is gone');
+    assert.ok(hist.data.find(s => s.name === 'Solo Name'), 'Solo Name survives the blank-key delete');
+    assert.equal(hist.data.filter(s => s.name === 'DJ Bruce').length, 2, 'both DJ Bruce keys survive');
+
+    // The name-with-empty-initials singer deletes the same way.
+    r = await api('POST', '/api/history/delete-singer', { token: ownerToken, body: { name: 'Solo Name', initials: '' } });
+    assert.equal(r.status, 200);
+    assert.equal(r.data.removed, 1);
+    hist = await api('GET', '/api/history', { token: ownerToken });
+    assert.equal(hist.data.find(s => s.name === 'Solo Name'), undefined, 'Solo Name is gone');
+
+    // Same name, different initials stay distinct: deleting DX
+    // leaves DB (the singer every earlier test used) untouched.
+    r = await api('POST', '/api/history/delete-singer', { token: ownerToken, body: { name: 'DJ Bruce', initials: 'DX' } });
+    assert.equal(r.status, 200);
+    assert.equal(r.data.removed, 1);
+    hist = await api('GET', '/api/history', { token: ownerToken });
+    const bruces = hist.data.filter(s => s.name === 'DJ Bruce');
+    assert.equal(bruces.length, 1, 'only one DJ Bruce key remains');
+    assert.equal(bruces[0].initials, 'DB');
+    assert.equal(bruces[0].totalSings, 1);
 });
 
 test('dashboard wiring: the button sits on the singer detail view and confirms before it sends', () => {
@@ -255,7 +324,11 @@ test('dashboard wiring: the button sits on the singer detail view and confirms b
     assert.ok(fetchAt !== -1, 'handler calls the delete endpoint');
     assert.ok(confirmAt < fetchAt, 'confirmation comes before the request');
     assert.ok(fn.includes('if (!confirm(') && fn.includes('return'), 'a cancelled confirmation returns without sending');
-    assert.ok(fn.includes('${name}'), 'the confirmation names the singer');
+    // The confirmation names the singer through singerLabel, so
+    // a blank-key singer reads "Unknown singer" instead of a
+    // bare " ()" (the label replaced the raw `${name} (${initials})`
+    // interpolation when blank-key deletes landed).
+    assert.ok(fn.includes('singerLabel(name, initials)'), 'the confirmation names the singer via singerLabel');
 
     const server = fs.readFileSync(path.join(ROOT, 'server.js'), 'utf8');
     assert.ok(server.includes("app.post('/api/history/delete-singer', requireAdmin"), 'server route exists and is admin-only');
