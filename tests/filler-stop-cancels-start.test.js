@@ -367,6 +367,10 @@ function makeSpotifyStopHarness() {
             settings: {}
         },
         saveSetting: async () => {},
+        // Dec 8, 2026: setFiller attempts filler audio
+        // activation on a start; stubbed here (pinned in
+        // tests/filler-audio-activation.test.js).
+        attemptSpotifyActivation: () => {},
         updateFillerToggleBtn: () => {},
         startFillerTrack: async () => true,
         fadeOutFiller: async () => true,

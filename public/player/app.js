@@ -8538,6 +8538,12 @@ async function setFiller(on) {
     await saveSetting('filler', state.filler);
     updateFillerToggleBtn();
     if (state.filler) {
+        // Dec 8, 2026: every filler start attempts audio
+        // activation (see attemptSpotifyActivation): a start
+        // commanded from the dashboard into a tab nobody has
+        // clicked in yet can otherwise report playing while
+        // the room hears nothing.
+        attemptSpotifyActivation('filler start');
         // v3.9.57: turning the filler on by hand is a fresh
         // instruction: it clears the manual-stop latch.
         state.fillerStopLatch = false;
@@ -8892,12 +8898,50 @@ function setNowSubLine(text) {
 // karaoke track's lifecycle. Registered once; the handler
 // reads state.spotifyPlayer at press time, so presses before
 // the SDK connects are simply no-ops.
+// Whether this tab has had a real user gesture yet (Dec 8,
+// 2026). Before the first gesture, a filler start commanded
+// from the dashboard can report playing while the room hears
+// nothing: the browser's autoplay rules keep the Spotify
+// element (and a suspended local filler context) silent
+// until the tab itself is interacted with. Dec 8 live: the
+// session's first dashboard-commanded start reported
+// "playing confirmed" but was silent for its whole first
+// song; after one click in the player tab, later dashboard
+// starts sounded at once. This flag flips on the first
+// gesture and is what the load log reports, so a silent
+// start leaves a diagnosable line instead of a mystery.
+let spotifyAudioArmed = false;
+let spotifyUnarmedNoteLogged = false;
+
+// Attempt audio activation for a filler start (Dec 8,
+// 2026): call the SDK player's activateElement() and resume
+// the local filler context, whether or not a gesture is in
+// flight, and when the tab has never been interacted with,
+// say so in the load log (once per unarmed stretch): the
+// start may report playing but stay silent until someone
+// clicks or presses a key in this tab. Best-effort
+// throughout; a start never fails because activation did.
+function attemptSpotifyActivation(context) {
+    try {
+        if (state.spotifyPlayer && state.spotifyPlayer.activateElement) state.spotifyPlayer.activateElement();
+    } catch (e) { /* activation is best-effort */ }
+    try { if (fillerCtx && fillerCtx.state === 'suspended') fillerCtx.resume(); } catch (e) {}
+    if (!spotifyAudioArmed && !spotifyUnarmedNoteLogged) {
+        spotifyUnarmedNoteLogged = true;
+        loadLog('filler audio not armed', 'context=' + context + '; no click or keypress in this tab yet, so this start can be silent until the tab is interacted with');
+    }
+}
+
 let spotifyGestureArmed = false;
 function armSpotifyGestureActivation() {
     if (spotifyGestureArmed) return;
     if (typeof document === 'undefined' || !document.addEventListener) return;
     spotifyGestureArmed = true;
     const activate = () => {
+        if (!spotifyAudioArmed) {
+            spotifyAudioArmed = true;
+            loadLog('filler audio armed', 'first click or keypress in this tab; filler audio activation attempted and stays armed for the session');
+        }
         if (state.spotifyPlayer && state.spotifyPlayer.activateElement) state.spotifyPlayer.activateElement();
         // The filler deck's context resumes on the same
         // gesture: a click or keypress is what lets a context
@@ -9302,6 +9346,10 @@ async function startSpotifyFiller(fadeMs, forLoadWindow, startGen) {
     // Direct callers (the test API, the dashboard poll) may
     // not carry a generation: they belong to the current one.
     if (typeof startGen !== 'number') startGen = fillerStartGen;
+    // Dec 8, 2026: automatic starts (the silence onset) reach
+    // here without passing setFiller, so the activation
+    // attempt lives here too.
+    attemptSpotifyActivation('spotify filler start');
     // A local filler track gives way to the Spotify filler.
     if (isFillerCurrent()) {
         fillerStopReason = 'source switch (local filler gives way to Spotify filler)';

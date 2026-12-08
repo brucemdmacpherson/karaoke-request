@@ -228,6 +228,11 @@ function makeSetFillerHarness(o) {
         },
         fillerFadeOutPromise: null,
         saveSetting: async () => {},
+        // Dec 8, 2026: setFiller attempts filler audio
+        // activation on a start; the harness stubs it (its
+        // own behaviour is pinned in
+        // tests/filler-audio-activation.test.js).
+        attemptSpotifyActivation: () => {},
         updateFillerToggleBtn: () => {},
         startFillerTrack: async () => { calls.start++; return true; },
         fadeOutFiller: async () => { calls.fadeOut++; return true; },

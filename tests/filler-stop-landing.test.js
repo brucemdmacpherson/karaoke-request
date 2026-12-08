@@ -133,6 +133,11 @@ function makeStopHarness(opts) {
         },
         FADE_MS: 3000,
         saveSetting: async () => {},
+        // Dec 8, 2026: setFiller attempts filler audio
+        // activation on a start; stubbed here (its own
+        // behaviour is pinned in
+        // tests/filler-audio-activation.test.js).
+        attemptSpotifyActivation: () => {},
         startFillerTrack: async () => { calls.start++; return true; },
         cancelFillerPreload: () => {},
         setFillerStatus: () => {},
