@@ -269,6 +269,51 @@ test('deleting the singer\'s last song leaves a clean empty history for them, pe
     assert.equal(after.data[0].name, 'DJ Bruce');
 });
 
+test('a song on a blank-key or name-only history row deletes by its stored (empty) values', async () => {
+    // Same Dec 7, 2026 ruling as delete-singer: a record stored
+    // with a blank name and/or blank initials must still be
+    // deletable from the dashboard, by the values it was stored
+    // with. Seed both shapes through the player's attach events.
+    const seeds = [
+        { queueId: 'q-blank-1', name: '', initials: '', artist: 'ABBA', title: 'Waterloo', pitch: 0 },
+        { queueId: 'q-solo-1', name: 'Solo Name', initials: '', artist: 'Journey', title: 'Open Arms', pitch: 0 }
+    ];
+    for (const seed of seeds) {
+        const r = await api('POST', venuePath('player-history'), {
+            token: ownerToken,
+            body: { type: 'attach', queueId: seed.queueId, name: seed.name, initials: seed.initials, artist: seed.artist, title: seed.title, pitch: seed.pitch }
+        });
+        assert.equal(r.status, 200, 'seed attach: ' + JSON.stringify(r.data));
+        assert.equal(r.data.recorded, true, 'attach recorded: ' + JSON.stringify(r.data));
+    }
+    let hist = await api('GET', '/api/history', { token: ownerToken });
+    assert.equal(hist.status, 200);
+    assert.ok(hist.data.find(s => s.name === '' && s.initials === ''), 'the blank-key group is listed');
+    assert.ok(hist.data.find(s => s.name === 'Solo Name' && s.initials === ''), 'the name-only singer is listed');
+
+    // The blank key must not reach a NAMED singer's song.
+    let r = await api('POST', '/api/history/delete-song', { token: ownerToken, body: { name: '', initials: '', artist: 'Four Seasons', title: "December '63 (Oh What A Night)" } });
+    assert.equal(r.status, 200);
+    assert.equal(r.data.removed, 0, 'the blank key does not over-match onto DJ Bruce\'s song');
+
+    // Delete the blank-key row's song by its stored values.
+    r = await api('POST', '/api/history/delete-song', { token: ownerToken, body: { name: '', initials: '', artist: 'ABBA', title: 'Waterloo' } });
+    assert.equal(r.status, 200, 'blank-key delete-song succeeds: ' + JSON.stringify(r.data));
+    assert.equal(r.data.removed, 1);
+    hist = await api('GET', '/api/history', { token: ownerToken });
+    assert.equal(hist.data.find(s => s.name === '' && s.initials === ''), undefined, 'blank-key group is gone once its only song is deleted');
+    assert.ok(hist.data.find(s => s.name === 'Solo Name'), 'Solo Name survives');
+
+    // And the name-with-empty-initials row.
+    r = await api('POST', '/api/history/delete-song', { token: ownerToken, body: { name: 'Solo Name', initials: '', artist: 'Journey', title: 'Open Arms' } });
+    assert.equal(r.status, 200);
+    assert.equal(r.data.removed, 1);
+    hist = await api('GET', '/api/history', { token: ownerToken });
+    assert.equal(hist.data.find(s => s.name === 'Solo Name'), undefined, 'Solo Name is gone');
+    assert.equal(hist.data.length, 1, 'only DJ Bruce remains');
+    assert.equal(hist.data[0].name, 'DJ Bruce');
+});
+
 test('dashboard wiring: each song row carries a delete control that confirms (naming the count) before it sends', () => {
     const admin = fs.readFileSync(path.join(ROOT, 'public', 'admin.html'), 'utf8');
     // The per-song delete button is rendered with each song row in

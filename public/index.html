@@ -291,11 +291,6 @@
         // v3.0: host settings (tip button, history button, request
         // dialog fields). Loaded once on page load.
         let hostSettings = null;
-        function deriveInitials(name) {
-            const parts = (name || '').trim().split(/\s+/).filter(Boolean);
-            if (parts.length >= 2) return (parts[0][0] + parts[parts.length - 1][0]).toUpperCase();
-            return (parts[0] || 'X').slice(0, 2).toUpperCase();
-        }
         async function loadHostSettings() {
             try {
                 const res = await fetch('/api/settings' + venueQuery);
@@ -322,20 +317,23 @@
                 document.getElementById('commentFooterSep').classList.toggle('hidden', !showComment);
                 // My Song History button: owner on + host on.
                 document.getElementById('myHistoryBtn').classList.toggle('hidden', footer.showHistory === false || !hostSettings.historyButtonEnabled);
-                // Request dialog fields.
-                const showInitials = hostSettings.requestShowInitials !== false;
+                // Request dialog fields. Name and initials always
+                // show and are always required (Bruce, Dec 7,
+                // 2026): there is no venue option to hide the
+                // initials field any more. Singers/Pitch keep
+                // their show/hide options.
                 const showSingers = hostSettings.requestShowSingers !== false;
                 const showPitch = hostSettings.requestShowPitch !== false;
-                document.getElementById('reqInitialsWrap').classList.toggle('hidden', !showInitials);
                 document.getElementById('reqSingersWrap').classList.toggle('hidden', !showSingers);
                 document.getElementById('reqPitchWrap').classList.toggle('hidden', !showPitch);
-                document.getElementById('reqInitials').required = showInitials;
-                // The initials/singers row is a 2-col grid; if only one
-                // of them shows, let it take the full width.
+                document.getElementById('reqInitials').required = true;
+                // The initials/singers row is a 2-col grid; when
+                // Total Singers is hidden, initials take the full
+                // width. The row itself always shows (initials are
+                // always in it).
                 const grid = document.getElementById('reqNameGrid');
-                grid.classList.toggle('grid-cols-2', showInitials && showSingers);
-                grid.classList.toggle('grid-cols-1', !(showInitials && showSingers));
-                grid.classList.toggle('hidden', !showInitials && !showSingers);
+                grid.classList.toggle('grid-cols-2', showSingers);
+                grid.classList.toggle('grid-cols-1', !showSingers);
             } catch (e) { /* settings fail = defaults stay in place */ }
         }
 
@@ -614,11 +612,17 @@
 
         requestForm.addEventListener('submit', async (e) => {
             e.preventDefault();
-            const name = document.getElementById('reqName').value;
-            // If the host hid the initials field, derive them from the
-            // name so the singer's history key still works.
-            let initials = document.getElementById('reqInitials').value.trim();
-            if (!initials) initials = deriveInitials(name);
+            const name = document.getElementById('reqName').value.trim();
+            const initials = document.getElementById('reqInitials').value.trim();
+            // Name and initials are both required (Bruce, Dec 7,
+            // 2026): no submitting a song without the pair, and no
+            // deriving initials from the name. The server refuses
+            // a request missing either too; this just tells the
+            // singer here instead of after a round trip.
+            if (!name || !initials) {
+                showToast('Please enter your name and your initials to request a song.', true);
+                return;
+            }
             const payload = {
                 name, initials,
                 singers: document.getElementById('reqSingers').value, pitch: document.getElementById('reqPitch').value,
