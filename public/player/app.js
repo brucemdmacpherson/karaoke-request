@@ -2456,9 +2456,15 @@ async function importXml() {
             if (prevAny.keyManual && trackHasKey(prevAny)) {
                 rec.lyrxPitchKey = prevAny.lyrxPitchKey;
                 rec.keyManual = true;
+                if (prevAny.keyMode) rec.keyMode = prevAny.keyMode;
             } else if (!trackHasKey(rec) && trackHasKey(prevAny)) {
                 rec.lyrxPitchKey = prevAny.lyrxPitchKey;
                 if (prevAny.keyManual) rec.keyManual = true;
+                // The mode describes the carried tonic, so it
+                // carries with it (the XML has no mode field:
+                // without this a re-import would keep a minor
+                // key's tonic and silently drop its minor).
+                if (prevAny.keyMode) rec.keyMode = prevAny.keyMode;
             }
             if (trackHasBpm(prevAny)) {
                 rec.bpm = prevAny.bpm;
@@ -2697,6 +2703,19 @@ function sanitiseTrack(rec) {
     const keyVal = Number(rec ? rec.lyrxPitchKey : NaN);
     if (rec && rec.keyManual && isFinite(keyVal) && keyVal >= 1 && keyVal <= 12) out.keyManual = true;
     else delete out.keyManual;
+    // The key's mode (keyMode: 'major' | 'minor'), the mode
+    // field that rides alongside the tonic (lib/keyname.js):
+    // the detector's winning profile since v3, or the mode
+    // the host typed with the key ('Bm'). The tonic number
+    // alone cannot say major from minor, so without this the
+    // record loses the distinction at every save. Like the
+    // manual mark, the mode only rides a record that actually
+    // carries a key; a mode with no key is dropped here.
+    const keyModeVal = (rec && typeof rec.keyMode === 'string')
+        ? rec.keyMode.trim().toLowerCase() : '';
+    if (isFinite(keyVal) && keyVal >= 1 && keyVal <= 12 &&
+        (keyModeVal === 'minor' || keyModeVal === 'major')) out.keyMode = keyModeVal;
+    else delete out.keyMode;
     // The stored audio end (lib/audioend.js detection, or
     // the host's END readout edit): integer milliseconds,
     // the durationMs convention. audioEndManual marks a
@@ -3937,6 +3956,7 @@ async function loadTrackLoad(item, autoplay, depth, fadeInMs, fadeOutMs, gen) {
         // No BPM field exists on any track record (see
         // lib/waveform.js), so there is nothing to carry here.
         lyrxPitchKey: track.lyrxPitchKey || '',
+        keyMode: track.keyMode || '',
         album: track.lyrxAlbum || '', // v3.9.52: for the preview line
         singer: item.singer || '',
         syncOffsetMs: clampSyncMs(track.syncOffsetMs),
@@ -4653,9 +4673,14 @@ async function appendSongbookForTrack(track) {
 // track with a BPM or a pitch key already (imported, detected
 // earlier, or typed in by the host) is never re-analyzed for
 // that field, and a manual value is never overwritten. The
-// key estimate is a tonic pitch class only (no major/minor in
-// the display); dominant confusion is a known error mode,
-// which is why the KEY readout is editable.
+// one exception is detector v3's mode capture: v2 computed
+// each key's mode and the save discarded it, so a v2-stamped
+// record can hold a tonic with no mode; that record's
+// re-check adopts the mode when the fresh pass hears the
+// same tonic (the stored tonic itself is never replaced),
+// which is how Hotel California's discarded B minor comes
+// back. Dominant confusion is a known error mode, which is
+// why the KEY readout is editable.
 const analysisInFlight = new Set();
 const ANALYSIS_DETECTOR_VERSION = AnalysisLib && AnalysisLib.ANALYSIS_VERSION ? AnalysisLib.ANALYSIS_VERSION : 0;
 
@@ -4679,6 +4704,19 @@ function trackHasKey(track) {
     return isFinite(n) && n >= 1 && n <= 12;
 }
 
+// Detector v2 computed each key's mode and the save discarded
+// it, so a v2-stamped record can carry a tonic with no mode.
+// That record earns exactly one re-check under v3 whose only
+// key job is capturing the mode; the capture adopts the mode
+// only when the detector's tonic agrees with the stored one
+// (the stored tonic is never re-analyzed). Manual keys are
+// excluded: the host's typed entry is complete as typed, and
+// detection never fills over it.
+function trackNeedsKeyModeCapture(track) {
+    return !!track && trackHasKey(track) && !track.keyMode && !track.keyManual &&
+        trackAnalysisVersion(track) === 2;
+}
+
 // Analysis passes held by the playback deferral in
 // maybeAnalyseTrack, flushed when the stage clears (the
 // pause/stop funnel in pausePlayback, the same point that
@@ -4696,7 +4734,7 @@ function flushDeferredAnalysis() {
 
 function maybeAnalyseTrack(track, audioBuffer) {
     if (!AnalysisLib || !track || !audioBuffer) return;
-    if (trackHasBpm(track) && trackHasKey(track)) return;
+    if (trackHasBpm(track) && trackHasKey(track) && !trackNeedsKeyModeCapture(track)) return;
     // Once per detector version: the current detector's pass
     // is final for this track, even for a field it left
     // blank. An older stamp (or none) earns one re-check.
@@ -4753,9 +4791,10 @@ function maybeAnalyseTrack(track, audioBuffer) {
             let keyMissLogged = false;
             if (result && result.key && !trackHasKey(track) && !track.keyManual) {
                 track.lyrxPitchKey = result.key.key;
+                track.keyMode = result.key.mode === 'minor' ? 'minor' : 'major';
                 track.keyManual = false;
                 changed = true;
-                loadLog('key detected', 'key=' + (KeyName ? KeyName.keyName(result.key.key) : result.key.key) +
+                loadLog('key detected', 'key=' + (KeyName ? KeyName.keyName(result.key.key, track.keyMode) : result.key.key) +
                     '; confidence=' + result.key.confidence.toFixed(2) + '; track=' + label);
             } else if (!trackHasKey(track)) {
                 // A key miss is logged in its own right, with
@@ -4767,6 +4806,23 @@ function maybeAnalyseTrack(track, audioBuffer) {
                     ? result.keyBest.toFixed(2) : 'n/a';
                 loadLog('key not detected', 'best=' + best + '; track=' + label);
                 keyMissLogged = true;
+            }
+            if (result && result.key && trackNeedsKeyModeCapture(track) &&
+                result.key.key === Number(track.lyrxPitchKey)) {
+                // The v3 mode capture: the stored tonic stands
+                // (detection only ever fills blanks, and this
+                // key is not blank), but the mode v2 computed
+                // and discarded is adopted when the fresh pass
+                // hears the same tonic. When the pass hears a
+                // different tonic, or nothing confident, the
+                // record keeps its tonic with no mode rather
+                // than borrowing a mode that belongs to another
+                // key; the v3 stamp below ends the re-check
+                // either way.
+                track.keyMode = result.key.mode === 'minor' ? 'minor' : 'major';
+                changed = true;
+                loadLog('key mode detected', 'key=' + (KeyName ? KeyName.keyName(result.key.key, track.keyMode) : result.key.key) +
+                    '; confidence=' + result.key.confidence.toFixed(2) + '; track=' + label);
             }
             if (!changed && !keyMissLogged) {
                 loadLog('track analysis', 'no confident bpm or key found; track=' + label);
@@ -4823,21 +4879,28 @@ async function setManualBpm(trackId, value) {
 }
 
 // The host's own key for a track (same row edit): a note
-// name ('Bb', 'F#') or a number 1-12, saved into the same
-// lyrxPitchKey field the import uses. The value is marked
-// keyManual: detection only fills blanks, and the re-import
-// merge treats a marked key as the host's own, so neither
-// ever replaces it.
+// name ('Bb', 'F#', 'Bm') or a number 1-12, saved into the
+// same lyrxPitchKey field the import uses, with the mode the
+// host typed riding alongside it in keyMode: 'Bm' stores
+// tonic 3 + minor and the row renders 'Bm' again (before the
+// mode field existed, the save kept only the tonic and the
+// row reverted to 'B'). A bare name or number states no
+// mode, so any stored mode is cleared: the typed name is
+// the whole entry. The value is marked keyManual: detection
+// only fills blanks, and the re-import merge treats a marked
+// key as the host's own, so neither ever replaces it.
 async function setManualKey(trackId, input) {
     const track = state.libraryById ? state.libraryById.get(trackId) : null;
-    const v = (KeyName && KeyName.parseKeyInput) ? KeyName.parseKeyInput(input) : null;
-    if (!track || !v) return false;
-    track.lyrxPitchKey = v;
+    const parsed = (KeyName && KeyName.parseKeyInputWithMode) ? KeyName.parseKeyInputWithMode(input) : null;
+    if (!track || !parsed) return false;
+    track.lyrxPitchKey = parsed.value;
+    if (parsed.mode) track.keyMode = parsed.mode;
+    else delete track.keyMode;
     track.keyManual = true;
     try { await DB.putTrack(sanitiseTrack(track)); } catch (e) {}
     pushTrackToServer(track);
     markBackupDirty();
-    loadLog('key set manually', 'key=' + (KeyName ? KeyName.keyName(v) : v) + '; track=' +
+    loadLog('key set manually', 'key=' + (KeyName ? KeyName.keyName(parsed.value, parsed.mode) : parsed.value) + '; track=' +
         (track.artist ? track.artist + ' - ' : '') + track.title);
     if (state.current && state.current.trackId === track.id) {
         waveformDrawnSig = '';
@@ -7375,6 +7438,7 @@ function pickerRowToTrack(row) {
         title: row.title || '',
         lyrxAlbum: row.album || '',
         lyrxPitchKey: (row.key === undefined || row.key === null) ? '' : row.key,
+        keyMode: row.keyMode || '',
         durationMs: (typeof row.timeMs === 'number') ? row.timeMs : -1,
         kind: row.kind || '',
         corrupted: row.corrupted ? { reason: row.corruptedReason || '', kind: row.corruptedKind || undefined } : undefined
@@ -7581,7 +7645,7 @@ function renderChangeFileList(precomputed) {
         albumCell.textContent = track.lyrxAlbum || '';
         row.appendChild(albumCell);
         const keyCell = document.createElement('td');
-        keyCell.textContent = KeyName.keyName(track.lyrxPitchKey) || '';
+        keyCell.textContent = KeyName.keyName(track.lyrxPitchKey, track.keyMode) || '';
         row.appendChild(keyCell);
         const timeCell = document.createElement('td');
         timeCell.textContent = Picker.fmtTimeMs(track.durationMs);
@@ -9500,7 +9564,8 @@ function drawWaveform() {
         const track = c.trackId && state.libraryById ? state.libraryById.get(c.trackId) : null;
         const bpm = Waveform.bpmLabel(track || c);
         if (bpm) bpmText = bpm;
-        const key = KeyName.keyName(track ? track.lyrxPitchKey : c.lyrxPitchKey);
+        const key = KeyName.keyName(track ? track.lyrxPitchKey : c.lyrxPitchKey,
+            track ? track.keyMode : c.keyMode);
         if (key) keyText = key;
         // While the END readout is being dragged the value
         // moves in milliseconds, so the readout shows the

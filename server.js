@@ -2342,6 +2342,20 @@ function cleanLibraryBackupRecord(t) {
     // the one fact that makes the re-import merge protect
     // the typed key against the XML pitch_key.
     if (t.keyManual) out.keyManual = true;
+    // The key's mode (keyMode: 'major' | 'minor'), riding
+    // alongside the tonic exactly as the player's
+    // sanitiseTrack carries it: the tonic number alone cannot
+    // say major from minor, so without this the server file
+    // (and every journal upsert cleaned through here) would
+    // drop the mode on every write and a restored library
+    // would show a minor key as its major again. Like the
+    // player's rule, the mode only rides a record that
+    // actually carries a key.
+    const pitchKeyVal = Number(out.lyrxPitchKey);
+    if ((t.keyMode === 'minor' || t.keyMode === 'major') &&
+        isFinite(pitchKeyVal) && pitchKeyVal >= 1 && pitchKeyVal <= 12) {
+        out.keyMode = t.keyMode;
+    }
     // The stored audio end (the player's sanitiseTrack shape:
     // integer milliseconds, like durationMs; audioEndManual
     // marks a host-typed value the detector must never
@@ -4318,6 +4332,10 @@ app.get('/api/admin/venues/:id/library-search', requireAdmin, (req, res) => {
         title: String(t.title || ''),
         album: String(t.lyrxAlbum || ''),
         key: String(t.lyrxPitchKey || ''),
+        // The key's mode rides the row too, so both pickers
+        // can render a minor key ('Bm') instead of the bare
+        // tonic ('B'); '' when the record carries no mode.
+        keyMode: (t.keyMode === 'minor' || t.keyMode === 'major') ? t.keyMode : '',
         timeMs: (t.durationMs === undefined || t.durationMs === null) ? -1 : (isNaN(parseInt(t.durationMs)) ? -1 : parseInt(t.durationMs)),
         kind: String(t.kind || ''),
         fileName: String(t.lyrxPath || '').split('/').filter(Boolean).pop() || '',

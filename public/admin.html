@@ -4174,7 +4174,7 @@
                     <td class="py-2 pr-3 font-medium text-gray-800">${escapeHTML(t.artist || '')}</td>
                     <td class="py-2 pr-3 text-gray-800">${escapeHTML(t.title || '')}${t.corrupted ? (t.corruptedKind === 'unsupported-compression' ? ` <span class="px-1.5 py-0.5 rounded bg-amber-100 text-amber-700 text-xs font-semibold" title="Unsupported compression: ${escapeHTML(t.corruptedReason || 'This zip uses a compression method the player cannot read')}">Unsupported</span>` : ` <span class="px-1.5 py-0.5 rounded bg-red-100 text-red-700 text-xs font-semibold" title="${escapeHTML(t.corruptedReason || 'This zip failed to open or read')}">Corrupted</span>`) : ''}${(trackPickerCtx && trackPickerCtx.suggestedTrackId && String(t.trackId) === String(trackPickerCtx.suggestedTrackId)) ? ' <span class="px-1.5 py-0.5 rounded bg-green-100 text-green-700 text-xs font-semibold" title="The version the server would auto-attach for this request">Suggested</span>' : ''}</td>
                     <td class="py-2 pr-3 text-gray-500">${escapeHTML(t.album || '')}</td>
-                    <td class="py-2 pr-3 text-gray-500">${escapeHTML(pickerKeyName(t.key))}</td>
+                    <td class="py-2 pr-3 text-gray-500">${escapeHTML(pickerKeyName(t.key, t.keyMode))}</td>
                     <td class="py-2 text-gray-500">${escapeHTML(fmtPickerTime(t.timeMs))}</td>
                 </tr>`).join('');
             list.querySelectorAll('tr[data-trackid]').forEach(row => {

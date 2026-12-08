@@ -31,6 +31,18 @@
 //      in Load Diagnostics and nothing on screen. A rejected
 //      edit is now logged and shown on the status line, and
 //      a click that cannot open the editor is logged too.
+//   5. A typed MINOR key saved but did not survive as a
+//      minor (the v3.9.78 live test: Hotel California's own
+//      title card says Bm, the detector returned "B", and
+//      typing 'Bm' into the editor reverted to 'B' on save).
+//      The record stored only the tonic number, which cannot
+//      say major from minor, and the detector computed the
+//      mode and discarded it. The record now carries keyMode
+//      alongside the tonic: the editor stores the typed mode,
+//      the detector persists its mode, and sanitiseTrack,
+//      the server backup cleaner, the write-through, the
+//      search row, and the re-import merge all thread it
+//      exactly as they thread keyManual.
 // Run with: npm test
 'use strict';
 const test = require('node:test');
@@ -302,21 +314,25 @@ test('player: a typed key saves through the transport editor, every natural spel
         const track = await seedBop(ctx);
         assert.strictEqual(await ctx.engine.loadTrack(ctx.engine.state.queue.state.queue[0], false), true);
         const cases = [
-            ['A', true, 1, 'A'], ['Bb', false, 2, 'Bb'], ['C', true, 4, 'C'],
-            ['G', false, 11, 'G'], ['Eb', true, 7, 'Eb'], ['F#', false, 10, 'Gb'],
-            ['7', true, 7, 'Eb'], ['12', false, 12, 'Ab'],
-            ['Ebm', true, 7, 'Eb'], ['Db minor', false, 5, 'Db']
+            ['A', true, 1, null, 'A'], ['Bb', false, 2, null, 'Bb'], ['C', true, 4, null, 'C'],
+            ['G', false, 11, null, 'G'], ['Eb', true, 7, null, 'Eb'], ['F#', false, 10, null, 'Gb'],
+            ['7', true, 7, null, 'Eb'], ['12', false, 12, null, 'Ab'],
+            ['Ebm', true, 7, 'minor', 'Ebm'], ['Db minor', false, 5, 'minor', 'Dbm'],
+            ['B', true, 3, null, 'B'], ['Bm', false, 3, 'minor', 'Bm']
         ];
-        for (const [typed, viaEnter, stored, shown] of cases) {
+        for (const [typed, viaEnter, stored, mode, shown] of cases) {
             track.lyrxPitchKey = '';
             delete track.keyManual;
+            delete track.keyMode;
             ctx.els.keyLabel.textContent = '-';
             await editKey(ctx, typed, viaEnter);
             assert.strictEqual(Number(track.lyrxPitchKey), stored, 'typed ' + typed + ' stored as ' + stored);
+            assert.strictEqual(track.keyMode || null, mode, 'typed ' + typed + ' carries mode ' + mode);
             assert.strictEqual(track.keyManual, true, 'typed ' + typed + ' is marked manual');
             const rec = ctx.db.__tracks.find(t => t.id === 'lyrx:bop');
             assert.ok(rec, 'the record reached the library DB');
             assert.strictEqual(Number(rec.lyrxPitchKey), stored, 'typed ' + typed + ' persisted to the DB');
+            assert.strictEqual(rec.keyMode || null, mode, 'the mode persisted to the DB for ' + typed);
             assert.strictEqual(rec.keyManual, true, 'the manual mark persisted to the DB');
             assert.strictEqual(ctx.els.keyLabel.textContent, shown,
                 'the transport row shows ' + shown + ' after typing ' + typed);
@@ -453,6 +469,61 @@ test('player: a re-import no longer wipes a manual key (the Bop case)', async ()
     } finally { stopLink(ctx.engine); }
 });
 
+test('player: a re-import carries a minor key mode with its tonic, manual and detected alike', async () => {
+    const ctx = await loadEngine();
+    try {
+        const baseRec = {
+            id: 'lyrx:4242', lyrxId: '4242', kind: 'cdg', source: 'zip',
+            _rel: ['High School Musical - Bop To The Top [Z Karaoke].zip'],
+            artist: 'High School Musical', title: 'Bop To The Top',
+            lyrxAlbum: 'Z Karaoke', lyrxPath: 'High School Musical - Bop To The Top [Z Karaoke].zip',
+            audioEntry: 'x.mp3', graphicsEntry: 'x.cdg',
+            lyrxPitchKey: 3, keyMode: 'minor', bpm: 115, bpmManual: false,
+            autoAnalysed: true, analysisVersion: Analysis.ANALYSIS_VERSION,
+            durationMs: 120790, missing: false, edited: false, syncOffsetMs: 0
+        };
+        // Manual minor: the host's Bm beats the blank XML key,
+        // mode and all.
+        const manual = await runImport(ctx, bopXml('0'), Object.assign({}, baseRec, { keyManual: true }));
+        assert.strictEqual(Number(manual.lyrxPitchKey), 3, 'the manual tonic carried over');
+        assert.strictEqual(manual.keyMode, 'minor', 'the manual key mode carried over');
+        assert.strictEqual(KeyName.keyName(manual.lyrxPitchKey, manual.keyMode), 'Bm',
+            'the re-imported record renders Bm, not B');
+        // Detected minor: the XML has no key and no mode, so
+        // both carry (the mode describes the carried tonic).
+        const detected = await runImport(ctx, bopXml('0'), Object.assign({}, baseRec));
+        assert.strictEqual(Number(detected.lyrxPitchKey), 3, 'the detected tonic carried over');
+        assert.strictEqual(detected.keyMode, 'minor', 'the detected key mode carried over');
+    } finally { stopLink(ctx.engine); }
+});
+
+test('player: an imported key that replaces a detected minor takes no mode with it', async () => {
+    // The mode describes the tonic it was detected with.
+    // When the XML pitch_key replaces that tonic, the old
+    // mode must not ride along and misdescribe the new key:
+    // the record is left modeless until something measures
+    // or types the imported key's own mode. (Separate engine:
+    // the player caches the database.xml handle, so a second
+    // import in one engine re-reads the first file, exactly
+    // as it re-reads the same file on the real drive.)
+    const ctx = await loadEngine();
+    try {
+        const prev = {
+            id: 'lyrx:4242', lyrxId: '4242', kind: 'cdg', source: 'zip',
+            _rel: ['High School Musical - Bop To The Top [Z Karaoke].zip'],
+            artist: 'High School Musical', title: 'Bop To The Top',
+            lyrxAlbum: 'Z Karaoke', lyrxPath: 'High School Musical - Bop To The Top [Z Karaoke].zip',
+            audioEntry: 'x.mp3', graphicsEntry: 'x.cdg',
+            lyrxPitchKey: 3, keyMode: 'minor', bpm: 115, bpmManual: false,
+            autoAnalysed: true, analysisVersion: Analysis.ANALYSIS_VERSION,
+            durationMs: 120790, missing: false, edited: false, syncOffsetMs: 0
+        };
+        const after = await runImport(ctx, bopXml('4'), prev);
+        assert.strictEqual(Number(after.lyrxPitchKey), 4, 'the XML pitch_key replaced the detected key');
+        assert.ok(!after.keyMode, 'no mode from the replaced key rides the imported key');
+    } finally { stopLink(ctx.engine); }
+});
+
 test('player: a re-import still lets an imported key win over a detected one', async () => {
     const ctx = await loadEngine();
     try {
@@ -565,12 +636,14 @@ test('server: a manual key writes through, shows in search, and survives a full 
     let s = await api('GET', venuePath('library-search') + '?q=bop');
     assert.equal(s.data.items.length, 1, 'the seeded track is searchable');
     assert.equal(s.data.items[0].key, '', 'the key starts blank, as in Bruce\'s library');
+    assert.equal(s.data.items[0].keyMode, '', 'the row starts with no key mode');
 
     // The write-through the player sends on a manual save:
     // sanitiseTrack output, the key as the NUMBER the setter
-    // stored, with the new manual mark.
+    // stored, with the new manual mark. (The typed key here is
+    // Eb minor: tonic 7 + keyMode 'minor'.)
     r = await api('POST', venuePath('player-backup-track'), {
-        body: { track: bopRecord({ lyrxPitchKey: 7, keyManual: true }) }
+        body: { track: bopRecord({ lyrxPitchKey: 7, keyManual: true, keyMode: 'minor' }) }
     });
     assert.equal(r.status, 200, 'upsert: ' + JSON.stringify(r.data));
     assert.equal(r.data.created, false, 'the record was replaced in place');
@@ -580,19 +653,22 @@ test('server: a manual key writes through, shows in search, and survives a full 
     assert.ok(stored, 'the record is in the server file');
     assert.equal(stored.lyrxPitchKey, '7', 'the server file carries the manual key');
     assert.equal(stored.keyManual, true, 'the server file carries the manual mark');
+    assert.equal(stored.keyMode, 'minor', 'the server file carries the key mode');
 
     s = await api('GET', venuePath('library-search') + '?q=bop');
     assert.equal(s.data.items[0].key, '7', 'the picker search row carries the key (both pickers read this row)');
-    assert.equal(KeyName.keyName(s.data.items[0].key), 'Eb', 'the row key displays as Eb');
+    assert.equal(s.data.items[0].keyMode, 'minor', 'the picker search row carries the key mode');
+    assert.equal(KeyName.keyName(s.data.items[0].key, s.data.items[0].keyMode), 'Ebm', 'the row key displays as Ebm');
 
-    // A later full backup upload must not lose either field
-    // to the cleaner.
+    // A later full backup upload must not lose any of the
+    // three fields to the cleaner.
     r = await api('POST', venuePath('player-backup'), {
-        body: { chunk: 0, totalChunks: 1, libraryVersion: 2, library: [bopRecord({ lyrxPitchKey: 7, keyManual: true })] }
+        body: { chunk: 0, totalChunks: 1, libraryVersion: 2, library: [bopRecord({ lyrxPitchKey: 7, keyManual: true, keyMode: 'minor' })] }
     });
     assert.equal(r.status, 200, 'second backup upload: ' + JSON.stringify(r.data));
     r = await api('GET', venuePath('player-backup'));
     const after = (r.data.library || []).find(t => t.id === 'lyrx:4242');
     assert.equal(after.lyrxPitchKey, '7', 'the key survives the full upload cleaner');
     assert.equal(after.keyManual, true, 'the manual mark survives the full upload cleaner');
+    assert.equal(after.keyMode, 'minor', 'the key mode survives the full upload cleaner');
 });

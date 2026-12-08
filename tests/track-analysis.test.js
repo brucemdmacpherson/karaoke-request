@@ -483,18 +483,20 @@ test('player: a track missing both values is analysed once and the results persi
         assert.ok(Math.abs(track.bpm - 120) <= 3, 'detected bpm ~120 saved, got ' + track.bpm);
         assert.strictEqual(track.bpmManual, false, 'a detected bpm is not flagged manual');
         assert.strictEqual(Number(track.lyrxPitchKey), 1, 'detected key A saved into lyrxPitchKey, got ' + track.lyrxPitchKey);
+        assert.strictEqual(track.keyMode, 'major', 'the detected mode is saved with the tonic (v3), got ' + track.keyMode);
         const stored = engine.__dbTracks().find(t => t.id === 't1');
         assert.ok(stored, 'the record reached the library DB');
         assert.ok(Math.abs(stored.bpm - 120) <= 3, 'the stored record carries the bpm');
         assert.strictEqual(Number(stored.lyrxPitchKey), 1, 'the stored record carries the key');
+        assert.strictEqual(stored.keyMode, 'major', 'the stored record carries the key mode');
         assert.strictEqual(stored.autoAnalysed, true, 'the stored record carries the analysed flag');
         assert.strictEqual(stored.analysisVersion, Analysis.ANALYSIS_VERSION,
             'the stored record carries the detector version stamp');
         // Serialize round trip (the IndexedDB / backup shape):
         const out = engine.sync.sanitiseTrack(track);
         assert.ok(Math.abs(out.bpm - 120) <= 3 && out.autoAnalysed === true && Number(out.lyrxPitchKey) === 1 &&
-            out.analysisVersion === Analysis.ANALYSIS_VERSION,
-            'bpm, key, the flag and the version stamp survive sanitiseTrack');
+            out.analysisVersion === Analysis.ANALYSIS_VERSION && out.keyMode === 'major',
+            'bpm, key, key mode, the flag and the version stamp survive sanitiseTrack');
     } finally {
         stopLink(engine);
     }
@@ -583,6 +585,62 @@ test('player: a v1-stamped blank-key track gets exactly one re-check under v2', 
         await sleep(400);
         assert.strictEqual(engine.__putCount(), before, 'no second pass at the current version');
         assert.ok(!track.lyrxPitchKey, 'the key stays blank: the lock held');
+    } finally {
+        stopLink(engine);
+    }
+});
+
+// The Hotel California shape, as detector v2 left it in the
+// library: the tonic was detected and saved, the winning
+// mode was computed and discarded, so the record carries a
+// key with no mode and a v2 stamp. Detector v3 earns that
+// record exactly one re-check whose only key job is the
+// mode capture.
+test('player: a v2-stamped keyed track gets one mode-capture re-check under v3', async () => {
+    const engine = await loadEngine();
+    try {
+        const track = await seedTrack(engine, {
+            bpm: 115, lyrxPitchKey: 1, autoAnalysed: true, analysisVersion: 2
+        });
+        // The A-minor progression the lib tests pin as key 1,
+        // mode minor: the fresh pass hears the stored tonic
+        // with the mode v2 threw away.
+        const minorBuf = chordTrack([[57, 60, 64], [62, 65, 69], [64, 68, 71], [57, 60, 64]], 2, 2);
+        engine.analysis.maybeAnalyseTrack(track, minorBuf);
+        assert.ok(await waitAnalysisVersion(track, Analysis.ANALYSIS_VERSION),
+            'the mode-capture re-check ran and stamped v3');
+        assert.strictEqual(Number(track.lyrxPitchKey), 1, 'the stored tonic was not re-analyzed or replaced');
+        assert.strictEqual(track.keyMode, 'minor', 'the discarded mode was captured, got ' + track.keyMode);
+        const stored = engine.__dbTracks().find(t => t.id === 't1');
+        assert.strictEqual(stored.keyMode, 'minor', 'the captured mode persisted');
+        assert.strictEqual(engine.sync.sanitiseTrack(track).keyMode, 'minor',
+            'the captured mode survives sanitiseTrack');
+        // And it cannot repeat: at the current stamp the
+        // track is done, mode and all.
+        const before = engine.__putCount();
+        engine.analysis.maybeAnalyseTrack(track, minorBuf);
+        await sleep(400);
+        assert.strictEqual(engine.__putCount(), before, 'no second pass after the capture');
+    } finally {
+        stopLink(engine);
+    }
+});
+
+test('player: a mode capture that hears a different tonic adopts nothing', async () => {
+    const engine = await loadEngine();
+    try {
+        // Stored key D (6) at v2; the buffer is in A. The
+        // pass still runs (and stamps v3, ending the
+        // re-check), but a mode that belongs to another tonic
+        // is never borrowed for the stored key.
+        const track = await seedTrack(engine, {
+            bpm: 115, lyrxPitchKey: 6, autoAnalysed: true, analysisVersion: 2
+        });
+        engine.analysis.maybeAnalyseTrack(track, songBuffer());
+        assert.ok(await waitAnalysisVersion(track, Analysis.ANALYSIS_VERSION),
+            'the re-check ran and stamped v3');
+        assert.strictEqual(Number(track.lyrxPitchKey), 6, 'the stored key is untouched');
+        assert.ok(!track.keyMode, 'no mode was adopted from a different tonic');
     } finally {
         stopLink(engine);
     }

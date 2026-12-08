@@ -43,12 +43,18 @@
 // profile only, and a minor-centred track whose chroma fits
 // no major rotation (Bruce's "Bop To The Top": BPM found, key
 // blank) came back unknown; version 2 tests both profiles.
-// HONEST LIMITS: this estimates a tonic PITCH CLASS only
-// (the display has no major/minor distinction, so a minor
-// tonic is reported exactly like a major one), and a strong
-// dominant can still pull the estimate to the fifth. That is
-// why the host can click the KEY readout and correct it by
-// hand.
+// HONEST LIMITS: this estimates a tonic pitch class and a
+// mode; the mode is only as good as the profile fit (a minor
+// track whose chroma sits close to its relative major can
+// still come back major, and a strong dominant can pull the
+// tonic estimate to the fifth). Detector version 2 computed
+// the mode and the save threw it away ("reported for logging
+// only"), so the library kept the tonic alone and a minor key
+// displayed as its major; version 3 persists the mode on the
+// record (keyMode, alongside the tonic), and a v2-stamped
+// record with a key but no mode earns one re-check under v3
+// that can capture it. That is also why the host can click
+// the KEY readout and correct either part by hand.
 //
 // Both detectors cap how much audio they scan (tempo the
 // first 180 s, key the first 120 s: karaoke tonal centre and
@@ -86,8 +92,11 @@
     // one. Version 1 was the major-only key detector of
     // v3.9.58 (it shipped before the stamp existed, so its
     // records carry autoAnalysed with no analysisVersion);
-    // version 2 adds the minor profile.
-    var ANALYSIS_VERSION = 2;
+    // version 2 adds the minor profile; version 3 persists
+    // the winning mode on the record (keyMode) instead of
+    // discarding it, which is the only reason a v2-stamped
+    // keyed record needs its one re-check.
+    var ANALYSIS_VERSION = 3;
 
     // --- buffer access (mirrors lib/waveform.js) ----------------
 
@@ -287,8 +296,9 @@
         if (!(total > 0)) return { key: null, best: null };
         var chromaArr = Array.from(chroma);
         // 24 candidates: both profiles at every tonic. The
-        // winning MODE is reported for logging only; the
-        // tonic pitch class is what the library stores.
+        // winning mode rides the result: since detector v3
+        // the caller persists it on the record (keyMode)
+        // alongside the tonic pitch class.
         var candidates = [
             { profile: MAJOR_PROFILE, mode: 'major' },
             { profile: MINOR_PROFILE, mode: 'minor' }
