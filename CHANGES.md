@@ -1,5 +1,11 @@
 ## Unreleased
 
+# Karaoke Request System v3.9.84 - Changes (2026-12-08)
+
+Change record: `2026-12-08 | Release | GitHub Actions | workflow | v3.9.84: The app calls the computer a "machine" now, never a "Mac".`
+
+## NEW in v3.9.84
+
 - **The app calls the computer a "machine" now, never a "Mac".** Dec 8, 2026 (Bruce): Chrome is available on many operating systems, so the wording should not assume the machine running the player is a Mac. Every standalone "Mac" / "Mac's" that meant the computer was replaced with "machine" / "machine's" across the shipped client text and comments (dashboard help and status lines, the Spotify tester page and its verdict strings, player comments), server.js comments, the README, and TESTS.md: "the machine's drive", "open the player on your machine", "Machine constraint: the sound still comes from the machine", "one machine, one output". Untouched on purpose: "MacPherson" (a name), "macOS" (a specific OS, named where it matters), code identifiers, and the past release entries below, which stay as written. Tests: new tests/no-mac-wording.test.js scans every shipped client file (plus server.js) for a standalone word "Mac" and fails if one returns. Live verification still owed: load the dashboard on the show setup and confirm the Player panel help reads "machine" throughout.
 
 # Karaoke Request System v3.9.83 - Changes (2026-12-08)
