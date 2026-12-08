@@ -74,8 +74,36 @@
 
     // --- ticker size (the size slider in the player settings) ------
     // The size is a percentage of the shared base definition in
-    // singer.html: text max(24px, 3.4vw), bar the text size
-    // plus 6 px.
+    // singer.html: text max(24px, 3.4vw), bar the text's LINE
+    // height (font size x LINE_HEIGHT) plus 6 px.
+    //
+    // Dec 7, 2026 (live failure of the font + 6 bar, PRs #180
+    // and #186): the bar was calc(font-size + 6px) on the
+    // assumption that line-height: 1 makes the rendered line
+    // exactly one font size tall. It does not. A font's glyph
+    // box (ascent + descent, the box descenders actually paint
+    // in) is BIGGER than 1 em for every font in the singer
+    // page's stack (about 1.12 em for Arial/Liberation, 1.16 em
+    // for DejaVu, 1.19 em for -apple-system/SF), and the excess
+    // grows WITH the font size while the 6 px pad does not:
+    // measured in headless Chromium at 1920 px wide, the glyph
+    // box was 73 px in the 71.3 px bar at 100% (clipped top and
+    // bottom by the bar's overflow: hidden) and 146 px in the
+    // 136.5 px bar at 200%, its descender edge landing 0.6 px
+    // from the viewport bottom, past the bar's bottom edge and
+    // the 5 px inset alike. The visible letters also sat low
+    // and off-centre: flex centring centres the LINE box, and
+    // the cap height sits well below the ascent line, so the
+    // bar read as a tall empty band above the letters with the
+    // descenders crowded at the bottom. Fix: the line-height
+    // itself is now LINE_HEIGHT (1.2, at or above the glyph-box
+    // ratio of every font in the stack), the span renders at
+    // that line-height, and the bar is sized from the line
+    // height the text actually gets: font x LINE_HEIGHT + 6 px
+    // of pad (3 px above the line, 3 px below). The glyph box
+    // now fits INSIDE the line box at every size, so nothing
+    // is clipped and the pad around the glyphs never goes
+    // negative as the slider grows.
     // PR #140 sized the ticker from the viewport HEIGHT (vh), but
     // the stage scales with its WIDTH (the CDG canvas is
     // width: 100%), so the vh terms fell below the pixel floors
@@ -90,9 +118,9 @@
     // smaller than the old fixed size. The slider scales BOTH
     // terms of the text value by the same factor, so the width
     // growth is preserved at every size; the bar is then
-    // derived from the scaled text, calc(<text> + 6px), so
-    // the padding around the line stays constant at every
-    // size. (Until Dec 7, 2026 the bar was its own max() at
+    // derived from the scaled text, calc(<text> * LINE_HEIGHT
+    // + 6px), so the padding around the line stays constant at
+    // every size. (Until Dec 7, 2026 the bar was its own max() at
     // exactly twice the text, a 2:1 proportion; Bruce found
     // the empty band of background above and below the line
     // too tall, so the bar now hugs the text instead.) 100 is
@@ -101,11 +129,20 @@
     var SIZE_MAX = 200;
     var SIZE_DEFAULT = 100;
     var FONT_PX = 24, FONT_VW = 3.4;
+    // The text's line-height, as a multiple of the font size.
+    // It must be at least the glyph-box ratio (ascent +
+    // descent, in em) of every font in singer.html's stack
+    // (Arial/Liberation 1.12, DejaVu 1.16, SF 1.19), or the
+    // glyph box overflows the line box and the bar clips it
+    // (see the note above). singer.html's --ticker-line-height
+    // and the #tickerText line-height carry this same value;
+    // tests cross-check all three against each other.
+    var LINE_HEIGHT = 1.2;
     // The bar's total padding around the text line: 3 px above
-    // and 3 px below, constant at every slider size. The text
-    // span's line-height is 1, so the line is exactly the font
-    // size tall, and the flex-centered bar (align-items:
-    // center in singer.html) splits the 6 px evenly.
+    // and 3 px below, constant at every slider size. The line
+    // is LINE_HEIGHT x the font size tall (the span's
+    // line-height in singer.html), and the flex-centered bar
+    // (align-items: center) splits the 6 px evenly around it.
     var BAR_PAD_PX = 6;
 
     // The stored slider value, cleaned: a finite number rounded
@@ -121,15 +158,17 @@
     }
 
     // The two CSS variable values for a slider percentage, e.g.
-    // sizeVars(150) -> { barHeight: 'calc(max(36px, 5.1vw) + 6px)',
-    // fontSize: 'max(36px, 5.1vw)' }. Numbers are rounded to two
+    // sizeVars(150) -> { barHeight: 'calc(max(36px, 5.1vw) * 1.2 + 6px)',
+    // fontSize: 'max(36px, 5.1vw)' }. The bar is the font value
+    // scaled by LINE_HEIGHT (the line the browser actually
+    // renders) plus the pad constant. Numbers are rounded to two
     // decimals so float noise (3.4 * 1.05) never leaks into the CSS.
     function sizeVars(value) {
         var f = clampSize(value) / 100;
         var fmt = function (n) { return String(Math.round(n * 100) / 100); };
         var fontSize = 'max(' + fmt(FONT_PX * f) + 'px, ' + fmt(FONT_VW * f) + 'vw)';
         return {
-            barHeight: 'calc(' + fontSize + ' + ' + BAR_PAD_PX + 'px)',
+            barHeight: 'calc(' + fontSize + ' * ' + LINE_HEIGHT + ' + ' + BAR_PAD_PX + 'px)',
             fontSize: fontSize
         };
     }
@@ -156,7 +195,7 @@
     return {
         buildSegment: buildSegment, buildItems: buildItems, buildText: buildText,
         SIZE_MIN: SIZE_MIN, SIZE_MAX: SIZE_MAX, SIZE_DEFAULT: SIZE_DEFAULT,
-        BAR_PAD_PX: BAR_PAD_PX,
+        LINE_HEIGHT: LINE_HEIGHT, BAR_PAD_PX: BAR_PAD_PX,
         clampSize: clampSize, sizeVars: sizeVars,
         COPIES_MAX: COPIES_MAX, copiesForWidth: copiesForWidth
     };

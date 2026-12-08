@@ -13,10 +13,11 @@
 // (see tests/ticker-size.test.js); the old pixel values survive
 // as the floors of that definition, so the size assertions
 // below read the variables instead of the raw pixels.
-// Dec 7, 2026: the bar height is now the font size plus 6 px
-// (3 px of background above and below the line; see
-// tests/ticker-bar-padding.test.js). The font keeps its 24 px
-// floor; the old 48 px bar value is gone.
+// Dec 7, 2026: the bar height is now the rendered line
+// (font size x line-height 1.2) plus 6 px (3 px of background
+// above and below the line; see tests/ticker-bar-padding
+// .test.js and tests/ticker-hug.test.js). The font keeps its
+// 24 px floor; the old 48 px bar value is gone.
 // Run with: npm test
 'use strict';
 const test = require('node:test');
@@ -57,9 +58,9 @@ test('only the border changed: text, size source, position, and the half-black b
         singerHtml.includes('font-size: var(--ticker-font-size)') &&
         singerHtml.includes('color: #fff'),
         'ticker text is still white, sized by the shared --ticker-font-size definition');
-    assert.ok(singerHtml.includes('--ticker-bar-height: calc(var(--ticker-font-size) + 6px)') &&
+    assert.ok(singerHtml.includes('--ticker-bar-height: calc(var(--ticker-font-size) * var(--ticker-line-height) + 6px)') &&
         singerHtml.includes('--ticker-font-size: max(24px, 3.4vw)'),
-        'the bar is the font size plus 6 px, and the old 24 px text size survives as the font floor');
+        'the bar is the rendered line (font size x line-height) plus 6 px, and the old 24 px text size survives as the font floor');
     assert.ok(singerHtml.includes('@keyframes ticker-scroll') &&
         singerHtml.includes('transform: translateX(-50%)'),
         'ticker scroll animation is still the v3.9.40 seamless loop');
