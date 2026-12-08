@@ -569,6 +569,448 @@
         return line;
     }
 
+    // --- LRCLIB lyrics ---------------------------------------------------
+    // LRCLIB (lrclib.net) is the keyless first-class lyrics source:
+    // unlike the Genius API (metadata only, never lyrics text),
+    // its /api/get returns one track object with plainLyrics and
+    // /api/search returns an array of them. The server chain asks
+    // LRCLIB first; these are the pure parsers.
+    function parseLrclibLyrics(payload) {
+        function usable(entry) {
+            if (!entry || typeof entry !== 'object') return '';
+            return typeof entry.plainLyrics === 'string' ? entry.plainLyrics.trim() : '';
+        }
+        if (Array.isArray(payload)) {
+            for (var i = 0; i < payload.length; i++) {
+                var text = usable(payload[i]);
+                if (text) return text;
+            }
+            return '';
+        }
+        return usable(payload);
+    }
+
+    // yt-dlp --print-json metadata: prefer the structured
+    // artist/track fields (music uploads carry them) over
+    // scraping "Artist - Title" out of the video title. The
+    // first Creator use prefilled NOTHING; this is the fix.
+    function guessFromVideoInfo(meta) {
+        if (!meta || typeof meta !== 'object') return { artist: '', title: '' };
+        var track = typeof meta.track === 'string' ? meta.track.trim() : '';
+        var artist = typeof meta.artist === 'string' ? meta.artist.replace(/\s+-\s+Topic\s*$/i, '').trim() : '';
+        if (track && artist) return { artist: artist, title: cleanVideoTitle(track) };
+        var guess = guessArtistTitle(meta.title || '', meta.uploader || meta.channel || '');
+        if (track && !guess.title) guess.title = cleanVideoTitle(track);
+        if (artist && !guess.artist) guess.artist = artist;
+        return guess;
+    }
+
+    // --- Word timing model ----------------------------------------------
+    // ONE model (Creator spec, Dec 7 2026) drives the tap
+    // performance, the post-pass drag editor, the studio preview
+    // and the .cdg render: lines of words, each word
+    // { text, start, end } in seconds (null = untimed). Tap
+    // semantics: keydown stamps the NEXT word's start, keyup
+    // ends that word's hold (its end). Drag editing moves a
+    // word's start or end edge, clamped so a word can never
+    // cross its neighbours. Enhanced LRC carries the model:
+    // [mm:ss.xx] line tag, then <mm:ss.xx>word ... and a
+    // trailing <mm:ss.xx> end tag.
+    function roundCentis(t) { return Math.round((Number(t) || 0) * 100) / 100; }
+
+    function createWordSession(lyricsText) {
+        var lines = splitLyricLines(lyricsText).map(function (text) {
+            return {
+                text: text,
+                words: text ? text.split(/\s+/).filter(Boolean).map(function (w) { return { text: w, start: null, end: null }; }) : []
+            };
+        });
+        return { lines: lines };
+    }
+
+    function wordSessionProgress(session) {
+        var total = 0, stamped = 0;
+        session.lines.forEach(function (line) {
+            line.words.forEach(function (word) { total++; if (word.start !== null) stamped++; });
+        });
+        return { total: total, stamped: stamped, complete: total > 0 && stamped === total };
+    }
+
+    function nextWordPos(session) {
+        for (var li = 0; li < session.lines.length; li++) {
+            var words = session.lines[li].words;
+            for (var wi = 0; wi < words.length; wi++) if (words[wi].start === null) return { line: li, word: wi };
+        }
+        return null;
+    }
+
+    // The latest time committed anywhere in the model. Taps
+    // never stamp earlier than this: a performance cannot run
+    // backwards.
+    function wordSessionFloor(session) {
+        var floor = 0;
+        session.lines.forEach(function (line) {
+            line.words.forEach(function (word) {
+                if (word.start !== null) floor = Math.max(floor, word.start);
+                if (word.end !== null) floor = Math.max(floor, word.end);
+            });
+        });
+        return floor;
+    }
+
+    function wordTapDown(session, timeSec) {
+        var pos = nextWordPos(session);
+        if (!pos) return null;
+        var t = roundCentis(Math.max(0, Number(timeSec) || 0, wordSessionFloor(session)));
+        session.lines[pos.line].words[pos.word].start = t;
+        return pos;
+    }
+
+    // The word currently "held": the last word with a start
+    // but no end yet.
+    function heldWordPos(session) {
+        var held = null;
+        session.lines.forEach(function (line, li) {
+            line.words.forEach(function (word, wi) {
+                if (word.start !== null && word.end === null) held = { line: li, word: wi };
+            });
+        });
+        return held;
+    }
+
+    function wordTapUp(session, timeSec) {
+        var pos = heldWordPos(session);
+        if (!pos) return null;
+        var word = session.lines[pos.line].words[pos.word];
+        word.end = roundCentis(Math.max(Number(timeSec) || 0, word.start));
+        return pos;
+    }
+
+    function undoWordTap(session) {
+        var target = null;
+        session.lines.forEach(function (line, li) {
+            line.words.forEach(function (word, wi) {
+                if (word.start !== null) target = { line: li, word: wi };
+            });
+        });
+        if (!target) return null;
+        var word = session.lines[target.line].words[target.word];
+        word.start = null;
+        word.end = null;
+        return target;
+    }
+
+    // Drag one edge ('start' | 'end') of one word. A start
+    // cannot pass the previous word's end (or start) nor its
+    // own end; an end cannot pass its own start nor the next
+    // word's start. Returns the applied value, or null when
+    // the word is not draggable yet (untimed).
+    function moveWordEdge(session, lineIdx, wordIdx, edge, timeSec) {
+        var line = session.lines[lineIdx];
+        if (!line) return null;
+        var word = line.words[wordIdx];
+        if (!word || word.start === null) return null;
+        var prev = line.words[wordIdx - 1] || null;
+        var next = line.words[wordIdx + 1] || null;
+        var t = roundCentis(Math.max(0, Number(timeSec) || 0));
+        if (edge === 'start') {
+            var lo = prev ? (prev.end !== null ? prev.end : prev.start) : 0;
+            var hi = word.end !== null ? word.end : (next && next.start !== null ? next.start : Infinity);
+            if (!isFinite(hi)) hi = Math.max(lo, t);
+            word.start = Math.min(Math.max(t, lo), hi);
+            return word.start;
+        }
+        if (edge === 'end') {
+            var hi2 = next && next.start !== null ? next.start : Infinity;
+            word.end = isFinite(hi2) ? Math.min(Math.max(t, word.start), hi2) : Math.max(t, word.start);
+            return word.end;
+        }
+        return null;
+    }
+
+    // Line timing derived from its words: first word's start,
+    // last timed word's end (or its start). Null when no word
+    // on the line is timed.
+    function wordLineTiming(session, lineIdx) {
+        var line = session.lines[lineIdx];
+        if (!line) return null;
+        var start = null, end = null;
+        for (var i = 0; i < line.words.length; i++) {
+            var word = line.words[i];
+            if (word.start !== null) {
+                if (start === null) start = word.start;
+                end = word.end !== null ? word.end : word.start;
+            }
+        }
+        return start === null ? null : { start: start, end: end };
+    }
+
+    // The line-level stamps view of the word model, for the
+    // consumers that still think in lines (the .cdg renderer).
+    function wordSessionLineStamps(session) {
+        return session.lines.map(function (line, li) {
+            var timing = wordLineTiming(session, li);
+            return timing ? timing.start : null;
+        });
+    }
+
+    // Bring a line-level draft (auto-sync stamps) into the
+    // word model: the stamp becomes the first word's start.
+    function wordSessionFromLineStamps(lyricsText, stamps) {
+        var session = createWordSession(lyricsText);
+        session.lines.forEach(function (line, li) {
+            var stamp = Array.isArray(stamps) ? stamps[li] : null;
+            if (stamp !== null && stamp !== undefined && line.words.length) line.words[0].start = roundCentis(stamp);
+        });
+        return session;
+    }
+
+    function formatLrcTimeInner(sec) {
+        var t = Math.max(0, Number(sec) || 0);
+        var min = Math.floor(t / 60);
+        var s = t - min * 60;
+        var whole = Math.floor(s);
+        var cs = Math.round((s - whole) * 100);
+        if (cs === 100) { whole += 1; cs = 0; }
+        if (whole === 60) { min += 1; whole = 0; }
+        function pad(n) { return (n < 10 ? '0' : '') + n; }
+        return pad(min) + ':' + pad(whole) + '.' + pad(cs);
+    }
+
+    // Enhanced LRC from the word model. Lines with NO timed
+    // word are dropped and counted (same contract as buildLrc:
+    // an untimed line cannot be shown in sync). Untimed words
+    // inside a timed line keep their text without a tag;
+    // renderers interpolate.
+    function buildEnhancedLrc(session, meta) {
+        meta = meta || {};
+        var out = [];
+        if (meta.artist) out.push('[ar:' + String(meta.artist).replace(/[\[\]]/g, '') + ']');
+        if (meta.title) out.push('[ti:' + String(meta.title).replace(/[\[\]]/g, '') + ']');
+        out.push('[by:Karaoke Creator]');
+        var dropped = 0;
+        session.lines.forEach(function (line, li) {
+            if (!line.words.length) return;
+            var timing = wordLineTiming(session, li);
+            if (!timing) { dropped++; return; }
+            var parts = [];
+            line.words.forEach(function (word) {
+                parts.push((word.start !== null ? '<' + formatLrcTimeInner(word.start) + '>' : '') + word.text);
+            });
+            if (timing.end !== null && timing.end > timing.start) parts.push('<' + formatLrcTimeInner(timing.end) + '>');
+            out.push('[' + formatLrcTimeInner(timing.start) + ']' + parts.join(' '));
+        });
+        return { lrc: out.join('\n') + '\n', dropped: dropped };
+    }
+
+    function parseLrcTimeTag(tag) {
+        var m = /^(\d+):(\d+(?:\.\d+)?)$/.exec(String(tag || '').trim());
+        if (!m) return null;
+        return roundCentis(parseInt(m[1], 10) * 60 + parseFloat(m[2]));
+    }
+
+    // Parse plain OR enhanced LRC back into the word model
+    // (the studio's "load timings from the LRC text" path).
+    // Word ends come from the next word's start or the
+    // trailing end tag; a plain line stamps only its first
+    // word, like the line-level model did.
+    function parseEnhancedLrc(text) {
+        var session = { lines: [] };
+        String(text || '').split(/\r?\n/).forEach(function (raw) {
+            var line = raw.trim();
+            if (!line) return;
+            if (/^\[(ar|ti|al|by|offset|re|ve):/i.test(line)) return;
+            var lineTag = /^\[(\d+:\d+(?:\.\d+)?)\]/.exec(line);
+            var rest = lineTag ? line.slice(lineTag[0].length) : line;
+            if (!rest.trim() && !lineTag) return;
+            var words = [];
+            var tokenRe = /<(\d+:\d+(?:\.\d+)?)>|([^<>]+)/g;
+            var pendingStart = null, lastTag = null, m;
+            while ((m = tokenRe.exec(rest)) !== null) {
+                if (m[1] !== undefined) { pendingStart = parseLrcTimeTag(m[1]); lastTag = pendingStart; continue; }
+                m[2].split(/\s+/).filter(Boolean).forEach(function (piece) {
+                    words.push({ text: piece, start: pendingStart, end: null });
+                    pendingStart = null;
+                });
+            }
+            for (var i = 0; i < words.length; i++) {
+                if (words[i].start === null) continue;
+                var nextStart = null;
+                for (var j = i + 1; j < words.length; j++) if (words[j].start !== null) { nextStart = words[j].start; break; }
+                words[i].end = nextStart !== null ? nextStart : (lastTag !== null && lastTag > words[i].start ? lastTag : null);
+            }
+            if (lineTag && words.length && words[0].start === null) words[0].start = parseLrcTimeTag(lineTag[1]);
+            session.lines.push({ text: words.map(function (w) { return w.text; }).join(' '), words: words });
+        });
+        return session;
+    }
+
+    // --- CDG package ------------------------------------------------------
+    // A created track ships as ONE zip holding "<base>.mp3"
+    // (128 kbps) and "<base>.cdg" side by side, base =
+    // "Custom - Artist - Title", disc ID "Custom" (Creator
+    // spec, Dec 7 2026; the shape of the reference commercial
+    // packages). The zip writer is a minimal STORE (no
+    // compression) writer: deterministic and dependency-free.
+    function cdgPackageBase(artist, title) {
+        return 'Custom - ' + trackFileBase(artist, title);
+    }
+
+    var CRC32_TABLE = (function () {
+        var table = [];
+        for (var n = 0; n < 256; n++) {
+            var c = n;
+            for (var k = 0; k < 8; k++) c = (c & 1) ? (0xEDB88320 ^ (c >>> 1)) : (c >>> 1);
+            table[n] = c >>> 0;
+        }
+        return table;
+    })();
+
+    function crc32(bytes) {
+        var crc = 0xFFFFFFFF;
+        for (var i = 0; i < bytes.length; i++) crc = CRC32_TABLE[(crc ^ bytes[i]) & 0xFF] ^ (crc >>> 8);
+        return (crc ^ 0xFFFFFFFF) >>> 0;
+    }
+
+    function zipEntryBytes(data) {
+        if (data instanceof Uint8Array) return data;
+        if (typeof data === 'string') return new TextEncoder().encode(data);
+        if (typeof Buffer !== 'undefined' && Buffer.isBuffer && Buffer.isBuffer(data)) return new Uint8Array(data);
+        if (data && data.byteLength !== undefined) return new Uint8Array(data);
+        return new Uint8Array(0);
+    }
+
+    // entries: [{ name, data }] -> Uint8Array zip (STORE).
+    function buildZipStore(entries) {
+        var chunks = [], central = [], offset = 0;
+        function push(bytes) { chunks.push(bytes); offset += bytes.length; }
+        (entries || []).forEach(function (entry) {
+            var nameBytes = new TextEncoder().encode(entry.name);
+            var data = zipEntryBytes(entry.data);
+            var crc = crc32(data);
+            var local = new DataView(new ArrayBuffer(30));
+            local.setUint32(0, 0x04034b50, true);
+            local.setUint16(4, 20, true);
+            local.setUint16(6, 0x0800, true);
+            local.setUint16(8, 0, true);
+            local.setUint16(10, 0, true);
+            local.setUint16(12, 0x21, true);
+            local.setUint32(14, crc, true);
+            local.setUint32(18, data.length, true);
+            local.setUint32(22, data.length, true);
+            local.setUint16(26, nameBytes.length, true);
+            local.setUint16(28, 0, true);
+            var localOffset = offset;
+            push(new Uint8Array(local.buffer)); push(nameBytes); push(data);
+            var cen = new DataView(new ArrayBuffer(46));
+            cen.setUint32(0, 0x02014b50, true);
+            cen.setUint16(4, 20, true);
+            cen.setUint16(6, 20, true);
+            cen.setUint16(8, 0x0800, true);
+            cen.setUint16(10, 0, true);
+            cen.setUint16(12, 0, true);
+            cen.setUint16(14, 0x21, true);
+            cen.setUint32(16, crc, true);
+            cen.setUint32(20, data.length, true);
+            cen.setUint32(24, data.length, true);
+            cen.setUint16(28, nameBytes.length, true);
+            cen.setUint32(42, localOffset, true);
+            central.push({ header: new Uint8Array(cen.buffer), nameBytes: nameBytes });
+        });
+        var centralStart = offset;
+        central.forEach(function (c) { push(c.header); push(c.nameBytes); });
+        var end = new DataView(new ArrayBuffer(22));
+        end.setUint32(0, 0x06054b50, true);
+        end.setUint16(8, entries.length, true);
+        end.setUint16(10, entries.length, true);
+        end.setUint32(12, offset - centralStart, true);
+        end.setUint32(16, centralStart, true);
+        push(new Uint8Array(end.buffer));
+        var out = new Uint8Array(offset), at = 0;
+        chunks.forEach(function (chunk) { out.set(chunk, at); at += chunk.length; });
+        return out;
+    }
+
+    // --- Tool Dependencies -------------------------------------------------
+    // The toolchain is NEVER installed automatically and never
+    // folded into the app image (Creator spec, Dec 7 2026). The
+    // studio's Tool Dependencies panel shows the minimum
+    // requirements check FIRST (floor: 4 GB RAM, 2 CPU cores,
+    // 5 GB free disk, measured against the actual machine) and
+    // only proceeds when the machine clears it. Machines below
+    // the floor lose the Creator nav button; the Creator then
+    // lives in Owner Settings (placement 'owner-settings').
+    var CREATOR_MINIMUMS = { ramBytes: 4 * 1024 * 1024 * 1024, cpus: 2, diskFreeBytes: 5 * 1024 * 1024 * 1024 };
+
+    function checkRequirements(system) {
+        var s = system || {};
+        var checks = [
+            { key: 'ram', label: 'RAM', need: CREATOR_MINIMUMS.ramBytes, have: typeof s.totalMemBytes === 'number' ? s.totalMemBytes : null, unit: 'bytes' },
+            { key: 'cpus', label: 'CPU cores', need: CREATOR_MINIMUMS.cpus, have: typeof s.cpuCount === 'number' ? s.cpuCount : null, unit: 'count' },
+            { key: 'disk', label: 'Free disk', need: CREATOR_MINIMUMS.diskFreeBytes, have: typeof s.diskFreeBytes === 'number' ? s.diskFreeBytes : null, unit: 'bytes' }
+        ];
+        checks.forEach(function (c) { c.ok = c.have !== null && c.have >= c.need; });
+        return {
+            checks: checks,
+            meetsMinimums: checks.every(function (c) { return c.ok; }),
+            known: checks.every(function (c) { return c.have !== null; })
+        };
+    }
+
+    // 'nav' when the machine clears the floor, and also when
+    // the floor cannot be measured (never demote on
+    // ignorance); 'owner-settings' only on a measured failure.
+    function creatorPlacement(requirements) {
+        if (!requirements || !requirements.known) return 'nav';
+        return requirements.meetsMinimums ? 'nav' : 'owner-settings';
+    }
+
+    function formatBytes(bytes) {
+        if (typeof bytes !== 'number' || !isFinite(bytes)) return 'unknown';
+        if (bytes >= 1024 * 1024 * 1024) return (bytes / (1024 * 1024 * 1024)).toFixed(1) + ' GB';
+        if (bytes >= 1024 * 1024) return Math.round(bytes / (1024 * 1024)) + ' MB';
+        return Math.round(bytes / 1024) + ' KB';
+    }
+
+    function requirementsSummary(requirements) {
+        if (!requirements) return 'System requirements not measured yet.';
+        var parts = requirements.checks.map(function (c) {
+            var have = c.unit === 'bytes' ? formatBytes(c.have) : String(c.have === null ? 'unknown' : c.have);
+            var need = c.unit === 'bytes' ? formatBytes(c.need) : String(c.need);
+            return c.label + ': ' + have + ' (needs ' + need + ') ' + (c.ok ? 'OK' : 'BELOW MINIMUM');
+        });
+        return parts.join('; ') + (requirements.meetsMinimums ? '. This machine meets the Creator minimums.' : '. This machine is BELOW the Creator minimums.');
+    }
+
+    // Install plan for missing tools on a NATIVE install. pip
+    // packages install per-user (no sudo; the same pattern as
+    // the existing demucs user install); ffmpeg/tesseract are
+    // system packages: an apt command when the server runs as
+    // root, otherwise a manual step the operator runs.
+    // ctx: { isRoot, pip: 'python3' | 'pip3' | null }
+    function planToolInstall(missingKeys, ctx) {
+        var c = ctx || {};
+        function pipStep(key, label, pkg) {
+            if (c.pip === 'python3') return { key: key, label: label, kind: 'command', argv: ['python3', '-m', 'pip', 'install', '--user', pkg] };
+            if (c.pip === 'pip3') return { key: key, label: label, kind: 'command', argv: ['pip3', 'install', '--user', pkg] };
+            return { key: key, label: label, kind: 'manual', note: 'Python 3 with pip was not found on the server. Install Python 3, then run: python3 -m pip install --user ' + pkg };
+        }
+        function aptStep(key, label, pkg) {
+            if (c.isRoot) return { key: key, label: label, kind: 'command', argv: ['apt-get', 'install', '-y', pkg] };
+            return { key: key, label: label, kind: 'manual', note: 'System package: run on the server: sudo apt-get install -y ' + pkg };
+        }
+        var builders = {
+            ytdlp: function () { return pipStep('ytdlp', 'yt-dlp', 'yt-dlp'); },
+            audioseparator: function () { return pipStep('audioseparator', 'audio-separator', 'audio-separator'); },
+            demucs: function () { return pipStep('demucs', 'Demucs', 'demucs'); },
+            ffmpeg: function () { return aptStep('ffmpeg', 'FFmpeg', 'ffmpeg'); },
+            tesseract: function () { return aptStep('tesseract', 'Tesseract', 'tesseract-ocr'); }
+        };
+        var steps = [];
+        (missingKeys || []).forEach(function (key) { if (builders[key]) steps.push(builders[key]()); });
+        return steps;
+    }
+
     // --- Safe save (v3.9.67 review P1 #1) --------------------------------
     // The save identity, collision plan, concurrency guard and
     // the two-file write itself. Unlike the helpers above these
@@ -676,6 +1118,32 @@
         return { ok: true, collision: plan.collision, publish: true, mp3Written: true, lrcWritten: true, wrote: [mp3Name, lrcName], existing: existing };
     }
 
+    // The CDG package save: ONE file, base + '.zip', holding
+    // the .mp3 and .cdg. Same safety contract as the two-file
+    // save (collision detected before writing, no overwrite
+    // without confirmation, publish only on a full write).
+    async function writeCreatorPackageFile(dir, base, zipData, options) {
+        options = options || {};
+        var zipName = options.zipName || (base + '.zip');
+        var existing = { zip: await driveFileExists(dir, zipName) };
+        var confirmed = options.confirmReplace;
+        if (typeof confirmed === 'function') {
+            confirmed = existing.zip
+                ? await confirmed({ base: base, zipName: zipName, existingZip: true })
+                : true;
+        }
+        if (existing.zip && !confirmed) {
+            return { ok: false, blocked: true, collision: true, needsConfirmation: true, publish: false, zipWritten: false, wrote: [], existing: existing,
+                error: zipName + ' already exists on the drive and was not overwritten.' };
+        }
+        try {
+            await writeOneDriveFile(dir, zipName, zipData);
+        } catch (e) {
+            return { ok: false, incomplete: false, publish: false, zipWritten: false, wrote: [], existing: existing, error: e };
+        }
+        return { ok: true, collision: existing.zip, publish: true, zipWritten: true, wrote: [zipName], existing: existing };
+    }
+
     return {
         parseYouTubeId: parseYouTubeId,
         isYouTubeUrl: isYouTubeUrl,
@@ -705,11 +1173,35 @@
         buildLrc: buildLrc,
         trackFileBase: trackFileBase,
         capabilitySummary: capabilitySummary,
+        parseLrclibLyrics: parseLrclibLyrics,
+        guessFromVideoInfo: guessFromVideoInfo,
+        createWordSession: createWordSession,
+        wordSessionProgress: wordSessionProgress,
+        nextWordPos: nextWordPos,
+        heldWordPos: heldWordPos,
+        wordTapDown: wordTapDown,
+        wordTapUp: wordTapUp,
+        undoWordTap: undoWordTap,
+        moveWordEdge: moveWordEdge,
+        wordLineTiming: wordLineTiming,
+        wordSessionLineStamps: wordSessionLineStamps,
+        wordSessionFromLineStamps: wordSessionFromLineStamps,
+        buildEnhancedLrc: buildEnhancedLrc,
+        parseEnhancedLrc: parseEnhancedLrc,
+        cdgPackageBase: cdgPackageBase,
+        crc32: crc32,
+        buildZipStore: buildZipStore,
+        CREATOR_MINIMUMS: CREATOR_MINIMUMS,
+        checkRequirements: checkRequirements,
+        creatorPlacement: creatorPlacement,
+        requirementsSummary: requirementsSummary,
+        planToolInstall: planToolInstall,
         resolveCreatorSaveId: resolveCreatorSaveId,
         tryBeginCreatorSave: tryBeginCreatorSave,
         endCreatorSave: endCreatorSave,
         planCreatorSave: planCreatorSave,
         shouldPublishCreatorSave: shouldPublishCreatorSave,
-        writeCreatorTrackFiles: writeCreatorTrackFiles
+        writeCreatorTrackFiles: writeCreatorTrackFiles,
+        writeCreatorPackageFile: writeCreatorPackageFile
     };
 });

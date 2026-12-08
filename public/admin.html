@@ -14,6 +14,7 @@
     <!-- QR code generator for venue QR codes (v3.0) -->
     <script src="/vendor/qrcode.min.js"></script>
     <script src="/player/lib/creator.js"></script>
+    <script src="/player/lib/cdgwrite.js"></script>
     <style>
         .hidden { display: none !important; }
         /* Dashboard layout (v3.0): the page never squeezes below 900px.
@@ -159,7 +160,11 @@
                     <!-- CREATE KARAOKE TRACK (Karaoke Creator): opens the
                          Creator studio. Every dashboard role can use it
                          (owner, manager, host), so unlike the Database
-                         menu it is NOT owner-gated and never hidden. -->
+                         menu it is NOT owner-gated. One exception
+                         (Dec 7, 2026): on a machine below the Creator
+                         minimum requirements the button is hidden by
+                         creatorApplyPlacement and the Creator lives in
+                         the Owner Portal instead. -->
                     <button id="creatorNavBtn" onclick="openCreatorStudio()" class="bg-rose-600 hover:bg-rose-500 px-3 py-2 rounded font-semibold shadow-sm text-sm transition flex items-center gap-1">
                         🎬 Create Karaoke Track
                     </button>
@@ -251,6 +256,14 @@
                  When the browser player is off for this venue, or
                  it has not synced in the last ~60 seconds, the
                  controls below are disabled, not dead. -->
+            <!-- #playerSection wraps the Player heading + panel
+                 ONLY: renderShowMode hides this whole section in
+                 Dashboard-only show mode (Bruce, Dec 7 2026: "No
+                 need to have a player section if not using the
+                 player"). The show mode toggle below stays
+                 OUTSIDE the section so the mode can always be
+                 switched back. -->
+            <div id="playerSection">
             <h2 class="text-xl font-bold mt-10 mb-3 text-gray-800">🎛️ Player <span id="playerPanelVenue" class="text-sm font-semibold text-gray-500"></span></h2>
             <div id="playerPanel" class="bg-white rounded-xl border border-gray-200 shadow-sm p-5">
                 <p class="text-xs text-gray-500 mb-3">Sound still comes from the Mac: keep the player tab open in the Mac's browser for sound. The player windows below open on the Mac, so open this dashboard in the Mac's browser on show night. Queue and request management here works from anywhere.</p>
@@ -318,6 +331,7 @@
                         </div>
                     </div>
                 </div>
+            </div>
                 <!-- PR 2 of the queue redesign: per-venue show
                      mode (unset / built-in player / dashboard
                      only), stored server-side, plus fresh
@@ -680,6 +694,18 @@
             <h2 class="text-xl font-bold mb-1 text-gray-800">👑 Owner Portal</h2>
             <p class="text-sm text-gray-500 mb-5">Server-wide settings. Only the owner sees this. Hosts and managers never do.</p>
 
+            <!-- CREATOR PLACEMENT (Dec 7, 2026): hidden unless
+                 this machine is below the Creator minimum
+                 requirements; then the dashboard nav button is
+                 hidden instead and the Creator lives here, with
+                 its requirements status. Shown/hidden by
+                 creatorApplyPlacement. -->
+            <div id="ownerCreatorSection" class="hidden mb-6">
+                <h3 class="font-bold text-gray-700 mb-2">🎬 Karaoke Creator</h3>
+                <p id="ownerCreatorStatus" class="text-sm text-gray-500 mb-3"></p>
+                <button id="ownerCreatorBtn" onclick="openCreatorStudio()" class="py-2 px-4 bg-rose-600 hover:bg-rose-500 text-white rounded-lg font-semibold text-sm">Open the Creator studio</button>
+            </div>
+
             <h3 class="font-bold text-gray-700 mb-2">📧 Server Email (SMTP)</h3>
             <p class="text-xs text-gray-400 mb-3">The mail server every host's notifications go out through. This uses <b>SMTP</b> (the protocol that sends mail). POP3 and IMAP only read mail, so they can't send these. Plain server + username + password, no APIs or tokens. Gmail: server <b>smtp.gmail.com</b>, port <b>587</b>, and use an <b>app password</b> (Google Account &gt; Security &gt; App passwords), not your normal Gmail password. Or set SMTP_* in the server's .env file instead.</p>
             <div class="space-y-3 mb-6">
@@ -931,11 +957,14 @@
     <!-- CREATOR STUDIO (Karaoke Creator): build a karaoke track
          from a YouTube link. The server extracts the audio and
          removes the vocals (jobs, polled below); lyrics come
-         from the token-free source chain (Genius API only when
-         a token is configured); tap sync times them into an
-         LRC; save writes the MP3 + LRC into the karaoke drive
-         folder and creates the library record + songbook entry
-         through the same endpoints the player uses. -->
+         from the source chain (LRCLIB first, keyless; Genius
+         API only when a token is configured); word-level tap
+         sync times them into an enhanced LRC; save renders a
+         .cdg from the timing, packages it with the 128 kbps
+         MP3 as a CDG ZIP ("Custom - Artist - Title.zip") into
+         the karaoke drive folder, and creates the library
+         record + songbook entry through the same endpoints
+         the player uses. -->
     <div id="creatorModal" class="fixed inset-0 bg-black bg-opacity-50 hidden flex items-center justify-center p-4 z-50">
         <div class="bg-white rounded-xl shadow-xl p-6 w-full max-w-3xl max-h-[90vh] overflow-y-auto text-gray-800">
             <div class="flex items-start justify-between mb-1">
@@ -944,6 +973,30 @@
             </div>
             <p class="text-sm text-gray-500 mb-2">Paste a YouTube link. The server pulls the audio, you remove the vocals, import or paste the lyrics, tap along to sync them, and save. The finished track lands in this venue's library and singer songbook.</p>
             <p id="creatorCapabilities" class="text-sm text-gray-500 mb-4">Creator tools: checking the server...</p>
+
+            <!-- TOOL DEPENDENCIES (Dec 7, 2026): the toolchain
+                 is never installed automatically and never
+                 folded into the app image. This panel lists
+                 each tool as installed/missing; Install first
+                 shows the minimum-requirements check against
+                 this machine and proceeds only when it clears
+                 the floor (4 GB RAM, 2 cores, 5 GB free disk).
+                 On Docker installs it points at the separate
+                 creator-tools container instead. -->
+            <div class="border border-gray-200 rounded-lg px-3 py-2 mb-4">
+                <div class="flex flex-wrap gap-2 items-center">
+                    <button id="creatorDepsBtn" onclick="creatorToggleDeps()" class="bg-gray-200 hover:bg-gray-300 px-3 py-2 rounded-lg font-semibold text-sm">🛠️ Tool Dependencies</button>
+                    <span id="creatorDepsSummary" class="text-sm text-gray-500"></span>
+                </div>
+                <div id="creatorDepsPanel" class="hidden mt-2">
+                    <div id="creatorDepsList" class="text-sm text-gray-600 mb-2"></div>
+                    <p id="creatorDepsReqs" class="text-sm text-gray-600 mb-2"></p>
+                    <div class="flex flex-wrap gap-2 items-center">
+                        <button id="creatorDepsInstallBtn" onclick="creatorInstallTools()" class="hidden bg-indigo-600 hover:bg-indigo-500 text-white px-4 py-2 rounded-lg font-semibold text-sm">Install missing tools</button>
+                        <span id="creatorDepsNote" class="text-sm text-gray-500"></span>
+                    </div>
+                </div>
+            </div>
 
             <label class="block text-sm font-semibold mb-1">1. YouTube link</label>
             <div class="flex gap-2 mb-1">
@@ -961,6 +1014,11 @@
             <label class="block text-sm font-semibold mb-1">3. Instrumental</label>
             <div class="flex flex-wrap gap-2 items-center mb-1">
                 <button id="creatorRemoveBtn" onclick="creatorRemoveVocals()" disabled class="bg-indigo-600 hover:bg-indigo-500 disabled:opacity-40 text-white px-4 py-2 rounded-lg font-semibold text-sm">Remove vocals</button>
+                <label class="text-sm text-gray-600" for="creatorEngineSel">Engine</label>
+                <select id="creatorEngineSel" class="px-2 py-2 border border-gray-300 rounded-lg text-sm">
+                    <option value="mdx">MDX (fast, default)</option>
+                    <option value="demucs">Demucs (best quality, slow)</option>
+                </select>
                 <button id="creatorPreviewSourceBtn" onclick="creatorLoadAudio('source')" disabled class="bg-gray-200 hover:bg-gray-300 disabled:opacity-40 px-3 py-2 rounded-lg font-semibold text-sm">Preview source</button>
                 <button id="creatorPreviewInstBtn" onclick="creatorLoadAudio('instrumental')" disabled class="bg-gray-200 hover:bg-gray-300 disabled:opacity-40 px-3 py-2 rounded-lg font-semibold text-sm">Preview instrumental</button>
             </div>
@@ -985,28 +1043,42 @@
             <div id="creatorGeniusResults" class="mb-1"></div>
             <textarea id="creatorLyrics" rows="8" placeholder="Imported lyrics land here. You can also paste lyrics in directly, and edit them freely before syncing." class="w-full border border-gray-300 rounded-lg px-3 py-2 text-sm mb-4 font-mono"></textarea>
 
-            <label class="block text-sm font-semibold mb-1">5. Tap sync</label>
-            <p class="text-sm text-gray-500 mb-1">Play the instrumental, then tap (or press Space) as each line starts. Undo fixes a bad tap; Restart clears every stamp.</p>
+            <label class="block text-sm font-semibold mb-1">5. Tap sync (word by word)</label>
+            <p class="text-sm text-gray-500 mb-1">Click the TAP box so it has focus, play the instrumental, then press and hold SPACE for each word: key down starts the word, key up ends it. The tap only registers while the TAP box has focus. Afterwards, drag word edges in the timing strip to fix boundaries. Undo removes the last word; Restart clears every stamp.</p>
             <div class="flex flex-wrap gap-2 items-center mb-1">
                 <button onclick="creatorStartTap()" class="bg-gray-200 hover:bg-gray-300 px-3 py-2 rounded-lg font-semibold text-sm">Start tap sync</button>
                 <button id="creatorAutoSyncBtn" onclick="creatorAutoSync()" class="hidden bg-indigo-600 hover:bg-indigo-500 text-white px-3 py-2 rounded-lg font-semibold text-sm">Auto-sync from video</button>
-                <button id="creatorTapBtn" onclick="creatorTapNow()" disabled class="bg-rose-600 hover:bg-rose-500 disabled:opacity-40 text-white px-6 py-2 rounded-lg font-bold text-sm">TAP</button>
-                <button onclick="creatorUndoTap()" class="bg-gray-200 hover:bg-gray-300 px-3 py-2 rounded-lg font-semibold text-sm">Undo</button>
+                <button onclick="creatorUndoTap()" class="bg-gray-200 hover:bg-gray-300 px-3 py-2 rounded-lg font-semibold text-sm">Undo word</button>
                 <button onclick="creatorRestartTap()" class="bg-gray-200 hover:bg-gray-300 px-3 py-2 rounded-lg font-semibold text-sm">Restart</button>
                 <span id="creatorTapProgress" class="text-sm text-gray-500"></span>
             </div>
+            <div id="creatorTapBox" tabindex="0" class="border-2 border-dashed border-rose-300 rounded-lg px-3 py-3 mb-2 text-center text-sm font-bold text-rose-700 cursor-pointer select-none focus:outline-none focus:border-rose-500 focus:bg-rose-50">TAP BOX: click here, then hold SPACE per word
+                <button id="creatorTapBtn" type="button" disabled class="ml-3 bg-rose-600 hover:bg-rose-500 disabled:opacity-40 text-white px-6 py-2 rounded-lg font-bold text-sm">TAP (or hold)</button>
+            </div>
+            <div class="flex items-center gap-2 mb-2">
+                <span class="text-xs text-gray-500 w-10" id="creatorScrubNow">0:00</span>
+                <input id="creatorScrub" type="range" min="0" max="1000" value="0" class="flex-1">
+                <span class="text-xs text-gray-500 w-10 text-right" id="creatorScrubEnd">0:00</span>
+            </div>
+            <div id="creatorPreview" class="bg-gray-900 rounded-lg px-4 py-3 mb-2 min-h-[7rem] text-center" style="font-family: Arial, sans-serif;"></div>
             <div id="creatorTapLines" class="border border-gray-200 rounded-lg px-3 py-2 mb-2 text-sm font-mono max-h-40 overflow-y-auto"></div>
-            <label class="block text-sm font-semibold mb-1">Synced lyrics (LRC). Review and edit before saving.</label>
+            <label class="block text-sm font-semibold mb-1">Word timing for the current line (drag a word's edges)</label>
+            <div id="creatorWordStrip" class="relative border border-gray-200 rounded-lg mb-2 bg-gray-50" style="height: 64px;"></div>
+            <label class="block text-sm font-semibold mb-1">Synced lyrics (enhanced LRC, word tags). Review and edit before saving.</label>
             <textarea id="creatorLrc" rows="6" class="w-full border border-gray-300 rounded-lg px-3 py-2 text-sm mb-4 font-mono"></textarea>
 
             <label class="block text-sm font-semibold mb-1">6. Title card</label>
             <input id="creatorTitleCard" type="text" placeholder="Shown on the singer display (defaults to Artist - Title)" class="w-full border border-gray-300 rounded-lg px-3 py-2 text-sm mb-4">
 
-            <label class="block text-sm font-semibold mb-1">7. Save</label>
-            <div class="flex flex-wrap gap-2 items-center">
+            <label class="block text-sm font-semibold mb-1">7. Save (CDG package)</label>
+            <p class="text-sm text-gray-500 mb-1">Save renders the .cdg from your word timing (continuous line sweep), packages it with the 128 kbps MP3 as "Custom - Artist - Title.zip" on the karaoke drive, and registers the track in the library and the singer songbook.</p>
+            <div class="flex flex-wrap gap-2 items-center mb-4">
                 <button id="creatorSaveBtn" onclick="creatorSave()" disabled class="bg-green-600 hover:bg-green-500 disabled:opacity-40 text-white px-4 py-2 rounded-lg font-semibold text-sm">Save track</button>
                 <span id="creatorSaveStatus" class="text-sm text-gray-500"></span>
             </div>
+
+            <label class="block text-sm font-semibold mb-1">Studio log</label>
+            <div id="creatorLog" class="border border-gray-200 rounded-lg px-3 py-2 text-xs font-mono bg-gray-50 max-h-40 overflow-y-auto whitespace-pre-wrap"></div>
         </div>
     </div>
     <script>
@@ -1014,7 +1086,7 @@
     // public/player/lib/creator.js (loaded in the head): link
     // parsing, the tap-sync session and the LRC builder live
     // there so they are unit-tested; this block is the wiring.
-    const creatorState = { jobId: null, poll: null, session: null, audioKind: '', saved: false, metaTouched: false, uncertain: new Set(), autoSyncConsumed: true, autoSyncLyrics: '', capabilities: null, saving: false, saveId: null, saveKey: null };
+    const creatorState = { jobId: null, poll: null, session: null, audioKind: '', saved: false, metaTouched: false, uncertain: new Set(), autoSyncConsumed: true, autoSyncLyrics: '', capabilities: null, saving: false, saveId: null, saveKey: null, installPoll: null, lastJobStatus: '', wordDrag: null, scrubbing: false };
     function creatorVenuePath(suffix) {
         return '/api/admin/venues/' + encodeURIComponent(currentActiveVenueData.id) + '/' + suffix;
     }
@@ -1022,6 +1094,53 @@
         const el = document.getElementById('creatorStatus');
         el.textContent = msg || '';
         el.className = 'text-sm mb-4 ' + (isError ? 'text-red-600 font-semibold' : 'text-gray-500');
+    }
+    // The studio's real-time diagnostic log: every step of a
+    // build (and every failure) lands here with a timestamp,
+    // so a host can see what the studio did and when.
+    function creatorLogLine(msg) {
+        const el = document.getElementById('creatorLog');
+        if (!el) return;
+        const stamp = new Date().toLocaleTimeString();
+        el.textContent += (el.textContent ? '\n' : '') + '[' + stamp + '] ' + msg;
+        const lines = el.textContent.split('\n');
+        if (lines.length > 200) el.textContent = lines.slice(lines.length - 200).join('\n');
+        el.scrollTop = el.scrollHeight;
+    }
+    // Creator placement (Dec 7, 2026): when the server says
+    // this machine is below the Creator minimums, the nav
+    // button hides and the Creator lives in the Owner Portal
+    // with its requirements status; otherwise the nav button
+    // shows and the Owner Portal section stays hidden.
+    function creatorApplyPlacement(cap) {
+        if (!cap) return;
+        const nav = document.getElementById('creatorNavBtn');
+        const section = document.getElementById('ownerCreatorSection');
+        const status = document.getElementById('ownerCreatorStatus');
+        if (cap.placement === 'owner-settings') {
+            if (nav) nav.classList.add('hidden');
+            if (section) section.classList.remove('hidden');
+            if (status && cap.requirements && window.KaraokeCreator) {
+                status.textContent = 'This machine is below the Creator minimum requirements, so the Creator lives here instead of the dashboard nav. ' + KaraokeCreator.requirementsSummary(cap.requirements);
+            }
+        } else {
+            if (nav) nav.classList.remove('hidden');
+            if (section) section.classList.add('hidden');
+        }
+    }
+    // Quiet placement check on venue entry (the capabilities
+    // endpoint is venue-scoped): applies the demotion without
+    // opening the studio.
+    async function creatorCheckPlacement() {
+        if (!currentActiveVenueData) return;
+        try {
+            const res = await adminFetch(creatorVenuePath('creator/capabilities'));
+            const data = await res.json().catch(() => ({}));
+            if (res.ok && data.capabilities) {
+                creatorState.capabilities = data.capabilities;
+                creatorApplyPlacement(data.capabilities);
+            }
+        } catch (e) { /* placement stays as-is when the check cannot run */ }
     }
     function openCreatorStudio() {
         creatorResetStudio();
@@ -1049,6 +1168,9 @@
             el.className = 'text-sm mb-4 ' + (cap.ok ? 'text-gray-500' : 'text-red-600 font-semibold');
             const yt = (cap.tools || []).find(t => t.key === 'ytdlp');
             if (yt && !yt.available) document.getElementById('creatorExtractBtn').disabled = true;
+            creatorApplyPlacement(cap);
+            creatorRenderDeps();
+            creatorLogLine('Tool check: ' + (cap.tools || []).map(t => t.label + (t.available ? ' OK' : ' MISSING')).join(', ') + (cap.source === 'tools-service' ? ' (via the tools service)' : '') + '.');
             return cap;
         } catch (e) {
             creatorState.capabilities = null;
@@ -1062,6 +1184,106 @@
         if (!cap || !cap.tools) return true;
         const t = cap.tools.find(x => x.key === key);
         return !t || !!t.available;
+    }
+    // --- Tool Dependencies panel --------------------------------
+    function creatorToggleDeps() {
+        const panel = document.getElementById('creatorDepsPanel');
+        if (!panel) return;
+        panel.classList.toggle('hidden');
+        if (!panel.classList.contains('hidden')) creatorRenderDeps();
+    }
+    function creatorRenderDeps() {
+        const cap = creatorState.capabilities;
+        const list = document.getElementById('creatorDepsList');
+        const reqs = document.getElementById('creatorDepsReqs');
+        const note = document.getElementById('creatorDepsNote');
+        const installBtn = document.getElementById('creatorDepsInstallBtn');
+        const summary = document.getElementById('creatorDepsSummary');
+        if (!list) return;
+        if (!cap) {
+            list.textContent = 'Tool status not loaded yet.';
+            return;
+        }
+        const missing = (cap.tools || []).filter(t => !t.available);
+        if (summary) summary.textContent = missing.length ? (missing.length + ' tool(s) missing') : 'All tools installed';
+        list.innerHTML = (cap.tools || []).map(t =>
+            '<div>' + (t.available ? '✅' : '❌') + ' <b>' + escapeHTML(t.label) + '</b> <span class="text-gray-400">(' + escapeHTML(t.bin || '') + ')</span>: ' + (t.available ? 'installed' : 'MISSING') + ' <span class="text-gray-400">' + escapeHTML(t.neededFor || '') + '</span></div>'
+        ).join('');
+        if (reqs && cap.requirements && window.KaraokeCreator) {
+            reqs.textContent = 'Minimum requirements: ' + KaraokeCreator.requirementsSummary(cap.requirements);
+        }
+        if (installBtn) installBtn.classList.add('hidden');
+        if (!missing.length) {
+            if (note) note.textContent = cap.source === 'tools-service'
+                ? 'All tools are available through the tools service.'
+                : 'Nothing to install.';
+            return;
+        }
+        if (cap.installMode === 'docker') {
+            if (note) note.textContent = cap.toolsService && cap.toolsService.reachable
+                ? 'The tools service is running, but some tools are missing inside it. Rebuild the creator-tools container.'
+                : 'Docker install: the tools live in the separate creator-tools container. Start it once with: docker compose --profile creator-tools up -d, then reopen the studio. Nothing is installed inside the app container.';
+            return;
+        }
+        if (cap.requirements && !cap.requirements.meetsMinimums) {
+            if (note) note.textContent = 'This machine is below the minimum requirements, so the tools were not installed. The Creator lives in Owner Settings on this machine.';
+            return;
+        }
+        if (installBtn) installBtn.classList.remove('hidden');
+        if (note) note.textContent = 'Install runs on the server with progress in the studio log below. Owner only.';
+    }
+    async function creatorInstallTools() {
+        const cap = creatorState.capabilities;
+        if (!cap || !window.KaraokeCreator) return;
+        // The requirements check comes FIRST (the spec): the
+        // host sees the measured machine against the floor
+        // and confirms before anything installs.
+        const proceed = window.confirm(
+            'Minimum system requirements check\n\n' +
+            KaraokeCreator.requirementsSummary(cap.requirements) + '\n\n' +
+            (cap.requirements && cap.requirements.meetsMinimums
+                ? 'This machine clears the minimums. Install the missing Creator tools on the server now?'
+                : 'This machine does NOT clear the minimums, so nothing will be installed.'));
+        if (!proceed || !(cap.requirements && cap.requirements.meetsMinimums)) return;
+        creatorLogLine('Tool install requested by the owner.');
+        const res = await adminFetch(creatorVenuePath('creator/tools/install'), { method: 'POST' });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+            creatorLogLine('Install refused: ' + (data.error || res.status));
+            creatorSetStatus(data.error || 'The install could not be started.', true);
+            return;
+        }
+        if (!data.install) {
+            creatorLogLine(data.message || 'All Creator tools are already installed.');
+            return;
+        }
+        creatorInstallPollStart();
+    }
+    function creatorInstallPollStart() {
+        if (creatorState.installPoll) clearInterval(creatorState.installPoll);
+        creatorState.installPoll = setInterval(creatorInstallPollOnce, 1500);
+        creatorInstallPollOnce();
+    }
+    async function creatorInstallPollOnce() {
+        const res = await adminFetch(creatorVenuePath('creator/tools/install'));
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok || !data.install) return;
+        const inst = data.install;
+        const note = document.getElementById('creatorDepsNote');
+        let seen = creatorInstallPollOnce._seen || 0;
+        if ((inst.log || []).length < seen) seen = 0; // the server-side log window moved
+        (inst.log || []).slice(seen).forEach(line => creatorLogLine(line));
+        creatorInstallPollOnce._seen = (inst.log || []).length;
+        if (inst.running) {
+            if (note) note.textContent = 'Installing... progress is in the studio log below.';
+            return;
+        }
+        clearInterval(creatorState.installPoll);
+        creatorState.installPoll = null;
+        creatorInstallPollOnce._seen = 0;
+        if (note) note.textContent = inst.ok ? 'Install finished. Checking the tools again...' : ('Install issue: ' + (inst.error || 'see the log.'));
+        creatorLogLine(inst.ok ? 'Tool install finished.' : 'Tool install finished with an issue: ' + (inst.error || 'see above.'));
+        creatorLoadCapabilities();
     }
     // PR F rider 4: deleting the server job cleans its working
     // files and cancels any running tool. Used on studio close
@@ -1104,6 +1326,18 @@
         document.getElementById('creatorCapabilities').textContent = 'Creator tools: checking the server...';
         creatorState.autoSyncConsumed = true;
         creatorState.autoSyncLyrics = '';
+        creatorState.lastJobStatus = '';
+        if (creatorState.installPoll) { clearInterval(creatorState.installPoll); creatorState.installPoll = null; }
+        const logEl = document.getElementById('creatorLog');
+        if (logEl) logEl.textContent = '';
+        const previewEl = document.getElementById('creatorPreview');
+        if (previewEl) previewEl.innerHTML = '';
+        const stripEl = document.getElementById('creatorWordStrip');
+        if (stripEl) stripEl.innerHTML = '';
+        const depsPanel = document.getElementById('creatorDepsPanel');
+        if (depsPanel) depsPanel.classList.add('hidden');
+        const depsSummary = document.getElementById('creatorDepsSummary');
+        if (depsSummary) depsSummary.textContent = '';
         const audio = document.getElementById('creatorAudio');
         audio.removeAttribute('src'); audio.load();
         creatorSetStatus('');
@@ -1149,12 +1383,18 @@
         if (job.status === 'error') {
             creatorStopPoll();
             creatorSetStatus(job.error || 'The Creator job failed.', true);
+            creatorLogLine('Job failed: ' + (job.error || 'unknown error'));
             return;
         }
         if (job.step === 'extract' || job.status === 'extracting') { creatorSetStatus('Extracting the audio on the server...'); return; }
-        if (job.step === 'separate' || job.status === 'separating') { creatorSetStatus('Removing the vocals on the server. This is the slow step (quality model).'); return; }
+        if (job.step === 'separate' || job.status === 'separating') { creatorSetStatus('Removing the vocals on the server (' + (job.engine === 'demucs' ? 'Demucs' : 'MDX') + '). This can take a few minutes.'); return; }
         if (job.step === 'autosync' || job.status === 'autosyncing') { creatorSetStatus('Reading the on-screen lyrics off the video (frame sampling + OCR)...'); return; }
         creatorStopPoll();
+        if (job.status !== creatorState.lastJobStatus) {
+            creatorState.lastJobStatus = job.status;
+            if (job.hasInstrumental) creatorLogLine('Instrumental ready (' + (job.vocalSkipped ? 'extracted audio used as-is' : (job.engine === 'demucs' ? 'Demucs' : 'MDX') + ' separation') + ').' + (job.packageNote ? ' Note: ' + job.packageNote : ''));
+            else if (job.hasSource) creatorLogLine('Audio extracted.' + (job.artist || job.title ? ' Prefill: ' + (job.artist || '?') + ' - ' + (job.title || '?') + '.' : ''));
+        }
         if (job.autoSync && !creatorState.autoSyncConsumed) creatorConsumeAutoSync(job.autoSync);
         if (!creatorState.metaTouched) {
             document.getElementById('creatorArtist').value = job.artist || '';
@@ -1178,10 +1418,19 @@
     }
     async function creatorRemoveVocals() {
         if (!creatorState.jobId) return;
+        const engine = document.getElementById('creatorEngineSel').value;
+        const engineKey = engine === 'demucs' ? 'demucs' : 'audioseparator';
+        if (!creatorToolAvailable(engineKey)) {
+            creatorSetStatus((engine === 'demucs' ? 'Demucs' : 'audio-separator (MDX)') + ' is missing on the server, so vocal removal cannot start. See Tool Dependencies above.', true);
+            return;
+        }
         creatorSetStatus('Starting vocal removal...');
-        const res = await adminFetch(creatorVenuePath('creator/jobs/' + encodeURIComponent(creatorState.jobId) + '/remove-vocals'), { method: 'POST' });
+        creatorLogLine('Vocal removal started (' + (engine === 'demucs' ? 'Demucs htdemucs_ft, best quality' : 'MDX, the default engine') + ').');
+        const res = await adminFetch(creatorVenuePath('creator/jobs/' + encodeURIComponent(creatorState.jobId) + '/remove-vocals'), {
+            method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ engine })
+        });
         const data = await res.json().catch(() => ({}));
-        if (!res.ok) { creatorSetStatus(data.error || 'Vocal removal could not be started.', true); return; }
+        if (!res.ok) { creatorSetStatus(data.error || 'Vocal removal could not be started.', true); creatorLogLine('Vocal removal refused: ' + (data.error || res.status)); return; }
         creatorPollStart();
     }
     function creatorKaraokeToggleChanged() {
@@ -1221,13 +1470,16 @@
             creatorSetStatus('Auto-sync could not read enough lyric lines off the video. Tap sync is unchanged, nothing was lost.', true);
             return;
         }
-        const session = KaraokeCreator.createTapSession(creatorState.autoSyncLyrics || document.getElementById('creatorLyrics').value);
-        Object.keys(autoSync.stamps || {}).forEach(k => { session.stamps[k] = autoSync.stamps[k]; });
-        creatorState.session = session;
+        const lyricsText = creatorState.autoSyncLyrics || document.getElementById('creatorLyrics').value;
+        const lineCount = KaraokeCreator.splitLyricLines(lyricsText).length;
+        const stamps = [];
+        for (let i = 0; i < lineCount; i++) stamps.push(autoSync.stamps && autoSync.stamps[i] !== undefined ? autoSync.stamps[i] : null);
+        creatorState.session = KaraokeCreator.wordSessionFromLineStamps(lyricsText, stamps);
         creatorState.uncertain = new Set(autoSync.unmatchedLines || []);
         document.getElementById('creatorTapBtn').disabled = false;
         creatorRenderTap();
         creatorRefreshLrc();
+        creatorLogLine('Auto-sync draft loaded into the word timing model: ' + autoSync.matched.length + ' lines timed. Lines marked ⚠ still need tapping.');
         const extra = (autoSync.unmatchedOcr && autoSync.unmatchedOcr.length)
             ? ' ' + autoSync.unmatchedOcr.length + ' on-screen line(s) could not be matched to the lyrics and were ignored.'
             : '';
@@ -1298,68 +1550,229 @@
     function creatorStartTap() {
         const text = document.getElementById('creatorLyrics').value;
         if (!text.trim()) { creatorSetStatus('Import or paste the lyrics first.', true); return; }
-        creatorState.session = KaraokeCreator.createTapSession(text);
+        creatorState.session = KaraokeCreator.createWordSession(text);
         creatorState.uncertain = new Set();
         document.getElementById('creatorTapBtn').disabled = false;
         creatorRenderTap();
         creatorRefreshLrc();
+        creatorLogLine('Tap sync started: ' + KaraokeCreator.wordSessionProgress(creatorState.session).total + ' words to time. Click the TAP box and hold SPACE per word.');
+        document.getElementById('creatorTapBox').focus();
     }
-    function creatorTapNow() {
+    // Word tap: key DOWN stamps the next word's start, key UP
+    // ends its hold. Registered ONLY on the TAP box, so the
+    // spacebar works normally everywhere else in the studio
+    // (and in the rest of the dashboard). Auto-repeat is
+    // ignored: a held key must not stamp twice. The TAP
+    // button gives mouse users the same press-and-hold.
+    function creatorTapPressStart() {
         const s = creatorState.session;
         if (!s) return;
         const audio = document.getElementById('creatorAudio');
-        const idx = KaraokeCreator.tap(s, audio.currentTime || 0);
-        if (idx < 0) return;
-        creatorState.uncertain.delete(idx);
+        const pos = KaraokeCreator.wordTapDown(s, audio.currentTime || 0);
+        if (!pos) return;
+        creatorState.uncertain.delete(pos.line);
+        creatorRenderTap();
+    }
+    function creatorTapPressEnd() {
+        const s = creatorState.session;
+        if (!s) return;
+        const audio = document.getElementById('creatorAudio');
+        const pos = KaraokeCreator.wordTapUp(s, audio.currentTime || 0);
+        if (!pos) return;
         creatorRenderTap();
         creatorRefreshLrc();
     }
     function creatorUndoTap() {
         const s = creatorState.session;
         if (!s) return;
-        KaraokeCreator.undoTap(s);
+        KaraokeCreator.undoWordTap(s);
         creatorRenderTap();
         creatorRefreshLrc();
     }
     function creatorRestartTap() {
         if (!creatorState.session) return;
-        creatorState.session = KaraokeCreator.createTapSession(document.getElementById('creatorLyrics').value);
+        creatorState.session = KaraokeCreator.createWordSession(document.getElementById('creatorLyrics').value);
         creatorState.uncertain = new Set();
         creatorRenderTap();
         creatorRefreshLrc();
+        creatorLogLine('Tap sync restarted: every word stamp cleared.');
     }
     function creatorRenderTap() {
         const s = creatorState.session;
         const box = document.getElementById('creatorTapLines');
         if (!s) { box.innerHTML = ''; return; }
-        const next = KaraokeCreator.nextTapIndex(s);
-        box.innerHTML = s.lines.map((line, i) => {
-            const stamp = s.stamps[i] === null ? '' : KaraokeCreator.formatLrcTime(s.stamps[i]);
-            const cls = i === next ? 'bg-rose-100 font-bold' : (s.stamps[i] === null ? 'text-gray-400' : '');
-            const flag = creatorState.uncertain.has(i) ? ' ⚠' : '';
-            return '<div class="px-1 ' + cls + '">' + (stamp ? stamp + ' ' : '') + escapeHTML(line || ' ') + flag + '</div>';
+        const next = KaraokeCreator.nextWordPos(s);
+        box.innerHTML = s.lines.map((line, li) => {
+            const timing = KaraokeCreator.wordLineTiming(s, li);
+            const stamp = timing ? KaraokeCreator.formatLrcTime(timing.start) : '';
+            const isNextLine = next && next.line === li;
+            const cls = isNextLine ? 'bg-rose-100 font-bold' : (!timing ? 'text-gray-400' : '');
+            const flag = creatorState.uncertain.has(li) ? ' ⚠' : '';
+            const words = line.words.map((w, wi) => {
+                const wCls = w.start === null ? '' : 'text-rose-700 font-semibold';
+                const cur = isNextLine && next.word === wi ? ' underline' : '';
+                return '<span class="' + wCls + cur + '">' + escapeHTML(w.text) + '</span>';
+            }).join(' ');
+            return '<div class="px-1 ' + cls + '">' + (stamp ? stamp + ' ' : '') + (words || escapeHTML(line.text || ' ')) + flag + '</div>';
         }).join('');
-        const p = KaraokeCreator.tapProgress(s);
-        document.getElementById('creatorTapProgress').textContent = p.stamped + ' of ' + p.total + ' lines stamped';
+        const p = KaraokeCreator.wordSessionProgress(s);
+        document.getElementById('creatorTapProgress').textContent = p.stamped + ' of ' + p.total + ' words stamped';
+        creatorRenderPreview();
+        creatorRenderWordStrip();
     }
     function creatorRefreshLrc() {
         const s = creatorState.session;
         if (!s) return;
-        const out = KaraokeCreator.buildLrc(s, {
+        const out = KaraokeCreator.buildEnhancedLrc(s, {
             artist: document.getElementById('creatorArtist').value.trim(),
             title: document.getElementById('creatorTitle').value.trim()
         });
         document.getElementById('creatorLrc').value = out.lrc;
     }
-    document.addEventListener('keydown', (e) => {
-        if (e.code !== 'Space') return;
-        if (document.getElementById('creatorModal').classList.contains('hidden')) return;
-        if (!creatorState.session) return;
-        const t = e.target;
-        if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT' || t.isContentEditable)) return;
-        e.preventDefault();
-        creatorTapNow();
-    });
+    // The current line for the preview + word strip: the line
+    // whose timing contains the playhead, else the next line
+    // to be tapped, else the last timed line.
+    function creatorCurrentLineIdx() {
+        const s = creatorState.session;
+        if (!s) return -1;
+        const t = document.getElementById('creatorAudio').currentTime || 0;
+        let last = -1;
+        for (let li = 0; li < s.lines.length; li++) {
+            const timing = KaraokeCreator.wordLineTiming(s, li);
+            if (!timing) continue;
+            if (timing.start <= t) last = li;
+            if (timing.start <= t && t <= (timing.end || timing.start)) return li;
+        }
+        if (last >= 0) return last;
+        const next = KaraokeCreator.nextWordPos(s);
+        return next ? next.line : -1;
+    }
+    // Studio preview screen: renders the current page (up to
+    // 4 lines, the .cdg page shape) from the word model at
+    // the playhead: sung words in yellow, the rest pale, the
+    // current line full-size and its neighbours dimmed.
+    function creatorRenderPreview() {
+        const box = document.getElementById('creatorPreview');
+        if (!box) return;
+        const s = creatorState.session;
+        if (!s) { box.innerHTML = ''; return; }
+        const t = document.getElementById('creatorAudio').currentTime || 0;
+        const cur = creatorCurrentLineIdx();
+        if (cur < 0) { box.innerHTML = '<div class="text-gray-500 text-sm pt-6">Start tap sync and play the instrumental: the preview follows your timing.</div>'; return; }
+        const pageStart = Math.floor(cur / 4) * 4;
+        let html = '';
+        for (let li = pageStart; li < Math.min(s.lines.length, pageStart + 4); li++) {
+            const line = s.lines[li];
+            if (!line.words.length) continue;
+            const dim = li === cur ? '' : 'opacity:0.45;';
+            const size = li === cur ? 'font-size:1.25rem;font-weight:bold;' : 'font-size:1rem;';
+            const words = line.words.map(w => {
+                const sung = w.start !== null && w.start <= t;
+                return '<span style="color:' + (sung ? '#facc15' : '#dbeafe') + '">' + escapeHTML(w.text) + '</span>';
+            }).join(' ');
+            html += '<div style="' + dim + size + 'line-height:1.5;">' + words + '</div>';
+        }
+        box.innerHTML = html || '<div class="text-gray-500 text-sm pt-6">No timed lines yet.</div>';
+    }
+    // Word timing strip for the current line: one block per
+    // timed word, positioned by its start/end inside a window
+    // around the line. Dragging a block's left or right edge
+    // moves that word boundary (lib moveWordEdge clamps it
+    // against the neighbours, so words can never cross).
+    function creatorStripWindow() {
+        const s = creatorState.session;
+        const li = creatorCurrentLineIdx();
+        if (!s || li < 0) return null;
+        const timing = KaraokeCreator.wordLineTiming(s, li);
+        if (!timing) return null;
+        return { line: li, from: Math.max(0, timing.start - 1), to: (timing.end || timing.start) + 2 };
+    }
+    function creatorRenderWordStrip() {
+        const strip = document.getElementById('creatorWordStrip');
+        if (!strip) return;
+        const s = creatorState.session;
+        const win = creatorStripWindow();
+        if (!s || !win) { strip.innerHTML = '<div class="text-xs text-gray-400 px-2 py-2">No timed line at the playhead yet.</div>'; return; }
+        const width = strip.clientWidth || 600;
+        const span = win.to - win.from;
+        const x = (t) => Math.round(((t - win.from) / span) * width);
+        const line = s.lines[win.line];
+        let html = '<div class="absolute text-xs text-gray-400" style="left:6px;top:2px;">Line ' + (win.line + 1) + ': ' + escapeHTML(line.text.slice(0, 60)) + '</div>';
+        line.words.forEach((w, wi) => {
+            if (w.start === null) return;
+            const end = w.end !== null ? w.end : w.start + 0.3;
+            const left = x(w.start), wpx = Math.max(14, x(end) - left);
+            html += '<div class="absolute bg-rose-100 border border-rose-400 rounded text-xs text-rose-800 overflow-hidden" data-word="' + wi + '" style="left:' + left + 'px;width:' + wpx + 'px;top:22px;height:34px;cursor:ew-resize;padding:2px 3px;">' + escapeHTML(w.text) + '</div>';
+        });
+        strip.innerHTML = html;
+    }
+    (function creatorWireTimingUi() {
+        const box = document.getElementById('creatorTapBox');
+        box.addEventListener('keydown', (e) => {
+            if (e.code !== 'Space') return;
+            if (e.repeat) return;
+            e.preventDefault();
+            creatorTapPressStart();
+        });
+        box.addEventListener('keyup', (e) => {
+            if (e.code !== 'Space') return;
+            e.preventDefault();
+            creatorTapPressEnd();
+        });
+        const btn = document.getElementById('creatorTapBtn');
+        btn.addEventListener('pointerdown', (e) => { e.preventDefault(); creatorTapPressStart(); });
+        btn.addEventListener('pointerup', () => creatorTapPressEnd());
+        btn.addEventListener('pointerleave', () => { if (KaraokeCreator.heldWordPos(creatorState.session || { lines: [] })) creatorTapPressEnd(); });
+        const audio = document.getElementById('creatorAudio');
+        const scrub = document.getElementById('creatorScrub');
+        const fmt = (sec) => { sec = Math.max(0, Math.floor(sec || 0)); return Math.floor(sec / 60) + ':' + String(sec % 60).padStart(2, '0'); };
+        audio.addEventListener('timeupdate', () => {
+            if (!creatorState.scrubbing && isFinite(audio.duration) && audio.duration > 0) {
+                scrub.value = String(Math.round((audio.currentTime / audio.duration) * 1000));
+            }
+            document.getElementById('creatorScrubNow').textContent = fmt(audio.currentTime);
+            if (isFinite(audio.duration)) document.getElementById('creatorScrubEnd').textContent = fmt(audio.duration);
+            if (creatorState.session) creatorRenderPreview();
+        });
+        scrub.addEventListener('pointerdown', () => { creatorState.scrubbing = true; });
+        scrub.addEventListener('pointerup', () => { creatorState.scrubbing = false; });
+        scrub.addEventListener('input', () => {
+            if (isFinite(audio.duration) && audio.duration > 0) {
+                audio.currentTime = (Number(scrub.value) / 1000) * audio.duration;
+                if (creatorState.session) { creatorRenderPreview(); creatorRenderWordStrip(); }
+            }
+        });
+        const strip = document.getElementById('creatorWordStrip');
+        strip.addEventListener('pointerdown', (e) => {
+            const s = creatorState.session;
+            const win = creatorStripWindow();
+            if (!s || !win) return;
+            const block = e.target.closest('[data-word]');
+            if (!block) return;
+            const wi = Number(block.getAttribute('data-word'));
+            const rect = block.getBoundingClientRect();
+            const edge = (e.clientX - rect.left) <= Math.min(8, rect.width / 2) ? 'start' : 'end';
+            creatorState.wordDrag = { line: win.line, word: wi, edge, stripRect: strip.getBoundingClientRect(), from: win.from, to: win.to };
+            e.preventDefault();
+        });
+        strip.addEventListener('pointermove', (e) => {
+            const drag = creatorState.wordDrag;
+            if (!drag) return;
+            const t = drag.from + ((e.clientX - drag.stripRect.left) / drag.stripRect.width) * (drag.to - drag.from);
+            if (KaraokeCreator.moveWordEdge(creatorState.session, drag.line, drag.word, drag.edge, t) !== null) {
+                creatorRenderWordStrip();
+            }
+        });
+        const endDrag = () => {
+            if (!creatorState.wordDrag) return;
+            creatorState.wordDrag = null;
+            creatorRenderTap();
+            creatorRefreshLrc();
+            creatorLogLine('Word boundary adjusted in the timing strip.');
+        };
+        strip.addEventListener('pointerup', endDrag);
+        strip.addEventListener('pointerleave', endDrag);
+    })();
     async function creatorSave() {
         const status = document.getElementById('creatorSaveStatus');
         // Block concurrent saves: a second click while one is in
@@ -1377,6 +1790,35 @@
             if (saveBtn) saveBtn.disabled = false;
         }
     }
+    // Canvas rasterizer for the .cdg render: real lettering
+    // from the browser's fonts, thresholded to 1-bit rows of
+    // 24px (2 tile rows), shrunk to fit the 288px inner width.
+    function creatorRasterizeLine(text) {
+        const cv = creatorRasterizeLine._cv || (creatorRasterizeLine._cv = document.createElement('canvas'));
+        const ctx = cv.getContext('2d', { willReadFrequently: true });
+        let size = 20;
+        ctx.font = 'bold ' + size + 'px Arial, sans-serif';
+        let w = Math.ceil(ctx.measureText(text).width);
+        if (w > 288 && w > 0) {
+            size = Math.max(8, Math.floor(size * 288 / w));
+            ctx.font = 'bold ' + size + 'px Arial, sans-serif';
+            w = Math.ceil(ctx.measureText(text).width);
+        }
+        cv.width = Math.max(1, Math.min(288, w));
+        cv.height = 24;
+        ctx.font = 'bold ' + size + 'px Arial, sans-serif';
+        ctx.fillStyle = '#fff';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(text, 0, 13);
+        const img = ctx.getImageData(0, 0, cv.width, 24).data;
+        const rows = [];
+        for (let y = 0; y < 24; y++) {
+            const row = new Uint8Array(cv.width);
+            for (let x = 0; x < cv.width; x++) row[x] = img[(y * cv.width + x) * 4 + 3] > 100 ? 1 : 0;
+            rows.push(row);
+        }
+        return { width: cv.width, rows };
+    }
     async function creatorSaveInner(status) {
         const artist = document.getElementById('creatorArtist').value.trim();
         const title = document.getElementById('creatorTitle').value.trim();
@@ -1385,10 +1827,17 @@
         if (!artist || !title) { status.textContent = 'Artist and title are required.'; return; }
         if (!lrc) { status.textContent = 'Sync the lyrics first (the LRC box is empty).'; return; }
         if (!window.showDirectoryPicker) { status.textContent = 'This browser cannot write to the karaoke drive (Chrome is required).'; return; }
-        status.textContent = 'Fetching the instrumental from the server...';
-        const res = await adminFetch(creatorVenuePath('creator/jobs/' + encodeURIComponent(creatorState.jobId) + '/file/instrumental'));
-        if (!res.ok) { status.textContent = 'The instrumental is not ready yet.'; return; }
-        const mp3 = await res.blob();
+        if (!window.CdgWriter) { status.textContent = 'The CDG renderer did not load. Reload the dashboard and try again.'; return; }
+        // The save renders from the LRC box (parsed back into
+        // the word model), so any hand edits there count.
+        const session = KaraokeCreator.parseEnhancedLrc(lrc);
+        const progress = KaraokeCreator.wordSessionProgress(session);
+        if (!progress.stamped) { status.textContent = 'No timed words in the LRC yet. Tap sync first.'; return; }
+        status.textContent = 'Fetching the 128 kbps package audio from the server...';
+        creatorLogLine('Save started for "' + artist + ' - ' + title + '" (' + progress.stamped + ' timed words).');
+        const res = await adminFetch(creatorVenuePath('creator/jobs/' + encodeURIComponent(creatorState.jobId) + '/file/package'));
+        if (!res.ok) { status.textContent = 'The package audio is not ready yet.'; return; }
+        const mp3Bytes = new Uint8Array(await (await res.blob()).arrayBuffer());
         let dir;
         try {
             dir = await window.showDirectoryPicker({ mode: 'readwrite' });
@@ -1396,53 +1845,75 @@
             status.textContent = 'Save cancelled (no drive folder picked).';
             return;
         }
-        const base = KaraokeCreator.trackFileBase(artist, title);
+        const base = KaraokeCreator.cdgPackageBase(artist, title);
         // Idempotent save identity, fixed BEFORE any write so
         // every retry of this save (collision, failed write,
         // failed publish) reuses the same single library ID.
         const saveId = KaraokeCreator.resolveCreatorSaveId(creatorState, creatorState.jobId + '|' + base, () => 'local:' + Date.now().toString(36) + Math.random().toString(36).slice(2, 7));
-        // Collision check BEFORE writing anything, explicit host
-        // confirmation for any replacement, and no library record
-        // unless BOTH files landed (see writeCreatorTrackFiles).
-        const writeResult = await KaraokeCreator.writeCreatorTrackFiles(dir, base, mp3, lrc + '\n', {
-            mp3Name: base + '.mp3',
-            lrcName: base + '.lrc',
+        const audio = document.getElementById('creatorAudio');
+        const lines = [];
+        session.lines.forEach((line, li) => {
+            const timing = KaraokeCreator.wordLineTiming(session, li);
+            if (timing && line.text) lines.push({ text: line.text, start: timing.start, end: timing.end });
+        });
+        const lastEnd = lines.length ? (lines[lines.length - 1].end || lines[lines.length - 1].start) : 0;
+        const durationSec = isFinite(audio.duration) && audio.duration > 0 ? audio.duration : lastEnd + 2;
+        status.textContent = 'Rendering the CDG graphics...';
+        const cdg = window.CdgWriter.buildCdg({
+            lines, durationSec,
+            titleLines: [artist, title],
+            rasterizeLine: creatorRasterizeLine
+        });
+        creatorLogLine('CDG rendered: ' + Math.round(cdg.length / 24) + ' packets for ' + lines.length + ' lines.');
+        const zip = KaraokeCreator.buildZipStore([
+            { name: base + '.mp3', data: mp3Bytes },
+            { name: base + '.cdg', data: cdg }
+        ]);
+        // Collision check BEFORE writing anything, explicit
+        // host confirmation for any replacement, and no
+        // library record unless the package landed.
+        const writeResult = await KaraokeCreator.writeCreatorPackageFile(dir, base, zip, {
             confirmReplace: (details) => window.confirm(
-                details.mp3Name + ' and/or ' + details.lrcName + ' already exist on the drive.\n\nReplace them with this new track? The existing files will be overwritten.')
+                details.zipName + ' already exists on the drive.\n\nReplace it with this new track? The existing file will be overwritten.')
         });
         if (writeResult.blocked) {
-            status.textContent = 'Save stopped: ' + base + '.mp3 / ' + base + '.lrc already exist on the drive and were NOT overwritten. Save again and confirm replacement if you really want to replace them.';
-            return;
-        }
-        if (writeResult.incomplete) {
-            status.textContent = writeResult.message + ' (' + ((writeResult.error && writeResult.error.message) || writeResult.error) + ') Check the drive and save again; the retry keeps the same library ID.';
+            status.textContent = 'Save stopped: ' + base + '.zip already exists on the drive and was NOT overwritten. Save again and confirm replacement if you really want to replace it.';
             return;
         }
         if (!writeResult.ok || !KaraokeCreator.shouldPublishCreatorSave(writeResult)) {
             status.textContent = 'Writing to the drive folder failed: ' + ((writeResult.error && writeResult.error.message) || writeResult.error || 'unknown error') + ' Nothing was added to the library.';
             return;
         }
-        const audio = document.getElementById('creatorAudio');
         const titleCard = document.getElementById('creatorTitleCard').value.trim();
+        // The library record follows the shipped CDG zip
+        // shape (kind 'cdg', source 'zip', entry names), the
+        // same shape commercial packages carry, so the
+        // player's routing and the server's cleaner preserve
+        // it whole (the Dec 7, 2026 convergence rules).
         const record = {
             id: saveId,
-            lyrxId: '', artist, title, genre: '', notes: '', kind: 'audio', origin: 'added',
+            lyrxId: '', artist, title, genre: '', notes: '', kind: 'cdg', origin: 'added',
             lyrxAlbum: '', lyrxTrack: '', lyrxPath: '', lyrxPitchKey: '',
-            durationMs: (creatorState.audioKind === 'instrumental' && isFinite(audio.duration) && audio.duration > 0) ? Math.round(audio.duration * 1000) : -1,
+            durationMs: isFinite(audio.duration) && audio.duration > 0 ? Math.round(audio.duration * 1000) : -1,
             explicit: false, ostatus: '', mediatype: '', missing: false, pathResolved: '', edited: false,
-            _rel: [base + '.mp3']
+            source: 'zip', path: base + '.zip',
+            _rel: [base + '.zip'],
+            audioEntry: base + '.mp3',
+            graphicsEntry: base + '.cdg'
         };
         if (titleCard) record.titleCard = titleCard;
-        status.textContent = 'Files saved. Adding the track to the library...';
+        status.textContent = 'Package saved. Adding the track to the library...';
         const up = await adminFetch(creatorVenuePath('player-backup-track'), {
             method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ track: record })
         });
         if (!up.ok) {
             const d = await up.json().catch(() => ({}));
-            status.textContent = 'Files are on the drive, but the library record failed: ' + (d.error || up.status) + ' (the library backup may not exist yet; open the player once so it syncs, then save again).';
+            status.textContent = 'The package is on the drive, but the library record failed: ' + (d.error || up.status) + ' (the library backup may not exist yet; open the player once so it syncs, then save again).';
+            creatorLogLine('Library record failed: ' + (d.error || up.status));
             return;
         }
         creatorState.saved = true;
+        creatorLogLine('Library record published (' + saveId + ').');
         // PR F rider 4: the save is complete, so the job's
         // server-side working files are cleaned up now instead
         // of being left on disk.
@@ -1454,7 +1925,8 @@
         let sbMsg = 'Songbook: not updated.';
         if (sb.ok && sbd.added) sbMsg = 'Added to the singer songbook too.';
         else if (sb.ok && sbd.reason === 'duplicate') sbMsg = 'Already in the singer songbook.';
-        status.textContent = 'Saved: ' + base + '.mp3 + .lrc are on the drive and the track is in the library. ' + sbMsg;
+        status.textContent = 'Saved: ' + base + '.zip (MP3 + CDG) is on the drive and the track is in the library. ' + sbMsg;
+        creatorLogLine('Songbook: ' + sbMsg);
         creatorSetStatus('Track created. You can close the studio.');
     }
     </script>
@@ -1724,6 +2196,7 @@
             loadPlayerPanel();
             if (playerPanelInterval) clearInterval(playerPanelInterval);
             playerPanelInterval = setInterval(loadPlayerPanel, 10000);
+            creatorCheckPlacement();
         }
 
         function changeVenue() {
@@ -3693,6 +4166,13 @@
             if (pres) pres.innerText = showModeState.playerPresent
                 ? 'Built-in player detected (fresh heartbeat' + (showModeState.playerHeartbeatAt ? ', ' + new Date(showModeState.playerHeartbeatAt).toLocaleTimeString() : '') + ').'
                 : 'Built-in player not detected (no fresh heartbeat).';
+            // Dashboard-only mode hides the Player section
+            // entirely (Bruce, Dec 7 2026: "No need to have a
+            // player section if not using the player"). The
+            // show mode toggle lives OUTSIDE #playerSection,
+            // so it stays reachable to switch the mode back.
+            const section = document.getElementById('playerSection');
+            if (section) section.classList.toggle('hidden', showModeState.showMode === 'dashboard');
         }
         async function loadShowMode() {
             if (!currentActiveVenueData) return showModeState;

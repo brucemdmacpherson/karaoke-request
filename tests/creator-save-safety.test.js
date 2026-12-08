@@ -131,16 +131,44 @@ test('planCreatorSave: collision needs confirmation, no collision writes freely'
     assert.equal(Creator.planCreatorSave({ mp3: false, lrc: true }, true).action, 'replace');
 });
 
+test('package writer: an existing zip blocks without confirmation, replaces with it', async () => {
+    const dir = fakeDir({ 'Custom - A - T.zip': 'OLD ZIP' });
+    const zip = new Uint8Array([0x50, 0x4B, 3, 4]);
+    const blocked = await Creator.writeCreatorPackageFile(dir, 'Custom - A - T', zip, { confirmReplace: false });
+    assert.equal(blocked.ok, false);
+    assert.equal(blocked.blocked, true);
+    assert.equal(blocked.publish, false);
+    assert.equal(Creator.shouldPublishCreatorSave(blocked), false);
+    assert.equal(dir.files.get('Custom - A - T.zip'), 'OLD ZIP', 'the existing package is not clobbered');
+    let asked = null;
+    const confirmed = await Creator.writeCreatorPackageFile(dir, 'Custom - A - T', zip, {
+        confirmReplace: async (details) => { asked = details; return true; }
+    });
+    assert.equal(confirmed.ok, true);
+    assert.equal(confirmed.publish, true);
+    assert.ok(asked && asked.zipName === 'Custom - A - T.zip', 'the host was asked about the package file');
+    const fresh = await Creator.writeCreatorPackageFile(fakeDir({}), 'Custom - New - Song', zip, {});
+    assert.equal(fresh.ok, true);
+    assert.equal(fresh.collision, false);
+    assert.deepEqual(fresh.wrote, ['Custom - New - Song.zip']);
+});
+
 test('studio wiring: guard, confirmation, idempotent ID and publish gate are in admin.html', () => {
     assert.ok(admin.includes('KaraokeCreator.tryBeginCreatorSave(creatorState)'), 'concurrent-save guard');
     assert.ok(admin.includes('KaraokeCreator.endCreatorSave(creatorState)'), 'guard released in finally');
     assert.ok(admin.includes('creatorSaveBtn'), 'save button is disabled while saving');
-    assert.ok(admin.includes('KaraokeCreator.writeCreatorTrackFiles'), 'collision-checked write path');
+    // Since the Dec 7, 2026 CDG packaging, the studio's
+    // collision-checked write is the package writer (same
+    // contract: detect before writing, confirm to replace,
+    // publish only on a full write); writeCreatorTrackFiles
+    // remains the lib's two-file writer and is pinned by the
+    // fake-folder tests above.
+    assert.ok(admin.includes('KaraokeCreator.writeCreatorPackageFile'), 'collision-checked write path');
     assert.ok(admin.includes('window.confirm'), 'explicit host confirmation for replacement');
     assert.ok(admin.includes('KaraokeCreator.resolveCreatorSaveId'), 'one ID across retries');
-    assert.ok(admin.includes('KaraokeCreator.shouldPublishCreatorSave'), 'publish only after both writes');
-    assert.ok(admin.includes('were NOT overwritten'), 'blocked save is surfaced plainly');
-    assert.ok(admin.includes("base + '.mp3'") && admin.includes("base + '.lrc'"), 'MP3 + LRC names still derived from Artist - Title');
+    assert.ok(admin.includes('KaraokeCreator.shouldPublishCreatorSave'), 'publish only after the package write');
+    assert.ok(admin.includes('was NOT overwritten'), 'blocked save is surfaced plainly');
+    assert.ok(admin.includes("base + '.mp3'") && admin.includes("base + '.cdg'"), 'package members still derived from the package base');
     // The old unconditional overwrite path is gone from the save flow.
     assert.ok(!admin.includes('const mp3Handle = await dir.getFileHandle'), 'no direct create:true MP3 handle in the studio');
     assert.ok(!admin.includes('const lrcHandle = await dir.getFileHandle'), 'no direct create:true LRC handle in the studio');

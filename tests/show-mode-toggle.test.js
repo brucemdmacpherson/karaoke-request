@@ -131,6 +131,87 @@ test('a rejected fetch surfaces instead of vanishing (the toggle must never look
     assert.equal(api.getState().showMode, '', 'and no phantom mode is mirrored');
 });
 
+// --- Dashboard-only hides the Player section ---------------
+// Bruce, Dec 7 2026: "No need to have a player section if not
+// using the player." In Dashboard-only mode renderShowMode
+// hides #playerSection (the Player heading + panel); the show
+// mode toggle itself lives OUTSIDE that section in the markup
+// and stays visible, so the mode can always be switched back.
+
+function makeDashboardWithSection(responder) {
+    const classes = new Set();
+    const elements = {
+        showModeSel: { value: '' },
+        showModePresence: { innerText: '' },
+        playerSection: {
+            classList: {
+                toggle: (cls, force) => {
+                    const on = force === undefined ? !classes.has(cls) : !!force;
+                    if (on) classes.add(cls); else classes.delete(cls);
+                    return on;
+                },
+                contains: (cls) => classes.has(cls)
+            }
+        }
+    };
+    const sandbox = {
+        console,
+        document: {
+            activeElement: null,
+            getElementById: (id) => elements[id] || null
+        },
+        alert: () => {},
+        currentActiveVenueData: { id: 42, name: 'Village Idiot' },
+        adminFetch: async (url, opts = {}) => responder(url, opts)
+    };
+    vm.createContext(sandbox);
+    vm.runInContext(SHOW_MODE_SECTION +
+        '\nthis.__api = { setShowMode, renderShowMode, getState: () => showModeState };', sandbox);
+    return { api: sandbox.__api, elements };
+}
+
+test('dashboard-only mode hides the Player section; player and unset modes show it', async () => {
+    const dash = makeDashboardWithSection(okWithMode('dashboard'));
+    await dash.api.setShowMode('dashboard');
+    assert.equal(dash.elements.playerSection.classList.contains('hidden'), true,
+        'the Player section is hidden in Dashboard-only mode');
+    const player = makeDashboardWithSection(okWithMode('player'));
+    await player.api.setShowMode('player');
+    assert.equal(player.elements.playerSection.classList.contains('hidden'), false,
+        'the Player section is visible in Built-in player mode');
+    const unset = makeDashboardWithSection(okWithMode(''));
+    await unset.api.setShowMode('');
+    assert.equal(unset.elements.playerSection.classList.contains('hidden'), false,
+        'the Player section is visible when no mode is set');
+});
+
+test('switching back from dashboard-only shows the Player section again', async () => {
+    let mode = 'dashboard';
+    const { api, elements } = makeDashboardWithSection(async () => ({
+        ok: true,
+        json: async () => ({ showMode: mode, playerPresent: false, playerHeartbeatAt: null, showPromptLatched: false })
+    }));
+    await api.setShowMode('dashboard');
+    assert.equal(elements.playerSection.classList.contains('hidden'), true);
+    mode = 'player';
+    await api.setShowMode('player');
+    assert.equal(elements.playerSection.classList.contains('hidden'), false,
+        'the section returns when the mode is switched back, so nothing is stranded');
+});
+
+test('the markup wraps the Player panel in #playerSection and keeps the toggle outside it', () => {
+    const sectionStart = ADMIN_HTML.indexOf('<div id="playerSection">');
+    assert.ok(sectionStart >= 0, 'the #playerSection wrapper exists');
+    const sectionEndMarker = ADMIN_HTML.indexOf('<!-- PR 2 of the queue redesign', sectionStart);
+    assert.ok(sectionEndMarker > sectionStart, 'the section ends before the show-mode block');
+    const sectionHtml = ADMIN_HTML.slice(sectionStart, sectionEndMarker);
+    assert.ok(sectionHtml.includes('id="playerPanel"'), 'the Player panel is inside the section that hides');
+    assert.ok(!sectionHtml.includes('showModeSel'),
+        'the show mode toggle is NOT inside the hidden section: it stays reachable in Dashboard-only mode');
+    assert.ok(ADMIN_HTML.indexOf('id="showModeSel"') > sectionEndMarker,
+        'the toggle renders after the section, outside it');
+});
+
 // --- Live server: the mode persists on disk ----------------
 
 let LIVE = null;

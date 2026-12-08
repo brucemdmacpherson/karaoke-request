@@ -3285,21 +3285,47 @@ app.post('/api/admin/venues/:id/songbook/append', requireAdmin, (req, res) => {
 // Process boundaries, all configurable so deployments and
 // tests can point them elsewhere:
 //   KARAOKE_CREATOR_YTDLP     extractor binary (default yt-dlp)
-//   KARAOKE_CREATOR_SEPARATOR separator binary (default demucs)
-//   KARAOKE_CREATOR_SEPARATOR_MODEL (default htdemucs)
-//   KARAOKE_CREATOR_FFMPEG    frame sampler (default ffmpeg)
+//   KARAOKE_CREATOR_ENGINE    separation engine: 'mdx'
+//                             (default) or 'demucs'
+//   KARAOKE_CREATOR_MDX_BIN   MDX separator binary (default
+//                             audio-separator)
+//   KARAOKE_CREATOR_MDX_MODEL MDX model (default
+//                             UVR-MDX-NET-Inst_HQ_3)
+//   KARAOKE_CREATOR_SEPARATOR Demucs binary (default demucs)
+//   KARAOKE_CREATOR_SEPARATOR_MODEL (default htdemucs_ft)
+//   KARAOKE_CREATOR_FFMPEG    package encoder + frame sampler
+//                             (default ffmpeg)
 //   KARAOKE_CREATOR_TESSERACT OCR binary (default tesseract)
+//   KARAOKE_CREATOR_TOOLS_URL base URL of the optional Creator
+//                             tools container (docker compose
+//                             profile 'creator-tools'); when
+//                             set, tool probes and tool runs go
+//                             to that service instead of local
+//                             binaries. The app never holds
+//                             Docker daemon access.
+//   KARAOKE_CREATOR_INSTALL_MODE 'native' | 'docker' override
+//                             for install-mode detection
+//                             (default: docker when /.dockerenv
+//                             exists, else native)
 //   GENIUS_ACCESS_TOKEN       Genius API token (lyrics search
 //                             answers configured:false without)
 //   KARAOKE_GENIUS_API_BASE   Genius API base (tests)
+//   KARAOKE_LRCLIB_BASE       LRCLIB API base (tests)
 // A missing binary is a clear job error naming the tool,
 // never a silent failure.
 const { spawn, spawnSync } = require('child_process');
+const os = require('os');
 const CREATOR_YTDLP = process.env.KARAOKE_CREATOR_YTDLP || 'yt-dlp';
 const CREATOR_SEPARATOR = process.env.KARAOKE_CREATOR_SEPARATOR || 'demucs';
-const CREATOR_SEPARATOR_MODEL = process.env.KARAOKE_CREATOR_SEPARATOR_MODEL || 'htdemucs';
+const CREATOR_SEPARATOR_MODEL = process.env.KARAOKE_CREATOR_SEPARATOR_MODEL || 'htdemucs_ft';
+const CREATOR_MDX_BIN = process.env.KARAOKE_CREATOR_MDX_BIN || 'audio-separator';
+const CREATOR_MDX_MODEL = process.env.KARAOKE_CREATOR_MDX_MODEL || 'UVR-MDX-NET-Inst_HQ_3';
 const CREATOR_FFMPEG = process.env.KARAOKE_CREATOR_FFMPEG || 'ffmpeg';
 const CREATOR_TESSERACT = process.env.KARAOKE_CREATOR_TESSERACT || 'tesseract';
+const CREATOR_TOOLS_URL = String(process.env.KARAOKE_CREATOR_TOOLS_URL || '').replace(/\/+$/, '');
+function creatorDefaultEngine() {
+    return String(process.env.KARAOKE_CREATOR_ENGINE || '').toLowerCase() === 'demucs' ? 'demucs' : 'mdx';
+}
 const CREATOR_STEP_TIMEOUT_MS = 30 * 60 * 1000;
 // Jobs live in memory; their files live under the venue's
 // player data (players/<venueId>/creator-jobs/<jobId>/),
@@ -3392,6 +3418,9 @@ function creatorJobView(job) {
         hasSource: !!job.sourceFile,
         hasVideo: !!job.videoFile,
         hasInstrumental: !!job.instrumentalFile,
+        hasPackage: !!job.packageFile,
+        engine: job.engine || '',
+        packageNote: job.packageNote || null,
         vocalSkipped: !!job.vocalSkipped,
         autoSync: job.autoSync || null,
         createdAt: job.createdAt
@@ -3416,8 +3445,9 @@ function findCreatorJob(req, res, found) {
 // is not free, and the answer does not change minute to minute.
 const CREATOR_TOOL_DEFS = [
     { key: 'ytdlp', label: 'yt-dlp', bin: () => CREATOR_YTDLP, neededFor: 'audio extraction' },
-    { key: 'demucs', label: 'Demucs', bin: () => CREATOR_SEPARATOR, neededFor: 'vocal removal' },
-    { key: 'ffmpeg', label: 'ffmpeg', bin: () => CREATOR_FFMPEG, neededFor: 'video auto-sync frame sampling' },
+    { key: 'audioseparator', label: 'audio-separator', bin: () => CREATOR_MDX_BIN, neededFor: 'vocal removal (MDX engine, the default)' },
+    { key: 'demucs', label: 'Demucs', bin: () => CREATOR_SEPARATOR, neededFor: 'vocal removal (Demucs engine, best quality, slow)' },
+    { key: 'ffmpeg', label: 'ffmpeg', bin: () => CREATOR_FFMPEG, neededFor: 'Creator package encoding + video auto-sync frame sampling' },
     { key: 'tesseract', label: 'Tesseract', bin: () => CREATOR_TESSERACT, neededFor: 'video auto-sync OCR' }
 ];
 let creatorCapCache = null;
@@ -3437,12 +3467,238 @@ function creatorCapabilities() {
     creatorCapCache = { at: Date.now(), report };
     return report;
 }
+// --- Tool Dependencies (Creator spec, Dec 7 2026) -----------
+// The toolchain is NEVER installed automatically and never
+// folded into the app image. The capabilities report the
+// studio renders adds: the machine's measured system info,
+// the minimum-requirements check (floor: 4 GB RAM, 2 CPU
+// cores, 5 GB free disk), the install mode (native vs
+// docker), the tools-service state, and the Creator's
+// placement ('nav' or 'owner-settings' when the machine is
+// below the floor).
+function creatorSystemInfo() {
+    let diskFreeBytes = null, diskTotalBytes = null;
+    try {
+        const st = fs.statfsSync(playersRoot);
+        diskFreeBytes = Number(st.bavail) * Number(st.bsize);
+        diskTotalBytes = Number(st.blocks) * Number(st.bsize);
+    } catch (e) {}
+    const info = {
+        totalMemBytes: os.totalmem(),
+        freeMemBytes: os.freemem(),
+        cpuCount: os.cpus().length,
+        diskFreeBytes, diskTotalBytes
+    };
+    // Test hooks: a test machine cannot change its own RAM,
+    // so the requirements gate's below-minimum path is only
+    // exercisable with the measured values overridden.
+    const num = (v) => { const n = Number(v); return Number.isFinite(n) && n >= 0 ? n : null; };
+    const ram = num(process.env.KARAOKE_CREATOR_SYSTEM_RAM_BYTES);
+    if (ram !== null) info.totalMemBytes = ram;
+    const cpus = num(process.env.KARAOKE_CREATOR_SYSTEM_CPUS);
+    if (cpus !== null) info.cpuCount = cpus;
+    const disk = num(process.env.KARAOKE_CREATOR_SYSTEM_DISK_FREE_BYTES);
+    if (disk !== null) info.diskFreeBytes = disk;
+    return info;
+}
+function creatorInstallMode() {
+    const forced = String(process.env.KARAOKE_CREATOR_INSTALL_MODE || '').toLowerCase();
+    if (forced === 'docker' || forced === 'native') return forced;
+    try { if (fs.existsSync('/.dockerenv')) return 'docker'; } catch (e) {}
+    return 'native';
+}
+// The tools service (the optional creator-tools compose
+// container) answers the same capability shape; cached
+// briefly like the local probe, with a short timeout so a
+// down service never stalls the studio.
+let creatorToolsSvcCache = null;
+async function fetchToolsServiceCapabilities() {
+    if (!CREATOR_TOOLS_URL) return null;
+    if (creatorToolsSvcCache && Date.now() - creatorToolsSvcCache.at < 15 * 1000) return creatorToolsSvcCache.report;
+    let report = null;
+    try {
+        const opts = { headers: {} };
+        try { opts.signal = AbortSignal.timeout(1500); } catch (e) {}
+        const r = await fetch(CREATOR_TOOLS_URL + '/capabilities', opts);
+        if (r.ok) {
+            const j = await r.json();
+            if (j && Array.isArray(j.tools)) report = j;
+        }
+    } catch (e) {}
+    creatorToolsSvcCache = { at: Date.now(), report };
+    return report;
+}
+async function creatorCapabilitiesReport() {
+    const local = creatorCapabilities();
+    const system = creatorSystemInfo();
+    const requirements = Creator.checkRequirements(system);
+    let tools = local.tools, source = 'local';
+    const toolsService = { configured: !!CREATOR_TOOLS_URL, reachable: false };
+    if (CREATOR_TOOLS_URL) {
+        const remote = await fetchToolsServiceCapabilities();
+        if (remote) {
+            toolsService.reachable = true;
+            tools = CREATOR_TOOL_DEFS.map(d => {
+                const rt = remote.tools.find(t => t && t.key === d.key);
+                const lt = local.tools.find(t => t.key === d.key);
+                return rt
+                    ? { key: d.key, label: d.label, bin: lt ? lt.bin : d.bin(), available: !!rt.available, neededFor: d.neededFor, error: rt.error || null }
+                    : lt;
+            });
+            source = 'tools-service';
+        }
+    }
+    const missing = tools.filter(t => !t.available).map(t => t.label);
+    const byKey = {};
+    tools.forEach(t => { byKey[t.key] = t.available; });
+    return {
+        tools, ok: missing.length === 0, missing, checkedAt: new Date().toISOString(),
+        source, system, requirements,
+        placement: Creator.creatorPlacement(requirements),
+        installMode: creatorInstallMode(),
+        toolsService,
+        engines: {
+            default: creatorDefaultEngine(),
+            list: [
+                { key: 'mdx', label: 'MDX (audio-separator)', model: CREATOR_MDX_MODEL, available: !!byKey.audioseparator },
+                { key: 'demucs', label: 'Demucs (best quality, slow)', model: CREATOR_SEPARATOR_MODEL, available: !!byKey.demucs }
+            ]
+        }
+    };
+}
+// Native-install machinery: which pip is available decides the
+// plan (lib planToolInstall). Cached: the answer is stable.
+let creatorPipCache;
+function creatorPipKind() {
+    if (creatorPipCache !== undefined) return creatorPipCache;
+    creatorPipCache = null;
+    try {
+        const r = spawnSync('python3', ['-m', 'pip', '--version'], { timeout: 5000, windowsHide: true, stdio: 'ignore' });
+        if (r && !r.error && r.status === 0) creatorPipCache = 'python3';
+    } catch (e) {}
+    if (!creatorPipCache) {
+        try {
+            const r = spawnSync('pip3', ['--version'], { timeout: 5000, windowsHide: true, stdio: 'ignore' });
+            if (r && !r.error && r.status === 0) creatorPipCache = 'pip3';
+        } catch (e) {}
+    }
+    return creatorPipCache;
+}
+// The one install run's state. Progress lines land in `log`
+// and the studio polls them into its diagnostic log. Nothing
+// here runs until the owner presses Install AND the machine
+// has cleared the minimums (checked again server-side).
+let creatorInstall = null;
+function creatorInstallView() {
+    if (!creatorInstall) return null;
+    return {
+        running: creatorInstall.running,
+        ok: creatorInstall.ok,
+        error: creatorInstall.error || null,
+        manual: creatorInstall.manual || [],
+        log: creatorInstall.log.slice(-200),
+        startedAt: creatorInstall.startedAt,
+        finishedAt: creatorInstall.finishedAt || null
+    };
+}
+async function runCreatorInstall(steps) {
+    const state = creatorInstall;
+    const append = (line) => { state.log.push(String(line)); if (state.log.length > 500) state.log.splice(0, state.log.length - 500); };
+    for (const step of steps) {
+        if (step.kind === 'manual') {
+            append(step.label + ': manual step: ' + step.note);
+            state.manual.push(step.key);
+            continue;
+        }
+        append('Installing ' + step.label + ': ' + step.argv.join(' '));
+        const code = await new Promise((resolve) => {
+            let child;
+            try { child = spawn(step.argv[0], step.argv.slice(1), { windowsHide: true }); }
+            catch (e) { append(step.label + ' could not be started: ' + e.message); resolve(-1); return; }
+            state.child = child;
+            const cap = (buf) => String(buf).split(/\r?\n/).forEach(l => { if (l.trim()) append(l.trim().slice(0, 300)); });
+            child.stdout.on('data', cap);
+            child.stderr.on('data', cap);
+            child.on('error', (e) => { append(step.label + ' could not be started: ' + e.message); resolve(-1); });
+            child.on('close', (c) => resolve(c === null ? -1 : c));
+        });
+        state.child = null;
+        if (code !== 0) {
+            state.ok = false;
+            state.error = step.label + ' install failed (exit ' + code + '). See the log lines above.';
+            append(state.error);
+            state.running = false;
+            state.finishedAt = new Date().toISOString();
+            creatorCapCache = null;
+            return;
+        }
+        append(step.label + ' installed.');
+    }
+    state.ok = state.manual.length === 0;
+    if (state.manual.length) append('Some tools need a manual step (listed above); install those, then check again.');
+    state.running = false;
+    state.finishedAt = new Date().toISOString();
+    creatorCapCache = null;
+}
+// Tools-service execution: when KARAOKE_CREATOR_TOOLS_URL is
+// set, the five Creator tool binaries run inside the optional
+// creator-tools container (which shares this server's data
+// folder, so job paths resolve identically) instead of
+// locally. The app holds no Docker daemon access: it only
+// speaks HTTP to the service. Poll-based, honouring the job
+// cancellation flag like the local runner.
+const CREATOR_TOOL_BINS = () => [CREATOR_YTDLP, CREATOR_MDX_BIN, CREATOR_SEPARATOR, CREATOR_FFMPEG, CREATOR_TESSERACT];
+function toolsServiceOwns(bin) {
+    return !!CREATOR_TOOLS_URL && CREATOR_TOOL_BINS().includes(bin);
+}
+async function runCreatorToolRemote(job, label, bin, args, timeoutMs) {
+    const limit = timeoutMs || CREATOR_STEP_TIMEOUT_MS;
+    const started = Date.now();
+    let runId = null;
+    try {
+        const r = await fetch(CREATOR_TOOLS_URL + '/run', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ argv: [bin].concat(args) })
+        });
+        if (!r.ok) throw new Error('the tools service refused the run (' + r.status + ')');
+        const j = await r.json();
+        runId = j && j.id;
+        if (!runId) throw new Error('the tools service did not accept the run');
+    } catch (e) {
+        throw new Error(label + ' could not run: the Creator tools service at ' + CREATOR_TOOLS_URL + ' is not reachable (' + (e && e.message ? e.message : e) + '). Start the creator-tools container, or unset KARAOKE_CREATOR_TOOLS_URL to use local tools.');
+    }
+    for (;;) {
+        if (job && job.cancelled) {
+            try { await fetch(CREATOR_TOOLS_URL + '/run/' + encodeURIComponent(runId) + '/cancel', { method: 'POST' }); } catch (e) {}
+            throw new Error(label + ' was cancelled.');
+        }
+        if (Date.now() - started > limit) {
+            try { await fetch(CREATOR_TOOLS_URL + '/run/' + encodeURIComponent(runId) + '/cancel', { method: 'POST' }); } catch (e) {}
+            throw new Error(label + ' timed out after ' + Math.round(limit / 60000) + ' minutes.');
+        }
+        await new Promise(r => setTimeout(r, 400));
+        let st;
+        try {
+            const r = await fetch(CREATOR_TOOLS_URL + '/run/' + encodeURIComponent(runId));
+            if (!r.ok) continue;
+            st = await r.json();
+        } catch (e) { continue; }
+        if (job) job.updatedAt = Date.now();
+        if (st && st.state === 'done') {
+            if (st.exitCode === 0) return { stdout: st.stdout || '', stderr: st.stderr || '' };
+            const tail = String(st.stderr || '').trim().split('\n').slice(-3).join(' ').slice(0, 400);
+            throw new Error(label + ' failed (exit ' + st.exitCode + ')' + (tail ? ': ' + tail : ''));
+        }
+    }
+}
 // Run one external tool for a job step. Resolves with
 // { stdout, stderr } on exit 0; rejects with an Error whose
 // message names the tool when it is missing (ENOENT), times
 // out, or exits non-zero (with the tail of its stderr, which
 // is where these tools explain themselves).
 function runCreatorTool(job, label, bin, args, timeoutMs) {
+    if (toolsServiceOwns(bin)) return runCreatorToolRemote(job, label, bin, args, timeoutMs);
     return new Promise((resolve, reject) => {
         let child;
         try {
@@ -3497,11 +3753,23 @@ async function runCreatorExtraction(job) {
         '-x', '--audio-format', 'mp3', '--keep-video', '--no-playlist',
         '--print-json', '-o', path.join(dir, 'source.%(ext)s'), job.url
     ]);
-    let meta = null;
+    // yt-dlp can print more than one JSON object (one per
+    // format/playlist stage): merge them, first non-empty
+    // value per field wins, so the structured artist/track
+    // fields survive whichever line carried them. The first
+    // Creator use prefilled NOTHING because only the last
+    // line was kept and the guesser never saw the structured
+    // fields; guessFromVideoInfo prefers them now.
+    const meta = {};
     for (const line of out.stdout.split('\n')) {
         const t = line.trim();
         if (!t.startsWith('{')) continue;
-        try { meta = JSON.parse(t); } catch (e) {}
+        try {
+            const parsed = JSON.parse(t);
+            for (const key of ['title', 'uploader', 'channel', 'artist', 'track']) {
+                if ((meta[key] === undefined || meta[key] === '') && parsed[key]) meta[key] = parsed[key];
+            }
+        } catch (e) {}
     }
     const files = fs.readdirSync(dir);
     const mp3 = files.find(f => /^source\..+\.mp3$/i.test(f)) || files.find(f => f.toLowerCase() === 'source.mp3');
@@ -3509,27 +3777,90 @@ async function runCreatorExtraction(job) {
     job.sourceFile = mp3;
     const video = files.find(f => /^source\./i.test(f) && !/\.mp3$/i.test(f) && !/\.(json|part|ytdl|webp|jpg|png)$/i.test(f));
     if (video) job.videoFile = video;
-    if (meta) {
-        const guess = Creator.guessArtistTitle(meta.title || '', meta.uploader || meta.channel || '');
+    if (meta.title || meta.artist || meta.track) {
+        const guess = Creator.guessFromVideoInfo(meta);
         job.artist = guess.artist;
         job.title = guess.title;
         job.videoTitle = String(meta.title || '').slice(0, 300);
     }
 }
-// Separation: Demucs two-stems (vocals / no_vocals), the
-// best-quality stock model by default. Output lands at
-// stems/<model>/<source base>/no_vocals.mp3.
+// Separation engines (Creator spec, Dec 7 2026): MDX
+// (UVR-MDX-NET-Inst_HQ_3 via audio-separator) is the DEFAULT:
+// minutes per song and a fraction of Demucs' memory, which
+// matters on small servers. Demucs htdemucs_ft stays
+// selectable as the slow best-quality option. ONE separation
+// runs at a time across all jobs (creatorSeparationJobId):
+// these tools eat every core and most of the RAM they can
+// see, so two at once would starve the show server.
+let creatorSeparationJobId = null;
 async function runCreatorSeparation(job) {
     const dir = creatorJobDir(job.venueId, job.id);
     const src = path.join(dir, job.sourceFile);
-    await runCreatorTool(job, 'Demucs', CREATOR_SEPARATOR, [
-        '--two-stems=vocals', '-n', CREATOR_SEPARATOR_MODEL, '--mp3',
-        '-o', path.join(dir, 'stems'), src
-    ]);
-    const base = job.sourceFile.replace(/\.[^.]+$/, '');
-    const candidate = path.join(dir, 'stems', CREATOR_SEPARATOR_MODEL, base, 'no_vocals.mp3');
-    if (!fs.existsSync(candidate)) throw new Error('Demucs finished but produced no instrumental file.');
-    job.instrumentalFile = path.relative(dir, candidate);
+    const engine = job.engine === 'demucs' ? 'demucs' : 'mdx';
+    if (engine === 'demucs') {
+        await runCreatorTool(job, 'Demucs', CREATOR_SEPARATOR, [
+            '--two-stems=vocals', '-n', CREATOR_SEPARATOR_MODEL, '--mp3',
+            '-o', path.join(dir, 'stems'), src
+        ]);
+        const base = job.sourceFile.replace(/\.[^.]+$/, '');
+        const candidate = path.join(dir, 'stems', CREATOR_SEPARATOR_MODEL, base, 'no_vocals.mp3');
+        if (!fs.existsSync(candidate)) throw new Error('Demucs finished but produced no instrumental file.');
+        job.instrumentalFile = path.relative(dir, candidate);
+    } else {
+        const outDir = path.join(dir, 'mdx');
+        fs.mkdirSync(outDir, { recursive: true });
+        const modelFile = CREATOR_MDX_MODEL.endsWith('.ckpt') ? CREATOR_MDX_MODEL : CREATOR_MDX_MODEL + '.ckpt';
+        await runCreatorTool(job, 'audio-separator', CREATOR_MDX_BIN, [
+            src, '--model_filename', modelFile,
+            '--output_format', 'MP3', '--output_dir', outDir
+        ]);
+        // audio-separator writes "<base>_(Instrumental)_<model>.mp3"
+        // next to (in) the output dir; find the instrumental
+        // by name, never by guessing a fixed path.
+        const files = fs.readdirSync(outDir).filter(f => /\.mp3$/i.test(f));
+        const inst = files.find(f => /instrumental/i.test(f))
+            || files.find(f => !/vocal/i.test(f))
+            || files[0];
+        if (!inst) throw new Error('audio-separator finished but produced no instrumental file.');
+        job.instrumentalFile = path.relative(dir, path.join(outDir, inst));
+    }
+    await packageInstrumental(job);
+}
+// The package audio: the instrumental re-encoded to a
+// 128 kbps MP3 (the .cdg package's audio half, Creator
+// spec). A missing or failing ffmpeg never fails the job:
+// the package falls back to the instrumental as-is and the
+// job view carries the note, so the studio can say so.
+async function packageInstrumental(job) {
+    const dir = creatorJobDir(job.venueId, job.id);
+    if (!job.instrumentalFile) return;
+    const src = path.join(dir, job.instrumentalFile);
+    const dest = path.join(dir, 'package.mp3');
+    try {
+        await runCreatorTool(job, 'ffmpeg', CREATOR_FFMPEG, [
+            '-y', '-i', src, '-codec:a', 'libmp3lame', '-b:a', '128k', dest
+        ]);
+        job.packageFile = 'package.mp3';
+        job.packageNote = null;
+    } catch (e) {
+        job.packageFile = job.instrumentalFile;
+        job.packageNote = 'ffmpeg could not encode the 128 kbps package audio (' + (e && e.message ? e.message : e) + '); the package will carry the instrumental as-is.';
+    }
+}
+// Skip-vocals jobs package in the background: the response
+// contract stays the synchronous instrumental-ready the
+// studio already handles, and the package catches up.
+function runCreatorPackageStep(job) {
+    if (job.step) return;
+    job.step = 'package';
+    packageInstrumental(job).then(() => {
+        job.step = '';
+        job.updatedAt = Date.now();
+    }).catch(() => {
+        job.step = '';
+        job.packageFile = job.instrumentalFile || '';
+        job.updatedAt = Date.now();
+    });
 }
 // Run a job step in the background, landing the job in
 // 'error' with the tool's own message when it fails. The
@@ -3552,10 +3883,47 @@ function runCreatorStep(job, step, status, fn) {
         job.error = e && e.message ? e.message : String(e);
     });
 }
-app.get('/api/admin/venues/:id/creator/capabilities', requireAdmin, (req, res) => {
+app.get('/api/admin/venues/:id/creator/capabilities', requireAdmin, async (req, res) => {
     const found = ownPlayerVenue(req, res);
     if (!found) return;
-    res.json({ success: true, capabilities: creatorCapabilities() });
+    res.json({ success: true, capabilities: await creatorCapabilitiesReport() });
+});
+// Tool install (owner only): NEVER automatic. The studio
+// shows the requirements check first; this endpoint checks
+// AGAIN server-side, refuses on a Docker install (the tools
+// live in the separate creator-tools container there, which
+// the operator starts once), and runs the plan in the
+// background with the log the studio polls.
+app.post('/api/admin/venues/:id/creator/tools/install', requireAdmin, requireOwner, (req, res) => {
+    const found = ownPlayerVenue(req, res);
+    if (!found) return;
+    if (creatorInstallMode() === 'docker') {
+        return res.status(400).json({ error: 'This is a Docker install: the Creator tools live in the separate creator-tools container. Start it once with: docker compose --profile creator-tools up -d, then check again. The app never installs tools inside its own container.' });
+    }
+    const requirements = Creator.checkRequirements(creatorSystemInfo());
+    if (!requirements.meetsMinimums) {
+        return res.status(400).json({ error: 'This machine does not meet the Creator minimum requirements, so the tools were not installed. ' + Creator.requirementsSummary(requirements), requirements });
+    }
+    if (creatorInstall && creatorInstall.running) {
+        return res.status(409).json({ error: 'A Creator tool install is already running.' });
+    }
+    const missing = creatorCapabilities().tools.filter(t => !t.available).map(t => t.key);
+    if (!missing.length) return res.json({ success: true, install: null, message: 'All Creator tools are already installed.' });
+    const steps = Creator.planToolInstall(missing, {
+        isRoot: typeof process.getuid === 'function' ? process.getuid() === 0 : false,
+        pip: creatorPipKind()
+    });
+    creatorInstall = {
+        running: true, ok: null, error: null, manual: [], log: [],
+        startedAt: new Date().toISOString(), finishedAt: null, child: null
+    };
+    runCreatorInstall(steps);
+    res.json({ success: true, install: creatorInstallView() });
+});
+app.get('/api/admin/venues/:id/creator/tools/install', requireAdmin, requireOwner, (req, res) => {
+    const found = ownPlayerVenue(req, res);
+    if (!found) return;
+    res.json({ success: true, install: creatorInstallView() });
 });
 app.post('/api/admin/venues/:id/creator/jobs', requireAdmin, (req, res) => {
     const found = ownPlayerVenue(req, res);
@@ -3570,6 +3938,7 @@ app.post('/api/admin/venues/:id/creator/jobs', requireAdmin, (req, res) => {
         status: 'extracting', step: 'extract', error: null,
         artist: '', title: '', videoTitle: '',
         sourceFile: '', videoFile: '', instrumentalFile: '',
+        packageFile: '', packageNote: null, engine: '',
         vocalSkipped: false,
         child: null, cancelled: false, updatedAt: Date.now(),
         createdAt: new Date().toISOString()
@@ -3597,8 +3966,17 @@ app.post('/api/admin/venues/:id/creator/jobs/:jobId/remove-vocals', requireAdmin
     if (!job) return;
     if (!job.sourceFile) return res.status(400).json({ error: 'The audio has not been extracted yet.' });
     if (job.step) return res.status(409).json({ error: 'A Creator step is already running for this job.' });
+    if (creatorSeparationJobId && creatorSeparationJobId !== job.id) {
+        return res.status(409).json({ error: 'Another Creator job is already separating. Vocal removal runs one job at a time.' });
+    }
+    const engine = String((req.body && req.body.engine) || '').toLowerCase();
+    job.engine = engine === 'demucs' || engine === 'mdx' ? engine : creatorDefaultEngine();
     job.vocalSkipped = false;
-    runCreatorStep(job, 'separate', 'separating', runCreatorSeparation);
+    runCreatorStep(job, 'separate', 'separating', async (j) => {
+        creatorSeparationJobId = j.id;
+        try { await runCreatorSeparation(j); }
+        finally { if (creatorSeparationJobId === j.id) creatorSeparationJobId = null; }
+    });
     res.json({ success: true, job: creatorJobView(job) });
 });
 // Skip vocal removal: the source is already a karaoke track,
@@ -3616,6 +3994,7 @@ app.post('/api/admin/venues/:id/creator/jobs/:jobId/skip-vocals', requireAdmin, 
     job.status = 'instrumental-ready';
     job.error = null;
     res.json({ success: true, job: creatorJobView(job) });
+    runCreatorPackageStep(job);
 });
 // Video auto-sync (PR 3 of the Creator stack): for a source
 // that is already a karaoke track, sample frames from the
@@ -3677,7 +4056,9 @@ app.get('/api/admin/venues/:id/creator/jobs/:jobId/file/:kind', requireAdmin, (r
     const job = findCreatorJob(req, res, found);
     if (!job) return;
     const kind = String(req.params.kind || '');
-    const rel = kind === 'source' ? job.sourceFile : kind === 'instrumental' ? job.instrumentalFile : '';
+    const rel = kind === 'source' ? job.sourceFile
+        : kind === 'instrumental' ? job.instrumentalFile
+        : kind === 'package' ? (job.packageFile || job.instrumentalFile) : '';
     if (!rel) return res.status(404).json({ error: 'That file is not ready yet.' });
     const file = path.join(creatorJobDir(job.venueId, job.id), rel);
     if (!fs.existsSync(file)) return res.status(404).json({ error: 'That file is not ready yet.' });
@@ -3743,23 +4124,29 @@ app.post('/api/admin/venues/:id/creator/genius/lyrics', requireAdmin, async (req
         res.status(502).json({ error: 'The Genius page could not be reached. Paste the lyrics instead.' });
     }
 });
-// The lyrics import chain (Bruce amendment, Dec 6 2026):
-// the import must NOT depend on a Genius token existing.
-// Sources run in order and the first usable lyrics win:
-//   1. Genius API (only when GENIUS_ACCESS_TOKEN is set):
+// The lyrics import chain (Bruce amendment, Dec 6 2026;
+// LRCLIB first since Dec 7 2026): the import must NOT depend
+// on a Genius token existing, and the Genius API never
+// returns lyrics TEXT (metadata only), so the first build's
+// chain returned nothing for a very popular song. Sources
+// run in order and the first usable lyrics win:
+//   1. LRCLIB (keyless): /api/get by artist/track, then
+//      /api/search. It returns the plain lyrics directly.
+//   2. Genius API (only when GENIUS_ACCESS_TOKEN is set):
 //      search, then extract from the top hit's song page.
-//   2. Token-free web search (the default): DuckDuckGo's
-//      HTML endpoint for "<artist> <title> lyrics", known
-//      lyrics pages preferred, up to three candidates
-//      fetched and extracted before giving up. Genius pages
-//      are directly fetchable once the URL is known, token
-//      or not, so this often lands on Genius anyway.
-//   3. lyrics.ovh, the no-key API, by artist/title.
+//   3. Token-free web search: DuckDuckGo's HTML endpoint
+//      for "<artist> <title> lyrics", known lyrics pages
+//      preferred, up to three candidates fetched and
+//      extracted before giving up. Genius pages are
+//      directly fetchable once the URL is known, token or
+//      not, so this often lands on Genius anyway.
+//   4. lyrics.ovh, the no-key API, by artist/title.
 // Every source failing answers 502 with what was tried; the
 // studio then falls back to pasting, so the flow never
 // dead-ends on a missing token and no setup is required.
-// KARAOKE_LYRICS_SEARCH_BASE / KARAOKE_LYRICS_OVH_BASE
-// override the endpoints (deployments and tests).
+// KARAOKE_LRCLIB_BASE / KARAOKE_LYRICS_SEARCH_BASE /
+// KARAOKE_LYRICS_OVH_BASE override the endpoints
+// (deployments and tests).
 function lyricsFetchOpts(headers) {
     const opts = { headers: headers || {} };
     try { opts.signal = AbortSignal.timeout(15000); } catch (e) {}
@@ -3778,6 +4165,27 @@ async function fetchLyricsChain(artist, title) {
     const tried = [];
     const q = (artist + ' ' + title).trim();
     const ua = { 'User-Agent': 'Mozilla/5.0 (karaoke-request Creator)' };
+    tried.push('lrclib');
+    try {
+        const lrclibBase = String(process.env.KARAOKE_LRCLIB_BASE || 'https://lrclib.net').replace(/\/+$/, '');
+        const getUrl = lrclibBase + '/api/get?artist_name=' + encodeURIComponent(artist) + '&track_name=' + encodeURIComponent(title);
+        const r = await fetch(getUrl, lyricsFetchOpts(ua));
+        if (r.ok) {
+            const lyrics = Creator.parseLrclibLyrics(await r.json().catch(() => null));
+            if (Creator.lyricsUsable(lyrics)) {
+                return { lyrics, source: 'lrclib', sourceUrl: '', tried };
+            }
+        }
+        const searchUrl = lrclibBase + '/api/search?track_name=' + encodeURIComponent(title)
+            + (artist ? '&artist_name=' + encodeURIComponent(artist) : '');
+        const r2 = await fetch(searchUrl, lyricsFetchOpts(ua));
+        if (r2.ok) {
+            const lyrics = Creator.parseLrclibLyrics(await r2.json().catch(() => null));
+            if (Creator.lyricsUsable(lyrics)) {
+                return { lyrics, source: 'lrclib', sourceUrl: '', tried };
+            }
+        }
+    } catch (e) {}
     if (geniusConfigured()) {
         tried.push('genius-api');
         try {
