@@ -3479,8 +3479,12 @@ function loadLog(event, detail) {
 // against the wall clock from tick() and from the hidden-tab
 // interval, and logs a "playback stall" line with the stall
 // size, the song position, and the most recent logged activity
-// whenever the drift grows past the threshold, so the next
-// gap is attributable from the log alone. Sampling is two
+// whenever the lib confirms a stall episode (sustained drift
+// growth, or softer growth corroborated by a recent long
+// task; lib/stallwatch.js has the full retune note: the
+// position it samples is the filter's ingestion position,
+// which advances in ~371 ms chunks, so a per-sample drift
+// rule fired on healthy playback). Sampling is two
 // clock reads and a compare; the watch never touches the
 // audio path itself.
 //
@@ -3496,7 +3500,15 @@ function loadLog(event, detail) {
 // roll-up since the last stall, tab visibility/focus, and
 // the AudioContext state and clock; see stallContextText).
 let lastPlayerActivity = null;
-const stallWatch = StallWatchLib ? StallWatchLib.create({ thresholdMs: 100 }) : null;
+// Retuned Dec 7, 2026 (the v3.9.78 flood): the lib's
+// defaults govern (250 ms of drift growth, reported only
+// when a long task or an analyser digital-zero gap confirms
+// the episode; drift alone never logs, at any size); see
+// lib/stallwatch.js for why a bare 100 ms per-sample rule
+// fired on the SoundTouch ingestion pattern itself, and why
+// the session recording ruled even the 483 ms spike an
+// artifact (no audio dip at its moment).
+const stallWatch = StallWatchLib ? StallWatchLib.create({}) : null;
 let stallWatchArmedFor = null; // the current-track object the watch is baselined on
 
 // --- long-task roll-up (stall-log enrichment, Dec 7, 2026) --
@@ -3516,6 +3528,30 @@ let stallWatchArmedFor = null; // the current-track object the watch is baseline
 // a web page and are deliberately not approximated here.
 const longTaskRollup = { count: 0, totalMs: 0, maxMs: 0 };
 let longTaskWatchLive = false;
+// The stall watch's long-task corroboration hint: the
+// longest long task observed since the watch last reported
+// (takeLongTaskRollup resets it with the roll-up) or was
+// re-armed on a new track. A task from an earlier track, or
+// from before the last stall line, cannot corroborate a new
+// episode; a task at any point in the current track's watch
+// lifetime can, because the episode it confirms is on this
+// track's watch too.
+let longTaskHintMaxMs = 0;
+
+// The stall watch's audio-gap corroboration: the current
+// unbroken run of SAMPLE-EXACT digital zero at the analyser
+// (RMS exactly 0: every byte at the centre value), measured
+// in samplePlaybackStall, and only after this track has been
+// heard making sound. A starved ScriptProcessor outputs
+// exact zeros; a quiet musical passage does not (Walking In
+// Memphis's -67 dB breaks in the Dec 7 recording are smooth
+// decays, never sample-exact zero across a whole buffer),
+// and the silent header does not count because nothing has
+// been heard yet. This is the one in-page signal that is
+// independent of the position/drift math.
+let stallGapTrack = null;
+let stallGapHeard = false;
+let stallZeroSinceMs = 0;
 
 function initLongTaskWatch() {
     if (longTaskWatchLive) return;
@@ -3528,6 +3564,7 @@ function initLongTaskWatch() {
                     longTaskRollup.count++;
                     longTaskRollup.totalMs += d;
                     if (d > longTaskRollup.maxMs) longTaskRollup.maxMs = d;
+                    if (d > longTaskHintMaxMs) longTaskHintMaxMs = d;
                 }
             } catch (e) {}
         });
@@ -3537,7 +3574,9 @@ function initLongTaskWatch() {
 }
 
 // Snapshot the roll-up and reset it: the next stall line
-// reports only what happens after this one.
+// reports only what happens after this one. The
+// corroboration hint resets with it, so a task that
+// confirmed one line cannot also confirm the next.
 function takeLongTaskRollup() {
     const snap = {
         live: longTaskWatchLive,
@@ -3548,6 +3587,7 @@ function takeLongTaskRollup() {
     longTaskRollup.count = 0;
     longTaskRollup.totalMs = 0;
     longTaskRollup.maxMs = 0;
+    longTaskHintMaxMs = 0;
     return snap;
 }
 
@@ -3594,13 +3634,38 @@ function samplePlaybackStall() {
     if (!state.playing || !c || !c.audioBuffer || isFillerCurrent()) {
         stallWatch.reset();
         stallWatchArmedFor = null;
+        longTaskHintMaxMs = 0;
         return;
     }
     if (stallWatchArmedFor !== c) {
         stallWatch.reset();
         stallWatchArmedFor = c;
+        longTaskHintMaxMs = 0;
     }
-    const hit = stallWatch.sample(performance.now(), currentPosition() * 1000);
+    // Audio-gap corroboration (see stallGapTrack above):
+    // the current unbroken run of sample-exact digital zero
+    // at the analyser, counted only once this track has been
+    // heard sounding. No analyser (or a non-zero reading)
+    // means no gap evidence, never invented evidence.
+    let audioGapMs = 0;
+    if (stallGapTrack !== c) {
+        stallGapTrack = c;
+        stallGapHeard = false;
+        stallZeroSinceMs = 0;
+    }
+    const rms = analyserRms();
+    if (rms !== null) {
+        if (rms > 0) {
+            stallGapHeard = true;
+            stallZeroSinceMs = 0;
+        } else if (stallGapHeard) {
+            const nowMs = performance.now();
+            if (!stallZeroSinceMs) stallZeroSinceMs = nowMs;
+            audioGapMs = nowMs - stallZeroSinceMs;
+        }
+    }
+    const hit = stallWatch.sample(performance.now(), currentPosition() * 1000,
+        { longTaskMaxMs: longTaskHintMaxMs, audioGapMs });
     if (!hit) return;
     const posSec = currentPosition();
     const act = lastPlayerActivity;
@@ -3632,6 +3697,7 @@ function samplePlaybackStall() {
     }
     loadLog('playback stall',
         'stallMs=' + Math.round(hit.stallMs) +
+        '; confirmedBy=' + (hit.confirmedBy || 'long task') +
         '; position=' + posSec.toFixed(1) + 's' +
         '; track=' + (c.artist ? c.artist + ' - ' : '') + c.title +
         '; last activity: ' + actText +
@@ -4221,6 +4287,7 @@ async function loadTrackLoad(item, autoplay, depth, fadeInMs, fadeOutMs, gen) {
         }
     } catch (e) {
         releaseLoadingQueue(gen, item.queueId);
+        releaseTrackBlobUrls(current);
         loadLog('load failed', e && e.message ? e.message : String(e));
         setStatus('Could not load track: ' + e.message);
         return false;
@@ -4231,6 +4298,7 @@ async function loadTrackLoad(item, autoplay, depth, fadeInMs, fadeOutMs, gen) {
     // the track that load is putting on stage.
     if (gen !== loadGeneration) {
         releaseLoadingQueue(gen, item.queueId);
+        releaseTrackBlobUrls(current);
         loadLog('load superseded', 'a newer load replaced this one before it finished');
         return false;
     }
@@ -4388,6 +4456,8 @@ async function loadManualFiles(fileList) {
             }
         }
     } catch (e) {
+        releaseTrackBlobUrls(current);
+        releaseTrackBlobUrls(local);
         setStatus('Could not load file: ' + e.message);
         return false;
     }
@@ -5060,6 +5130,39 @@ function finishLoad(current, autoplay) {
         if (libTrack) maybeAnalyseTrack(libTrack, current.audioBuffer);
     }
     return true;
+}
+
+// Release one track object's blob URLs (revoke + untrack).
+// The heap audit behind the stall retune (Dec 7, 2026) found
+// the player's one clear per-load retention: a load that
+// FAILED after building its blob URLs (a decode error), or
+// was SUPERSEDED at the generation check, never reached
+// finishLoad, so its URLs, and the Blob byte copies behind
+// them (the inflated mp3 + cdg bytes, several MB per zip
+// track), stayed registered in state.blobUrls until the next
+// successful load happened to revoke them. A run of failed
+// or superseded loads accumulated them. The failed and
+// superseded exits now release the load's own URLs at once.
+// (The audit's other findings: state.current is replaced
+// wholesale at finishLoad and its pipeline node is
+// disconnected in stopNode; warmCache is a single slot,
+// consumed or replaced, never a list; the filler deck and
+// its pre-load are single slots the same way; inflightLoads
+// deletes in its finally; the handle caches hold handles,
+// not bytes; the CDG decoder is one fixed-size buffer set
+// reused for every track. No per-track accumulation was
+// found in those paths.)
+function releaseTrackBlobUrls(holder) {
+    if (!holder) return;
+    const urls = [holder.audioUrl, holder.cdgUrl, holder.videoUrl].filter(Boolean);
+    if (!urls.length) return;
+    for (const url of urls) {
+        try { URL.revokeObjectURL(url); } catch (e) {}
+    }
+    state.blobUrls = state.blobUrls.filter(u => urls.indexOf(u) === -1);
+    holder.audioUrl = null;
+    holder.cdgUrl = null;
+    holder.videoUrl = null;
 }
 
 // Revoke every blob URL except the ones the new current track
@@ -10764,6 +10867,7 @@ async function init() {
         adoptOrDeferLibraryUpserts, flushDeferredLibraryUpserts,
         getDeferredLibraryUpserts: () => deferredLibraryUpserts.slice(),
         samplePlaybackStall, getStallWatch: () => stallWatch,
+        releaseTrackBlobUrls,
         // v3.9.29: silence / dead-air cutover.
         checkSilenceCutover, onSilenceCutover, fillerLooksStartable,
         // Trailing-silence onset transition (lib/audioend.js).

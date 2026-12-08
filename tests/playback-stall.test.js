@@ -49,24 +49,129 @@ test('stall watch: processor-quantum jitter never fires', () => {
     }
 });
 
-test('stall watch: a 160 ms freeze fires once, sized right', () => {
+test('stall watch: an uncorroborated 160 ms freeze does not fire (the retune)', () => {
+    // Pre-retune this fired: 160 ms of drift growth in one
+    // sample was over the old 100 ms threshold. It is exactly
+    // the size the SoundTouch ingestion pattern produces on
+    // healthy playback (see the burst test below), so the
+    // retuned watch drops it: no corroboration, and nowhere
+    // near the sustained-drift threshold.
     const w = StallWatch.create({ thresholdMs: 100 });
     assert.strictEqual(w.sample(0, 0), null);
     assert.strictEqual(w.sample(100, 100), null);
     assert.strictEqual(w.sample(200, 200), null);
-    // 200 ms of wall time, only 40 ms of position consumed:
-    // a 160 ms freeze inside this window.
-    const hit = w.sample(400, 240);
-    assert.ok(hit, 'the freeze must fire');
-    assert.strictEqual(Math.round(hit.stallMs), 160);
-    // Playback resumes from where it froze: the drift stays
-    // stepped up but does not grow, so no second report.
+    assert.strictEqual(w.sample(400, 240), null, 'a lone 160 ms growth is not evidence any more');
     assert.strictEqual(w.sample(500, 340), null);
     assert.strictEqual(w.sample(600, 440), null);
-    // A second, separate freeze fires again.
-    const hit2 = w.sample(800, 480);
-    assert.ok(hit2, 'the second freeze must fire');
-    assert.strictEqual(Math.round(hit2.stallMs), 160);
+});
+
+test('stall watch: a corroborated 300 ms freeze fires once, sized right', () => {
+    // A 300 ms freeze whose window holds a 300 ms long task:
+    // the soft threshold (250 ms) plus corroboration confirms
+    // it. Sampled densely (50 ms), the growth accumulates
+    // inside one episode and fires once.
+    const w = StallWatch.create({});
+    const hint = { longTaskMaxMs: 300 };
+    assert.strictEqual(w.sample(0, 0, hint), null);
+    let hits = 0;
+    let lastHit = null;
+    for (let t = 50; t <= 1000; t += 50) {
+        const pos = t <= 200 ? t : 200; // frozen at 200 from t=200 to t=500 (300 ms)
+        const p = t <= 500 ? pos : 200 + (t - 500);
+        const hit = w.sample(t, p, hint);
+        if (hit) { hits++; lastHit = hit; }
+    }
+    assert.strictEqual(hits, 1, 'exactly one report for the freeze');
+    assert.ok(lastHit.stallMs >= 250 && lastHit.stallMs <= 300, 'sized at the growth, got ' + lastHit.stallMs);
+    assert.strictEqual(lastHit.corroborated, true);
+});
+
+test('stall watch: a sustained freeze with NO corroboration never fires, at any length', () => {
+    // The recording evidence (Dec 7, 2026): even the 483 ms
+    // spike had no audio dip, so drift alone is never
+    // evidence. A 1000 ms position freeze with neither a
+    // long task nor an audio gap behind it logs nothing.
+    const w = StallWatch.create({});
+    w.sample(0, 0);
+    let hits = 0;
+    for (let t = 100; t <= 2000; t += 100) {
+        const pos = t <= 500 ? t : 500; // frozen at 500 for t in (500, 1500]
+        const p = t <= 1500 ? pos : 500 + (t - 1500);
+        if (w.sample(t, p)) hits++;
+    }
+    assert.strictEqual(hits, 0, 'uncorroborated drift must stay silent');
+});
+
+test('stall watch: an audio-gap-corroborated freeze fires per threshold of growth, not per sample', () => {
+    // The same 1000 ms freeze, now confirmed by the
+    // analyser's digital-zero gap: it logs once per 250 ms
+    // threshold of new growth (three reports as the growth
+    // crosses 300/600/900 at this sampling), not per sample.
+    const w = StallWatch.create({});
+    const hint = { audioGapMs: 600 };
+    w.sample(0, 0, hint);
+    let hits = 0;
+    for (let t = 100; t <= 2000; t += 100) {
+        const pos = t <= 500 ? t : 500;
+        const p = t <= 1500 ? pos : 500 + (t - 1500);
+        if (w.sample(t, p, hint)) hits++;
+    }
+    assert.strictEqual(hits, 3, 'three coalesced reports for a confirmed 1000 ms freeze, got ' + hits);
+});
+
+test('stall watch: the 483 ms shape fires only with corroboration', () => {
+    // The live session's largest spike: between two samples
+    // 483 ms of wall passed and the position did not keep
+    // up. Bruce's recording shows the audio never dipped at
+    // that moment, so on drift alone the retuned watch stays
+    // silent; with a long task behind the window it reports
+    // at its true size at once.
+    const w = StallWatch.create({});
+    w.sample(0, 0);
+    w.sample(100, 100);
+    assert.strictEqual(w.sample(583, 100), null, '483 ms of drift alone is not evidence');
+    const w2 = StallWatch.create({});
+    w2.sample(0, 0);
+    w2.sample(100, 100);
+    const hit = w2.sample(583, 100, { longTaskMaxMs: 400 });
+    assert.ok(hit, 'a corroborated blocked window must fire');
+    assert.strictEqual(Math.round(hit.stallMs), 483);
+    assert.strictEqual(hit.confirmedBy, 'long task');
+    // Playback resumes in lockstep: no second report.
+    assert.strictEqual(w2.sample(683, 200, { longTaskMaxMs: 400 }), null);
+});
+
+test('stall watch: the SoundTouch ingestion burst pattern never fires, at any sample rate', () => {
+    // THE v3.9.78 FLOOD, replayed. The vendored SoundTouch
+    // filter ingests source in chunks of up to 16384 frames
+    // (fillOutputBuffer): measured against the real vendor
+    // code, sourcePosition jumps exactly 16384 frames
+    // (371.5 ms at 44.1 kHz) on audio callbacks 0, 2, 6, 10,
+    // ... and sits still for the 3 callbacks (~279 ms) in
+    // between, while the audible output advances in real
+    // time. Feed that exact ingestion pattern, sampled at
+    // every cadence the player uses (rAF on a fast machine,
+    // the heavy ~125 ms tick of the show machine, the 250 ms
+    // and 500 ms interval cadences): the old 100 ms rule
+    // fired per sample at 125 ms; the retuned watch must
+    // stay silent for a full 65 s song at every cadence.
+    const CB_MS = 4096 / 44.1; // one audio callback, ms
+    const jumpAt = (cb) => cb === 0 || (cb >= 2 && (cb - 2) % 4 === 0);
+    function ingestionPosAt(wallMs) {
+        let pos = 0;
+        for (let cb = 0; cb * CB_MS <= wallMs; cb++) {
+            if (jumpAt(cb)) pos += 16384 / 44.1;
+        }
+        return pos;
+    }
+    for (const interval of [16.7, 100, 125, 250, 500]) {
+        const w = StallWatch.create({});
+        let fires = 0;
+        for (let t = 0; t <= 65000; t += interval) {
+            if (w.sample(t, ingestionPosAt(t))) fires++;
+        }
+        assert.strictEqual(fires, 0, 'no stall lines at a ' + interval + ' ms sample interval, got ' + fires);
+    }
 });
 
 test('stall watch: a sub-threshold freeze does not fire', () => {
@@ -87,10 +192,12 @@ test('stall watch: seeks re-base silently', () => {
     // Seek 20 s back: the position moves backwards.
     assert.strictEqual(w.sample(400, 10300), null);
     assert.strictEqual(w.sample(500, 10400), null);
-    // And a genuine freeze after the seeks still fires.
-    const hit = w.sample(700, 10450);
+    // And a genuine corroborated freeze after the seeks
+    // still fires (500 ms of wall, 50 ms of position, with a
+    // long task in the window).
+    const hit = w.sample(1000, 10450, { longTaskMaxMs: 300 });
     assert.ok(hit, 'a freeze after a seek must still fire');
-    assert.strictEqual(Math.round(hit.stallMs), 150);
+    assert.strictEqual(Math.round(hit.stallMs), 450);
 });
 
 test('stall watch: reset re-baselines', () => {
@@ -165,6 +272,20 @@ class FakeAudioContext {
     async decodeAudioData() { return { duration: 180, sampleRate: 44100, numberOfChannels: 2, length: 180 * 44100 }; }
 }
 
+// The long-task observer double: captures the player's
+// callback so a test can feed it entries by hand (the stall
+// watch's corroboration hint reads them).
+let longTaskCallback = null;
+class FakePerformanceObserver {
+    constructor(cb) { longTaskCallback = cb; }
+    observe() {}
+    disconnect() {}
+}
+function feedLongTasks(durations) {
+    assert.ok(longTaskCallback, 'the player started the long-task observer at init');
+    longTaskCallback({ getEntries: () => durations.map(d => ({ duration: d })) });
+}
+
 // The load log lib resolves localStorage in this realm (it is
 // require()d here and handed into the vm), so the stub lives
 // on this realm's global as well as in the sandbox.
@@ -178,6 +299,7 @@ global.localStorage = localStorageStub;
 const LoadLog = require(path.join(ROOT, 'public', 'player', 'lib', 'loadlog.js'));
 
 async function loadPlayer() {
+    longTaskCallback = null;
     const els = {};
     const documentStub = {
         getElementById: (id) => (els[id] || (els[id] = makeElement())),
@@ -208,6 +330,7 @@ async function loadPlayer() {
         setTimeout, clearTimeout,
         URL, Blob, File, TextDecoder, TextEncoder, URLSearchParams,
         performance,
+        PerformanceObserver: FakePerformanceObserver,
         navigator: {},
         alert: () => {}, confirm: () => false,
         open: () => null,
@@ -312,15 +435,19 @@ test('player wiring: a frozen pipeline logs one playback stall line', async () =
         assert.strictEqual(stallEntries().length, 0, 'healthy playback logs no stall');
 
         // Freeze the pipeline (the position stops advancing)
-        // for a quarter second of wall time: one stall line.
-        await sleep(250);
+        // for over half a second of wall time, with a long
+        // task in the window to corroborate it (the retuned
+        // watch never logs drift alone): one stall line.
+        feedLongTasks([300]);
+        await sleep(550);
         engine.samplePlaybackStall();
         const hits = stallEntries();
         assert.strictEqual(hits.length, 1, 'exactly one stall line');
         const m = /stallMs=(\d+)/.exec(hits[0].detail);
         assert.ok(m, 'the line carries stallMs: ' + hits[0].detail);
         const stallMs = Number(m[1]);
-        assert.ok(stallMs >= 150 && stallMs <= 450, 'stallMs in range, got ' + stallMs);
+        assert.ok(stallMs >= 400 && stallMs <= 800, 'stallMs in range, got ' + stallMs);
+        assert.ok(hits[0].detail.includes('confirmedBy=long task'), 'the line names its confirmation: ' + hits[0].detail);
         assert.ok(hits[0].detail.includes('Test Artist - Test Title'), 'the line names the track');
         assert.ok(hits[0].detail.includes('last activity:'), 'the line carries the activity attribution');
 
@@ -330,6 +457,62 @@ test('player wiring: a frozen pipeline logs one playback stall line', async () =
         await sleep(150);
         engine.samplePlaybackStall();
         assert.strictEqual(stallEntries().length, 1, 'no stall lines while stopped');
+    } finally {
+        try { if (engine.state.link) engine.state.link.stop(); } catch (e) {}
+    }
+});
+
+test('player wiring: a frozen pipeline with NO corroboration logs nothing (the flood shape)', async () => {
+    // The v3.9.78 live shape replayed through the real
+    // player: the position stops advancing across repeated
+    // samples (the old watch logged every one), but there is
+    // no long task and no analyser in this harness (no
+    // digital-zero gap evidence either), so the retuned
+    // watch stays silent no matter how long the drift runs.
+    LoadLog.clear();
+    const { engine } = await loadPlayer();
+    try {
+        await seedPlayingSong(engine);
+        engine.samplePlaybackStall();
+        for (let i = 0; i < 5; i++) {
+            await sleep(250);
+            engine.samplePlaybackStall();
+        }
+        assert.strictEqual(stallEntries().length, 0, 'uncorroborated drift logs no stall lines');
+        assert.strictEqual(
+            LoadLog.entries().filter(e => e.event === 'playback header stall').length, 0,
+            'and no header stall lines either');
+    } finally {
+        try { if (engine.state.link) engine.state.link.stop(); } catch (e) {}
+    }
+});
+
+test('player wiring: releaseTrackBlobUrls revokes and untracks a load\'s blob URLs', async () => {
+    // The heap audit's one clear retention: a load that
+    // failed or was superseded after building its blob URLs
+    // never reached finishLoad, so the URLs (and the Blob
+    // byte copies behind them) stayed registered until some
+    // later successful load revoked them. The release helper
+    // the failed/superseded exits now call must revoke the
+    // URLs and drop them from state.blobUrls at once.
+    LoadLog.clear();
+    const { engine } = await loadPlayer();
+    try {
+        await seedPlayingSong(engine);
+        const current = engine.state.current;
+        assert.ok(current.audioUrl && current.cdgUrl, 'the load built blob URLs');
+        assert.strictEqual(engine.state.blobUrls.length, 2, 'both URLs are tracked');
+        engine.releaseTrackBlobUrls(current);
+        assert.strictEqual(engine.state.blobUrls.length, 0, 'the URLs are untracked at once');
+        assert.strictEqual(current.audioUrl, null, 'the holder fields are cleared');
+        assert.strictEqual(current.cdgUrl, null);
+        // The failed/superseded exits in the load paths call
+        // the helper (loadTrackLoad's catch and generation
+        // guard, and loadManualFiles' catch).
+        const src = fs.readFileSync(path.join(ROOT, 'public', 'player', 'app.js'), 'utf8');
+        const calls = (src.match(/releaseTrackBlobUrls\(current\)/g) || []).length;
+        assert.ok(calls >= 2, 'loadTrackLoad releases on its failure exits, found ' + calls);
+        assert.ok(/releaseTrackBlobUrls\(local\)/.test(src), 'loadManualFiles releases on its failure exit');
     } finally {
         try { if (engine.state.link) engine.state.link.stop(); } catch (e) {}
     }
