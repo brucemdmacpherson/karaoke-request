@@ -48,7 +48,7 @@ const KaraokeQueue = require('./public/player/lib/queue.js');
 // GitHub contents decoding, CHANGES.md top-entry parsing, status
 // payload) lives in the player lib, UMD like the others.
 const UpdateCheck = require('./public/player/lib/updatecheck.js');
-// Idle-gated auto-update (v3.9.85): the pure logic for the
+// Idle-gated auto-update: the pure logic for the
 // update-status.json file the host-side scripts/auto-update.sh
 // reads (session activity counting, payload shape, atomic write).
 const UpdateStatus = require('./public/player/lib/updatestatus.js');
@@ -608,8 +608,8 @@ async function runUpdateCheck() {
         if (process.env.UPDATE_CHECK_DEBUG) console.log('Update check failed (will retry after the cooldown):', updateCheckCache.lastError);
     } finally {
         updateCheckInFlight = false;
-        // v3.9.85: the auto-update status file derives its version
-        // facts from this cache; republish after every check so a
+        // The auto-update status file derives its version facts
+        // from this cache; republish after every check so a
         // freshly detected update reaches the host script at once.
         refreshUpdateStatusFile();
     }
@@ -848,7 +848,7 @@ function publicVenue(v) {
 // the server restarts. Admin routes resolve the caller's own host
 // state from the token, so hosts can never touch each other's data.
 const adminTokens = new Map(); // token -> accountId
-// v3.9.85: session activity for the idle-gated auto-update status
+// Session activity for the idle-gated auto-update status
 // file. Every authenticated request stamps its token here, so the
 // status file can report how many dashboard sessions were active
 // in the last 15 minutes (a count only; see updatestatus.js).
@@ -1558,7 +1558,7 @@ app.post('/api/auth', authLimiter, (req, res) => {
     loginFailures.delete(username);
     const token = crypto.randomBytes(32).toString('hex');
     adminTokens.set(token, account.id);
-    // v3.9.85: a fresh login is material activity for the
+    // A fresh login is material activity for the
     // auto-update status file; publish it at once rather than
     // waiting for the periodic rewrite.
     sessionActivity.touch(token, Date.now());
@@ -1573,7 +1573,7 @@ app.post('/api/logout', requireAdmin, (req, res) => {
     const token = header.startsWith('Bearer ') ? header.slice(7) : req.headers['x-admin-token'];
     if (token) {
         adminTokens.delete(token);
-        // v3.9.85: the session stops counting as active at once.
+        // The session stops counting as active at once.
         sessionActivity.remove(token);
         refreshUpdateStatusFile();
     }
@@ -2159,7 +2159,7 @@ function loadPlayerState(venue) {
     }
     return defaultPlayerState(venue);
 }
-// v3.9.85: the newest player lastSeen across all venues, kept in
+// The newest player lastSeen across all venues, kept in
 // memory for the auto-update status file (playerLastSeenAt). Every
 // player sync / inbox poll / ack stamps state.lastSeen and saves
 // through savePlayerState, so the max is tracked there; a boot
@@ -8037,7 +8037,7 @@ app.use((err, req, res, next) => {
     next();
 });
 
-// === AUTO-UPDATE STATUS FILE (v3.9.85) ===
+// === AUTO-UPDATE STATUS FILE ===
 // scripts/auto-update.sh runs on the host (hourly, from cron or a
 // systemd timer) and updates the install only when the platform
 // is idle. It cannot see logins or player syncs from outside, so
