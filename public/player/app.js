@@ -1375,10 +1375,18 @@ function resolveVenueId() {
         if (urlVenue) {
             state.venueId = String(urlVenue);
             try { sessionStorage.setItem('playerVenueId', state.venueId); } catch (e) {}
+            // localStorage too (Dec 7, 2026): the singer display
+            // falls back to it when it is opened from the
+            // dashboard in a fresh tab, whose sessionStorage is
+            // the dashboard's session and never held this venue.
+            try { localStorage.setItem('playerVenueId', state.venueId); } catch (e) {}
             return state.venueId;
         }
     } catch (e) {}
     try { state.venueId = sessionStorage.getItem('playerVenueId') || null; } catch (e) { state.venueId = null; }
+    if (!state.venueId) {
+        try { state.venueId = localStorage.getItem('playerVenueId') || null; } catch (e) { state.venueId = null; }
+    }
     return state.venueId;
 }
 
@@ -2092,6 +2100,7 @@ function startFillerDeck(file, buffer, fadeMs) {
     deck.playing = true;
     state.playing = true;
     updatePlayButton();
+    if (typeof updateFillerToggleBtn === 'function') updateFillerToggleBtn();
     fadeFillerDeckTo(1, fadeMs || FADE_MS).catch(() => {});
     return deck;
 }
@@ -2109,6 +2118,7 @@ function stopFillerDeck() {
     localFillerFadeLevel = 1;
     applyFillerGain();
     updatePlayButton();
+    if (typeof updateFillerToggleBtn === 'function') updateFillerToggleBtn();
 }
 
 // Pause the deck in place (the dashboard pause command while
@@ -6439,6 +6449,38 @@ function syncNow() {
     }
 }
 
+// What is actually on stage right now, for the dashboard's
+// Now playing line (Dec 7, 2026 live fix): the queue's
+// nowPlaying POINTER is not playback truth (it keeps pointing
+// at the last queued item after the track ends, after filler
+// takes the gap, and after the host stops playback), so the
+// dashboard reading the pointer showed a finished song as
+// "Now playing" for minutes into filler and idle. The stage
+// truth lives here: a karaoke track loaded on the stage (and
+// whether it is sounding), else filler sounding, else idle.
+function stagePlaybackForSync() {
+    const fillerSounding = !!(state.spotifyFillerPlaying || isFillerCurrent());
+    const c = state.current;
+    // The current item itself being filler is the legacy
+    // pseudo-item shape; a filler DECK sounding under a
+    // karaoke track (the silence-onset overlap) does not make
+    // the stage filler while that track is still on it.
+    const currentIsFiller = !!(c && c.item && String(c.item.queueId || '').indexOf('filler-') === 0);
+    if (c && !currentIsFiller) {
+        const item = c.item || {};
+        return {
+            playbackState: state.playing ? 'playing' : 'paused',
+            playbackTitle: item.title || c.title || '',
+            playbackArtist: item.artist || c.artist || '',
+            playbackSinger: item.singer || c.singer || ''
+        };
+    }
+    return {
+        playbackState: fillerSounding ? 'filler' : 'idle',
+        playbackTitle: '', playbackArtist: '', playbackSinger: ''
+    };
+}
+
 function syncBody() {
     const q = state.queue.state;
     return {
@@ -6468,6 +6510,12 @@ function syncBody() {
         // the dashboard offer "Stop filler" on first open
         // while the room was silent (Bruce, Dec 6 2026).
         fillerPlaying: !!(state.spotifyFillerPlaying || isFillerCurrent()),
+        // The stage truth for the dashboard's Now playing line
+        // (see stagePlaybackForSync): what is actually playing,
+        // paused, filling, or nothing, never the queue pointer.
+        // The typeof guard keeps extracted-function test
+        // harnesses that load syncBody alone working.
+        ...(typeof stagePlaybackForSync === 'function' ? stagePlaybackForSync() : {}),
         // v3.9.12: the dashboard filler controls read these on
         // every poll, so they always show the player's current
         // filler state (source, auto toggle, status, folder,
@@ -6880,7 +6928,7 @@ async function applyServerCommand(cmd) {
                 const onStage = !!((state.current && state.current.item === item) ||
                     (state.queue && state.queue.state && state.queue.state.nowPlaying === item.queueId));
                 if (!onStage) rewarmChangedFile(item);
-                setStatus('Changed the file for ' + (item.singer || '') + ' to ' + cmd.title + '.');
+                setStatus('Changed the file for ' + (item.singer || 'the singer') + ' to ' + cmd.title + '.');
             }
         } else if (cmd.type === 'queue-move-boundary') {
             // Dashboard rotation divider arrows (v3.9.17 queue
@@ -7793,6 +7841,11 @@ async function fadeOutFiller(ms) {
         return await fillerFadeOutPromise;
     } finally {
         fillerFadeOutPromise = null;
+        // Every filler stop runs through here (host stop,
+        // track load, Play press, manual file load), including
+        // the stops that never touch the mode: refresh the
+        // toggle label from the sounding state that just ended.
+        if (typeof updateFillerToggleBtn === 'function') updateFillerToggleBtn();
     }
 }
 
@@ -7968,11 +8021,28 @@ async function startFillerTrack(fadeMs, forLoadWindow) {
     return playFillerFile(file, fadeMs, undefined, forLoadWindow, startGen);
 }
 
+// Whether filler audio is actually sounding right now (the
+// local deck or a Spotify track), the same truth the dashboard
+// keys its filler button off (its fillerPlaying). Guarded so
+// extracted-function test harnesses without isFillerCurrent
+// still run this file's button code.
+function fillerActuallyPlaying() {
+    if (state.spotifyFillerPlaying) return true;
+    return typeof isFillerCurrent === 'function' ? isFillerCurrent() : false;
+}
+
 // v3.9.36: the playback-controls Start/Stop filler button shows
-// the same state as the dashboard button. state.filler is the
-// mode; the label follows it. Every path that changes the mode
-// goes through setFiller, which calls this, so the label stays
-// right whether the filler was started here or from the dashboard.
+// the same state as the dashboard button. The label follows the
+// filler ACTUALLY SOUNDING (fillerActuallyPlaying), not the
+// persisted mode: a stage takeover (Play on a karaoke track, a
+// track load) stops the filler through fadeOutFiller without
+// turning the mode off, so a mode-keyed label stayed on
+// "Stop filler" after the filler had stopped (Dec 7, 2026
+// live: the log said the filler stopped, the dashboard button
+// correctly read "Start filler", and this button still read
+// "Stop filler"). Every path that changes the sounding state
+// calls this: setFiller, fadeOutFiller (which every stop path
+// runs), the deck start/stop, and the Spotify start/pause.
 function updateFillerToggleBtn() {
     const btn = $('fillerToggleBtn');
     if (!btn) return;
@@ -7987,7 +8057,11 @@ function updateFillerToggleBtn() {
         return;
     }
     btn.disabled = false;
-    btn.textContent = state.filler ? '■ Stop filler' : '▶ Start filler';
+    // The typeof guard keeps extracted-function test harnesses
+    // that load this button without the helper working: they
+    // fall back to the mode, the pre-fix source.
+    const sounding = typeof fillerActuallyPlaying === 'function' ? fillerActuallyPlaying() : !!state.filler;
+    btn.textContent = sounding ? '■ Stop filler' : '▶ Start filler';
 }
 
 // v3.9.56: arm the filler mode for an automatic start. Bruce's
@@ -8749,6 +8823,7 @@ async function fireSpotifyFiller(staged, fadeMs, forLoadWindow, startGen) {
         return false;
     }
     state.spotifyFillerPlaying = true;
+    if (typeof updateFillerToggleBtn === 'function') updateFillerToggleBtn();
     state.spotifyPauseIntentional = false;
     state.spotifyLastTrackUri = '';
     // Dec 5, 2026: the play call above is a cloud command, and
@@ -8915,6 +8990,7 @@ function pauseSpotifyFiller() {
         $('nowLine').textContent = 'Nothing playing';
         setNowSubLine('');
     }
+    if (typeof updateFillerToggleBtn === 'function') updateFillerToggleBtn();
 }
 
 // The SDK reports every playback state change. A track change is
@@ -10054,7 +10130,11 @@ function wireUI() {
     // reports fillerOn to the server, so the dashboard button
     // follows this one (and vice versa).
     $('fillerToggleBtn').addEventListener('click', async () => {
-        await setFiller(!state.filler);
+        // Toggle the SOUNDING state the label shows, not the
+        // persisted mode: after a stage takeover the mode is
+        // still on but nothing is sounding, and this press is a
+        // Start, exactly as the label offers.
+        await setFiller(!fillerActuallyPlaying());
     });
     updateFillerToggleBtn();
     $('pitchDownBtn').addEventListener('click', () => setPitch(state.pitch - 1));
