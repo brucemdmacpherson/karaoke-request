@@ -121,9 +121,12 @@ const P3 = playerSung('q-sc-3', 'Post-Clear Pat', 'PC', 'Sung After The Clear');
 // player is off or disabled): request parks in the local
 // inbox, the host accepts it into the local queue, and the
 // queue item is marked sung. Returns the local queue id.
-async function localSungEntry(name, title) {
+async function localSungEntry(name, initials, title) {
+    // Singer requests carry name AND initials (both required
+    // since Dec 7, 2026); this helper used to omit initials and
+    // lean on the server's old derive-from-name fallback.
     let r = await api('POST', '/api/request', {
-        body: { venueId, code: venueCode, name, artist: 'Local Artist', title, singers: 1, pitch: 0 }
+        body: { venueId, code: venueCode, name, initials, artist: 'Local Artist', title, singers: 1, pitch: 0 }
     });
     assert.equal(r.status, 200, 'request: ' + JSON.stringify(r.data));
     assert.equal(r.data.via, 'local', 'with the player off the request parks in the local inbox');
@@ -165,7 +168,7 @@ test.after(async () => {
 });
 
 test('local flow with the player off: mark sung lists locally, undo restores, sung again relists', async () => {
-    const id = await localSungEntry('Local Lou', 'Local Song');
+    const id = await localSungEntry('Local Lou', 'LL', 'Local Song');
     let sung = await getSung();
     assert.equal(sung.data.length, 1, 'one local sung entry');
     assert.equal(sung.data[0].name, 'Local Lou');
@@ -281,7 +284,7 @@ test('with the player disabled, clear is local-only and the file is untouched', 
     assert.equal(r.status, 200, 'disable: ' + JSON.stringify(r.data));
     assert.equal(r.data.browserPlayer, false);
 
-    await localSungEntry('Local Nina', 'Nina Song');
+    await localSungEntry('Local Nina', 'LN', 'Nina Song');
     let sung = await getSung();
     assert.deepEqual((sung.data || []).map(s => s.name), ['Local Nina'],
         'while disabled the list is local-only (Pat, in the file, does not merge in)');
