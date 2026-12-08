@@ -1026,7 +1026,25 @@ app.use('/uploads', (req, res, next) => {
     res.setHeader('Content-Security-Policy', "default-src 'none'; sandbox");
     next();
 }, express.static(path.join(__dirname, 'public', 'uploads')));
-app.use(express.static(path.join(__dirname, 'public')));
+app.use(express.static(path.join(__dirname, 'public'), {
+    setHeaders: (res, filePath) => {
+        // Dec 8, 2026: the app's code files (HTML/JS/CSS) must
+        // revalidate on every load. serve-static's default
+        // header (public, max-age=0) was stretched to a 4-hour
+        // browser cache for the player bundle by the time it
+        // reached the browser (turnitupent.us served
+        // /player/app.js with Cache-Control: public,
+        // max-age=14400), so after the Dec 8, 2026 install a
+        // browser kept running the previous release's player
+        // for a whole session and the drive-read timeout fix
+        // appeared not to work. no-cache keeps the ETag check
+        // (an unchanged file still answers 304) while making
+        // every load verify it has the current release first.
+        if (/\.(?:html?|js|css)$/i.test(filePath)) {
+            res.setHeader('Cache-Control', 'no-cache');
+        }
+    }
+}));
 
 // --- SHARED HELPERS ---
 const normalizeText = (text) => {
