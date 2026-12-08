@@ -321,6 +321,77 @@ code to `/opt/karaoke-system/backups/<timestamp>/`, installs the new
 files, runs `npm install`, and restarts the service. Data is never
 touched.
 
+### Automatic updates (idle-gated)
+
+The server can keep itself current without anyone watching for
+the "Update available" notice, as long as it only ever updates
+while nobody is using it. Two halves:
+
+- **The server publishes `update-status.json`** in its data
+  directory (next to `update-check.json`), rewritten every 30
+  seconds: the running version, the latest version its own
+  update check found, whether an update is available, how many
+  dashboard sessions were active in the last 15 minutes (a count
+  only, never who), and when a player last synced.
+- **`scripts/auto-update.sh` runs on the host machine** (it
+  ships in this repo; it never runs inside the app). Once an
+  hour it reads the status file and applies the update only
+  when the platform is idle: the file is fresh (a missing or
+  stale file means the server is down, and the script never
+  updates then), no dashboard session was active in the last
+  15 minutes, and no player synced in the last 15 minutes. It
+  then runs the host's normal update path (Docker: `git pull`
+  + `docker compose up -d --build`; native: `git pull` +
+  `./install.sh`) and verifies the new version answers at
+  `/api/config`. Every decision, taken or skipped, is one line
+  in the log (`~/karaoke-auto-update.log` by default). A failed
+  update logs and stops: there is no retry loop and no
+  automatic rollback.
+
+Enable it on a Docker host with cron (hourly):
+
+```bash
+crontab -e
+# add (adjust the checkout path):
+17 * * * * cd /path/to/karaoke-request && DATA_DIR=/path/to/karaoke-request/data ./scripts/auto-update.sh
+```
+
+Enable it on a native install with a systemd timer (hourly):
+
+```ini
+# /etc/systemd/system/karaoke-auto-update.service
+[Unit]
+Description=Idle-gated auto-update for the karaoke server
+After=network-online.target
+
+[Service]
+Type=oneshot
+Environment=DATA_DIR=/opt/karaoke-system
+ExecStart=/path/to/karaoke-request/scripts/auto-update.sh
+
+# /etc/systemd/system/karaoke-auto-update.timer
+[Unit]
+Description=Run the karaoke auto-update check hourly
+
+[Timer]
+OnCalendar=hourly
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+```
+
+```bash
+sudo systemctl daemon-reload
+sudo systemctl enable --now karaoke-auto-update.timer
+```
+
+Try it by hand first: `scripts/auto-update.sh --dry-run` logs
+the decision it would make right now and changes nothing. The
+idle window, data directory, and log location are environment
+variables (`IDLE_WINDOW_MINUTES`, `DATA_DIR`, `LOG_FILE`); see
+the header of the script for the full list.
+
 ## Rollback
 
 ```bash

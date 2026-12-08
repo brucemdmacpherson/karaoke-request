@@ -48,6 +48,10 @@ const KaraokeQueue = require('./public/player/lib/queue.js');
 // GitHub contents decoding, CHANGES.md top-entry parsing, status
 // payload) lives in the player lib, UMD like the others.
 const UpdateCheck = require('./public/player/lib/updatecheck.js');
+// Idle-gated auto-update (v3.9.85): the pure logic for the
+// update-status.json file the host-side scripts/auto-update.sh
+// reads (session activity counting, payload shape, atomic write).
+const UpdateStatus = require('./public/player/lib/updatestatus.js');
 // Karaoke Creator shared logic (UMD, same pattern): YouTube
 // link parsing, metadata guesses, Genius response parsing and
 // lyrics extraction. The process boundaries (yt-dlp, Demucs)
@@ -604,6 +608,10 @@ async function runUpdateCheck() {
         if (process.env.UPDATE_CHECK_DEBUG) console.log('Update check failed (will retry after the cooldown):', updateCheckCache.lastError);
     } finally {
         updateCheckInFlight = false;
+        // v3.9.85: the auto-update status file derives its version
+        // facts from this cache; republish after every check so a
+        // freshly detected update reaches the host script at once.
+        refreshUpdateStatusFile();
     }
 }
 function maybeRunUpdateCheck() {
@@ -840,6 +848,11 @@ function publicVenue(v) {
 // the server restarts. Admin routes resolve the caller's own host
 // state from the token, so hosts can never touch each other's data.
 const adminTokens = new Map(); // token -> accountId
+// v3.9.85: session activity for the idle-gated auto-update status
+// file. Every authenticated request stamps its token here, so the
+// status file can report how many dashboard sessions were active
+// in the last 15 minutes (a count only; see updatestatus.js).
+const sessionActivity = UpdateStatus.createActivityTracker(UpdateStatus.SESSION_WINDOW_MS);
 function requireAdmin(req, res, next) {
     const header = req.headers['authorization'] || '';
     const token = header.startsWith('Bearer ') ? header.slice(7) : req.headers['x-admin-token'];
@@ -847,6 +860,7 @@ function requireAdmin(req, res, next) {
     const account = accountId && accounts.find(a => a.id === accountId);
     if (!account) return res.status(401).json({ error: 'Admin login required' });
     req.account = account;
+    if (token) sessionActivity.touch(token, Date.now());
     // v3.8 (M1): a corrupt host file must never silently reset the
     // host's data. loadJson throws on corrupt files; answer 503
     // instead of crashing or serving a fresh empty state.
@@ -1544,6 +1558,11 @@ app.post('/api/auth', authLimiter, (req, res) => {
     loginFailures.delete(username);
     const token = crypto.randomBytes(32).toString('hex');
     adminTokens.set(token, account.id);
+    // v3.9.85: a fresh login is material activity for the
+    // auto-update status file; publish it at once rather than
+    // waiting for the periodic rewrite.
+    sessionActivity.touch(token, Date.now());
+    refreshUpdateStatusFile();
     res.json({ success: true, token, account: publicAccount(account) });
 });
 
@@ -1552,7 +1571,12 @@ app.post('/api/auth', authLimiter, (req, res) => {
 app.post('/api/logout', requireAdmin, (req, res) => {
     const header = req.headers['authorization'] || '';
     const token = header.startsWith('Bearer ') ? header.slice(7) : req.headers['x-admin-token'];
-    if (token) adminTokens.delete(token);
+    if (token) {
+        adminTokens.delete(token);
+        // v3.9.85: the session stops counting as active at once.
+        sessionActivity.remove(token);
+        refreshUpdateStatusFile();
+    }
     res.json({ success: true });
 });
 
@@ -2135,7 +2159,30 @@ function loadPlayerState(venue) {
     }
     return defaultPlayerState(venue);
 }
-function savePlayerState(state) { saveJson(playerStateFile(state.venueId), state); }
+// v3.9.85: the newest player lastSeen across all venues, kept in
+// memory for the auto-update status file (playerLastSeenAt). Every
+// player sync / inbox poll / ack stamps state.lastSeen and saves
+// through savePlayerState, so the max is tracked there; a boot
+// scan below seeds it from the saved states so a server restart
+// does not forget a player that synced moments earlier.
+let latestPlayerSeenMs = 0;
+function notePlayerSeen(state) {
+    if (!state || !state.lastSeen) return;
+    const t = Date.parse(state.lastSeen);
+    if (!isNaN(t) && t > latestPlayerSeenMs) latestPlayerSeenMs = t;
+}
+function savePlayerState(state) { notePlayerSeen(state); saveJson(playerStateFile(state.venueId), state); }
+try {
+    if (fs.existsSync(playersRoot)) {
+        for (const entry of fs.readdirSync(playersRoot, { withFileTypes: true })) {
+            if (!entry.isDirectory()) continue;
+            try {
+                const raw = JSON.parse(fs.readFileSync(playerStateFile(entry.name), 'utf8'));
+                if (raw) notePlayerSeen(raw);
+            } catch (e) { /* one unreadable state file must not stop the scan */ }
+        }
+    }
+} catch (e) { /* best effort: the status file just starts at "never seen" */ }
 // Whether the browser player is on for a venue. The persisted
 // venue.browserPlayer flag is only a cache of this answer: a
 // player sync sets it, but the canonical record is the venue's
@@ -7990,12 +8037,40 @@ app.use((err, req, res, next) => {
     next();
 });
 
+// === AUTO-UPDATE STATUS FILE (v3.9.85) ===
+// scripts/auto-update.sh runs on the host (hourly, from cron or a
+// systemd timer) and updates the install only when the platform
+// is idle. It cannot see logins or player syncs from outside, so
+// the server publishes them here: update-status.json, next to
+// update-check.json, rewritten every 30 seconds and at once when
+// a session starts/ends or an update check lands. Counts only:
+// no account names, no tokens, nothing about who is logged in,
+// just how many sessions were active in the last 15 minutes and
+// when a player last synced. The version facts derive from the
+// same update-check cache the dashboard banner reads
+// (UpdateCheck.buildUpdateStatus), so the file can never disagree
+// with the banner and there is no second GitHub poller.
+const updateStatusFile = path.join(__dirname, 'update-status.json');
+function refreshUpdateStatusFile() {
+    try {
+        sessionActivity.retainOnly(adminTokens);
+        UpdateStatus.writeStatusFile(fs, updateStatusFile, UpdateStatus.buildStatus({
+            update: UpdateCheck.buildUpdateStatus(updateCheckCache, VERSION, true),
+            activeSessions: sessionActivity.countActive(Date.now()),
+            playerLastSeenAt: latestPlayerSeenMs > 0 ? new Date(latestPlayerSeenMs).toISOString() : null,
+            nowMs: Date.now()
+        }));
+    } catch (e) { /* best effort: a missing status file reads as "server down" to the script, which then refuses to update */ }
+}
+setInterval(refreshUpdateStatusFile, UpdateStatus.WRITE_INTERVAL_MS).unref();
+
 // BIND_HOST: 127.0.0.1 = localhost only (default since v3.7, so a
 // bare install never listens on the network by accident; nginx is
 // the public front door). Set BIND_HOST=0.0.0.0 in .env only if
 // you deliberately want direct :12345 access on the LAN.
 const bindHost = process.env.BIND_HOST || '127.0.0.1';
 const server = app.listen(port, bindHost, () => {
+    refreshUpdateStatusFile();
     console.log(`🎤 Karaoke server v${VERSION} running on ${bindHost}:${server.address().port} (${songs.length} songs loaded)`);
     console.log(`   Accounts: ${accounts.length} (${accounts.filter(a => a.role === 'owner').length} owner, ${accounts.filter(a => a.role === 'host').length} hosts)`);
     if (!isSetupComplete()) console.log('   Setup wizard: open http://<this-server>:12345/ to finish first-run setup.');
