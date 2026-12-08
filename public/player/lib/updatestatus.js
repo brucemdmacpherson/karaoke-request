@@ -1,4 +1,4 @@
-// Idle-gated auto-update: the server-side status half (v3.9.85).
+// Idle-gated auto-update: the server-side status half.
 // The server already knows three things a host-side update script
 // cannot see on its own: which version it runs, whether the
 // periodic update check found a newer one, and whether anyone is
