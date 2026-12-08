@@ -3335,6 +3335,36 @@ const CREATOR_MDX_MODEL = process.env.KARAOKE_CREATOR_MDX_MODEL || 'UVR-MDX-NET-
 const CREATOR_FFMPEG = process.env.KARAOKE_CREATOR_FFMPEG || 'ffmpeg';
 const CREATOR_TESSERACT = process.env.KARAOKE_CREATOR_TESSERACT || 'tesseract';
 const CREATOR_TOOLS_URL = String(process.env.KARAOKE_CREATOR_TOOLS_URL || '').replace(/\/+$/, '');
+// The app-owned Python virtual environment for the Creator's
+// pip tools (Dec 8, 2026): they install HERE, never with
+// pip --user, which fails outright on externally-managed
+// systems (PEP 668: the Dec 8 native install of
+// audio-separator died on exactly that) and stomps the
+// system Python where it does not. The venv lives under the
+// server data root next to players/, so it survives app
+// updates; it is never inside the repo clone and never in
+// the Docker image (Docker installs use the creator-tools
+// container instead).
+const CREATOR_VENV_DIR = process.env.KARAOKE_CREATOR_VENV || path.join(__dirname, 'creator-venv');
+function creatorVenvBinDir() {
+    return path.join(CREATOR_VENV_DIR, process.platform === 'win32' ? 'Scripts' : 'bin');
+}
+// The ONE place Creator binary resolution happens (the
+// capability probe and every tool run both come through
+// here): for a bare binary name, the venv's copy wins when
+// it exists; then the configured value (the KARAOKE_CREATOR_*
+// env override or the default name) is used as given, which
+// for a bare name means PATH, and for a path means that
+// path. Tools that already work from PATH keep working
+// untouched until they are (re)installed into the venv.
+function resolveCreatorBin(configured) {
+    const name = String(configured || '');
+    if (name && !name.includes('/') && !name.includes('\\')) {
+        const venvBin = path.join(creatorVenvBinDir(), name);
+        try { if (fs.existsSync(venvBin)) return venvBin; } catch (e) {}
+    }
+    return name;
+}
 function creatorDefaultEngine() {
     return String(process.env.KARAOKE_CREATOR_ENGINE || '').toLowerCase() === 'demucs' ? 'demucs' : 'mdx';
 }
@@ -3456,11 +3486,11 @@ function findCreatorJob(req, res, found) {
 // Cached briefly: demucs --version imports Python modules and
 // is not free, and the answer does not change minute to minute.
 const CREATOR_TOOL_DEFS = [
-    { key: 'ytdlp', label: 'yt-dlp', bin: () => CREATOR_YTDLP, neededFor: 'audio extraction' },
-    { key: 'audioseparator', label: 'audio-separator', bin: () => CREATOR_MDX_BIN, neededFor: 'vocal removal (MDX engine, the default)' },
-    { key: 'demucs', label: 'Demucs', bin: () => CREATOR_SEPARATOR, neededFor: 'vocal removal (Demucs engine, best quality, slow)' },
-    { key: 'ffmpeg', label: 'ffmpeg', bin: () => CREATOR_FFMPEG, neededFor: 'Creator package encoding + video auto-sync frame sampling' },
-    { key: 'tesseract', label: 'Tesseract', bin: () => CREATOR_TESSERACT, neededFor: 'video auto-sync OCR' }
+    { key: 'ytdlp', label: 'yt-dlp', bin: () => resolveCreatorBin(CREATOR_YTDLP), neededFor: 'audio extraction' },
+    { key: 'audioseparator', label: 'audio-separator', bin: () => resolveCreatorBin(CREATOR_MDX_BIN), neededFor: 'vocal removal (MDX engine, the default)' },
+    { key: 'demucs', label: 'Demucs', bin: () => resolveCreatorBin(CREATOR_SEPARATOR), neededFor: 'vocal removal (Demucs engine, best quality, slow)' },
+    { key: 'ffmpeg', label: 'ffmpeg', bin: () => resolveCreatorBin(CREATOR_FFMPEG), neededFor: 'Creator package encoding + video auto-sync frame sampling' },
+    { key: 'tesseract', label: 'Tesseract', bin: () => resolveCreatorBin(CREATOR_TESSERACT), neededFor: 'video auto-sync OCR' }
 ];
 let creatorCapCache = null;
 function creatorCapabilities() {
@@ -3581,6 +3611,23 @@ async function creatorCapabilitiesReport() {
 // Native-install machinery: which pip is available decides the
 // plan (lib planToolInstall). Cached: the answer is stable.
 let creatorPipCache;
+// Whether this machine can create the app venv at all
+// (Dec 8, 2026): on externally-managed Debian/Ubuntu, the
+// venv machinery (ensurepip) lives in the python3-venv
+// package, and without it `python3 -m venv` fails mid-plan.
+// Probed once by importing the two modules the create step
+// needs; when unavailable, the install plan surfaces the
+// named manual apt step instead of a raw venv failure.
+let creatorVenvCache;
+function creatorVenvAvailable() {
+    if (creatorVenvCache !== undefined) return creatorVenvCache;
+    creatorVenvCache = false;
+    try {
+        const r = spawnSync('python3', ['-c', 'import ensurepip, venv'], { timeout: 5000, windowsHide: true, stdio: 'ignore' });
+        if (r && !r.error && r.status === 0) creatorVenvCache = true;
+    } catch (e) {}
+    return creatorVenvCache;
+}
 function creatorPipKind() {
     if (creatorPipCache !== undefined) return creatorPipCache;
     creatorPipCache = null;
@@ -3711,6 +3758,11 @@ async function runCreatorToolRemote(job, label, bin, args, timeoutMs) {
 // is where these tools explain themselves).
 function runCreatorTool(job, label, bin, args, timeoutMs) {
     if (toolsServiceOwns(bin)) return runCreatorToolRemote(job, label, bin, args, timeoutMs);
+    // Local run: resolve through the one resolver (venv
+    // first), so a tool installed into the app venv is the
+    // copy that runs. The tools-service path above keeps the
+    // configured name: the container has its own binaries.
+    bin = resolveCreatorBin(bin);
     return new Promise((resolve, reject) => {
         let child;
         try {
@@ -3923,7 +3975,9 @@ app.post('/api/admin/venues/:id/creator/tools/install', requireAdmin, requireOwn
     if (!missing.length) return res.json({ success: true, install: null, message: 'All Creator tools are already installed.' });
     const steps = Creator.planToolInstall(missing, {
         isRoot: typeof process.getuid === 'function' ? process.getuid() === 0 : false,
-        pip: creatorPipKind()
+        pip: creatorPipKind(),
+        venvDir: CREATOR_VENV_DIR,
+        venvAvailable: creatorVenvAvailable()
     });
     creatorInstall = {
         running: true, ok: null, error: null, manual: [], log: [],
