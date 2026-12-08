@@ -204,6 +204,11 @@
         background: #5a1f1f; color: #ff9c9c; border-radius: 4px;
         padding: 1px 6px; font-size: 12px; font-weight: 600; white-space: nowrap;
     }
+    .corrupt-recheck-btn {
+        background: #2a2a2a; color: #eee; border: 1px solid #777; border-radius: 4px;
+        padding: 1px 8px; font-size: 12px; font-weight: 600; white-space: nowrap; cursor: pointer;
+    }
+    .corrupt-recheck-btn:disabled { opacity: 0.6; cursor: default; }
     /* Add to Karaoke Track DB dialogs (v3.9.52): same look as the
        overlays dialog. Each parsed song is one block: the file
        name on its own row, the editable fields under it. */
@@ -335,6 +340,7 @@
             <div class="field"><label>Title <input type="text" id="editTitle"></label></div>
             <div class="field"><label>Album <input type="text" id="editAlbum"></label></div>
             <div class="field" id="editCorruptRow" style="display:none">
+                <span id="editCorruptBadge" class="corrupt-badge"></span>
                 <span id="editCorruptInfo"></span>
                 <button id="editRecheckBtn" type="button">Recheck this file</button>
             </div>
