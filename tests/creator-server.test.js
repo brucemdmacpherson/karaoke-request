@@ -96,6 +96,9 @@ test('creator pipeline: extract, remove vocals, genius, songbook append', async 
     const srv = await startServer({ env: {
         KARAOKE_CREATOR_YTDLP: tools.ytdlp,
         KARAOKE_CREATOR_SEPARATOR: tools.demucs,
+        // MDX is the default engine since Dec 7, 2026; this
+        // pipeline test fakes Demucs, so pin the engine.
+        KARAOKE_CREATOR_ENGINE: 'demucs',
         GENIUS_ACCESS_TOKEN: 'test-token',
         KARAOKE_GENIUS_API_BASE: geniusBase
     } });
@@ -227,7 +230,11 @@ test('creator: skip-vocals path, missing separator error, genius unconfigured, h
     const tools = writeFakeTools(toolDir);
     const srv = await startServer({ env: {
         KARAOKE_CREATOR_YTDLP: tools.ytdlp,
-        KARAOKE_CREATOR_SEPARATOR: path.join(toolDir, 'demucs-not-here')
+        KARAOKE_CREATOR_SEPARATOR: path.join(toolDir, 'demucs-not-here'),
+        // Pin Demucs: MDX is the default engine since
+        // Dec 7, 2026, and this test asserts the Demucs
+        // missing-tool error by name.
+        KARAOKE_CREATOR_ENGINE: 'demucs'
         // No GENIUS_ACCESS_TOKEN: search must answer configured:false.
     } });
     t.after(async () => { await srv.stop(); fs.rmSync(toolDir, { recursive: true, force: true }); });
@@ -292,9 +299,23 @@ test('creator: skip-vocals path, missing separator error, genius unconfigured, h
 // lyrics.ovh-shaped endpoint. Which pieces work is set per
 // test, so the chain order and the fallbacks are observable.
 function startFakeLyricsWeb(opts) {
-    const o = Object.assign({ links: [], pages: {}, ovhLyrics: null }, opts || {});
+    const o = Object.assign({ links: [], pages: {}, ovhLyrics: null, lrclibLyrics: null }, opts || {});
     const server = http.createServer((req, res) => {
         const base = 'http://127.0.0.1:' + server.address().port;
+        if (req.url.startsWith('/api/get') || req.url.startsWith('/api/search')) {
+            // LRCLIB shape: /api/get answers one object (404
+            // when unknown), /api/search an array.
+            if (o.lrclibLyrics) {
+                res.setHeader('Content-Type', 'application/json');
+                res.end(req.url.startsWith('/api/search')
+                    ? JSON.stringify([{ plainLyrics: o.lrclibLyrics }])
+                    : JSON.stringify({ plainLyrics: o.lrclibLyrics }));
+            } else {
+                res.statusCode = 404;
+                res.end(JSON.stringify({ message: 'Not found' }));
+            }
+            return;
+        }
         if (req.url.startsWith('/search')) {
             const anchors = o.links.map(u =>
                 '<a rel="nofollow" class="result__a" href="//duckduckgo.com/l/?uddg=' +
@@ -330,6 +351,7 @@ async function lyricsFetchSetup(t, webOpts, extraEnv) {
     const web = await startFakeLyricsWeb(webOpts);
     const base = 'http://127.0.0.1:' + web.address().port;
     const srv = await startServer({ env: Object.assign({
+        KARAOKE_LRCLIB_BASE: base,
         KARAOKE_LYRICS_SEARCH_BASE: base + '/search',
         KARAOKE_LYRICS_OVH_BASE: base
     }, extraEnv || {}) });
@@ -352,7 +374,22 @@ test('lyrics chain: token-free web search is the default and retries past a brok
     assert.equal(r.status, 200);
     assert.match(r.json.lyrics, /Web search line one/);
     assert.ok(r.json.source.startsWith('web:'), 'source names the web: ' + r.json.source);
-    assert.deepEqual(r.json.tried, ['web-search']);
+    assert.deepEqual(r.json.tried, ['lrclib', 'web-search']);
+});
+
+test('lyrics chain: LRCLIB answers first when it has the song', async (t) => {
+    const LRCLIB_LYRICS = 'Lrclib line one\nLrclib line two\nLrclib line three\nLrclib line four';
+    const { srv, owner, url } = await lyricsFetchSetup(t, {
+        links: ['/pages/genius'],
+        pages: { '/pages/genius': GENIUS_PAGE },
+        ovhLyrics: OVH_LYRICS,
+        lrclibLyrics: LRCLIB_LYRICS
+    });
+    const r = await srv.request('POST', url, { artist: 'Test Artist', title: 'Test Song' }, { token: owner });
+    assert.equal(r.status, 200);
+    assert.equal(r.json.source, 'lrclib');
+    assert.equal(r.json.lyrics, LRCLIB_LYRICS);
+    assert.deepEqual(r.json.tried, ['lrclib'], 'LRCLIB is tried first and the chain stops there');
 });
 
 test('lyrics chain: the Genius API path wins when a token is configured', async (t) => {
@@ -370,7 +407,7 @@ test('lyrics chain: the Genius API path wins when a token is configured', async 
     assert.equal(r.status, 200);
     assert.equal(r.json.source, 'genius-api');
     assert.match(r.json.lyrics, /First fake line/);
-    assert.equal(r.json.tried[0], 'genius-api');
+    assert.deepEqual(r.json.tried, ['lrclib', 'genius-api'], 'LRCLIB (keyless, no hit here) runs before the Genius API');
 });
 
 test('lyrics chain: lyrics.ovh catches what web search misses', async (t) => {
@@ -383,7 +420,7 @@ test('lyrics chain: lyrics.ovh catches what web search misses', async (t) => {
     assert.equal(r.status, 200);
     assert.equal(r.json.source, 'lyrics.ovh');
     assert.equal(r.json.lyrics, OVH_LYRICS);
-    assert.deepEqual(r.json.tried, ['web-search', 'lyrics.ovh']);
+    assert.deepEqual(r.json.tried, ['lrclib', 'web-search', 'lyrics.ovh']);
 });
 
 test('lyrics chain: every source failing answers plainly and keeps the paste fallback', async (t) => {
@@ -391,7 +428,7 @@ test('lyrics chain: every source failing answers plainly and keeps the paste fal
     const r = await srv.request('POST', url, { artist: 'Nobody', title: 'Nothing' }, { token: owner });
     assert.equal(r.status, 502);
     assert.match(r.json.error, /Paste them in instead/);
-    assert.deepEqual(r.json.tried, ['web-search', 'lyrics.ovh']);
+    assert.deepEqual(r.json.tried, ['lrclib', 'web-search', 'lyrics.ovh']);
     // No artist/title at all is a 400, not a chain run.
     const bad = await srv.request('POST', url, {}, { token: owner });
     assert.equal(bad.status, 400);

@@ -124,6 +124,7 @@ test('creator capabilities endpoint reports available and missing tools', async 
     const srv = await startServer({ env: {
         KARAOKE_CREATOR_YTDLP: tools.ytdlp,
         KARAOKE_CREATOR_SEPARATOR: path.join(toolDir, 'demucs-not-here'),
+        KARAOKE_CREATOR_MDX_BIN: path.join(toolDir, 'audio-separator-not-here'),
         KARAOKE_CREATOR_FFMPEG: tools.ytdlp,
         KARAOKE_CREATOR_TESSERACT: path.join(toolDir, 'tesseract-not-here')
     } });
@@ -134,11 +135,13 @@ test('creator capabilities endpoint reports available and missing tools', async 
     const r = await srv.request('GET', `/api/admin/venues/${venueId}/creator/capabilities`, undefined, { token: owner });
     assert.equal(r.status, 200);
     const cap = r.json.capabilities;
-    assert.ok(cap && Array.isArray(cap.tools) && cap.tools.length === 4, 'report covers all four tools');
+    // Five tools since Dec 7, 2026: audio-separator (the MDX
+    // engine) joined the original four.
+    assert.ok(cap && Array.isArray(cap.tools) && cap.tools.length === 5, 'report covers all five tools');
     const byKey = Object.fromEntries(cap.tools.map(x => [x.key, x.available]));
-    assert.deepEqual(byKey, { ytdlp: true, demucs: false, ffmpeg: true, tesseract: false });
+    assert.deepEqual(byKey, { ytdlp: true, audioseparator: false, demucs: false, ffmpeg: true, tesseract: false });
     assert.equal(cap.ok, false);
-    assert.deepEqual(cap.missing.slice().sort(), ['Demucs', 'Tesseract']);
+    assert.deepEqual(cap.missing.slice().sort(), ['Demucs', 'Tesseract', 'audio-separator']);
     for (const tool of cap.tools) assert.ok(tool.label && tool.bin && tool.neededFor, 'each tool entry is self-describing');
 });
 
