@@ -5043,6 +5043,35 @@ function flushDeferredAnalysis() {
     for (const run of pending) run();
 }
 
+// Held-pass cap (Dec 8, 2026): a held run pins its track's
+// whole decoded buffer (80-97 MB each, measured on the show
+// Mac) for as long as it waits out the song on stage, and a
+// busy stretch can stack several of them up, hundreds of MB
+// held by passes that are pure display metadata. At most
+// MAX_HELD_ANALYSIS_RUNS passes stay held; a new hold beyond
+// the cap drops the OLDEST held pass and releases its
+// buffer. The dropped track simply earns a fresh pass the
+// next time it loads (its id leaves analysisInFlight here),
+// and its already-scheduled re-check fires once, sees the
+// dropped flag, and does nothing. The playing track and the
+// prefetched next track are never touched: they are not
+// analysis runs. Evictions are logged with the track and the
+// approximate size released, in the load diagnostics style.
+const MAX_HELD_ANALYSIS_RUNS = 2;
+function capDeferredAnalysisRuns(justAdded) {
+    while (deferredAnalysisRuns.size > MAX_HELD_ANALYSIS_RUNS) {
+        let oldest = null;
+        for (const r of deferredAnalysisRuns) { if (r !== justAdded) { oldest = r; break; } }
+        if (!oldest) break;
+        deferredAnalysisRuns.delete(oldest);
+        oldest.__analysisDropped = true;
+        if (oldest.__analysisTrackId) analysisInFlight.delete(oldest.__analysisTrackId);
+        loadLog('track analysis evicted', 'held passes over the cap of ' + MAX_HELD_ANALYSIS_RUNS +
+            '; dropped the oldest held pass and released its decoded buffer; track=' +
+            (oldest.__analysisLabel || '?') + '; approxMB=' + (oldest.__analysisApproxMB || 0));
+    }
+}
+
 function maybeAnalyseTrack(track, audioBuffer) {
     if (!AnalysisLib || !track || !audioBuffer) return;
     if (trackHasBpm(track) && trackHasKey(track) && !trackNeedsKeyModeCapture(track)) return;
@@ -5055,6 +5084,10 @@ function maybeAnalyseTrack(track, audioBuffer) {
     let analysisDeferLogged = false;
     let analysisStarted = false;
     const run = async () => {
+        // Dec 8, 2026: a pass dropped by the held-pass cap
+        // (capDeferredAnalysisRuns) never runs: its re-check
+        // timer may still fire, and this is where it stops.
+        if (run.__analysisDropped) return;
         // Playback deferral (Dec 6, 2026): analyse() is one
         // synchronous pass over the whole decoded buffer, and
         // the requestIdleCallback timeout used to force it to
@@ -5077,6 +5110,7 @@ function maybeAnalyseTrack(track, audioBuffer) {
                     (track.artist ? track.artist + ' - ' : '') + track.title);
             }
             deferredAnalysisRuns.add(run);
+            capDeferredAnalysisRuns(run);
             const recheck = setTimeout(() => { run(); }, 1000);
             if (recheck && typeof recheck.unref === 'function') recheck.unref();
             return;
@@ -5162,6 +5196,13 @@ function maybeAnalyseTrack(track, audioBuffer) {
             analysisInFlight.delete(track.id);
         }
     };
+    // Dec 8, 2026: the held-pass cap's bookkeeping (see
+    // capDeferredAnalysisRuns): which track this pass belongs
+    // to, its log label, and the decoded size it pins while
+    // held (samples x channels x 4 bytes per float).
+    run.__analysisTrackId = track.id;
+    run.__analysisLabel = (track.artist ? track.artist + ' - ' : '') + track.title;
+    run.__analysisApproxMB = Math.round(((audioBuffer.length || 0) * (audioBuffer.numberOfChannels || 1) * 4) / 1048576);
     if (typeof requestIdleCallback === 'function') {
         try { requestIdleCallback(() => { run(); }, { timeout: 5000 }); return; } catch (e) {}
     }
@@ -9989,6 +10030,14 @@ async function initServerLink() {
 // the BPM or KEY value edits it (wireMetaEdit); the END
 // value is a click-and-drag control (wireEndDrag).
 const waveformPeaksCache = new Map(); // trackId -> Float32Array envelope values (RMS per column)
+// Dec 8, 2026: the envelope cache is LRU-bounded at 100
+// entries (was: clear the whole cache past 500, which threw
+// away every warm envelope at once and still let 500 pile
+// up). Each entry is ~800 floats, so the memory at stake is
+// small; the point is the same hygiene as the held-analysis
+// cap: session caches evict gradually, oldest first, and a
+// cache hit refreshes the entry's place in the order.
+const WAVEFORM_CACHE_MAX = 100;
 let waveformDrawnSig = '';             // last drawn signature (skip no-change redraws)
 let waveformScrubFraction = null;      // seek drag position, while state.seeking
 let endDrag = null;                    // END readout drag state (wireEndDrag), while dragging
@@ -10003,6 +10052,9 @@ function prepareWaveform(current) {
     if (isFiller || !current.audioBuffer || !Waveform) return;
     if (current.trackId && waveformPeaksCache.has(current.trackId)) {
         current.peaks = waveformPeaksCache.get(current.trackId);
+        // Refresh the entry's place in the LRU order.
+        waveformPeaksCache.delete(current.trackId);
+        waveformPeaksCache.set(current.trackId, current.peaks);
         return;
     }
     try {
@@ -10012,9 +10064,13 @@ function prepareWaveform(current) {
         return;
     }
     if (current.trackId && current.peaks) {
-        // Bound the session cache: a long night touches a few
-        // hundred tracks at most, and each entry is ~800 floats.
-        if (waveformPeaksCache.size > 500) waveformPeaksCache.clear();
+        // LRU bound (Dec 8, 2026): evict the oldest entries
+        // past the cap instead of clearing the whole cache.
+        while (waveformPeaksCache.size >= WAVEFORM_CACHE_MAX) {
+            const oldestKey = waveformPeaksCache.keys().next().value;
+            if (oldestKey === undefined) break;
+            waveformPeaksCache.delete(oldestKey);
+        }
         waveformPeaksCache.set(current.trackId, current.peaks);
     }
 }
