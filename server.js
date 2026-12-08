@@ -6435,7 +6435,7 @@ app.post('/api/request', publicLimiter, (req, res) => {
         return res.status(400).json({ error: "You already have that song in the queue." });
     }
     const singerCount = Math.min(4, Math.max(1, parseInt(singers) || 1));
-    const pitchVal = Math.min(4, Math.max(-4, parseInt(pitch) || 0));
+    const pitchVal = Math.min(5, Math.max(-5, parseInt(pitch) || 0));
     const pitchStr = pitchVal > 0 ? `+${pitchVal}` : `${pitchVal}`;
     // v3.7: the singer page sends trackId when the song came from
     // a player catalog result; it is the first candidate in the
@@ -6729,7 +6729,7 @@ app.post('/api/queue/add-from-history', requireAdmin, (req, res) => {
     const cleanInitials = String(initials).trim().slice(0, 3).toUpperCase();
     const cleanArtist = String(artist).trim().slice(0, 120);
     const cleanTitle = String(title).trim().slice(0, 120);
-    const cleanPitch = Math.max(-4, Math.min(4, parseInt(pitch) || 0));
+    const cleanPitch = Math.max(-5, Math.min(5, parseInt(pitch) || 0));
     const cleanSingers = Math.max(1, Math.min(4, parseInt(singers) || 1));
     const cleanTrackId = (trackId === undefined || trackId === null || String(trackId) === '')
         ? null : String(trackId).slice(0, 100);
@@ -6950,8 +6950,8 @@ app.post('/api/queue/:id/edit', requireAdmin, (req, res) => {
     if (title !== undefined) item.title = String(title).trim().slice(0, 120);
     if (singers !== undefined) item.singers = Math.max(1, Math.min(10, parseInt(singers) || 1));
     if (pitch !== undefined) {
-        // Same -4..+4 range and "+2"/"0" format as /api/request.
-        const p = Math.max(-4, Math.min(4, parseInt(pitch) || 0));
+        // Same -5..+5 range and "+2"/"0" format as /api/request.
+        const p = Math.max(-5, Math.min(5, parseInt(pitch) || 0));
         item.pitch = p > 0 ? `+${p}` : `${p}`;
     }
     saveHost(h.accountId);
