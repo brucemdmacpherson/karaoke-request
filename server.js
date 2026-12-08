@@ -4353,7 +4353,14 @@ app.get('/api/admin/venues/:id/library-search', requireAdmin, (req, res) => {
         // The verdict kind ('unsupported-compression', or ''
         // for a genuine corruption): the pickers badge the two
         // differently, because an unsupported file may be fine.
-        corruptedKind: t.corrupted ? String(t.corrupted.kind || '') : ''
+        corruptedKind: t.corrupted ? String(t.corrupted.kind || '') : '',
+        // The mark's timestamps ride the row too, so a picker
+        // Recheck that has to seed its local record from the
+        // row preserves when the track was first marked and
+        // when it was last rechecked, instead of restamping
+        // the mark as new.
+        corruptedAt: t.corrupted ? String(t.corrupted.at || '') : '',
+        corruptedLastCheckedAt: t.corrupted ? String(t.corrupted.lastCheckedAt || '') : ''
     });
     if (String(req.query.mode || 'search') === 'versions') {
         const artist = String(req.query.artist || '');

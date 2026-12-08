@@ -2500,6 +2500,19 @@ async function importXml() {
             // track's card would vanish on the first re-import
             // without this.
             if (prevAny.titleCard) rec.titleCard = String(prevAny.titleCard);
+            // The corrupt mark carries the same way: the XML
+            // has no corrupted field at all, so without this a
+            // re-import silently un-marks every track the load
+            // or prefetch path had marked, and the next backup
+            // push then erases the mark from the server library
+            // file too. After such an import no surface (the
+            // library row, the Edit panel, either picker) holds
+            // a mark to badge or a Recheck to offer, even though
+            // the file itself is still unreadable or uses an
+            // unsupported compression: that is how the Weezer
+            // SC8562-02 mark vanished from every UI in the
+            // v3.9.78 live test while the file stayed Deflate64.
+            if (prevAny.corrupted) rec.corrupted = prevAny.corrupted;
         }
         if (rec.ostatus === '1') {
             // KCP streaming track: no local file by definition.
@@ -3384,6 +3397,43 @@ async function recheckAllCorruptedTracks() {
     }
     if (marked.length) loadLog('track recheck all', cleared + ' of ' + marked.length + ' marks cleared');
     return { total: marked.length, cleared };
+}
+
+// Recheck on behalf of a picker row (the player's change-track
+// picker, whose rows come from the server library-search). A
+// picker row is a STRIPPED shape (pickerRowToTrack): it carries
+// the mark's reason and kind but no file resolution (_rel), no
+// source routing and, before this build, not even the mark's
+// timestamps, so running recheckCorruptedTrack on the row
+// itself could only produce a false "file is no longer on the
+// drive" verdict and stamp it over the real one. The recheck
+// therefore runs on the player's LOCAL library record for the
+// row's id, the record that can actually resolve the file: the
+// row's mark is seeded onto the local record first when the two
+// have diverged (the shared server file says marked, this
+// player's copy does not), and the outcome is reflected back
+// onto the row so the caller can repaint. Returns false without
+// touching anything when this player holds no local record for
+// the row: there is nothing here that can read the file, so no
+// verdict is produced at all rather than a wrong one.
+async function recheckPickerRowTrack(rowTrack) {
+    if (!rowTrack || !rowTrack.corrupted) return true;
+    const local = (state.libraryById && rowTrack.id)
+        ? (state.libraryById.get(rowTrack.id) || state.libraryById.get(String(rowTrack.id)))
+        : null;
+    if (!local) return false;
+    if (!local.corrupted) {
+        local.corrupted = {
+            at: rowTrack.corrupted.at || new Date().toISOString(),
+            reason: String(rowTrack.corrupted.reason || '')
+        };
+        if (rowTrack.corrupted.kind) local.corrupted.kind = rowTrack.corrupted.kind;
+        if (rowTrack.corrupted.lastCheckedAt) local.corrupted.lastCheckedAt = rowTrack.corrupted.lastCheckedAt;
+    }
+    const ok = await recheckCorruptedTrack(local);
+    if (ok) delete rowTrack.corrupted;
+    else if (local.corrupted) rowTrack.corrupted = local.corrupted;
+    return ok;
 }
 
 // A zip track whose contents fail the lazy check at playback
@@ -6084,16 +6134,34 @@ async function searchLibrary(q) {
 }
 
 function openEdit(track) {
+    // The verdict is read off the player's canonical library
+    // record for this id, not just the object the caller handed
+    // in: a caller holding a stripped or stale shape for the
+    // same track must not hide a mark the library record
+    // carries (the Edit form showing only Artist/Title/Album
+    // for a marked track is the v3.9.78 live-test failure).
+    const libTrack = (track && track.id && state.libraryById)
+        ? (state.libraryById.get(track.id) || state.libraryById.get(String(track.id)))
+        : null;
+    if (libTrack) track = libTrack;
     editingTrackId = track.id;
     $('editArtist').value = track.artist || '';
     $('editTitle').value = track.title || '';
     $('editAlbum').value = track.lyrxAlbum || '';
     // A marked track shows its verdict and reason here, with
-    // the same Recheck the library row offers.
+    // the same Recheck the library row offers. The verdict is
+    // a badge (the same Corrupted / Unsupported badge the
+    // pickers use), not only prose, so it reads at a glance.
     const corruptRow = $('editCorruptRow');
     if (corruptRow) {
         if (track.corrupted) {
             corruptRow.style.display = '';
+            const badge = $('editCorruptBadge');
+            if (badge) {
+                badge.textContent = track.corrupted.kind === 'unsupported-compression' ? 'Unsupported' : 'Corrupted';
+                badge.title = (track.corrupted.reason || 'This zip failed to open or read');
+                if (track.corrupted.kind === 'unsupported-compression') badge.title = 'Unsupported compression: ' + badge.title;
+            }
             $('editCorruptInfo').textContent = corruptMarkSummary(track.corrupted);
         } else {
             corruptRow.style.display = 'none';
@@ -7425,7 +7493,12 @@ function pickerRowToTrack(row) {
         lyrxPitchKey: (row.key === undefined || row.key === null) ? '' : row.key,
         durationMs: (typeof row.timeMs === 'number') ? row.timeMs : -1,
         kind: row.kind || '',
-        corrupted: row.corrupted ? { reason: row.corruptedReason || '', kind: row.corruptedKind || undefined } : undefined
+        corrupted: row.corrupted ? {
+            at: row.corruptedAt || undefined,
+            reason: row.corruptedReason || '',
+            kind: row.corruptedKind || undefined,
+            lastCheckedAt: row.corruptedLastCheckedAt || undefined
+        } : undefined
     };
 }
 
@@ -7623,6 +7696,57 @@ function renderChangeFileList(precomputed) {
             if (track.corrupted.kind === 'unsupported-compression') badge.title = 'Unsupported compression: ' + badge.title;
             titleCell.appendChild(document.createTextNode(' '));
             titleCell.appendChild(badge);
+            // A marked row also carries the Recheck control
+            // itself, next to the badge: until now this dialog
+            // (the surface a host actually opens for a problem
+            // track, mid-show, from the queue) could only SHOW
+            // the verdict, and the one Recheck in the player
+            // hid in the Library panel's list row and Edit
+            // form, on the local library copy, so a host who
+            // found the badge here had nowhere to act on it.
+            // The button does not attach the track: its click
+            // stops before the row's own click handler. The
+            // recheck runs on the local library record, never
+            // on this stripped picker row (see
+            // recheckPickerRowTrack); with no local record it
+            // reports that instead of inventing a verdict.
+            const recheckBtn = document.createElement('button');
+            recheckBtn.type = 'button';
+            recheckBtn.className = 'corrupt-recheck-btn';
+            recheckBtn.textContent = 'Recheck';
+            recheckBtn.title = (track.corrupted.reason || 'This zip failed to open or read') +
+                ' Recheck re-reads the file from the drive and clears the mark if it reads clean.';
+            recheckBtn.addEventListener('click', async (ev) => {
+                if (ev && ev.stopPropagation) ev.stopPropagation();
+                recheckBtn.disabled = true;
+                recheckBtn.textContent = 'Checking...';
+                let ok = false;
+                let noLocal = false;
+                try {
+                    if (typeof recheckPickerRowTrack === 'function') {
+                        const local = (state.libraryById && track.id)
+                            ? (state.libraryById.get(track.id) || state.libraryById.get(String(track.id)))
+                            : null;
+                        noLocal = !local;
+                        if (local) ok = await recheckPickerRowTrack(track);
+                    }
+                } catch (e) {}
+                const label = (track.artist ? track.artist + ' - ' : '') + track.title;
+                const msg = noLocal
+                    ? 'Recheck needs ' + label + ' in this player\'s local library: it is only in the server file here, and only the local record can read the file from the drive.'
+                    : (ok
+                        ? 'Recheck passed: ' + label + ' reads clean, the mark is cleared.'
+                        : 'Recheck failed: ' + label + ' is still marked. ' + (track.corrupted ? (track.corrupted.reason || '') : ''));
+                // Repaint the rows in hand (a cleared mark loses
+                // its badge and button at once), then put the
+                // verdict in the dialog's own status line, the
+                // one the host is looking at.
+                renderChangeFileList(results);
+                $('changeFileStatus').textContent = msg;
+                if (typeof setStatus === 'function') setStatus(msg);
+            });
+            titleCell.appendChild(document.createTextNode(' '));
+            titleCell.appendChild(recheckBtn);
         }
         row.appendChild(titleCell);
         const albumCell = document.createElement('td');
@@ -10811,7 +10935,7 @@ async function init() {
         loadLibraryFromDb, searchLibrary, loadTrack, loadManualFiles,
         // Corrupt-mark recheck: a fresh full read that clears
         // or refreshes a mark (see recheckCorruptedTrack).
-        recheckCorruptedTrack, recheckAllCorruptedTracks, zipErrorKind,
+        recheckCorruptedTrack, recheckAllCorruptedTracks, recheckPickerRowTrack, zipErrorKind,
         // Deflate64 fallback reader (zip.js behind openZipArchive).
         openZipArchive,
         // v3.9.52: warm-up state for tests.
