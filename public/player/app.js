@@ -2832,16 +2832,19 @@ function clearHandleCaches() {
 // fails loudly (load failed + a status the host can act on)
 // instead of hanging. The underlying read is not cancelled
 // (the platform offers no cancellation); its late settlement
-// is ignored. The 30 s bound is generous against the worst
+// is ignored. The 15 s bound sits just above the worst
 // observed healthy cold read on this drive (12.6 s, Dec 5
-// 2026 log: a sleeping drive waking up). The helper is
+// 2026 log: a sleeping drive waking up): Bruce's call
+// (Dec 7, 2026) is that a read reaching the bound has
+// already woken the drive, so the load fails fast and the
+// next Play fires against a warm drive. The helper is
 // self-contained (the bound falls back to the literal when
 // the constant is out of scope) because the test harnesses
 // extract some of its callers on their own.
-const DRIVE_READ_TIMEOUT_MS = 30000;
+const DRIVE_READ_TIMEOUT_MS = 15000;
 function raceReadTimeout(promise, what, ms) {
     const bound = (typeof ms === 'number' && ms > 0) ? ms
-        : (typeof DRIVE_READ_TIMEOUT_MS === 'number' ? DRIVE_READ_TIMEOUT_MS : 30000);
+        : (typeof DRIVE_READ_TIMEOUT_MS === 'number' ? DRIVE_READ_TIMEOUT_MS : 15000);
     return new Promise((resolve, reject) => {
         let settled = false;
         const timer = setTimeout(() => {
