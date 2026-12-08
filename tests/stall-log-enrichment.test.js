@@ -479,10 +479,12 @@ test('player wiring: the marker is detected, logged in m:ss, persisted, and clas
         const sr = engine.state.current.audioBuffer.sampleRate;
 
         // A freeze INSIDE the silent header (the position
-        // sits at 0s, marker 2s): a header stall, and no
-        // stutter line.
+        // sits at 0s, marker 2s), corroborated by a long task
+        // (the retuned watch never logs drift alone): a
+        // header stall, and no stutter line.
         engine.samplePlaybackStall();
-        await sleep(250);
+        feedLongTasks([200]);
+        await sleep(550);
         engine.samplePlaybackStall();
         const headerHits = entriesNamed('playback header stall');
         assert.strictEqual(headerHits.length, 1, 'exactly one header stall line');
@@ -490,8 +492,8 @@ test('player wiring: the marker is detected, logged in m:ss, persisted, and clas
         assert.strictEqual(entriesNamed('playback stall').length, 0, 'a header freeze is not a stutter');
 
         // Long tasks land in the roll-up after the header
-        // stall took its (empty) snapshot.
-        feedLongTasks([120, 80]);
+        // stall took its snapshot (the 200 ms task above).
+        feedLongTasks([160, 40]);
 
         // Healthy lockstep past the marker (position ~2.2s).
         for (let i = 0; i < 2; i++) {
@@ -502,28 +504,33 @@ test('player wiring: the marker is detected, logged in m:ss, persisted, and clas
         assert.strictEqual(entriesNamed('playback stall').length, 0, 'healthy playback past the marker logs no stall');
 
         // A freeze AFTER the marker: a stutter line carrying
-        // every enrichment field.
-        await sleep(250);
+        // every enrichment field. The 160 ms task above is
+        // still in the corroboration hint (nothing has
+        // reported since it landed), so the episode confirms.
+        await sleep(550);
         engine.samplePlaybackStall();
         const hits = entriesNamed('playback stall');
         assert.strictEqual(hits.length, 1, 'exactly one stutter line');
         const d = hits[0].detail;
         assert.ok(/stallMs=\d+/.test(d), 'the line carries stallMs: ' + d);
+        assert.ok(d.includes('confirmedBy=long task'), 'the line names its confirmation: ' + d);
         assert.ok(d.includes('Test Artist - Test Title'), 'the line names the track');
         assert.ok(d.includes('last activity:'), 'the line carries the activity attribution');
         assert.ok(d.includes('heap=51.0MB'), 'the line carries the JS heap: ' + d);
-        assert.ok(d.includes('longTasks=2 tasks, 200ms total, longest 120ms'), 'the line carries the long-task roll-up: ' + d);
+        assert.ok(d.includes('longTasks=2 tasks, 200ms total, longest 160ms'), 'the line carries the long-task roll-up: ' + d);
         assert.ok(d.includes('tab=visible, focused'), 'the line carries the tab state: ' + d);
         assert.ok(d.includes('audioCtx=running@'), 'the line carries the AudioContext state and clock: ' + d);
 
         // The roll-up reset with that line: a second freeze
-        // reports an empty window.
-        await sleep(250);
+        // needs fresh corroboration (a new long task), and
+        // then reports an empty roll-up window.
+        feedLongTasks([180]);
+        await sleep(550);
         engine.samplePlaybackStall();
         const hits2 = entriesNamed('playback stall');
         assert.strictEqual(hits2.length, 2, 'the second freeze logs too');
-        assert.ok(hits2[1].detail.includes('longTasks=0 tasks, 0ms total, longest 0ms'),
-            'the roll-up was reset by the first stutter line: ' + hits2[1].detail);
+        assert.ok(hits2[1].detail.includes('longTasks=1 tasks, 180ms total, longest 180ms'),
+            'the roll-up was reset by the first stutter line, so only the fresh 180 ms task is in this window: ' + hits2[1].detail);
 
         // Stopped: sampling is disarmed, no further lines.
         engine.stopPlayback();

@@ -1375,10 +1375,18 @@ function resolveVenueId() {
         if (urlVenue) {
             state.venueId = String(urlVenue);
             try { sessionStorage.setItem('playerVenueId', state.venueId); } catch (e) {}
+            // localStorage too (Dec 7, 2026): the singer display
+            // falls back to it when it is opened from the
+            // dashboard in a fresh tab, whose sessionStorage is
+            // the dashboard's session and never held this venue.
+            try { localStorage.setItem('playerVenueId', state.venueId); } catch (e) {}
             return state.venueId;
         }
     } catch (e) {}
     try { state.venueId = sessionStorage.getItem('playerVenueId') || null; } catch (e) { state.venueId = null; }
+    if (!state.venueId) {
+        try { state.venueId = localStorage.getItem('playerVenueId') || null; } catch (e) { state.venueId = null; }
+    }
     return state.venueId;
 }
 
@@ -2092,6 +2100,7 @@ function startFillerDeck(file, buffer, fadeMs) {
     deck.playing = true;
     state.playing = true;
     updatePlayButton();
+    if (typeof updateFillerToggleBtn === 'function') updateFillerToggleBtn();
     fadeFillerDeckTo(1, fadeMs || FADE_MS).catch(() => {});
     return deck;
 }
@@ -2109,6 +2118,7 @@ function stopFillerDeck() {
     localFillerFadeLevel = 1;
     applyFillerGain();
     updatePlayButton();
+    if (typeof updateFillerToggleBtn === 'function') updateFillerToggleBtn();
 }
 
 // Pause the deck in place (the dashboard pause command while
@@ -2496,6 +2506,19 @@ async function importXml() {
             // track's card would vanish on the first re-import
             // without this.
             if (prevAny.titleCard) rec.titleCard = String(prevAny.titleCard);
+            // The corrupt mark carries the same way: the XML
+            // has no corrupted field at all, so without this a
+            // re-import silently un-marks every track the load
+            // or prefetch path had marked, and the next backup
+            // push then erases the mark from the server library
+            // file too. After such an import no surface (the
+            // library row, the Edit panel, either picker) holds
+            // a mark to badge or a Recheck to offer, even though
+            // the file itself is still unreadable or uses an
+            // unsupported compression: that is how the Weezer
+            // SC8562-02 mark vanished from every UI in the
+            // v3.9.78 live test while the file stayed Deflate64.
+            if (prevAny.corrupted) rec.corrupted = prevAny.corrupted;
         }
         if (rec.ostatus === '1') {
             // KCP streaming track: no local file by definition.
@@ -3395,6 +3418,43 @@ async function recheckAllCorruptedTracks() {
     return { total: marked.length, cleared };
 }
 
+// Recheck on behalf of a picker row (the player's change-track
+// picker, whose rows come from the server library-search). A
+// picker row is a STRIPPED shape (pickerRowToTrack): it carries
+// the mark's reason and kind but no file resolution (_rel), no
+// source routing and, before this build, not even the mark's
+// timestamps, so running recheckCorruptedTrack on the row
+// itself could only produce a false "file is no longer on the
+// drive" verdict and stamp it over the real one. The recheck
+// therefore runs on the player's LOCAL library record for the
+// row's id, the record that can actually resolve the file: the
+// row's mark is seeded onto the local record first when the two
+// have diverged (the shared server file says marked, this
+// player's copy does not), and the outcome is reflected back
+// onto the row so the caller can repaint. Returns false without
+// touching anything when this player holds no local record for
+// the row: there is nothing here that can read the file, so no
+// verdict is produced at all rather than a wrong one.
+async function recheckPickerRowTrack(rowTrack) {
+    if (!rowTrack || !rowTrack.corrupted) return true;
+    const local = (state.libraryById && rowTrack.id)
+        ? (state.libraryById.get(rowTrack.id) || state.libraryById.get(String(rowTrack.id)))
+        : null;
+    if (!local) return false;
+    if (!local.corrupted) {
+        local.corrupted = {
+            at: rowTrack.corrupted.at || new Date().toISOString(),
+            reason: String(rowTrack.corrupted.reason || '')
+        };
+        if (rowTrack.corrupted.kind) local.corrupted.kind = rowTrack.corrupted.kind;
+        if (rowTrack.corrupted.lastCheckedAt) local.corrupted.lastCheckedAt = rowTrack.corrupted.lastCheckedAt;
+    }
+    const ok = await recheckCorruptedTrack(local);
+    if (ok) delete rowTrack.corrupted;
+    else if (local.corrupted) rowTrack.corrupted = local.corrupted;
+    return ok;
+}
+
 // A zip track whose contents fail the lazy check at playback
 // time (no mp3+cdg pair inside, or the zip cannot be opened):
 // mark it missing in the library (persisted, so singer requests
@@ -3498,8 +3558,12 @@ function loadLog(event, detail) {
 // against the wall clock from tick() and from the hidden-tab
 // interval, and logs a "playback stall" line with the stall
 // size, the song position, and the most recent logged activity
-// whenever the drift grows past the threshold, so the next
-// gap is attributable from the log alone. Sampling is two
+// whenever the lib confirms a stall episode (sustained drift
+// growth, or softer growth corroborated by a recent long
+// task; lib/stallwatch.js has the full retune note: the
+// position it samples is the filter's ingestion position,
+// which advances in ~371 ms chunks, so a per-sample drift
+// rule fired on healthy playback). Sampling is two
 // clock reads and a compare; the watch never touches the
 // audio path itself.
 //
@@ -3515,7 +3579,15 @@ function loadLog(event, detail) {
 // roll-up since the last stall, tab visibility/focus, and
 // the AudioContext state and clock; see stallContextText).
 let lastPlayerActivity = null;
-const stallWatch = StallWatchLib ? StallWatchLib.create({ thresholdMs: 100 }) : null;
+// Retuned Dec 7, 2026 (the v3.9.78 flood): the lib's
+// defaults govern (250 ms of drift growth, reported only
+// when a long task or an analyser digital-zero gap confirms
+// the episode; drift alone never logs, at any size); see
+// lib/stallwatch.js for why a bare 100 ms per-sample rule
+// fired on the SoundTouch ingestion pattern itself, and why
+// the session recording ruled even the 483 ms spike an
+// artifact (no audio dip at its moment).
+const stallWatch = StallWatchLib ? StallWatchLib.create({}) : null;
 let stallWatchArmedFor = null; // the current-track object the watch is baselined on
 
 // --- long-task roll-up (stall-log enrichment, Dec 7, 2026) --
@@ -3535,6 +3607,30 @@ let stallWatchArmedFor = null; // the current-track object the watch is baseline
 // a web page and are deliberately not approximated here.
 const longTaskRollup = { count: 0, totalMs: 0, maxMs: 0 };
 let longTaskWatchLive = false;
+// The stall watch's long-task corroboration hint: the
+// longest long task observed since the watch last reported
+// (takeLongTaskRollup resets it with the roll-up) or was
+// re-armed on a new track. A task from an earlier track, or
+// from before the last stall line, cannot corroborate a new
+// episode; a task at any point in the current track's watch
+// lifetime can, because the episode it confirms is on this
+// track's watch too.
+let longTaskHintMaxMs = 0;
+
+// The stall watch's audio-gap corroboration: the current
+// unbroken run of SAMPLE-EXACT digital zero at the analyser
+// (RMS exactly 0: every byte at the centre value), measured
+// in samplePlaybackStall, and only after this track has been
+// heard making sound. A starved ScriptProcessor outputs
+// exact zeros; a quiet musical passage does not (Walking In
+// Memphis's -67 dB breaks in the Dec 7 recording are smooth
+// decays, never sample-exact zero across a whole buffer),
+// and the silent header does not count because nothing has
+// been heard yet. This is the one in-page signal that is
+// independent of the position/drift math.
+let stallGapTrack = null;
+let stallGapHeard = false;
+let stallZeroSinceMs = 0;
 
 function initLongTaskWatch() {
     if (longTaskWatchLive) return;
@@ -3547,6 +3643,7 @@ function initLongTaskWatch() {
                     longTaskRollup.count++;
                     longTaskRollup.totalMs += d;
                     if (d > longTaskRollup.maxMs) longTaskRollup.maxMs = d;
+                    if (d > longTaskHintMaxMs) longTaskHintMaxMs = d;
                 }
             } catch (e) {}
         });
@@ -3556,7 +3653,9 @@ function initLongTaskWatch() {
 }
 
 // Snapshot the roll-up and reset it: the next stall line
-// reports only what happens after this one.
+// reports only what happens after this one. The
+// corroboration hint resets with it, so a task that
+// confirmed one line cannot also confirm the next.
 function takeLongTaskRollup() {
     const snap = {
         live: longTaskWatchLive,
@@ -3567,6 +3666,7 @@ function takeLongTaskRollup() {
     longTaskRollup.count = 0;
     longTaskRollup.totalMs = 0;
     longTaskRollup.maxMs = 0;
+    longTaskHintMaxMs = 0;
     return snap;
 }
 
@@ -3613,13 +3713,38 @@ function samplePlaybackStall() {
     if (!state.playing || !c || !c.audioBuffer || isFillerCurrent()) {
         stallWatch.reset();
         stallWatchArmedFor = null;
+        longTaskHintMaxMs = 0;
         return;
     }
     if (stallWatchArmedFor !== c) {
         stallWatch.reset();
         stallWatchArmedFor = c;
+        longTaskHintMaxMs = 0;
     }
-    const hit = stallWatch.sample(performance.now(), currentPosition() * 1000);
+    // Audio-gap corroboration (see stallGapTrack above):
+    // the current unbroken run of sample-exact digital zero
+    // at the analyser, counted only once this track has been
+    // heard sounding. No analyser (or a non-zero reading)
+    // means no gap evidence, never invented evidence.
+    let audioGapMs = 0;
+    if (stallGapTrack !== c) {
+        stallGapTrack = c;
+        stallGapHeard = false;
+        stallZeroSinceMs = 0;
+    }
+    const rms = analyserRms();
+    if (rms !== null) {
+        if (rms > 0) {
+            stallGapHeard = true;
+            stallZeroSinceMs = 0;
+        } else if (stallGapHeard) {
+            const nowMs = performance.now();
+            if (!stallZeroSinceMs) stallZeroSinceMs = nowMs;
+            audioGapMs = nowMs - stallZeroSinceMs;
+        }
+    }
+    const hit = stallWatch.sample(performance.now(), currentPosition() * 1000,
+        { longTaskMaxMs: longTaskHintMaxMs, audioGapMs });
     if (!hit) return;
     const posSec = currentPosition();
     const act = lastPlayerActivity;
@@ -3651,6 +3776,7 @@ function samplePlaybackStall() {
     }
     loadLog('playback stall',
         'stallMs=' + Math.round(hit.stallMs) +
+        '; confirmedBy=' + (hit.confirmedBy || 'long task') +
         '; position=' + posSec.toFixed(1) + 's' +
         '; track=' + (c.artist ? c.artist + ' - ' : '') + c.title +
         '; last activity: ' + actText +
@@ -4241,6 +4367,7 @@ async function loadTrackLoad(item, autoplay, depth, fadeInMs, fadeOutMs, gen) {
         }
     } catch (e) {
         releaseLoadingQueue(gen, item.queueId);
+        releaseTrackBlobUrls(current);
         loadLog('load failed', e && e.message ? e.message : String(e));
         setStatus('Could not load track: ' + e.message);
         return false;
@@ -4251,6 +4378,7 @@ async function loadTrackLoad(item, autoplay, depth, fadeInMs, fadeOutMs, gen) {
     // the track that load is putting on stage.
     if (gen !== loadGeneration) {
         releaseLoadingQueue(gen, item.queueId);
+        releaseTrackBlobUrls(current);
         loadLog('load superseded', 'a newer load replaced this one before it finished');
         return false;
     }
@@ -4408,6 +4536,8 @@ async function loadManualFiles(fileList) {
             }
         }
     } catch (e) {
+        releaseTrackBlobUrls(current);
+        releaseTrackBlobUrls(local);
         setStatus('Could not load file: ' + e.message);
         return false;
     }
@@ -5123,6 +5253,39 @@ function finishLoad(current, autoplay) {
         if (libTrack) maybeAnalyseTrack(libTrack, current.audioBuffer);
     }
     return true;
+}
+
+// Release one track object's blob URLs (revoke + untrack).
+// The heap audit behind the stall retune (Dec 7, 2026) found
+// the player's one clear per-load retention: a load that
+// FAILED after building its blob URLs (a decode error), or
+// was SUPERSEDED at the generation check, never reached
+// finishLoad, so its URLs, and the Blob byte copies behind
+// them (the inflated mp3 + cdg bytes, several MB per zip
+// track), stayed registered in state.blobUrls until the next
+// successful load happened to revoke them. A run of failed
+// or superseded loads accumulated them. The failed and
+// superseded exits now release the load's own URLs at once.
+// (The audit's other findings: state.current is replaced
+// wholesale at finishLoad and its pipeline node is
+// disconnected in stopNode; warmCache is a single slot,
+// consumed or replaced, never a list; the filler deck and
+// its pre-load are single slots the same way; inflightLoads
+// deletes in its finally; the handle caches hold handles,
+// not bytes; the CDG decoder is one fixed-size buffer set
+// reused for every track. No per-track accumulation was
+// found in those paths.)
+function releaseTrackBlobUrls(holder) {
+    if (!holder) return;
+    const urls = [holder.audioUrl, holder.cdgUrl, holder.videoUrl].filter(Boolean);
+    if (!urls.length) return;
+    for (const url of urls) {
+        try { URL.revokeObjectURL(url); } catch (e) {}
+    }
+    state.blobUrls = state.blobUrls.filter(u => urls.indexOf(u) === -1);
+    holder.audioUrl = null;
+    holder.cdgUrl = null;
+    holder.videoUrl = null;
 }
 
 // Revoke every blob URL except the ones the new current track
@@ -6137,16 +6300,34 @@ async function searchLibrary(q) {
 }
 
 function openEdit(track) {
+    // The verdict is read off the player's canonical library
+    // record for this id, not just the object the caller handed
+    // in: a caller holding a stripped or stale shape for the
+    // same track must not hide a mark the library record
+    // carries (the Edit form showing only Artist/Title/Album
+    // for a marked track is the v3.9.78 live-test failure).
+    const libTrack = (track && track.id && state.libraryById)
+        ? (state.libraryById.get(track.id) || state.libraryById.get(String(track.id)))
+        : null;
+    if (libTrack) track = libTrack;
     editingTrackId = track.id;
     $('editArtist').value = track.artist || '';
     $('editTitle').value = track.title || '';
     $('editAlbum').value = track.lyrxAlbum || '';
     // A marked track shows its verdict and reason here, with
-    // the same Recheck the library row offers.
+    // the same Recheck the library row offers. The verdict is
+    // a badge (the same Corrupted / Unsupported badge the
+    // pickers use), not only prose, so it reads at a glance.
     const corruptRow = $('editCorruptRow');
     if (corruptRow) {
         if (track.corrupted) {
             corruptRow.style.display = '';
+            const badge = $('editCorruptBadge');
+            if (badge) {
+                badge.textContent = track.corrupted.kind === 'unsupported-compression' ? 'Unsupported' : 'Corrupted';
+                badge.title = (track.corrupted.reason || 'This zip failed to open or read');
+                if (track.corrupted.kind === 'unsupported-compression') badge.title = 'Unsupported compression: ' + badge.title;
+            }
             $('editCorruptInfo').textContent = corruptMarkSummary(track.corrupted);
         } else {
             corruptRow.style.display = 'none';
@@ -6502,6 +6683,38 @@ function syncNow() {
     }
 }
 
+// What is actually on stage right now, for the dashboard's
+// Now playing line (Dec 7, 2026 live fix): the queue's
+// nowPlaying POINTER is not playback truth (it keeps pointing
+// at the last queued item after the track ends, after filler
+// takes the gap, and after the host stops playback), so the
+// dashboard reading the pointer showed a finished song as
+// "Now playing" for minutes into filler and idle. The stage
+// truth lives here: a karaoke track loaded on the stage (and
+// whether it is sounding), else filler sounding, else idle.
+function stagePlaybackForSync() {
+    const fillerSounding = !!(state.spotifyFillerPlaying || isFillerCurrent());
+    const c = state.current;
+    // The current item itself being filler is the legacy
+    // pseudo-item shape; a filler DECK sounding under a
+    // karaoke track (the silence-onset overlap) does not make
+    // the stage filler while that track is still on it.
+    const currentIsFiller = !!(c && c.item && String(c.item.queueId || '').indexOf('filler-') === 0);
+    if (c && !currentIsFiller) {
+        const item = c.item || {};
+        return {
+            playbackState: state.playing ? 'playing' : 'paused',
+            playbackTitle: item.title || c.title || '',
+            playbackArtist: item.artist || c.artist || '',
+            playbackSinger: item.singer || c.singer || ''
+        };
+    }
+    return {
+        playbackState: fillerSounding ? 'filler' : 'idle',
+        playbackTitle: '', playbackArtist: '', playbackSinger: ''
+    };
+}
+
 function syncBody() {
     const q = state.queue.state;
     return {
@@ -6531,6 +6744,12 @@ function syncBody() {
         // the dashboard offer "Stop filler" on first open
         // while the room was silent (Bruce, Dec 6 2026).
         fillerPlaying: !!(state.spotifyFillerPlaying || isFillerCurrent()),
+        // The stage truth for the dashboard's Now playing line
+        // (see stagePlaybackForSync): what is actually playing,
+        // paused, filling, or nothing, never the queue pointer.
+        // The typeof guard keeps extracted-function test
+        // harnesses that load syncBody alone working.
+        ...(typeof stagePlaybackForSync === 'function' ? stagePlaybackForSync() : {}),
         // v3.9.12: the dashboard filler controls read these on
         // every poll, so they always show the player's current
         // filler state (source, auto toggle, status, folder,
@@ -6943,7 +7162,7 @@ async function applyServerCommand(cmd) {
                 const onStage = !!((state.current && state.current.item === item) ||
                     (state.queue && state.queue.state && state.queue.state.nowPlaying === item.queueId));
                 if (!onStage) rewarmChangedFile(item);
-                setStatus('Changed the file for ' + (item.singer || '') + ' to ' + cmd.title + '.');
+                setStatus('Changed the file for ' + (item.singer || 'the singer') + ' to ' + cmd.title + '.');
             }
         } else if (cmd.type === 'queue-move-boundary') {
             // Dashboard rotation divider arrows (v3.9.17 queue
@@ -7441,7 +7660,12 @@ function pickerRowToTrack(row) {
         keyMode: row.keyMode || '',
         durationMs: (typeof row.timeMs === 'number') ? row.timeMs : -1,
         kind: row.kind || '',
-        corrupted: row.corrupted ? { reason: row.corruptedReason || '', kind: row.corruptedKind || undefined } : undefined
+        corrupted: row.corrupted ? {
+            at: row.corruptedAt || undefined,
+            reason: row.corruptedReason || '',
+            kind: row.corruptedKind || undefined,
+            lastCheckedAt: row.corruptedLastCheckedAt || undefined
+        } : undefined
     };
 }
 
@@ -7639,6 +7863,57 @@ function renderChangeFileList(precomputed) {
             if (track.corrupted.kind === 'unsupported-compression') badge.title = 'Unsupported compression: ' + badge.title;
             titleCell.appendChild(document.createTextNode(' '));
             titleCell.appendChild(badge);
+            // A marked row also carries the Recheck control
+            // itself, next to the badge: until now this dialog
+            // (the surface a host actually opens for a problem
+            // track, mid-show, from the queue) could only SHOW
+            // the verdict, and the one Recheck in the player
+            // hid in the Library panel's list row and Edit
+            // form, on the local library copy, so a host who
+            // found the badge here had nowhere to act on it.
+            // The button does not attach the track: its click
+            // stops before the row's own click handler. The
+            // recheck runs on the local library record, never
+            // on this stripped picker row (see
+            // recheckPickerRowTrack); with no local record it
+            // reports that instead of inventing a verdict.
+            const recheckBtn = document.createElement('button');
+            recheckBtn.type = 'button';
+            recheckBtn.className = 'corrupt-recheck-btn';
+            recheckBtn.textContent = 'Recheck';
+            recheckBtn.title = (track.corrupted.reason || 'This zip failed to open or read') +
+                ' Recheck re-reads the file from the drive and clears the mark if it reads clean.';
+            recheckBtn.addEventListener('click', async (ev) => {
+                if (ev && ev.stopPropagation) ev.stopPropagation();
+                recheckBtn.disabled = true;
+                recheckBtn.textContent = 'Checking...';
+                let ok = false;
+                let noLocal = false;
+                try {
+                    if (typeof recheckPickerRowTrack === 'function') {
+                        const local = (state.libraryById && track.id)
+                            ? (state.libraryById.get(track.id) || state.libraryById.get(String(track.id)))
+                            : null;
+                        noLocal = !local;
+                        if (local) ok = await recheckPickerRowTrack(track);
+                    }
+                } catch (e) {}
+                const label = (track.artist ? track.artist + ' - ' : '') + track.title;
+                const msg = noLocal
+                    ? 'Recheck needs ' + label + ' in this player\'s local library: it is only in the server file here, and only the local record can read the file from the drive.'
+                    : (ok
+                        ? 'Recheck passed: ' + label + ' reads clean, the mark is cleared.'
+                        : 'Recheck failed: ' + label + ' is still marked. ' + (track.corrupted ? (track.corrupted.reason || '') : ''));
+                // Repaint the rows in hand (a cleared mark loses
+                // its badge and button at once), then put the
+                // verdict in the dialog's own status line, the
+                // one the host is looking at.
+                renderChangeFileList(results);
+                $('changeFileStatus').textContent = msg;
+                if (typeof setStatus === 'function') setStatus(msg);
+            });
+            titleCell.appendChild(document.createTextNode(' '));
+            titleCell.appendChild(recheckBtn);
         }
         row.appendChild(titleCell);
         const albumCell = document.createElement('td');
@@ -7857,6 +8132,11 @@ async function fadeOutFiller(ms) {
         return await fillerFadeOutPromise;
     } finally {
         fillerFadeOutPromise = null;
+        // Every filler stop runs through here (host stop,
+        // track load, Play press, manual file load), including
+        // the stops that never touch the mode: refresh the
+        // toggle label from the sounding state that just ended.
+        if (typeof updateFillerToggleBtn === 'function') updateFillerToggleBtn();
     }
 }
 
@@ -8032,11 +8312,28 @@ async function startFillerTrack(fadeMs, forLoadWindow) {
     return playFillerFile(file, fadeMs, undefined, forLoadWindow, startGen);
 }
 
+// Whether filler audio is actually sounding right now (the
+// local deck or a Spotify track), the same truth the dashboard
+// keys its filler button off (its fillerPlaying). Guarded so
+// extracted-function test harnesses without isFillerCurrent
+// still run this file's button code.
+function fillerActuallyPlaying() {
+    if (state.spotifyFillerPlaying) return true;
+    return typeof isFillerCurrent === 'function' ? isFillerCurrent() : false;
+}
+
 // v3.9.36: the playback-controls Start/Stop filler button shows
-// the same state as the dashboard button. state.filler is the
-// mode; the label follows it. Every path that changes the mode
-// goes through setFiller, which calls this, so the label stays
-// right whether the filler was started here or from the dashboard.
+// the same state as the dashboard button. The label follows the
+// filler ACTUALLY SOUNDING (fillerActuallyPlaying), not the
+// persisted mode: a stage takeover (Play on a karaoke track, a
+// track load) stops the filler through fadeOutFiller without
+// turning the mode off, so a mode-keyed label stayed on
+// "Stop filler" after the filler had stopped (Dec 7, 2026
+// live: the log said the filler stopped, the dashboard button
+// correctly read "Start filler", and this button still read
+// "Stop filler"). Every path that changes the sounding state
+// calls this: setFiller, fadeOutFiller (which every stop path
+// runs), the deck start/stop, and the Spotify start/pause.
 function updateFillerToggleBtn() {
     const btn = $('fillerToggleBtn');
     if (!btn) return;
@@ -8051,7 +8348,11 @@ function updateFillerToggleBtn() {
         return;
     }
     btn.disabled = false;
-    btn.textContent = state.filler ? '■ Stop filler' : '▶ Start filler';
+    // The typeof guard keeps extracted-function test harnesses
+    // that load this button without the helper working: they
+    // fall back to the mode, the pre-fix source.
+    const sounding = typeof fillerActuallyPlaying === 'function' ? fillerActuallyPlaying() : !!state.filler;
+    btn.textContent = sounding ? '■ Stop filler' : '▶ Start filler';
 }
 
 // v3.9.56: arm the filler mode for an automatic start. Bruce's
@@ -8813,6 +9114,7 @@ async function fireSpotifyFiller(staged, fadeMs, forLoadWindow, startGen) {
         return false;
     }
     state.spotifyFillerPlaying = true;
+    if (typeof updateFillerToggleBtn === 'function') updateFillerToggleBtn();
     state.spotifyPauseIntentional = false;
     state.spotifyLastTrackUri = '';
     // Dec 5, 2026: the play call above is a cloud command, and
@@ -8979,6 +9281,7 @@ function pauseSpotifyFiller() {
         $('nowLine').textContent = 'Nothing playing';
         setNowSubLine('');
     }
+    if (typeof updateFillerToggleBtn === 'function') updateFillerToggleBtn();
 }
 
 // The SDK reports every playback state change. A track change is
@@ -10119,7 +10422,11 @@ function wireUI() {
     // reports fillerOn to the server, so the dashboard button
     // follows this one (and vice versa).
     $('fillerToggleBtn').addEventListener('click', async () => {
-        await setFiller(!state.filler);
+        // Toggle the SOUNDING state the label shows, not the
+        // persisted mode: after a stage takeover the mode is
+        // still on but nothing is sounding, and this press is a
+        // Start, exactly as the label offers.
+        await setFiller(!fillerActuallyPlaying());
     });
     updateFillerToggleBtn();
     $('pitchDownBtn').addEventListener('click', () => setPitch(state.pitch - 1));
@@ -10796,7 +11103,7 @@ async function init() {
         loadLibraryFromDb, searchLibrary, loadTrack, loadManualFiles,
         // Corrupt-mark recheck: a fresh full read that clears
         // or refreshes a mark (see recheckCorruptedTrack).
-        recheckCorruptedTrack, recheckAllCorruptedTracks, zipErrorKind,
+        recheckCorruptedTrack, recheckAllCorruptedTracks, recheckPickerRowTrack, zipErrorKind,
         // Deflate64 fallback reader (zip.js behind openZipArchive).
         openZipArchive,
         // v3.9.52: warm-up state for tests.
@@ -10829,6 +11136,7 @@ async function init() {
         adoptOrDeferLibraryUpserts, flushDeferredLibraryUpserts,
         getDeferredLibraryUpserts: () => deferredLibraryUpserts.slice(),
         samplePlaybackStall, getStallWatch: () => stallWatch,
+        releaseTrackBlobUrls,
         // v3.9.29: silence / dead-air cutover.
         checkSilenceCutover, onSilenceCutover, fillerLooksStartable,
         // Trailing-silence onset transition (lib/audioend.js).
