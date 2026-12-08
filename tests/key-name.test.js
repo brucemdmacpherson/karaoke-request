@@ -61,6 +61,38 @@ test('parseKeyInput: mode words and unicode accidentals still land on the tonic'
     assert.strictEqual(KeyName.parseKeyInput('F♯'), 10);
 });
 
+test('parseKeyInputWithMode: the typed mode comes back with the tonic', () => {
+    // A stated mode is reported: minor spellings -> 'minor',
+    // major spellings -> 'major'. This is what lets a typed
+    // 'Bm' store tonic 3 + minor and render 'Bm' again,
+    // instead of reverting to 'B' (the v3.9.78 live failure).
+    assert.deepStrictEqual(KeyName.parseKeyInputWithMode('Bm'), { value: 3, mode: 'minor' });
+    assert.deepStrictEqual(KeyName.parseKeyInputWithMode('B minor'), { value: 3, mode: 'minor' });
+    assert.deepStrictEqual(KeyName.parseKeyInputWithMode('Ebm'), { value: 7, mode: 'minor' });
+    assert.deepStrictEqual(KeyName.parseKeyInputWithMode('Eb min'), { value: 7, mode: 'minor' });
+    assert.deepStrictEqual(KeyName.parseKeyInputWithMode('F#m'), { value: 10, mode: 'minor' });
+    assert.deepStrictEqual(KeyName.parseKeyInputWithMode('C maj'), { value: 4, mode: 'major' });
+    assert.deepStrictEqual(KeyName.parseKeyInputWithMode('C major'), { value: 4, mode: 'major' });
+    // A bare name or a number states no mode.
+    assert.deepStrictEqual(KeyName.parseKeyInputWithMode('B'), { value: 3, mode: null });
+    assert.deepStrictEqual(KeyName.parseKeyInputWithMode('Bb'), { value: 2, mode: null });
+    assert.deepStrictEqual(KeyName.parseKeyInputWithMode('7'), { value: 7, mode: null });
+    // The round trip: every label in the key list parses to
+    // its own value (a minor label also reports its mode; a
+    // bare major label states none) and renders back to
+    // itself.
+    for (const e of KeyName.keyList()) {
+        const parsed = KeyName.parseKeyInputWithMode(e.label);
+        assert.strictEqual(parsed.value, e.value, 'parses ' + e.label);
+        assert.strictEqual(parsed.mode, e.mode === 'minor' ? 'minor' : null, 'mode of ' + e.label);
+        assert.strictEqual(KeyName.keyName(parsed.value, parsed.mode), e.label, 'renders ' + e.label);
+    }
+    // Junk is still rejected, in both parsers.
+    for (const v of ['H', '0', '13', '', 'xyz', 'minor', 'm', null, undefined]) {
+        assert.strictEqual(KeyName.parseKeyInputWithMode(v), null, JSON.stringify(v));
+    }
+});
+
 test('minor keys render in short notation: G minor is Gm (Bruce, Dec 7, 2026)', () => {
     const expected = {
         1: 'Am', 2: 'Bbm', 3: 'Bm', 4: 'Cm', 5: 'Dbm', 6: 'Dm',
