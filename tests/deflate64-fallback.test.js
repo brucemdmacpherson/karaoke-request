@@ -166,6 +166,10 @@ function makeEngine(opts) {
         extractFn(APP_JS, 'sanitiseTrack', false),
         extractFn(APP_JS, 'zipErrorKind', false),
         extractFn(APP_JS, 'markTrackCorrupted', true),
+        // v3.9.82: openZipArchive and buildWarmCache bound
+        // their drive reads through raceReadTimeout; extract
+        // the helper too.
+        extractFn(APP_JS, 'raceReadTimeout', false),
         extractFn(APP_JS, 'loadZipJsFallback', false),
         extractFn(APP_JS, 'openZipArchive', true),
         extractFn(APP_JS, 'mp3HeaderParses', false),
@@ -477,7 +481,11 @@ test('zip.js is vendored pinned, lazy-loaded, and routed at all three call sites
         'the fallback loader injects the script tag on first use');
     assert.strictEqual((APP_JS.match(/await openZipArchive\(file\)/g) || []).length, 3,
         'loadTrack, buildWarmCache and the recheck all open zips through the helper');
-    assert.strictEqual((APP_JS.match(/await JSZip\.loadAsync/g) || []).length, 3,
+    // v3.9.82: the helper's own call is wrapped in the
+    // drive-read bound (raceReadTimeout(JSZip.loadAsync(...))),
+    // so the pin counts the call sites themselves, not the
+    // old bare-await shape.
+    assert.strictEqual((APP_JS.match(/JSZip\.loadAsync\(/g) || []).length, 3,
         'JSZip.loadAsync remains only inside the helper, loadManualFiles, and the Creator verify (both out of scope: neither marks tracks)');
     assert.ok(APP_JS.includes('openZipArchive,') && APP_JS.includes('window.__engine'),
         'the test hook exposes openZipArchive');

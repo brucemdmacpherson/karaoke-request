@@ -493,7 +493,14 @@ function makeWarmEngine(busy) {
         bumpCatalogVersion: () => {},
         markBackupDirty: () => {},
         karaokeBusy: () => busy,
-        setTimeout: (fn) => { yields++; return setTimeout(fn, 0); },
+        // Only the pacing yields count: they are the 0 ms
+        // timers paceWarmPhase arms. v3.9.82: the warm build
+        // also arms raceReadTimeout's long drive-read bound
+        // around its byte reads; those timers pass their real
+        // delay through, are cleared on settle (clearTimeout
+        // below), and are not pacing yields.
+        setTimeout: (fn, ms) => { if (!ms) yields++; return setTimeout(fn, ms); },
+        clearTimeout,
         loadLog: (ev, detail) => { logs.push(ev + '|' + (detail || '')); }
     };
     sandbox.window = sandbox;
@@ -515,6 +522,10 @@ function makeWarmEngine(busy) {
         // openZipArchive; extract the helpers too (the warm
         // track below is a loose pair, so neither runs here).
         extractFn(APP_JS, 'zipErrorKind', false),
+        // v3.9.82: openZipArchive and buildWarmCache bound
+        // their drive reads through raceReadTimeout; extract
+        // the helper too.
+        extractFn(APP_JS, 'raceReadTimeout', false),
         extractFn(APP_JS, 'loadZipJsFallback', false),
         extractFn(APP_JS, 'openZipArchive', true),
         extractFn(APP_JS, 'markTrackCorrupted', true),

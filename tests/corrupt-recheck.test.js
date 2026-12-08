@@ -99,6 +99,9 @@ function makeEngine(opts) {
         // pin the behavior when only JSZip can be tried.
         // tests/deflate64-fallback.test.js covers the same
         // recheck with the real zip.js present.
+        // v3.9.82: openZipArchive bounds its drive reads
+        // through raceReadTimeout; extract the helper too.
+        extractFn(APP_JS, 'raceReadTimeout', false),
         extractFn(APP_JS, 'loadZipJsFallback', false),
         extractFn(APP_JS, 'openZipArchive', true),
         extractFn(APP_JS, 'mp3HeaderParses', false),

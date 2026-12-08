@@ -236,6 +236,13 @@ function makeWarmEngine(opts) {
     let fileCalls = 0;
     const sandbox = {
         console,
+        // v3.9.82: openZipArchive / buildWarmCache bound their
+        // drive reads through raceReadTimeout, which needs the
+        // timers in scope.
+        setTimeout, clearTimeout,
+        // The read bound the extracted raceReadTimeout reads;
+        // a test can shrink it to prove a hang fails fast.
+        DRIVE_READ_TIMEOUT_MS: o.timeoutMs || 30000,
         JSZip: o.jszip,
         Files: require(path.join(ROOT, 'public', 'player', 'lib', 'files.js')),
         ResolveLib: { findZipPairForTrack: () => null, zipPairMatchesTrack: () => false },
@@ -304,6 +311,9 @@ function makeWarmEngine(opts) {
         // the fallback is unavailable here and an
         // unsupported-compression error would rethrow as-is;
         // no case below produces one.
+        // v3.9.82: both now bound their drive reads through
+        // raceReadTimeout; extract the helper too.
+        extractFn(APP_JS, 'raceReadTimeout', false),
         extractFn(APP_JS, 'loadZipJsFallback', false),
         extractFn(APP_JS, 'openZipArchive', true),
         extractFn(APP_JS, 'buildWarmCache', true),
@@ -337,6 +347,23 @@ test('prefetch: a zip entry that cannot be inflated marks the track corrupted', 
     assert.strictEqual(await e.warm(track), null, 'no cache when an entry will not inflate');
     assert.ok(track.corrupted, 'the track is marked corrupted');
     assert.ok(track.corrupted.reason.includes('Bad CRC'), 'the reason is the inflate error');
+});
+
+test('prefetch: a zip read that never settles times out and does NOT mark the track corrupted', async () => {
+    // v3.9.82: the Dec 7 2026 hang shape at the prefetch
+    // layer: the archive read never resolves and never
+    // rejects. The bound must settle the prefetch (no cache),
+    // log the timeout, and leave the track UNMARKED: the
+    // drive stopping is not corruption.
+    const e = makeWarmEngine({
+        jszip: { loadAsync: () => new Promise(() => {}) },
+        timeoutMs: 60
+    });
+    const track = warmTrack();
+    assert.strictEqual(await e.warm(track), null, 'no cache from a read that never settles');
+    assert.ok(!track.corrupted, 'a drive timeout must not brand the track corrupted');
+    assert.strictEqual(e.putTracks.length, 0, 'nothing was persisted (no mark written)');
+    assert.ok(e.logs.some(l => l.startsWith('drive read timeout|')), 'the timeout is in the load log');
 });
 
 test('prefetch: a missing file does NOT mark the track corrupted', async () => {

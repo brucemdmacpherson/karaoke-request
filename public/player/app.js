@@ -2815,16 +2815,79 @@ function clearHandleCaches() {
     siblingHandleCache.clear();
 }
 
+// v3.9.82: bounded drive reads (Bruce's Dec 7 2026 show-Mac
+// failure). A File System Access read on the external drive
+// can stop answering WITHOUT ever resolving or rejecting:
+// the Dec 7 load log showed a next-track prefetch whose read
+// never came back (no end, no error, for minutes), a Play
+// that waited on that prefetch forever, and a retry whose own
+// resolve hung the same way, while IndexedDB and the server
+// stayed healthy. Nothing in the read chain had a bound, so
+// one dead read wedged the whole show: the load never
+// finished, the loading marker never released, and every
+// filler stop deferred to a load that was never coming.
+// raceReadTimeout bounds one platform read (or one wait on a
+// read): on timeout it logs the abandonment to the load log
+// and rejects with a driveReadTimeout error, so the caller
+// fails loudly (load failed + a status the host can act on)
+// instead of hanging. The underlying read is not cancelled
+// (the platform offers no cancellation); its late settlement
+// is ignored. The 30 s bound is generous against the worst
+// observed healthy cold read on this drive (12.6 s, Dec 5
+// 2026 log: a sleeping drive waking up). The helper is
+// self-contained (the bound falls back to the literal when
+// the constant is out of scope) because the test harnesses
+// extract some of its callers on their own.
+const DRIVE_READ_TIMEOUT_MS = 30000;
+function raceReadTimeout(promise, what, ms) {
+    const bound = (typeof ms === 'number' && ms > 0) ? ms
+        : (typeof DRIVE_READ_TIMEOUT_MS === 'number' ? DRIVE_READ_TIMEOUT_MS : 30000);
+    return new Promise((resolve, reject) => {
+        let settled = false;
+        const timer = setTimeout(() => {
+            if (settled) return;
+            settled = true;
+            if (typeof loadLog === 'function') {
+                loadLog('drive read timeout', what + ' did not answer within ' +
+                    Math.round(bound / 1000) + ' s; the read is abandoned');
+            }
+            const err = new Error('The drive stopped answering while ' + what +
+                ' (no answer within ' + Math.round(bound / 1000) +
+                ' seconds). Check the drive is connected and awake, then try again.');
+            err.driveReadTimeout = true;
+            reject(err);
+        }, bound);
+        Promise.resolve(promise).then(
+            (value) => { if (!settled) { settled = true; clearTimeout(timer); resolve(value); } },
+            (err) => { if (!settled) { settled = true; clearTimeout(timer); reject(err); } }
+        );
+    });
+}
+
 async function fileForTrack(track) {
     if (!resolver || !track._rel) return null;
     const cached = trackHandleCache.get(track.id);
     if (cached) {
-        try { return await cached.getFile(); } catch (e) { trackHandleCache.delete(track.id); }
+        try {
+            return await raceReadTimeout(cached.getFile(), 'opening the file for ' + trackFileName(track));
+        } catch (e) {
+            trackHandleCache.delete(track.id);
+            // A timeout means the drive itself stopped
+            // answering; resolving the same path again would
+            // hang on the same wall, so the failure surfaces
+            // instead of falling through to a second bound.
+            if (e && e.driveReadTimeout) throw e;
+        }
     }
-    const hit = await resolver.resolveSegments(track._rel);
-    if (!hit) return null;
-    trackHandleCache.set(track.id, hit.handle);
-    return hit.handle.getFile();
+    const resolved = await raceReadTimeout((async () => {
+        const hit = await resolver.resolveSegments(track._rel);
+        if (!hit) return null;
+        const file = await hit.handle.getFile();
+        return { handle: hit.handle, file };
+    })(), 'resolving ' + trackFileName(track) + ' on the drive');
+    if (!resolved) return null;
+    trackHandleCache.set(track.id, resolved.handle);
+    return resolved.file;
 }
 
 async function siblingFile(track, fileName) {
@@ -2844,9 +2907,18 @@ async function siblingFile(track, fileName) {
     const key = track.id + '|' + want.toLowerCase();
     const cached = siblingHandleCache.get(key);
     if (cached) {
-        try { return await cached.getFile(); } catch (e) { siblingHandleCache.delete(key); }
+        try {
+            return await raceReadTimeout(cached.getFile(), 'opening the file for ' + want);
+        } catch (e) {
+            siblingHandleCache.delete(key);
+            // As in fileForTrack: a timeout is the drive not
+            // answering, not a stale handle; surface it.
+            if (e && e.driveReadTimeout) throw e;
+        }
     }
-    const parent = await resolver.listDir(track._rel.slice(0, -1));
+    const parent = await raceReadTimeout(
+        resolver.listDir(track._rel.slice(0, -1)),
+        'listing the folder for ' + mp3Name);
     if (!parent) return null;
     let entry = parent.get(want.toLowerCase());
     if (!entry || entry.kind !== 'file') {
@@ -2876,7 +2948,7 @@ async function siblingFile(track, fileName) {
     }
     if (!entry || entry.kind !== 'file') return null;
     siblingHandleCache.set(key, entry.handle);
-    return entry.handle.getFile();
+    return raceReadTimeout(entry.handle.getFile(), 'opening the file for ' + entry.name);
 }
 
 function stopNode() {
@@ -3193,14 +3265,21 @@ function loadZipJsFallback() {
 
 async function openZipArchive(file) {
     try {
-        return await JSZip.loadAsync(file);
+        // v3.9.82: JSZip.loadAsync reads the whole archive off
+        // the drive; that read gets the same bound as every
+        // other drive read (see raceReadTimeout), so a drive
+        // that stops answering mid-archive fails the load
+        // instead of hanging it. A timeout is not the
+        // unsupported-compression case, so it rethrows below
+        // like any other non-fallback error.
+        return await raceReadTimeout(JSZip.loadAsync(file), 'reading the zip archive');
     } catch (e) {
         if (zipErrorKind(e) !== 'unsupported-compression') throw e;
         try {
             const zipLib = await loadZipJsFallback();
             const blob = (typeof Blob !== 'undefined' && file instanceof Blob) ? file : new Blob([file]);
             const reader = new zipLib.ZipReader(new zipLib.BlobReader(blob));
-            const entries = await reader.getEntries();
+            const entries = await raceReadTimeout(reader.getEntries(), 'listing the zip entries');
             const files = {};
             const byName = new Map();
             for (const entry of entries) {
@@ -3209,7 +3288,9 @@ async function openZipArchive(file) {
                     dir: !!entry.directory,
                     async: async (type) => {
                         if (type !== 'arraybuffer') throw new Error('the zip.js fallback reads entries as arraybuffer only');
-                        const data = await entry.getData(new zipLib.Uint8ArrayWriter(), { checkCrc32: true });
+                        const data = await raceReadTimeout(
+                            entry.getData(new zipLib.Uint8ArrayWriter(), { checkCrc32: true }),
+                            'reading the zip entry ' + entry.filename);
                         return data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength);
                     }
                 };
@@ -3219,6 +3300,10 @@ async function openZipArchive(file) {
             loadLog('unzip fallback', 'JSZip cannot read this archive (' + (e && e.message ? e.message : String(e)) + '); zip.js opened it instead');
             return { files, file: (name) => byName.get(name) || null };
         } catch (fallbackErr) {
+            // A fallback read that timed out is the truthful
+            // failure (the drive stopped answering); surface it
+            // instead of the compression error that sent us here.
+            if (fallbackErr && fallbackErr.driveReadTimeout) throw fallbackErr;
             throw e;
         }
     }
@@ -3394,7 +3479,13 @@ async function recheckCorruptedTrack(track) {
     }
     const reason = (failure && failure.message) ? failure.message : String(failure || 'unknown error');
     const prev = track.corrupted || {};
-    track.corrupted = { at: prev.at || new Date().toISOString(), reason: String(reason).slice(0, 200), lastCheckedAt: new Date().toISOString() };
+    // v3.9.82: a drive read timeout means the recheck could
+    // not verify anything (the drive stopped answering); the
+    // mark stands on its original evidence, so keep the
+    // original reason instead of overwriting it with the
+    // transient drive failure. lastCheckedAt still updates.
+    const keptReason = (failure && failure.driveReadTimeout && prev.reason) ? prev.reason : reason;
+    track.corrupted = { at: prev.at || new Date().toISOString(), reason: String(keptReason).slice(0, 200), lastCheckedAt: new Date().toISOString() };
     const kind = zipErrorKind(failure) || prev.kind;
     if (kind) track.corrupted.kind = kind;
     try { await DB.putTrack(sanitiseTrack(track)); } catch (e) {}
@@ -4102,7 +4193,17 @@ async function loadTrackLoad(item, autoplay, depth, fadeInMs, fadeOutMs, gen) {
     // fall through: the cache checks below pick its results up.
     if (!warmCache && warmPrefetchPromise && warmPrefetchTrackId === track.id) {
         loadLog('waiting for warm-up prefetch', 'the pre-read of this track is still running');
-        try { await warmPrefetchPromise; } catch (e) {}
+        // v3.9.82: the wait is bounded (see raceReadTimeout).
+        // The Dec 7 2026 wedge was exactly this line: the
+        // pre-read's drive read never settled, so the load
+        // waited forever and the show hung. On timeout the
+        // load falls through to its own (bounded) read: the
+        // cache checks below find no cache and the cold path
+        // either loads the track or fails loudly.
+        try { await raceReadTimeout(warmPrefetchPromise, 'the warm-up pre-read of this track'); }
+        catch (e) {
+            if (e && e.driveReadTimeout) loadLog('prefetch wait timed out', 'the warm-up pre-read did not finish; loading the track directly');
+        }
     }
     // v3.9.56: the same wait for the next-track prefetch (the
     // background pre-read that ran while the previous song
@@ -4112,7 +4213,14 @@ async function loadTrackLoad(item, autoplay, depth, fadeInMs, fadeOutMs, gen) {
     if (nextPrefetch && nextPrefetch.trackId === track.id) {
         if (!warmCache || warmCache.trackId !== track.id) {
             loadLog('waiting for next-track prefetch', 'the pre-read of this track is still running');
-            try { await nextPrefetch.promise; } catch (e) {}
+            // v3.9.82: bounded like the warm-up wait above:
+            // a pre-read whose drive read never settles must
+            // not hold the load hostage; on timeout the load
+            // proceeds to its own bounded read below.
+            try { await raceReadTimeout(nextPrefetch.promise, 'the next-track pre-read of this track'); }
+            catch (e) {
+                if (e && e.driveReadTimeout) loadLog('prefetch wait timed out', 'the next-track pre-read did not finish; loading the track directly');
+            }
         }
         if (warmCache && warmCache.trackId === track.id && warmCache.queueId === item.queueId) {
             loadLog('prefetch hit', (item.singer ? item.singer + ' - ' : '') +
@@ -4161,6 +4269,13 @@ async function loadTrackLoad(item, autoplay, depth, fadeInMs, fadeOutMs, gen) {
                         releaseLoadingQueue(gen, item.queueId);
                         return false;
                     }
+                    // v3.9.82: a drive read timeout is not
+                    // corruption: the archive never got read.
+                    // Rethrow to the load's failure path (load
+                    // failed in the log, the drive status on
+                    // screen): no corrupted mark, no queue skip.
+                    // The outer catch releases the loading marker.
+                    if (e && e.driveReadTimeout) throw e;
                     // v3.9.57: this is the corruption case, so
                     // the skip below marks the track corrupted,
                     // not missing (skipBadZipTrack marks it
@@ -4251,6 +4366,19 @@ async function loadTrackLoad(item, autoplay, depth, fadeInMs, fadeOutMs, gen) {
                         // corrupted mark but must not skip the
                         // queue past the newer load, so the
                         // generation guard runs first here.
+                        // v3.9.82: except a drive read timeout
+                        // (only the zip.js fallback's entry
+                        // reads are drive reads): that is the
+                        // drive stopping, not corruption, so no
+                        // mark and no skip; the current load
+                        // rethrows to its failure path.
+                        if (e && e.driveReadTimeout) {
+                            if (gen !== loadGeneration) {
+                                releaseLoadingQueue(gen, item.queueId);
+                                return false;
+                            }
+                            throw e;
+                        }
                         if (gen !== loadGeneration) {
                             await markTrackCorrupted(track, e);
                             releaseLoadingQueue(gen, item.queueId);
@@ -4279,8 +4407,8 @@ async function loadTrackLoad(item, autoplay, depth, fadeInMs, fadeOutMs, gen) {
                     cdgBuf = warmCache.cdgBuf;
                     loadLog('drive file read end', 'warm cache holds the file bytes');
                 } else {
-                    audioBuf = await file.arrayBuffer();
-                    cdgBuf = await cdgFile.arrayBuffer();
+                    audioBuf = await raceReadTimeout(file.arrayBuffer(), 'reading ' + (file.name || 'the audio file'));
+                    cdgBuf = await raceReadTimeout(cdgFile.arrayBuffer(), 'reading ' + (cdgFile.name || 'the cdg file'));
                     loadLog('drive file read end', 'audio ' + audioBuf.byteLength + ' bytes, cdg ' + cdgBuf.byteLength + ' bytes');
                 }
             }
@@ -4314,7 +4442,7 @@ async function loadTrackLoad(item, autoplay, depth, fadeInMs, fadeOutMs, gen) {
             if (!file) throw new Error('File is no longer on the drive.');
             current.audioUrl = trackBlobUrl(file);
             const warmBytes = !!(warmCache && warmCache.trackId === track.id && warmCache.audioBuf);
-            const audioBuf = warmBytes ? warmCache.audioBuf : await file.arrayBuffer();
+            const audioBuf = warmBytes ? warmCache.audioBuf : await raceReadTimeout(file.arrayBuffer(), 'reading ' + (file.name || 'the audio file'));
             loadLog('drive file read end', warmBytes ? 'warm cache holds the file bytes' : audioBuf.byteLength + ' bytes read');
             ensureAudio();
             if (warmCache && warmCache.trackId === track.id && warmCache.audioBuffer) {
@@ -4339,7 +4467,7 @@ async function loadTrackLoad(item, autoplay, depth, fadeInMs, fadeOutMs, gen) {
                 const lrcName = track.path.replace(/\.[^.]+$/, '.lrc');
                 const lrcFile = await siblingFile(track, lrcName);
                 if (lrcFile) {
-                    current.lyricsText = await lrcFile.text();
+                    current.lyricsText = await raceReadTimeout(lrcFile.text(), 'reading the lyrics file ' + lrcName);
                     current.lyrics = window.Lrc.parseLrc(current.lyricsText);
                 }
             } catch (e) {}
@@ -4352,7 +4480,7 @@ async function loadTrackLoad(item, autoplay, depth, fadeInMs, fadeOutMs, gen) {
             if (!file) throw new Error('File is no longer on the drive.');
             current.videoUrl = trackBlobUrl(file);
             videoEl.src = current.videoUrl;
-            const videoBuf = await file.arrayBuffer();
+            const videoBuf = await raceReadTimeout(file.arrayBuffer(), 'reading ' + (file.name || 'the video file'));
             loadLog('drive file read end', videoBuf.byteLength + ' bytes read');
             ensureAudio();
             loadLog('decode start', 'decoding the video audio');
@@ -10763,6 +10891,11 @@ async function buildWarmCache(track) {
         try {
             zip = await openZipArchive(file);
         } catch (e) {
+            // v3.9.82: a drive read timeout is not corruption:
+            // the archive was never read. The timeout is
+            // already logged; the prefetch just yields no
+            // cache and the track stays unmarked.
+            if (e && e.driveReadTimeout) return null;
             await markTrackCorrupted(track, e);
             return null;
         }
@@ -10780,16 +10913,23 @@ async function buildWarmCache(track) {
             audioBuf = await aE.async('arraybuffer');
             cdgBuf = await cE.async('arraybuffer');
         } catch (e) {
+            // v3.9.82: same guard as the open above: only the
+            // zip.js fallback's entry reads are drive reads,
+            // and a timeout there is the drive, not corruption.
+            if (e && e.driveReadTimeout) return null;
             await markTrackCorrupted(track, e);
             return null;
         }
     } else if (track.kind === 'cdg') {
         const cdgFile = await siblingFile(track, track.graphicsPath);
         if (!cdgFile) return null;
-        audioBuf = await file.arrayBuffer();
-        cdgBuf = await cdgFile.arrayBuffer();
+        // v3.9.82: the byte reads get the drive-read bound
+        // too (see raceReadTimeout): a read that never
+        // settles must fail this prefetch, not hang it.
+        audioBuf = await raceReadTimeout(file.arrayBuffer(), 'reading ' + (file.name || 'the audio file'));
+        cdgBuf = await raceReadTimeout(cdgFile.arrayBuffer(), 'reading ' + (cdgFile.name || 'the cdg file'));
     } else {
-        audioBuf = await file.arrayBuffer();
+        audioBuf = await raceReadTimeout(file.arrayBuffer(), 'reading ' + (file.name || 'the audio file'));
     }
     await paceWarmPhase();
     ensureAudio();

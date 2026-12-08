@@ -99,6 +99,9 @@ function makeEngine(opts) {
         extractFn(APP_JS, 'healTrackSource', false),
         extractFn(APP_JS, 'sanitiseTrack', false),
         extractFn(APP_JS, 'zipErrorKind', false),
+        // v3.9.82: openZipArchive bounds its drive reads
+        // through raceReadTimeout; extract the helper too.
+        extractFn(APP_JS, 'raceReadTimeout', false),
         extractFn(APP_JS, 'loadZipJsFallback', false),
         extractFn(APP_JS, 'openZipArchive', true),
         extractFn(APP_JS, 'mp3HeaderParses', false),

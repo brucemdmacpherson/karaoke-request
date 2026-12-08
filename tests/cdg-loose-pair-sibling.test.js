@@ -97,7 +97,10 @@ function makeSiblingFn(resolver) {
     const sandbox = { console, setTimeout, clearTimeout, resolver, siblingHandleCache: new Map() };
     sandbox.window = sandbox;
     vm.createContext(sandbox);
-    vm.runInContext(extractFn(APP_JS, 'siblingFile', true) + '\nthis.__siblingFile = siblingFile;', sandbox);
+    // v3.9.82: siblingFile bounds its drive reads through
+    // raceReadTimeout; extract the helper alongside it.
+    vm.runInContext(extractFn(APP_JS, 'raceReadTimeout', false) + '\n' +
+        extractFn(APP_JS, 'siblingFile', true) + '\nthis.__siblingFile = siblingFile;', sandbox);
     return sandbox.__siblingFile;
 }
 
@@ -201,7 +204,8 @@ test('resolver integration: import classifies the pair, and the load lookup surv
     const sandbox = { console, setTimeout, clearTimeout, resolver, siblingHandleCache: new Map() };
     sandbox.window = sandbox;
     vm.createContext(sandbox);
-    vm.runInContext(extractFn(APP_JS, 'siblingFile', true) + '\nthis.__siblingFile = siblingFile;', sandbox);
+    vm.runInContext(extractFn(APP_JS, 'raceReadTimeout', false) + '\n' +
+        extractFn(APP_JS, 'siblingFile', true) + '\nthis.__siblingFile = siblingFile;', sandbox);
     const f = await sandbox.__siblingFile(track, track.graphicsPath);
     assert.ok(f, 'load must find the .cdg the import scan found, degraded record or not');
     assert.equal(f.name, WEEZER_CDG);
