@@ -6546,11 +6546,32 @@ app.post('/api/request', publicLimiter, (req, res) => {
 // are shown; an "End of Rotation" marker is appended when more
 // rotations are waiting.
 app.get('/api/rotation', (req, res) => {
-    const { host } = resolvePublicHost(req);
+    const { accountId, host, venue } = resolvePublicHost(req);
     const st = host.state;
+    // Dec 8, 2026: for a browser-player venue the live queue
+    // lives in the shared player-state file (the single source
+    // of truth the player and dashboard both work from), NOT
+    // in the host's local queue, which stays empty once the
+    // player runs the show. This endpoint kept reading the
+    // local queue, so the public queue page showed an empty
+    // rotation all night while the shared file held the real
+    // queue (Bruce, Dec 8, 2026). Read the same file the
+    // dashboard reads, with the same current-rotation slice;
+    // the local queue remains the source for venues whose
+    // browser player has never run.
+    let queue = st.queue;
+    let currentRotation = st.currentRotation;
+    if (venue && browserPlayerOn(venue, accountId)) {
+        const ps = loadPlayerState(venue);
+        queue = (ps.queue || []).map(q => ({
+            name: q.singer || '', initials: q.initials || '',
+            rotation: q.rotation, paused: q.paused
+        }));
+        currentRotation = ps.currentRotation || 1;
+    }
     // Paused singers are hidden from the public view (they stepped away).
-    const current = st.queue.filter(q => (q.rotation || 1) === st.currentRotation && !q.paused);
-    const hasNext = st.queue.some(q => (q.rotation || 1) > st.currentRotation && !q.paused);
+    const current = queue.filter(q => (q.rotation || 1) === currentRotation && !q.paused);
+    const hasNext = queue.some(q => (q.rotation || 1) > currentRotation && !q.paused);
     const result = current.map((q, i) => st.settings.showInitialsOnQueue
         ? { position: i + 1, name: q.name, initials: q.initials }
         : { position: i + 1, name: q.name });
