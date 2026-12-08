@@ -982,18 +982,32 @@
         return parts.join('; ') + (requirements.meetsMinimums ? '. This machine meets the Creator minimums.' : '. This machine is BELOW the Creator minimums.');
     }
 
-    // Install plan for missing tools on a NATIVE install. pip
-    // packages install per-user (no sudo; the same pattern as
-    // the existing demucs user install); ffmpeg/tesseract are
-    // system packages: an apt command when the server runs as
-    // root, otherwise a manual step the operator runs.
-    // ctx: { isRoot, pip: 'python3' | 'pip3' | null }
+    // Install plan for missing tools on a NATIVE install.
+    // Python packages install into a dedicated virtual
+    // environment the app owns (Dec 8, 2026): pip --user
+    // fails outright on externally-managed systems (PEP 668;
+    // the Dec 8 audio-separator install died on it) and
+    // --break-system-packages would stomp the system Python,
+    // so neither is ever used. The plan creates the venv
+    // first (an idempotent step: re-running it over a
+    // half-created venv repairs it and keeps what is already
+    // installed), then installs each missing pip tool with
+    // the venv's own python. When the machine cannot create
+    // a venv (no python3-venv package), the pip tools become
+    // a named manual apt step instead of a raw failure.
+    // Only tools reported missing are planned; tools that
+    // already work from PATH are never migrated unasked.
+    // ffmpeg/tesseract stay system packages: an apt command
+    // when the server runs as root, otherwise a manual step.
+    // ctx: { isRoot, pip, venvDir, venvAvailable }
     function planToolInstall(missingKeys, ctx) {
         var c = ctx || {};
+        function venvPython() { return c.venvDir + '/bin/python'; }
         function pipStep(key, label, pkg) {
-            if (c.pip === 'python3') return { key: key, label: label, kind: 'command', argv: ['python3', '-m', 'pip', 'install', '--user', pkg] };
-            if (c.pip === 'pip3') return { key: key, label: label, kind: 'command', argv: ['pip3', 'install', '--user', pkg] };
-            return { key: key, label: label, kind: 'manual', note: 'Python 3 with pip was not found on the server. Install Python 3, then run: python3 -m pip install --user ' + pkg };
+            if (!c.venvAvailable || !c.venvDir) {
+                return { key: key, label: label, kind: 'manual', note: 'Python tools install into a virtual environment owned by the app, which first needs Python 3 with the venv package: run on the server: sudo apt-get install -y python3 python3-venv, then press Install again.' };
+            }
+            return { key: key, label: label, kind: 'command', argv: [venvPython(), '-m', 'pip', 'install', pkg] };
         }
         function aptStep(key, label, pkg) {
             if (c.isRoot) return { key: key, label: label, kind: 'command', argv: ['apt-get', 'install', '-y', pkg] };
@@ -1008,6 +1022,11 @@
         };
         var steps = [];
         (missingKeys || []).forEach(function (key) { if (builders[key]) steps.push(builders[key]()); });
+        // The venv create step leads when any pip tool will
+        // actually be installed into it.
+        if (c.venvAvailable && c.venvDir && steps.some(function (s) { return s.kind === 'command' && s.argv && s.argv[0] === venvPython(); })) {
+            steps.unshift({ key: 'venv', label: 'Creator virtual environment', kind: 'command', argv: ['python3', '-m', 'venv', c.venvDir] });
+        }
         return steps;
     }
 

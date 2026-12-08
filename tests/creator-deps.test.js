@@ -53,18 +53,36 @@ test('requirements: one core or a small disk also fails; unknown never demotes',
     assert.equal(Creator.creatorPlacement(null), 'nav');
 });
 
-test('install plan: pip tools go through pip --user, system tools through apt or manual', () => {
-    const asRoot = Creator.planToolInstall(['ytdlp', 'audioseparator', 'demucs', 'ffmpeg', 'tesseract'], { isRoot: true, pip: 'python3' });
+test('install plan: pip tools install into the app venv, system tools through apt or manual', () => {
+    // Dec 8, 2026: pip --user died on PEP 668
+    // (externally-managed-environment) on the real box. The
+    // plan now creates the app-owned venv first, then
+    // installs with the venv's own python.
+    const venvDir = '/srv/karaoke/creator-venv';
+    const asRoot = Creator.planToolInstall(['ytdlp', 'audioseparator', 'demucs', 'ffmpeg', 'tesseract'], { isRoot: true, pip: 'python3', venvDir, venvAvailable: true });
+    assert.deepEqual(asRoot[0], { key: 'venv', label: 'Creator virtual environment', kind: 'command', argv: ['python3', '-m', 'venv', venvDir] },
+        'the venv create step leads the plan');
     const byKey = Object.fromEntries(asRoot.map(s => [s.key, s]));
-    assert.deepEqual(byKey.ytdlp.argv, ['python3', '-m', 'pip', 'install', '--user', 'yt-dlp']);
-    assert.deepEqual(byKey.audioseparator.argv, ['python3', '-m', 'pip', 'install', '--user', 'audio-separator']);
-    assert.deepEqual(byKey.demucs.argv, ['python3', '-m', 'pip', 'install', '--user', 'demucs']);
+    assert.deepEqual(byKey.ytdlp.argv, [venvDir + '/bin/python', '-m', 'pip', 'install', 'yt-dlp']);
+    assert.deepEqual(byKey.audioseparator.argv, [venvDir + '/bin/python', '-m', 'pip', 'install', 'audio-separator']);
+    assert.deepEqual(byKey.demucs.argv, [venvDir + '/bin/python', '-m', 'pip', 'install', 'demucs']);
     assert.deepEqual(byKey.ffmpeg.argv, ['apt-get', 'install', '-y', 'ffmpeg']);
     assert.deepEqual(byKey.tesseract.argv, ['apt-get', 'install', '-y', 'tesseract-ocr']);
-    const asUser = Creator.planToolInstall(['ffmpeg', 'ytdlp'], { isRoot: false, pip: null });
+    assert.ok(!JSON.stringify(asRoot).includes('--user'), 'pip --user is never planned (PEP 668)');
+    assert.ok(!JSON.stringify(asRoot).includes('--break-system-packages'), 'the system Python is never stomped');
+    const asUser = Creator.planToolInstall(['ffmpeg', 'ytdlp'], { isRoot: false, pip: null, venvDir, venvAvailable: true });
     assert.equal(asUser.find(s => s.key === 'ffmpeg').kind, 'manual', 'a non-root server cannot apt-install: the step is manual, never silent');
-    assert.equal(asUser.find(s => s.key === 'ytdlp').kind, 'manual', 'no pip found: the step is manual with the command spelled out');
-    assert.match(asUser.find(s => s.key === 'ytdlp').note, /pip install --user yt-dlp/);
+    assert.deepEqual(asUser.find(s => s.key === 'ytdlp').argv, [venvDir + '/bin/python', '-m', 'pip', 'install', 'yt-dlp'],
+        'the venv flow needs neither root nor a pip on PATH');
+});
+
+test('install plan: when the machine cannot create a venv, pip tools become the named python3-venv manual step', () => {
+    const plan = Creator.planToolInstall(['ytdlp', 'audioseparator'], { isRoot: false, pip: 'python3', venvDir: '/srv/karaoke/creator-venv', venvAvailable: false });
+    assert.ok(plan.length === 2 && plan.every(s => s.kind === 'manual'),
+        'no command runs when the venv cannot be created: ' + JSON.stringify(plan));
+    assert.match(plan[0].note, /sudo apt-get install -y python3 python3-venv/,
+        'the manual step names the package to install');
+    assert.ok(!plan.some(s => s.key === 'venv'), 'no venv create step is planned');
 });
 
 async function makeVenue(srv, token) {
@@ -102,6 +120,34 @@ test('capabilities report carries system, requirements, placement and engines', 
     assert.equal(cap.placement, 'nav');
     assert.equal(cap.engines.default, 'mdx');
     assert.deepEqual(cap.engines.list.map(e => e.key), ['mdx', 'demucs']);
+});
+
+test('bin resolution: a tool installed in the app venv is found before PATH', async (t) => {
+    // Dec 8, 2026, the probe-wiring catch: installing into
+    // the venv is useless unless the capability probe and the
+    // tool runs resolve the venv copy. Here yt-dlp exists
+    // ONLY in the venv (not on PATH, no env override), and
+    // the probe must report it available, at the venv path.
+    const venvDir = fs.mkdtempSync(path.join(os.tmpdir(), 'creator-venv-'));
+    fs.mkdirSync(path.join(venvDir, 'bin'), { recursive: true });
+    fs.writeFileSync(path.join(venvDir, 'bin', 'yt-dlp'), '#!/usr/bin/env node\nprocess.exit(0);\n', { mode: 0o755 });
+    t.after(() => { fs.rmSync(venvDir, { recursive: true, force: true }); });
+    const env = Object.assign({}, PASSING_MACHINE, NO_TOOLS, {
+        KARAOKE_CREATOR_VENV: venvDir,
+        PATH: path.dirname(process.execPath)
+    });
+    delete env.KARAOKE_CREATOR_YTDLP; // bare default name: resolution decides
+    const srv = await startServer({ env });
+    t.after(async () => { await srv.stop(); });
+    const owner = await srv.login();
+    const venueId = await makeVenue(srv, owner);
+    const r = await srv.request('GET', vp(venueId, 'creator/capabilities'), undefined, { token: owner });
+    assert.equal(r.status, 200);
+    const ytdlp = r.json.capabilities.tools.find(x => x.key === 'ytdlp');
+    assert.equal(ytdlp.available, true, 'the venv copy makes the tool available');
+    assert.equal(ytdlp.bin, path.join(venvDir, 'bin', 'yt-dlp'), 'the reported bin is the venv path');
+    const sep = r.json.capabilities.tools.find(x => x.key === 'audioseparator');
+    assert.equal(sep.available, false, 'a tool in neither the venv nor PATH still reports missing');
 });
 
 test('below the floor: placement demotes and the install endpoint refuses', async (t) => {
@@ -143,7 +189,22 @@ test('native install: owner only, runs the plan, progress is pollable', async (t
     const fakePy = `#!/usr/bin/env node
 process.exit(0);
 `;
-    fs.writeFileSync(path.join(toolDir, 'python3'), fakePy, { mode: 0o755 });
+    // The fake python3 also emulates the venv layout on
+    // `-m venv <dir>` (the Dec 8, 2026 plan): it lays down
+    // bin/python so the plan's venv-pip steps have a binary
+    // to spawn.
+    const fakePython3 = `#!/usr/bin/env node
+const fs = require('fs');
+const path = require('path');
+const args = process.argv.slice(2);
+if (args[0] === '-m' && args[1] === 'venv' && args[2]) {
+    const binDir = path.join(args[2], 'bin');
+    fs.mkdirSync(binDir, { recursive: true });
+    fs.writeFileSync(path.join(binDir, 'python'), '#!/usr/bin/env node\\nprocess.exit(0);\\n', { mode: 0o755 });
+}
+process.exit(0);
+`;
+    fs.writeFileSync(path.join(toolDir, 'python3'), fakePython3, { mode: 0o755 });
     fs.writeFileSync(path.join(toolDir, 'apt-get'), fakePy, { mode: 0o755 });
     const pathEnv = toolDir + ':' + path.dirname(process.execPath);
     const srv = await startServer({ env: Object.assign({}, PASSING_MACHINE, NO_TOOLS, { PATH: pathEnv }) });
@@ -171,9 +232,11 @@ process.exit(0);
     assert.ok(inst && !inst.running, 'the install finished');
     assert.equal(inst.ok, true, 'every step was a command and all succeeded: ' + JSON.stringify(inst));
     const log = (inst.log || []).join('\n');
-    assert.match(log, /python3 -m pip install --user yt-dlp/);
-    assert.match(log, /python3 -m pip install --user audio-separator/);
-    assert.match(log, /python3 -m pip install --user demucs/);
+    assert.match(log, /python3 -m venv /, 'the plan creates the app venv first');
+    assert.match(log, /bin\/python -m pip install yt-dlp/, 'yt-dlp installs with the venv python');
+    assert.match(log, /bin\/python -m pip install audio-separator/, 'audio-separator installs with the venv python');
+    assert.match(log, /bin\/python -m pip install demucs/, 'demucs installs with the venv python');
+    assert.ok(!log.includes('--user'), 'no pip --user anywhere in the run (PEP 668)');
     assert.match(log, /apt-get install -y ffmpeg/);
     assert.match(log, /apt-get install -y tesseract-ocr/);
 });
