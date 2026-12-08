@@ -318,12 +318,12 @@ test('dashboard wiring: the button sits on the singer detail view and confirms b
     const fnStart = admin.indexOf('async function deleteSingerHistory()');
     assert.ok(fnStart !== -1, 'deleteSingerHistory handler exists');
     const fn = admin.slice(fnStart, admin.indexOf('\n        }', fnStart));
-    const confirmAt = fn.indexOf('confirm(');
+    const confirmAt = fn.indexOf('askConfirm(');
     const fetchAt = fn.indexOf("adminFetch('/api/history/delete-singer'");
     assert.ok(confirmAt !== -1, 'handler asks for confirmation');
     assert.ok(fetchAt !== -1, 'handler calls the delete endpoint');
     assert.ok(confirmAt < fetchAt, 'confirmation comes before the request');
-    assert.ok(fn.includes('if (!confirm(') && fn.includes('return'), 'a cancelled confirmation returns without sending');
+    assert.ok(fn.includes('if (!(await askConfirm(') && fn.includes('return'), 'a cancelled in-page confirmation returns without sending (Dec 8, 2026: no native dialogs)');
     // The confirmation names the singer through singerLabel, so
     // a blank-key singer reads "Unknown singer" instead of a
     // bare " ()" (the label replaced the raw `${name} (${initials})`

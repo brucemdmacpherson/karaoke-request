@@ -330,12 +330,12 @@ test('dashboard wiring: each song row carries a delete control that confirms (na
     const fnStart = admin.indexOf('async function deleteHistorySong(');
     assert.ok(fnStart !== -1, 'deleteHistorySong handler exists');
     const fn = admin.slice(fnStart, admin.indexOf('\n        }', fnStart));
-    const confirmAt = fn.indexOf('confirm(');
+    const confirmAt = fn.indexOf('askConfirm(');
     const fetchAt = fn.indexOf("adminFetch('/api/history/delete-song'");
     assert.ok(confirmAt !== -1, 'handler asks for confirmation');
     assert.ok(fetchAt !== -1, 'handler calls the delete-song endpoint');
     assert.ok(confirmAt < fetchAt, 'confirmation comes before the request');
-    assert.ok(fn.includes('if (!confirm(') && fn.includes('return'), 'a cancelled confirmation returns without sending');
+    assert.ok(fn.includes('if (!(await askConfirm(') && fn.includes('return'), 'a cancelled in-page confirmation returns without sending (Dec 8, 2026: no native dialogs)');
     assert.ok(fn.includes('whole entry'), 'the confirmation warns that a multi-sing song loses its whole entry');
     assert.ok(fn.includes('${title}'), 'the confirmation names the song');
 

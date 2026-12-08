@@ -265,7 +265,7 @@ test('the blank-singer surfaces all render through the fallback', () => {
 
 // --- 4. Sing Again duplicate feedback (dashboard side) -------
 
-test('a duplicate history add alerts that the song is already in the rotation, and keeps the modal open', async () => {
+test('a duplicate history add notices that the song is already in the rotation, and keeps the modal open', async () => {
     const alerts = [];
     let closed = false;
     const sandbox = {
@@ -273,7 +273,9 @@ test('a duplicate history add alerts that the song is already in the rotation, a
             ok: false,
             json: async () => ({ duplicate: true, error: 'This singer already has that song in the queue.' })
         }),
-        alert: (msg) => alerts.push(msg),
+        // Dec 8, 2026: the feedback is the in-page notice now,
+        // never a native dialog.
+        showAdminNotice: (msg) => alerts.push(msg),
         afterAccept: () => {},
         refreshDashboard: () => {},
         maybePromptForUnattached: () => {}
@@ -287,7 +289,7 @@ test('a duplicate history add alerts that the song is already in the rotation, a
     await sandbox.__post('Ann', 'AN', 'Eagles', 'Hotel California', '0', 1, null, () => { closed = true; });
     assert.equal(alerts.length, 1, 'exactly one piece of feedback: ' + JSON.stringify(alerts));
     assert.ok(alerts[0].includes('"Hotel California" by Eagles is already in Tonight\'s Rotation for Ann (AN)'),
-        'the alert names the song, the singer, and the rotation: ' + alerts[0]);
+        'the notice names the song, the singer, and the rotation: ' + alerts[0]);
     assert.ok(alerts[0].includes('It was not added again.'));
     assert.equal(closed, false, 'the modal stays open on a refusal, like the accept path');
 });

@@ -38,6 +38,57 @@
 
     function setStatus(text) { $('editorStatus').textContent = text || ''; }
 
+    // In-page confirmation and name entry (Dec 8, 2026):
+    // Bruce's standing rule is no native browser dialogs
+    // anywhere in the app (they block the renderer thread the
+    // karaoke audio path shares). The editor's three questions
+    // (remove all overlays, replace overlays with a preset,
+    // name a new preset) go through this small modal in
+    // index.html instead.
+    var editorConfirmResolve = null;
+    var editorConfirmWired = false;
+    function settleEditorConfirm(value) {
+        var modal = $('editorConfirmModal');
+        if (modal) modal.style.display = 'none';
+        var resolve = editorConfirmResolve;
+        editorConfirmResolve = null;
+        if (resolve) resolve(value);
+    }
+    function askEditorConfirm(message) {
+        return new Promise(function (resolve) {
+            if (!editorConfirmWired) {
+                editorConfirmWired = true;
+                $('editorConfirmOk').addEventListener('click', function () { settleEditorConfirm(true); });
+                $('editorConfirmCancel').addEventListener('click', function () { settleEditorConfirm(false); });
+            }
+            if (editorConfirmResolve) settleEditorConfirm(false);
+            editorConfirmResolve = resolve;
+            $('editorConfirmText').textContent = message;
+            $('editorConfirmInputWrap').style.display = 'none';
+            $('editorConfirmOk').textContent = 'OK';
+            $('editorConfirmModal').style.display = 'flex';
+        });
+    }
+    function askEditorName(message) {
+        return new Promise(function (resolve) {
+            if (!editorConfirmWired) {
+                editorConfirmWired = true;
+                $('editorConfirmOk').addEventListener('click', function () { settleEditorConfirm(true); });
+                $('editorConfirmCancel').addEventListener('click', function () { settleEditorConfirm(false); });
+            }
+            if (editorConfirmResolve) settleEditorConfirm(false);
+            editorConfirmResolve = function (ok) {
+                resolve(ok ? $('editorConfirmInput').value : null);
+            };
+            $('editorConfirmText').textContent = message;
+            $('editorConfirmInput').value = '';
+            $('editorConfirmInputWrap').style.display = 'block';
+            $('editorConfirmOk').textContent = 'Save';
+            $('editorConfirmModal').style.display = 'flex';
+            setTimeout(function () { try { $('editorConfirmInput').focus(); } catch (e) {} }, 50);
+        });
+    }
+
     function selected() {
         for (var i = 0; i < overlays.length; i++) {
             if (overlays[i].id === selectedId) return overlays[i];
@@ -217,7 +268,7 @@
 
     async function clearAll() {
         if (!overlays.length) return;
-        if (!window.confirm('Remove all overlays?')) return;
+        if (!(await askEditorConfirm('Remove all overlays?'))) return;
         // Blobs stay in the media store (see removeSelected):
         // saved presets still restore after a Clear.
         overlays = [];
@@ -228,7 +279,7 @@
     }
 
     async function savePreset() {
-        var name = window.prompt('Save the current overlays as preset:');
+        var name = await askEditorName('Save the current overlays as preset:');
         if (name === null) return;
         name = String(name).trim();
         if (!name) { setStatus('Preset name is empty; nothing saved.'); return; }
@@ -242,7 +293,7 @@
     async function loadPreset() {
         var name = $('presetSelect').value;
         if (!name || !presets[name]) { setStatus('Pick a saved preset first.'); return; }
-        if (!window.confirm('Replace the current overlays with preset "' + name + '"?')) return;
+        if (!(await askEditorConfirm('Replace the current overlays with preset "' + name + '"?'))) return;
         overlays = Overlays.normalizeList(JSON.parse(JSON.stringify(presets[name])));
         selectedId = overlays.length ? overlays[0].id : null;
         await persist();

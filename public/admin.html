@@ -925,6 +925,22 @@
          the scroll area, and the status, actions and hint stuck
          to the bottom, however long the list runs. The player's
          change-file dialog is laid out the same way. -->
+    <!-- In-page notice + confirmation (Dec 8, 2026): the dashboard
+         never uses the browser's native dialogs. showAdminNotice /
+         askConfirm / askPassword in the script drive these. -->
+    <div id="adminNotice" class="hidden fixed top-4 left-1/2 -translate-x-1/2 z-[90] max-w-lg px-4 py-3 rounded-lg shadow-lg text-sm font-semibold text-white bg-gray-800"></div>
+    <div id="adminConfirmModal" class="fixed inset-0 bg-black bg-opacity-50 hidden flex items-center justify-center p-4 z-[95]">
+        <div class="bg-white rounded-xl shadow-xl w-full max-w-md p-6">
+            <p id="adminConfirmText" class="text-gray-800 font-medium whitespace-pre-line"></p>
+            <div id="adminConfirmInputWrap" class="hidden mt-3">
+                <input id="adminConfirmInput" type="password" class="w-full border rounded-lg px-3 py-2" autocomplete="new-password">
+            </div>
+            <div class="flex justify-end gap-2 mt-6">
+                <button id="adminConfirmCancel" class="px-4 py-2 rounded-lg bg-gray-200 text-gray-800 font-semibold">Cancel</button>
+                <button id="adminConfirmOk" class="px-4 py-2 rounded-lg bg-indigo-600 text-white font-semibold">OK</button>
+            </div>
+        </div>
+    </div>
     <div id="trackPickerModal" class="fixed inset-0 bg-black bg-opacity-50 hidden flex items-center justify-center p-4 z-50">
         <div class="bg-white rounded-xl shadow-xl w-full max-w-3xl max-h-[90vh] flex flex-col overflow-hidden">
             <div class="px-6 pt-6 shrink-0">
@@ -1241,7 +1257,7 @@
         // The requirements check comes FIRST (the spec): the
         // host sees the measured machine against the floor
         // and confirms before anything installs.
-        const proceed = window.confirm(
+        const proceed = await askConfirm(
             'Minimum system requirements check\n\n' +
             KaraokeCreator.requirementsSummary(cap.requirements) + '\n\n' +
             (cap.requirements && cap.requirements.meetsMinimums
@@ -1876,7 +1892,7 @@
         // host confirmation for any replacement, and no
         // library record unless the package landed.
         const writeResult = await KaraokeCreator.writeCreatorPackageFile(dir, base, zip, {
-            confirmReplace: (details) => window.confirm(
+            confirmReplace: (details) => askConfirm(
                 details.zipName + ' already exists on the drive.\n\nReplace it with this new track? The existing file will be overwritten.')
         });
         if (writeResult.blocked) {
@@ -2050,6 +2066,72 @@
     <script>
         let pollInterval;
         let currentActiveVenueData = null;
+
+        // --- In-page notices and confirmations (Dec 8, 2026) ---
+        // Bruce's standing rule: no native browser dialogs
+        // anywhere in the app. A native dialog blocks the shared
+        // renderer main thread, and on the show setup that is the
+        // thread the karaoke audio path shares, so an OK box over
+        // the dashboard audibly stuttered the karaoke track
+        // (Spotify filler, playing through its own element, never
+        // stuttered). Every former info/error popup is now
+        // showAdminNotice (a non-blocking banner, auto-dismissing)
+        // or dropped where a visible state change already says
+        // it; every former yes/no popup is askConfirm (the
+        // in-page modal above, promise-based like the dialog it
+        // replaces); the one former text entry (host password
+        // reset) is askPassword, the same modal with an input.
+        let adminNoticeTimer = null;
+        function showAdminNotice(message, isError) {
+            const el = document.getElementById('adminNotice');
+            if (!el) return;
+            el.textContent = message;
+            el.className = 'fixed top-4 left-1/2 -translate-x-1/2 z-[90] max-w-lg px-4 py-3 rounded-lg shadow-lg text-sm font-semibold text-white ' + (isError ? 'bg-red-600' : 'bg-gray-800');
+            if (adminNoticeTimer) clearTimeout(adminNoticeTimer);
+            adminNoticeTimer = setTimeout(() => { el.classList.add('hidden'); }, 5000);
+        }
+        let adminConfirmResolve = null;
+        let adminConfirmWired = false;
+        function wireAdminConfirm() {
+            if (adminConfirmWired) return;
+            adminConfirmWired = true;
+            document.getElementById('adminConfirmOk').addEventListener('click', () => settleAdminConfirm(true));
+            document.getElementById('adminConfirmCancel').addEventListener('click', () => settleAdminConfirm(false));
+        }
+        function settleAdminConfirm(value) {
+            const modal = document.getElementById('adminConfirmModal');
+            if (modal) modal.classList.add('hidden');
+            const resolve = adminConfirmResolve;
+            adminConfirmResolve = null;
+            if (resolve) resolve(value);
+        }
+        function askConfirm(message) {
+            return new Promise((resolve) => {
+                wireAdminConfirm();
+                if (adminConfirmResolve) settleAdminConfirm(false);
+                adminConfirmResolve = resolve;
+                document.getElementById('adminConfirmText').textContent = message;
+                document.getElementById('adminConfirmInputWrap').classList.add('hidden');
+                document.getElementById('adminConfirmOk').textContent = 'OK';
+                document.getElementById('adminConfirmModal').classList.remove('hidden');
+            });
+        }
+        function askPassword(message) {
+            return new Promise((resolve) => {
+                wireAdminConfirm();
+                if (adminConfirmResolve) settleAdminConfirm(false);
+                adminConfirmResolve = (ok) => {
+                    resolve(ok ? document.getElementById('adminConfirmInput').value : null);
+                };
+                document.getElementById('adminConfirmText').textContent = message;
+                const input = document.getElementById('adminConfirmInput');
+                input.value = '';
+                document.getElementById('adminConfirmInputWrap').classList.remove('hidden');
+                document.getElementById('adminConfirmOk').textContent = 'Set password';
+                document.getElementById('adminConfirmModal').classList.remove('hidden');
+                setTimeout(() => { try { input.focus(); } catch (e) {} }, 50);
+            });
+        }
 
         document.addEventListener('DOMContentLoaded', () => {
             if (sessionStorage.getItem('adminAuth') === 'true' && sessionStorage.getItem('adminToken')) {
@@ -2333,7 +2415,7 @@
         }
 
         async function openPollManagerModal() {
-            if (!currentActiveVenueData) return alert("No active venue loaded.");
+            if (!currentActiveVenueData) return showAdminNotice("No active venue loaded.");
             document.getElementById('pollManagerSubtitle').innerText = `Editing poll for ${currentActiveVenueData.name}`;
 
             const res = await fetch(`/api/polls?venueId=${currentActiveVenueData.id}`);
@@ -2430,10 +2512,9 @@
             });
 
             if (res.ok) {
-                alert("✅ Poll saved successfully!");
                 closePollManagerModal();
             } else {
-                alert("❌ Failed to save poll.");
+                showAdminNotice("❌ Failed to save poll.", true);
             }
         });
 
@@ -2476,26 +2557,26 @@
         function closePollHistoryModal() { document.getElementById('pollHistoryModal').classList.add('hidden'); }
 
         async function deletePollMonth(venueId, month, year, label) {
-            if (!confirm(`Delete the poll for ${label}? This cannot be undone.`)) return;
+            if (!(await askConfirm(`Delete the poll for ${label}? This cannot be undone.`))) return;
             const res = await adminFetch(`/api/polls/${encodeURIComponent(venueId)}/${month}/${year}`, { method: 'DELETE' });
             if (res.ok) {
                 openPollHistoryModal();
             } else {
                 const err = await res.json().catch(() => ({}));
-                alert(err.error || 'Failed to delete poll.');
+                showAdminNotice(err.error || 'Failed to delete poll.', true);
             }
         }
 
         async function clearAllPolls() {
             const n = pollHistoryData.length;
-            if (!n) return alert('No poll history to clear.');
-            if (!confirm(`Delete ALL poll history for ALL your venues (${n} poll${n === 1 ? '' : 's'}, including the current month's live poll)? This cannot be undone. You can recreate a poll by saving one in Poll Manager.`)) return;
+            if (!n) return showAdminNotice('No poll history to clear.');
+            if (!(await askConfirm(`Delete ALL poll history for ALL your venues (${n} poll${n === 1 ? '' : 's'}, including the current month's live poll)? This cannot be undone. You can recreate a poll by saving one in Poll Manager.`))) return;
             const res = await adminFetch('/api/polls/clear', { method: 'POST' });
             if (res.ok) {
                 openPollHistoryModal();
             } else {
                 const err = await res.json().catch(() => ({}));
-                alert(err.error || 'Failed to clear poll history.');
+                showAdminNotice(err.error || 'Failed to clear poll history.', true);
             }
         }
 
@@ -2514,7 +2595,7 @@
 
         async function openHistoryModal() {
             const res = await adminFetch('/api/history');
-            if (!res.ok) return alert('Failed to load history.');
+            if (!res.ok) return showAdminNotice('Failed to load history.', true);
             historyData = await res.json();
             const settingsRes = await adminFetch('/api/history/settings');
             if (settingsRes.ok) historySettings = await settingsRes.json();
@@ -2538,7 +2619,7 @@
 
         async function togglePublicHistory() {
             const res = await adminFetch('/api/admin/toggle-public-history', { method: 'POST' });
-            if (!res.ok) return alert('Failed to change setting.');
+            if (!res.ok) return showAdminNotice('Failed to change setting.', true);
             const data = await res.json();
             historySettings.publicHistoryEnabled = data.publicHistoryEnabled;
             renderPublicHistoryToggle();
@@ -2592,7 +2673,7 @@
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ name: selectedSinger.name, initials: selectedSinger.initials, hidden })
             });
-            if (!res.ok) return alert('Failed to change setting.');
+            if (!res.ok) return showAdminNotice('Failed to change setting.', true);
             const key = singerKeyOf(selectedSinger.name, selectedSinger.initials);
             if (hidden) {
                 if (!historySettings.hiddenSingers.includes(key)) historySettings.hiddenSingers.push(key);
@@ -2613,7 +2694,7 @@
         async function deleteSingerHistory() {
             if (!selectedSinger) return;
             const { name, initials, totalSings } = selectedSinger;
-            if (!confirm(`Delete ALL song history for ${singerLabel(name, initials)}? This removes ${totalSings} ${totalSings === 1 ? 'entry' : 'entries'} for this singer only. This cannot be undone.`)) return;
+            if (!(await askConfirm(`Delete ALL song history for ${singerLabel(name, initials)}? This removes ${totalSings} ${totalSings === 1 ? 'entry' : 'entries'} for this singer only. This cannot be undone.`))) return;
             const res = await adminFetch('/api/history/delete-singer', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
@@ -2621,7 +2702,7 @@
             });
             if (!res.ok) {
                 const err = await res.json().catch(() => ({}));
-                return alert(err.error || 'Failed to delete history.');
+                return showAdminNotice(err.error || 'Failed to delete history.', true);
             }
             historyData = historyData.filter(s => !(s.name === name && s.initials === initials));
             historySettings.hiddenSingers = historySettings.hiddenSingers.filter(k => k !== singerKeyOf(name, initials));
@@ -2691,7 +2772,7 @@
         // as deleting the whole history.
         async function deleteHistorySong(name, initials, artist, title, count) {
             const timesNote = count > 1 ? ` It was sung ${count} times; this removes the whole entry, all ${count} sings.` : '';
-            if (!confirm(`Remove "${title}" by ${artist} from ${singerLabel(name, initials)}'s history?${timesNote} This cannot be undone.`)) return;
+            if (!(await askConfirm(`Remove "${title}" by ${artist} from ${singerLabel(name, initials)}'s history?${timesNote} This cannot be undone.`))) return;
             const res = await adminFetch('/api/history/delete-song', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
@@ -2699,7 +2780,7 @@
             });
             if (!res.ok) {
                 const err = await res.json().catch(() => ({}));
-                return alert(err.error || 'Failed to delete the song.');
+                return showAdminNotice(err.error || 'Failed to delete the song.', true);
             }
             const singer = historyData.find(s => s.name === name && s.initials === initials);
             if (singer) {
@@ -2768,12 +2849,22 @@
                     // mirror shortly after, so the new song shows
                     // about a second after the click.
                     afterAccept();
-                    alert(data.needsPick
-                        ? `"${title}" by ${artist} for ${name} is in Tonight's Rotation with no track attached yet. Use Attach/Change Track on its row to pick a version.`
-                        : `Added "${title}" by ${artist} for ${name} to the player queue.`);
-                } else {
-                    alert(`Added "${title}" by ${artist} for ${name} to the rotation (position #${data.position}).`);
+                    // Dec 8, 2026: the success popup ("Added ...
+                    // to the player queue.") is gone entirely at
+                    // Bruce's direction: the refreshed rotation
+                    // already shows the song, and the blocking OK
+                    // box stuttered the playing karaoke track.
+                    // Only the no-track-yet case still says
+                    // anything, as a non-blocking notice, because
+                    // the host has an action to take.
+                    if (data.needsPick) {
+                        showAdminNotice(`"${title}" by ${artist} for ${name} is in Tonight's Rotation with no track attached yet. Use Attach/Change Track on its row to pick a version.`);
+                    }
                 }
+                // The host-queue success popup ("Added ... to
+                // the rotation (position #N).") is likewise gone
+                // (Dec 8, 2026): the refreshed rotation is the
+                // confirmation.
                 if (closeFn) closeFn();
                 refreshDashboard();
                 if (!data.trackId && data.queueId) {
@@ -2791,9 +2882,9 @@
                 // accept path uses for its refusals. The modal
                 // stays open (closeFn only runs on success).
                 if (err.duplicate) {
-                    alert(`"${title}" by ${artist} is already in Tonight's Rotation for ${singerLabel(name, initials)}. It was not added again.`);
+                    showAdminNotice(`"${title}" by ${artist} is already in Tonight's Rotation for ${singerLabel(name, initials)}. It was not added again.`);
                 } else {
-                    alert(err.error || 'Failed to add song.');
+                    showAdminNotice(err.error || 'Failed to add song.', true);
                 }
             }
         }
@@ -2871,8 +2962,8 @@
         async function addSingerModeSong() {
             const name = document.getElementById('smName').value.trim();
             const initials = document.getElementById('smInitials').value.trim();
-            if (!name || !initials) return alert('Enter the singer\'s name and initials first.');
-            if (!smSelectedSong) return alert('Search for a song and select one first.');
+            if (!name || !initials) return showAdminNotice('Enter the singer\'s name and initials first.');
+            if (!smSelectedSong) return showAdminNotice('Search for a song and select one first.');
             // v3.9.42: route through the shared history add so a
             // song reaches the player queue when the player is on.
             await addHistorySong(name, initials, smSelectedSong.artist, smSelectedSong.title,
@@ -2936,7 +3027,7 @@
         // dialog fields. Saved to this host's own state only.
         async function openSettingsModal() {
             const res = await adminFetch('/api/admin/settings');
-            if (!res.ok) return alert('Failed to load settings.');
+            if (!res.ok) return showAdminNotice('Failed to load settings.', true);
             loadEmailSettings();
             const s = await res.json();
             document.getElementById('setHistoryButtonEnabled').checked = !!s.historyButtonEnabled;
@@ -2962,7 +3053,7 @@
         // shared-modal leak like the old Settings sections had.
         async function openOwnerPortal() {
             const sRes = await adminFetch('/api/admin/server-email');
-            if (!sRes.ok) return alert('Failed to load server email settings.');
+            if (!sRes.ok) return showAdminNotice('Failed to load server email settings.', true);
             const s = await sRes.json();
             document.getElementById('serverEmailEnabled').checked = !!s.enabled;
             document.getElementById('serverSmtpHost').value = s.smtpHost || '';
@@ -3004,7 +3095,7 @@
             });
             if (!res.ok) {
                 const err = await res.json().catch(() => ({}));
-                return alert(`Failed to save settings: ${err.error || 'Unknown error'}`);
+                return showAdminNotice(`Failed to save settings: ${err.error || 'Unknown error'}`, true);
             }
             document.getElementById('settingsSavedMsg').classList.remove('hidden');
         }
@@ -3136,7 +3227,7 @@
         }
 
         async function resetHostPassword(id, username) {
-            const password = prompt(`New password for @${username} (min 8 characters):`);
+            const password = await askPassword(`New password for @${username} (min 8 characters):`);
             if (!password) return;
             const res = await adminFetch(`/api/admin/hosts/${id}/reset-password`, {
                 method: 'POST',
@@ -3152,7 +3243,7 @@
         }
 
         async function deleteHost(id, username) {
-            if (!confirm(`Delete host @${username}? This permanently deletes their venues, queue, and singer history. This cannot be undone.`)) return;
+            if (!(await askConfirm(`Delete host @${username}? This permanently deletes their venues, queue, and singer history. This cannot be undone.`))) return;
             const res = await adminFetch(`/api/admin/hosts/${id}`, { method: 'DELETE' });
             if (res.ok) {
                 showHostsMsg(`Host @${username} deleted.`, false);
@@ -3234,7 +3325,7 @@
         async function loadSuggestionsList() {
             const all = isOwnerAccount() && messagesScope === 'all';
             const res = await adminFetch(all ? '/api/admin/all-messages' : '/api/admin/suggestions');
-            if (!res.ok) return alert('Failed to load suggestions.');
+            if (!res.ok) return showAdminNotice('Failed to load suggestions.', true);
             const data = await res.json();
             const list = all ? data.suggestions : data;
             const el = document.getElementById('suggestionsList');
@@ -3280,16 +3371,16 @@
             });
             if (res.ok) {
                 const data = await res.json();
-                if (data.alreadyThere) alert('That song is already in the song library.');
+                if (data.alreadyThere) showAdminNotice('That song is already in the song library.');
                 openMessagesModal();
             } else {
                 const err = await res.json().catch(() => ({}));
-                alert(err.error || 'Failed to add song.');
+                showAdminNotice(err.error || 'Failed to add song.', true);
             }
         }
 
         async function deleteSuggestion(id, hostId) {
-            if (!confirm('Delete this suggestion?')) return;
+            if (!(await askConfirm('Delete this suggestion?'))) return;
             const url = `/api/admin/suggestions/${id}` + (hostId ? `?hostId=${encodeURIComponent(hostId)}` : '');
             const res = await adminFetch(url, { method: 'DELETE' });
             if (res.ok) { openMessagesModal(); refreshMessagesBadge(); }
@@ -3298,7 +3389,7 @@
         async function loadCommentsList() {
             const all = isOwnerAccount() && messagesScope === 'all';
             const res = await adminFetch(all ? '/api/admin/all-messages' : '/api/admin/comments');
-            if (!res.ok) return alert('Failed to load comments.');
+            if (!res.ok) return showAdminNotice('Failed to load comments.', true);
             const data = await res.json();
             const list = all ? data.comments : data;
             const el = document.getElementById('commentsList');
@@ -3333,7 +3424,7 @@
         }
 
         async function deleteComment(id, hostId) {
-            if (!confirm('Delete this comment?')) return;
+            if (!(await askConfirm('Delete this comment?'))) return;
             const url = `/api/admin/comments/${id}` + (hostId ? `?hostId=${encodeURIComponent(hostId)}` : '');
             const res = await adminFetch(url, { method: 'DELETE' });
             if (res.ok) { openMessagesModal(); refreshMessagesBadge(); }
@@ -3486,7 +3577,7 @@
 
         function openQrModal(id, name, code) {
             if (!code) {
-                alert('This venue has no code yet. Save the venue once and try again.');
+                showAdminNotice('This venue has no code yet. Save the venue once and try again.');
                 return;
             }
             qrVenue = { id, name, code };
@@ -3612,7 +3703,7 @@
         }
 
         async function openModifyVenueModal() {
-            if (!currentActiveVenueData) return alert("No active venue loaded.");
+            if (!currentActiveVenueData) return showAdminNotice("No active venue loaded.");
             document.getElementById('venueModalTitle').innerText = "Modify Current Venue";
             document.getElementById('vEditId').value = currentActiveVenueData.id;
             document.getElementById('vName').value = currentActiveVenueData.name;
@@ -3683,9 +3774,9 @@
         async function disableBrowserPlayer() {
             const venueId = document.getElementById('vEditId').value;
             if (!venueId) return;
-            if (!confirm("Turn off the browser player for this venue? Singer requests will go back to the local inbox.")) return;
+            if (!(await askConfirm("Turn off the browser player for this venue? Singer requests will go back to the local inbox."))) return;
             const res = await adminFetch(`/api/admin/venues/${encodeURIComponent(venueId)}/player-disable`, { method: 'POST' });
-            if (!res.ok) { alert("Failed to turn off the browser player."); return; }
+            if (!res.ok) { showAdminNotice("Failed to turn off the browser player.", true); return; }
             document.getElementById('playerLinkStatus').innerText = 'Browser player is off for this venue.';
             document.getElementById('playerLinkLastSeen').innerText = '';
             document.getElementById('disablePlayerBtn').classList.add('hidden');
@@ -3729,19 +3820,18 @@
 
         async function deleteCurrentVenue() {
             if (!currentActiveVenueData) return;
-            if (confirm("Are you sure? This will soft-delete this venue and preserve its historical data.")) {
+            if (await askConfirm("Are you sure? This will soft-delete this venue and preserve its historical data.")) {
                 const res = await adminFetch('/api/venues/delete', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({ id: currentActiveVenueData.id })
                 });
                 if (res.ok) {
-                    alert("✅ Venue deleted successfully.");
                     closeSettings();
                     changeVenue();
                 } else {
                     const data = await res.json();
-                    alert(`❌ Failed to delete venue: ${data.error || 'Unknown error'}`);
+                    showAdminNotice(`❌ Failed to delete venue: ${data.error || 'Unknown error'}`, true);
                 }
             }
         }
@@ -3775,23 +3865,22 @@
                 if (editId) {
                     currentActiveVenueData = data.venue;
                     updateActiveVenueLabel(data.venue.name, data.venue.code);
-                    alert("✅ Venue updated successfully!");
                 } else {
                     if (!document.getElementById('venueScreen').classList.contains('hidden')) {
                         loadVenues(); 
                     } else {
-                        alert("Venue created! Switch to it via the Venue menu if desired.");
+                        showAdminNotice("Venue created! Switch to it via the Venue menu if desired.");
                     }
                 }
             } else {
-                alert("❌ Failed to save venue.");
+                showAdminNotice("❌ Failed to save venue.", true);
             }
         });
 
-        function confirmUpdateDB() {
+        async function confirmUpdateDB() {
             const fileInput = document.getElementById('csvFile');
             if (!fileInput.files.length) return;
-            if (confirm("⚠️ Uploading a new CSV database will replace all current songs with the new file list. Are you sure you want to proceed?")) {
+            if (await askConfirm("⚠️ Uploading a new CSV database will replace all current songs with the new file list. Are you sure you want to proceed?")) {
                 uploadCSV();
             } else {
                 fileInput.value = '';
@@ -3806,10 +3895,10 @@
             const res = await adminFetch('/api/upload', { method: 'POST', body: formData });
             if (res.ok) {
                 const data = await res.json();
-                alert(`✅ Database Replaced & Updated! Loaded ${data.count} songs.`);
+                showAdminNotice(`✅ Database Replaced & Updated! Loaded ${data.count} songs.`);
                 fileInput.value = '';
             } else {
-                alert('❌ Failed to upload database.');
+                showAdminNotice('❌ Failed to upload database.', true);
             }
         }
 
@@ -3827,7 +3916,7 @@
             const fileInput = document.getElementById('songbookCsvFile');
             if (!fileInput.files.length) return;
             const venueId = currentActiveVenueData && currentActiveVenueData.id;
-            if (!venueId) { alert('No venue selected.'); fileInput.value = ''; return; }
+            if (!venueId) { showAdminNotice('No venue selected.'); fileInput.value = ''; return; }
             const text = await fileInput.files[0].text();
             const res = await adminFetch(`/api/admin/venues/${encodeURIComponent(venueId)}/songbook`, {
                 method: 'POST',
@@ -3836,10 +3925,10 @@
             });
             if (res.ok) {
                 const data = await res.json();
-                alert(`✅ Songbook updated! ${data.count.toLocaleString()} songs in the shared songbook. Singers at every venue now search it, and it is the same list the Songs button shows.`);
+                showAdminNotice(`✅ Songbook updated! ${data.count.toLocaleString()} songs in the shared songbook. Singers at every venue now search it, and it is the same list the Songs button shows.`);
             } else {
                 const data = await res.json().catch(() => ({}));
-                alert('❌ Failed to upload the songbook. ' + (data.error || ''));
+                showAdminNotice('❌ Failed to upload the songbook. ' + (data.error || ''), true);
             }
             fileInput.value = '';
         }
@@ -3864,7 +3953,7 @@
             document.getElementById('importLoading').classList.add('hidden');
             if (!res.ok) {
                 const err = await res.json().catch(() => ({}));
-                alert('❌ ' + (err.error || 'Could not read that file.'));
+                showAdminNotice('❌ ' + (err.error || 'Could not read that file.'), true);
                 closeImportModal();
                 return;
             }
@@ -3917,7 +4006,7 @@
             if (!row) return;
             const artist = document.getElementById(`importArtist-${id}`).value.trim();
             const title = document.getElementById(`importTitle-${id}`).value.trim();
-            if (!artist || !title) { alert('Artist and title are both required.'); return; }
+            if (!artist || !title) { showAdminNotice('Artist and title are both required.'); return; }
             row.artist = artist;
             row.title = title;
             row.editing = false;
@@ -4225,11 +4314,11 @@
                 // and the select snapped back on the next poll
                 // with no explanation. Surface it with the
                 // same alert as the server-refused case below.
-                alert('Could not set the show mode.');
+                showAdminNotice('Could not set the show mode.', true);
                 return;
             }
             if (res.ok) renderShowMode(await res.json());
-            else { const err = await res.json().catch(() => ({})); alert(err.error || 'Could not set the show mode.'); }
+            else { const err = await res.json().catch(() => ({})); showAdminNotice(err.error || 'Could not set the show mode.', true); }
         }
         async function postShowPrompt(choice) {
             if (!currentActiveVenueData) return null;
@@ -4491,7 +4580,7 @@
                 return true;
             } else {
                 const d = await res.json().catch(() => ({}));
-                alert(d.error || 'Command failed.');
+                showAdminNotice(d.error || 'Command failed.');
                 return false;
             }
         }
@@ -4947,10 +5036,10 @@
                 });
                 if (res.ok) {
                     afterAccept();
-                    alert(`Sent "${ctx.title}" by ${ctx.artist} for ${ctx.name} to the player.`);
+                    showAdminNotice(`Sent "${ctx.title}" by ${ctx.artist} for ${ctx.name} to the player.`);
                 } else {
                     const err = await res.json().catch(() => ({}));
-                    alert(err.error || 'Failed to send to the player.');
+                    showAdminNotice(err.error || 'Failed to send to the player.', true);
                 }
                 closeTrackPicker();
                 refreshDashboard();
@@ -4971,7 +5060,7 @@
                 if (accRes.ok) afterAccept();
                 else {
                     const err = await accRes.json().catch(() => ({}));
-                    alert(err.error || 'Could not accept that request.');
+                    showAdminNotice(err.error || 'Could not accept that request.', true);
                 }
                 closeTrackPicker();
                 refreshDashboard();
@@ -5074,7 +5163,7 @@
             sungEl.scrollTop = sungEl.scrollHeight;
         }
 
-        async function clearSung() { if (confirm("Clear tonight's sung list?")) { await adminFetch('/api/sung/clear', { method: 'POST' }); fetchSung(); } }
+        async function clearSung() { if (await askConfirm("Clear tonight's sung list?")) { await adminFetch('/api/sung/clear', { method: 'POST' }); fetchSung(); } }
 
         // v3.9.17 queue mirror: Tonight's Rotation mirrors the
         // player's queue when the browser player is on (same items,
@@ -5322,7 +5411,7 @@
         // queue, so the mirror's queue-remove command cannot
         // reach it; the local remove endpoint can).
         async function removeLocalQueueItem(id) {
-            if (!confirm('Remove this singer from the rotation? (It is not in the player queue yet.)')) return;
+            if (!(await askConfirm('Remove this singer from the rotation? (It is not in the player queue yet.)'))) return;
             await adminFetch(`/api/queue/${encodeURIComponent(id)}/remove`, { method: 'POST' });
             fetchQueue();
         }
@@ -5354,11 +5443,11 @@
                 return;
             }
             const err = await res.json().catch(() => ({}));
-            alert(err.error || 'Failed to send to the player.');
+            showAdminNotice(err.error || 'Failed to send to the player.', true);
         }
 
         async function startNextRotation() {
-            if (!confirm("Start the next rotation? Remaining singers in the current rotation will move to the next rotation, not be removed.")) return;
+            if (!(await askConfirm("Start the next rotation? Remaining singers in the current rotation will move to the next rotation, not be removed."))) return;
             if (queueIsPlayerMirror) {
                 await playerCommand('rotation-next');
                 fetchQueue();
@@ -5368,7 +5457,7 @@
             if (res.ok) {
                 refreshDashboard();
             } else {
-                alert('Failed to start next rotation.');
+                showAdminNotice('Failed to start next rotation.', true);
             }
         }
 
@@ -5387,7 +5476,7 @@
                 fetchQueue();
             } else {
                 const err = await res.json();
-                alert(err.error || 'Failed to move rotation line.');
+                showAdminNotice(err.error || 'Failed to move rotation line.', true);
             }
         }
 
@@ -5445,7 +5534,7 @@
                     fetchQueue();
                 } else {
                     const err = await res.json();
-                    alert(err.error || 'Failed to move rotation line.');
+                    showAdminNotice(err.error || 'Failed to move rotation line.', true);
                 }
             } else if (data && data.startsWith('queue-song:')) {
                 // Move the dragged song to the dropped position.
@@ -5464,13 +5553,13 @@
                     fetchQueue();
                 } else {
                     const err = await res.json();
-                    alert(err.error || 'Failed to move song.');
+                    showAdminNotice(err.error || 'Failed to move song.', true);
                 }
             }
         }
 
         async function clearQueue() {
-            if (!confirm("Clear entire rotation? (New Requests inbox is not touched)")) return;
+            if (!(await askConfirm("Clear entire rotation? (New Requests inbox is not touched)"))) return;
             if (queueIsPlayerMirror) {
                 await playerCommand('queue-clear');
                 fetchQueue();
@@ -5489,7 +5578,7 @@
             refreshDashboard();
         }
         async function removeReq(id) {
-            if (!confirm("Remove this singer from the rotation?")) return;
+            if (!(await askConfirm("Remove this singer from the rotation?"))) return;
             if (queueIsPlayerMirror) {
                 await playerCommand('queue-remove', undefined, { queueId: String(id) });
                 fetchQueue();
@@ -5541,14 +5630,14 @@
                 refreshDashboard();
             } else {
                 const err = await res.json();
-                alert(err.error || 'Nothing to undo.');
+                showAdminNotice(err.error || 'Nothing to undo.', true);
             }
         }
         // --- EDIT QUEUE ENTRY (v2.4) ---
         let editQueueData = null;
         async function openEditQueueModal(id) {
             const item = (currentQueueItems || []).find(q => String(q.id) === String(id));
-            if (!item) return alert('Queue entry not found.');
+            if (!item) return showAdminNotice('Queue entry not found.', true);
             editQueueData = item;
             document.getElementById('editQueueId').value = item.id;
             document.getElementById('editQueueName').value = item.name;
@@ -5589,7 +5678,7 @@
                 closeEditQueueModal();
                 fetchQueue();
             } else {
-                alert('Failed to save changes.');
+                showAdminNotice('Failed to save changes.', true);
             }
         }
 
@@ -5609,7 +5698,7 @@
             if (reset) songsOffset = 0;
             const params = new URLSearchParams({ q: songsQuery, limit: 100, offset: songsOffset });
             const res = await adminFetch('/api/songs/manage?' + params.toString());
-            if (!res.ok) return alert('Failed to load songs.');
+            if (!res.ok) return showAdminNotice('Failed to load songs.', true);
             const data = await res.json();
             songsTotal = data.total;
             document.getElementById('songsCount').innerText = `${songsTotal.toLocaleString()} songs in database`;
@@ -5661,22 +5750,22 @@
                 closeEditSongModal();
                 loadSongs(true);
             } else {
-                alert('Failed to save song.');
+                showAdminNotice('Failed to save song.', true);
             }
         }
         async function deleteSong(index, title) {
-            if (!confirm(`Delete "${title}" from the song database? This cannot be undone.`)) return;
+            if (!(await askConfirm(`Delete "${title}" from the song database? This cannot be undone.`))) return;
             const res = await adminFetch(`/api/songs/${index}/delete`, { method: 'POST' });
             if (res.ok) {
                 loadSongs(true);
             } else {
-                alert('Failed to delete song.');
+                showAdminNotice('Failed to delete song.', true);
             }
         }
         async function exportSongs() {
             // Download the song database as CSV via an authenticated fetch.
             const res = await adminFetch('/api/songs/export');
-            if (!res.ok) return alert('Failed to export songs.');
+            if (!res.ok) return showAdminNotice('Failed to export songs.', true);
             const blob = await res.blob();
             const date = new Date().toISOString().slice(0, 10);
             const link = document.createElement('a');
@@ -5690,7 +5779,7 @@
         async function exportHistory() {
             // Download the singer history as CSV via an authenticated fetch.
             const res = await adminFetch('/api/history/export');
-            if (!res.ok) return alert('Failed to export history.');
+            if (!res.ok) return showAdminNotice('Failed to export history.', true);
             const blob = await res.blob();
             const date = new Date().toISOString().slice(0, 10);
             const link = document.createElement('a');
@@ -5722,7 +5811,7 @@
                 loadSongs(true);
             } else {
                 const err = await res.json();
-                alert(err.error || 'Failed to add song.');
+                showAdminNotice(err.error || 'Failed to add song.', true);
             }
         }
 
