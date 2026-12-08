@@ -1,5 +1,11 @@
 ## Unreleased
 
+# Karaoke Request System v3.9.86 - Changes (2026-12-08)
+
+Change record: `2026-12-08 | Release | GitHub Actions | workflow | v3.9.86: Version single-source restored after the auto-update feature.`
+
+## NEW in v3.9.86
+
 - **Version single-source restored after the auto-update feature.** The idle-gated auto-update change stamped its release version into comments in server.js and in the header of public/player/lib/updatestatus.js, which breaks the repo rule that the version lives only in package.json (tests/version-single-source.test.js). It slipped through because at pre-merge time package.json still carried the previous version, so the test was comparing against the old literal. The comments now describe the feature without any version number; no behavior changes.
 
 # Karaoke Request System v3.9.85 - Changes (2026-12-08)
