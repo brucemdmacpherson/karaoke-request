@@ -4735,6 +4735,13 @@
         // song, from Tonight's Rotation or from the player).
         let trackPickerCtx = null;
         let trackPickerTimer = null;
+        // Dec 8, 2026: the picker's open generation. Every open
+        // and close bumps it; an async search/versions response
+        // is applied only while the generation (and the ctx) it
+        // was fetched for is still the current one, so a slow
+        // response for the previous request can never render
+        // under the request now on screen.
+        let trackPickerGen = 0;
         function fmtPickerTime(timeMs) {
             const ms = parseInt(timeMs, 10);
             if (isNaN(ms) || ms <= 0) return '';
@@ -4797,13 +4804,18 @@
         async function loadTrackPickerVersions() {
             const ctx = trackPickerCtx;
             if (!ctx) return;
+            const gen = trackPickerGen;
             const artist = ctx.artist || '';
             const title = ctx.title || '';
             const params = new URLSearchParams({ mode: 'versions', artist, title });
             if (ctx.trackId) params.set('trackId', ctx.trackId);
             const res = await adminFetch(`/api/admin/venues/${encodeURIComponent(currentActiveVenueData.id)}/library-search?` + params.toString());
             const data = res.ok ? await res.json() : null;
-            if (!data) { renderTrackPickerList([]); return; }
+            // Stale response (a newer open/close superseded this
+            // fetch): drop it, never render it under the new
+            // request.
+            if (gen !== trackPickerGen || ctx !== trackPickerCtx) return;
+            if (!data) { document.getElementById('trackPickerStatus').textContent = ''; renderTrackPickerList([]); return; }
             if (!data.backup) {
                 document.getElementById('trackPickerStatus').textContent = 'The library backup is not on the server yet. Back up the library from the player first, then pick a track.';
                 renderTrackPickerList([]);
@@ -4822,14 +4834,19 @@
             const ctx = trackPickerCtx;
             if (!ctx) return;
             if (!q.trim()) { loadTrackPickerVersions(); return; }
+            const gen = trackPickerGen;
             const res = await adminFetch(`/api/admin/venues/${encodeURIComponent(currentActiveVenueData.id)}/library-search?` + new URLSearchParams({ q }).toString());
             const data = res.ok ? await res.json() : null;
-            if (!data) { renderTrackPickerList([]); return; }
+            if (gen !== trackPickerGen || ctx !== trackPickerCtx) return;
+            if (!data) { document.getElementById('trackPickerStatus').textContent = ''; renderTrackPickerList([]); return; }
             if (ctx) ctx.lastItems = data.items || [];
             renderTrackPickerList(data.items || []);
+            document.getElementById('trackPickerStatus').textContent = '';
         }
         function openTrackPicker(ctx) {
+            trackPickerGen++;
             trackPickerCtx = ctx;
+            if (ctx) ctx.lastItems = [];
             const isChange = ctx.mode === 'change-file';
             document.getElementById('trackPickerTitle').textContent = isChange
                 ? 'Change file for ' + (ctx.singer || '')
@@ -4842,7 +4859,16 @@
             // title prefill to see the full list of versions.
             document.getElementById('trackPickerSearch').value = (ctx.title || '').trim();
             document.getElementById('trackPickerDismissBtn').style.display = isChange ? 'none' : '';
-            document.getElementById('trackPickerStatus').textContent = '';
+            // Dec 8, 2026: the previous request's rows used to
+            // stay on screen, clickable, until this request's
+            // search returned (slow against the full library),
+            // so the host could attach the previous song's track
+            // to this request. The list clears at once and shows
+            // a searching row until this request's own results
+            // land; the generation guard in the fetch paths
+            // drops any late response for the old request.
+            document.getElementById('trackPickerList').innerHTML = '<tr><td colspan="5" class="py-4 text-center text-gray-400">Searching the library…</td></tr>';
+            document.getElementById('trackPickerStatus').textContent = 'Searching the library…';
             document.getElementById('trackPickerModal').classList.remove('hidden');
             // Dec 5, 2026: run the SEARCH with the prefilled
             // query on open, not just the exact-versions load.
@@ -4859,6 +4885,7 @@
             searchTrackPicker(document.getElementById('trackPickerSearch').value);
         }
         function closeTrackPicker() {
+            trackPickerGen++;
             trackPickerCtx = null;
             document.getElementById('trackPickerModal').classList.add('hidden');
         }

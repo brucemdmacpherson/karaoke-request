@@ -86,6 +86,9 @@ function makePickerEnv() {
     const src = [
         'let trackPickerCtx = null;',
         'let trackPickerTimer = null;',
+        // Dec 8, 2026: the picker's open generation (stale
+        // responses are discarded against it).
+        'let trackPickerGen = 0;',
         'const PICKER_KEY_NAMES = { 1: "A", 2: "Bb", 3: "B", 4: "C", 5: "Db", 6: "D", 7: "Eb", 8: "E", 9: "F", 10: "Gb", 11: "G", 12: "Ab" };',
         extract('fmtPickerTime', false),
         extract('pickerKeyName', false),
@@ -128,6 +131,44 @@ test('editing and clearing keep their behavior: an edit re-searches, clearing re
     env.fetches.length = 0;
     await env.sandbox.__search('   ');
     assert.ok(env.fetches.some(u => u.includes('mode=versions')), 'a whitespace-only query also returns to versions');
+});
+
+test('a new open clears the previous results at once, and a late response for the old request never renders', async () => {
+    // A scripted fetch whose resolution this test controls,
+    // so the first request's search can land AFTER the second
+    // request has already opened (the Dec 8, 2026 staleness:
+    // the previous request's rows stayed visible and clickable
+    // for an extended period, risking the wrong attach).
+    const pending = [];
+    const env = makePickerEnv();
+    env.sandbox.adminFetch = (url) => {
+        env.fetches.push(url);
+        return new Promise((resolve) => pending.push({ url, resolve }));
+    };
+    const itemsFor = (title) => [{ trackId: 't-' + title, artist: 'A ' + title, title, album: '', key: '4', timeMs: 1000, kind: 'cdg' }];
+    env.sandbox.__open({ mode: 'request', name: 'First', artist: 'A One', title: 'One', pitch: '0', singers: 1 });
+    env.sandbox.__open({ mode: 'request', name: 'Second', artist: 'A Two', title: 'Two', pitch: '0', singers: 1 });
+    assert.ok(env.els.trackPickerList.innerHTML.includes('Searching the library'),
+        'the second open shows a searching row, not the first request\'s results');
+    assert.ok(!env.els.trackPickerList.innerHTML.includes('data-trackid'),
+        'no clickable rows from the previous request remain');
+    // The FIRST request's response lands late: it must be
+    // discarded, not rendered under the second request.
+    const first = pending.find(p => p.url.includes('q=One'));
+    assert.ok(first, 'the first search was issued');
+    first.resolve({ ok: true, json: async () => ({ backup: true, items: itemsFor('One') }) });
+    await sleep(30);
+    assert.ok(!env.els.trackPickerList.innerHTML.includes('t-One'),
+        'the stale response for the first request is dropped');
+    assert.ok(env.els.trackPickerList.innerHTML.includes('Searching the library'),
+        'the list is still waiting on the current request');
+    // The current request's response lands: it renders.
+    const second = pending.find(p => p.url.includes('q=Two'));
+    assert.ok(second, 'the second search was issued');
+    second.resolve({ ok: true, json: async () => ({ backup: true, items: itemsFor('Two') }) });
+    await sleep(30);
+    assert.ok(env.els.trackPickerList.innerHTML.includes('t-Two'), 'the current request\'s results render');
+    assert.strictEqual(env.els.trackPickerStatus.textContent, '', 'the searching status clears when results land');
 });
 
 test('static pin: openTrackPicker runs the prefilled search on open', () => {
