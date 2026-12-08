@@ -1,5 +1,11 @@
 ## Unreleased
 
+# Karaoke Request System v3.9.81 - Changes (2026-12-08)
+
+Change record: `2026-12-08 | Release | GitHub Actions | workflow | v3.9.81: The show mode toggle no longer hides itself in Dashboard-only mode.`
+
+## NEW in v3.9.81
+
 - **The show mode toggle no longer hides itself in Dashboard-only mode.** v3.9.80's Dashboard-only change said the toggle "lives OUTSIDE the section, so the mode can always be switched back", and the comments in admin.html said the same, but the markup did not do it: the toggle block (the Show mode select, its presence line, and the Open player prompt bar) sat inside #playerSection, after the Player panel, so the moment an operator picked Dashboard only, renderShowMode hid the whole section including the only control that could switch the mode back (Bruce filmed exactly that on the live turnitupent.us dashboard, Dec 7, 2026; the only way back was calling setShowMode from the browser console). The block now sits in its own card immediately AFTER #playerSection, outside it, with every id, the onchange handler, and the explanatory copy unchanged, and the comments describe the structure as it actually is; renderShowMode and setShowMode behavior are untouched. The markup pin that shipped in v3.9.80 missed this because it sliced the HTML at the PR 2 comment, which sat between the panel and the toggle inside the section; tests/show-mode-toggle.test.js gains a regression test that locates #playerSection's element span by div nesting and asserts the select, the presence line, and the prompt bar are all outside it (verified to fail against the v3.9.80 markup and pass against this fix). Live verification still owed on the real dashboard: pick Dashboard only, confirm the Player section disappears and the Show mode toggle stays visible in its card below, then switch back to Built-in player from that same toggle.
 
 # Karaoke Request System v3.9.80 - Changes (2026-12-08)
