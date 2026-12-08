@@ -178,22 +178,27 @@ test('the layout reserves exactly the ticker zone, and the stage surfaces honour
         'the settled look stays: 50% black, no gold top border: ' + bar);
 });
 
-test('bottom-anchored overlays (the QR codes) anchor above the ticker zone', () => {
-    assert.strictEqual(Overlays.BOTTOM_ANCHOR_CLEARANCE,
-        'calc(var(--ticker-bar-height) + var(--ticker-bottom-inset) + ' + Overlays.EDGE_MIN_INSET_PX + 'px)',
-        'the clearance is built from the same bar and inset variables plus the edge inset');
+test('bottom-anchored overlays (the QR codes) sit at the bottom of the screen, over the ticker', () => {
+    // Dec 8, 2026 supersedes the Dec 7 anchor lift pinned here
+    // before: Bruce never asked for the overlay layer to stop
+    // above the ticker. The QR codes anchor at the bottom of
+    // the full-screen overlay layer with the standard 12 px
+    // padding, at every ticker size; the layer paints above
+    // the bar (see the z-index test below), so they sit over
+    // the ticker band, not under it.
+    assert.strictEqual(Overlays.BOTTOM_ANCHOR_CLEARANCE, '12px',
+        'the bottom anchor is the standard edge padding, independent of the ticker size');
     for (const pos of ['bottom-left', 'bottom-center', 'bottom-right']) {
         const s = Overlays.styleFor({ type: 'image', position: pos, size: 20, rotation: 0, opacity: 100 });
-        assert.strictEqual(s.bottom, Overlays.BOTTOM_ANCHOR_CLEARANCE, pos + ' clears the zone');
+        assert.strictEqual(s.bottom, '12px', pos + ' anchors at the bottom with padding');
     }
-    // Resolved: the overlay's bottom edge sits the edge inset
-    // ABOVE the bar's top edge, so the ticker can never run
-    // over it at any size.
+    // Resolved: at any ticker size the overlay's bottom edge
+    // (12 px up) sits below the bar's top edge, i.e. inside
+    // the band the layer paints over.
     const inset = Number(cssInset[1]);
     for (const pct of [50, 100, 200]) {
         const r = resolveBar(Ticker.sizeVars(pct).barHeight, 1920);
-        const overlayBottomFromScreenBottom = r.bar + inset + Overlays.EDGE_MIN_INSET_PX;
-        assert.ok(overlayBottomFromScreenBottom > r.bar + inset,
-            pct + '%: the overlay bottom is above the bar top (bar + inset)');
+        assert.ok(12 < r.bar + inset,
+            pct + '%: the overlay bottom edge is inside the ticker band the layer paints over');
     }
 });

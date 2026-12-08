@@ -26,10 +26,13 @@
 //    supersedes the flush edge: overlays now keep a 5px
 //    minimum inset from every screen edge (Bruce: the graphic
 //    touched the sides), so bottom anchors sat at 5px. Dec 7,
-//    2026 supersedes that too: bottom anchors now clear the
-//    ticker zone entirely (the ticker covered the QR codes
-//    sharing its band); see tests/overlay-edge-inset.test.js
-//    and tests/ticker-hug.test.js.
+//    2026 lifted them clear of the ticker zone, but Dec 8,
+//    2026 Bruce corrected that: he never asked for the
+//    overlay layer to stop above the ticker, so bottom
+//    anchors are the standard 12px padding at the bottom of
+//    the screen, over the ticker; see
+//    tests/overlay-edge-inset.test.js and
+//    tests/ticker-hug.test.js.
 // Run with: npm test
 'use strict';
 const test = require('node:test');
@@ -79,16 +82,17 @@ test('a singer leaves the ticker list when their song starts, not before', () =>
         'once Will is on stage, DJ Bruce is next');
 });
 
-test('bottom-anchored overlays sit above the ticker zone, not in its band', () => {
-    // Dec 7, 2026 supersedes the Dec 5 placement pinned here
-    // before (bottom: 5px, inside the ticker band, the
-    // scrolling text periodically covering the QR codes):
-    // bottom anchors now clear the bar plus its inset plus
-    // the 5px edge inset.
+test('bottom-anchored overlays sit at the bottom of the screen, over the ticker band', () => {
+    // Dec 8, 2026 supersedes the Dec 7 placement pinned here
+    // before (clearing the bar plus its inset plus the 5px
+    // edge inset): Bruce never asked for the overlay layer
+    // to stop above the ticker. Bottom anchors are the
+    // shared bottom padding at the screen's bottom edge.
     for (const position of ['bottom-left', 'bottom-center', 'bottom-right']) {
         const s = Overlays.styleFor({ type: 'image', position, size: 20, rotation: 0, opacity: 100 });
         assert.strictEqual(s.bottom, Overlays.BOTTOM_ANCHOR_CLEARANCE,
-            position + ' must clear the ticker zone, got ' + s.bottom);
+            position + ' uses the shared bottom padding, got ' + s.bottom);
+        assert.strictEqual(s.bottom, '12px', position + ' sits at the bottom with 12px padding');
     }
     const top = Overlays.styleFor({ type: 'image', position: 'top-right', size: 20, rotation: 0, opacity: 100 });
     assert.strictEqual(top.top, '12px', 'top anchors are unchanged');

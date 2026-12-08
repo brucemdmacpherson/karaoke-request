@@ -141,12 +141,12 @@
        the background (z-index 0) and the stage content (z-index 1).
        v3.9.54: the layer paints ABOVE the ticker bar (z-index 3),
        at z-index 4; the full screen button and its status sit at
-       z-index 5 so they stay on top. Dec 7, 2026 supersedes the
-       v3.9.54 bottom-anchor behaviour: bottom-anchored overlays
-       (the QR codes) no longer sit IN the ticker band overlapping
-       the scrolling text; lib/overlays.js styleFor anchors them
-       above the ticker zone (bar height + bottom inset + the
-       5 px edge inset), so the ticker never runs over them.
+       z-index 5 so they stay on top. Dec 8, 2026 supersedes the
+       Dec 7 anchor lift: bottom-anchored overlays (the QR codes)
+       anchor at the bottom of this full-screen layer, over the
+       ticker, with the standard 12 px padding below them
+       (lib/overlays.js styleFor). Bruce's ruling: he never asked
+       for the overlay layer to stop above the ticker.
        Disabled overlays are not rendered at all. */
     #overlayLayer { position: fixed; inset: 0; z-index: 4; pointer-events: none; overflow: hidden; }
     #overlayLayer .overlay-el { position: absolute; margin: 0; }
