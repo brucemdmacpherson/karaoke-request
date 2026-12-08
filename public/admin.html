@@ -4045,6 +4045,16 @@
         // failed to start).
         let playerFillerStarting = false;
         let playerFillerStartingPolls = 0;
+        // Dec 8, 2026: the mirror image for a stop in flight.
+        // A stop used to leave the button reading "Stop filler"
+        // until the next 10-second poll after the player's stop
+        // (and its ~3-second fade) had fully landed and been
+        // reported back; Bruce: the button "eventually changed".
+        // The stop now gets the same in-flight treatment as the
+        // start: "Stopping" until a poll confirms the filler is
+        // off, recovering to "Stop filler" if it never lands.
+        let playerFillerStopping = false;
+        let playerFillerStoppingPolls = 0;
         // Whether filler audio is actually sounding in the
         // player right now, as the dashboard learns it from the
         // poll. The player reports it as fillerPlaying, with
@@ -4105,20 +4115,37 @@
         // a start in flight -> Starting until the playing state
         // confirms it, or a few polls pass (then recover to
         // Start, so the button never sticks on Starting when
-        // the filler failed to start); anything else -> Start.
+        // the filler failed to start); a stop in flight ->
+        // Stopping until a poll confirms the filler is off (the
+        // face then settles on the REPORTED state), or a few
+        // polls pass (then recover to Stop, so it never sticks
+        // on Stopping when the stop never landed); anything
+        // else -> Start. The button face always comes from the
+        // player's reported state; the in-flight flags only
+        // cover the gap between the command and the report.
         function decideFillerButton(input) {
             const online = !!input.online;
+            if (input.stopping) {
+                if (!fillerIsPlaying(input.data)) {
+                    return { label: '🎵 Start filler', disabled: !online, starting: false, startingPolls: 0, stopping: false, stoppingPolls: 0 };
+                }
+                const stopPolls = (input.stoppingPolls || 0) + 1;
+                if (stopPolls >= 3) {
+                    return { label: '⏹️ Stop filler', disabled: !online, starting: false, startingPolls: 0, stopping: false, stoppingPolls: 0 };
+                }
+                return { label: '⏳ Stopping filler', disabled: true, starting: false, startingPolls: 0, stopping: true, stoppingPolls: stopPolls };
+            }
             if (fillerIsPlaying(input.data)) {
-                return { label: '⏹️ Stop filler', disabled: !online, starting: false, startingPolls: 0 };
+                return { label: '⏹️ Stop filler', disabled: !online, starting: false, startingPolls: 0, stopping: false, stoppingPolls: 0 };
             }
             if (input.starting) {
                 const polls = (input.startingPolls || 0) + 1;
                 if (polls >= 3) {
-                    return { label: '🎵 Start filler', disabled: !online, starting: false, startingPolls: 0 };
+                    return { label: '🎵 Start filler', disabled: !online, starting: false, startingPolls: 0, stopping: false, stoppingPolls: 0 };
                 }
-                return { label: '⏳ Starting filler', disabled: true, starting: true, startingPolls: polls };
+                return { label: '⏳ Starting filler', disabled: true, starting: true, startingPolls: polls, stopping: false, stoppingPolls: 0 };
             }
-            return { label: '🎵 Start filler', disabled: !online, starting: false, startingPolls: 0 };
+            return { label: '🎵 Start filler', disabled: !online, starting: false, startingPolls: 0, stopping: false, stoppingPolls: 0 };
         }
         function scrollToPlayerPanel() { document.getElementById('playerPanel').scrollIntoView({ behavior: 'smooth', block: 'start' }); }
         function setPlayerControlsDisabled(disabled) {
@@ -4327,9 +4354,11 @@
             // actually sounding (fillerPlaying), not the
             // persisted mode: see decideFillerButton.
             const fillerBtn = document.getElementById('playerFillerBtn');
-            const fb = decideFillerButton({ data, starting: playerFillerStarting, startingPolls: playerFillerStartingPolls, online });
+            const fb = decideFillerButton({ data, starting: playerFillerStarting, startingPolls: playerFillerStartingPolls, stopping: playerFillerStopping, stoppingPolls: playerFillerStoppingPolls, online });
             playerFillerStarting = fb.starting;
             playerFillerStartingPolls = fb.startingPolls;
+            playerFillerStopping = fb.stopping;
+            playerFillerStoppingPolls = fb.stoppingPolls;
             fillerBtn.innerText = fb.label;
             fillerBtn.disabled = fb.disabled;
             document.getElementById('playerFillerState').innerText = fillerPlayingNow ? 'Filler music is on.' : 'Filler music is off.';
@@ -4473,10 +4502,40 @@
         // back to "Start filler" after a few polls if it never
         // comes on. A command the server rejects restores the
         // button at once instead of waiting out the polls.
+        // Dec 8, 2026: after a filler toggle command, refresh
+        // the panel a couple of times in the next few seconds
+        // instead of waiting out the 10-second poll, so the
+        // button face settles on the player's REPORTED state
+        // in seconds. The polls are the ordinary panel load;
+        // if the player has not reported yet, the in-flight
+        // Starting/Stopping face simply holds.
+        function refreshPlayerPanelSoon() {
+            setTimeout(() => { loadPlayerPanel(); }, 800);
+            setTimeout(() => { loadPlayerPanel(); }, 2500);
+        }
         async function playerToggleFiller() {
             const on = !fillerIsPlaying(playerPanelState);
             if (!on) {
-                playerCommand('filler', undefined, { on });
+                // Dec 8, 2026: a stop gets its in-flight face at
+                // once (it used to keep reading "Stop filler"
+                // until a poll up to 10 seconds later, after
+                // the stop and its fade had landed and been
+                // reported). If the command itself fails, the
+                // face restores at once, mirroring the start.
+                playerFillerStopping = true;
+                playerFillerStoppingPolls = 0;
+                const stopBtn = document.getElementById('playerFillerBtn');
+                stopBtn.innerText = '⏳ Stopping filler';
+                stopBtn.disabled = true;
+                const stopOk = await playerCommand('filler', undefined, { on });
+                if (!stopOk) {
+                    playerFillerStopping = false;
+                    playerFillerStoppingPolls = 0;
+                    stopBtn.innerText = '⏹️ Stop filler';
+                    stopBtn.disabled = false;
+                    return;
+                }
+                refreshPlayerPanelSoon();
                 return;
             }
             // The player is not there (no fresh sync): the
@@ -4504,6 +4563,8 @@
                 playerFillerStartingPolls = 0;
                 btn.innerText = '🎵 Start filler';
                 btn.disabled = false;
+            } else {
+                refreshPlayerPanelSoon();
             }
         }
         // v3.9.12: dashboard filler controls. Each sends one

@@ -93,8 +93,40 @@ test('a start in flight shows Starting, confirms to Stop when playing lands, and
     assert.equal(v.starting, false);
 });
 
+test('a stop in flight shows Stopping, settles on the reported state, and recovers if the stop never lands', () => {
+    const { __decide } = loadDecision();
+    // The stop is commanded while the player still reports
+    // playing (its fade is landing): the face is Stopping,
+    // disabled, and the flag carries.
+    let v = __decide({ data: { fillerOn: true, fillerPlaying: true }, starting: false, startingPolls: 0, stopping: true, stoppingPolls: 0, online: true });
+    assert.equal(v.label, '⏳ Stopping filler');
+    assert.equal(v.disabled, true);
+    assert.equal(v.stopping, true);
+    assert.equal(v.stoppingPolls, 1);
+    // A poll reporting the filler off settles the face on the
+    // reported state: Start, flag cleared.
+    v = __decide({ data: { fillerOn: false, fillerPlaying: false }, starting: false, startingPolls: 0, stopping: true, stoppingPolls: v.stoppingPolls, online: true });
+    assert.equal(v.label, '🎵 Start filler', 'the reported off state settles the button');
+    assert.equal(v.stopping, false);
+    // Three polls still reporting playing: recover to Stop
+    // instead of sticking on Stopping.
+    v = __decide({ data: { fillerOn: true, fillerPlaying: true }, starting: false, startingPolls: 0, stopping: true, stoppingPolls: 1, online: true });
+    assert.equal(v.label, '⏳ Stopping filler');
+    v = __decide({ data: { fillerOn: true, fillerPlaying: true }, starting: false, startingPolls: 0, stopping: true, stoppingPolls: v.stoppingPolls, online: true });
+    assert.equal(v.label, '⏹️ Stop filler', 'three polls still playing: recover instead of sticking');
+    assert.equal(v.stopping, false);
+});
+
+test('the stop path takes its in-flight face at once and refreshes the panel soon after a toggle', () => {
+    assert.ok(ADMIN_HTML.includes("playerFillerStopping = true;"), 'the toggle marks the stop in flight');
+    assert.ok(ADMIN_HTML.includes("stopBtn.innerText = '⏳ Stopping filler';"), 'the button shows Stopping from the click');
+    assert.ok(ADMIN_HTML.includes('function refreshPlayerPanelSoon()'), 'a post-toggle quick refresh exists');
+    assert.ok(ADMIN_HTML.includes('setTimeout(() => { loadPlayerPanel(); }, 800);'), 'the panel refreshes inside a second');
+    assert.ok(ADMIN_HTML.includes('setTimeout(() => { loadPlayerPanel(); }, 2500);'), 'and again a couple of seconds later');
+});
+
 test('the poll and the toggle both source the button from fillerIsPlaying', () => {
-    assert.ok(ADMIN_HTML.includes('decideFillerButton({ data, starting: playerFillerStarting, startingPolls: playerFillerStartingPolls, online })'),
+    assert.ok(ADMIN_HTML.includes('decideFillerButton({ data, starting: playerFillerStarting, startingPolls: playerFillerStartingPolls, stopping: playerFillerStopping, stoppingPolls: playerFillerStoppingPolls, online })'),
         'loadPlayerPanel renders the button through decideFillerButton');
     assert.ok(ADMIN_HTML.includes('const on = !fillerIsPlaying(playerPanelState);'),
         'playerToggleFiller toggles from the same real state the label shows');
