@@ -4,10 +4,15 @@
 // other player libs (keyname.js, xml.js, ...).
 //
 // The player already decodes the full karaoke track into an
-// AudioBuffer at load time, so the waveform peaks come from
-// that buffer: one peak (max absolute sample across channels)
-// per bucket, normalised so the loudest bucket is 1. No extra
-// file reads and no extra decode.
+// AudioBuffer at load time, so the waveform comes from that
+// buffer: one value per bucket, normalised so the loudest
+// bucket is 1. No extra file reads and no extra decode.
+// computePeaks takes the max absolute sample per bucket;
+// computeEnvelope (Dec 8, 2026) takes the bucket's RMS
+// energy instead, which is what the player draws: a single
+// kick-drum transient no longer fills its whole column, so
+// the shape reads like the LYRX waveform Bruce compared it
+// against.
 //
 // BPM: no library track record carries a BPM from the
 // import. The LYRX XML import (trackRecordFromXml in app.js)
@@ -90,6 +95,50 @@
             for (var j = 0; j < count; j++) peaks[j] = peaks[j] / max;
         }
         return peaks;
+    }
+
+    // Averaged envelope for `buffer`: a Float32Array of
+    // `bucketCount` values in 0..1, the RMS (root mean
+    // square) energy of each bucket across every channel,
+    // normalised so the loudest bucket is 1 (Dec 8, 2026,
+    // Bruce: "smooth out the soundwave, remove the peaks, so
+    // it shows like the LYRX waveform; if you removed the
+    // bars that come probably from the kick drum, you can see
+    // a more recognizable shape"). A bucket holding one loud
+    // transient among quiet samples reads near the quiet
+    // level here, where computePeaks reads the transient.
+    // Same buffer access and normalisation contract as
+    // computePeaks; silence and missing buffers yield zeros.
+    function computeEnvelope(buffer, bucketCount) {
+        var count = Math.floor(Number(bucketCount)) || DEFAULT_BUCKETS;
+        if (count < 1) count = DEFAULT_BUCKETS;
+        var env = new Float32Array(count);
+        var len = sampleLength(buffer);
+        var chans = channelCount(buffer);
+        if (!len || !chans) return env;
+        var max = 0;
+        for (var b = 0; b < count; b++) {
+            var start = Math.floor(b * len / count);
+            var end = Math.floor((b + 1) * len / count);
+            if (end <= start) end = start + 1;
+            var sumSq = 0;
+            var n = 0;
+            for (var ch = 0; ch < chans; ch++) {
+                var data = channelData(buffer, ch);
+                if (!data) continue;
+                for (var i = start; i < end && i < data.length; i++) {
+                    sumSq += data[i] * data[i];
+                    n++;
+                }
+            }
+            var rms = n > 0 ? Math.sqrt(sumSq / n) : 0;
+            env[b] = rms;
+            if (rms > max) max = rms;
+        }
+        if (max > 0) {
+            for (var j = 0; j < count; j++) env[j] = env[j] / max;
+        }
+        return env;
     }
 
     // Display headroom (Bruce live on v3.9.58, Dec 5 2026):
@@ -259,6 +308,7 @@
     return {
         DEFAULT_BUCKETS: DEFAULT_BUCKETS,
         computePeaks: computePeaks,
+        computeEnvelope: computeEnvelope,
         DISPLAY_GAIN_DB: DISPLAY_GAIN_DB,
         DISPLAY_GAIN: DISPLAY_GAIN,
         scalePeakForDisplay: scalePeakForDisplay,

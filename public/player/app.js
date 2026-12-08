@@ -9861,8 +9861,11 @@ async function initServerLink() {
 // style: the played portion is highlighted over the waveform,
 // the unplayed portion stays plain grey. It replaces the old
 // range progress bar (there is one progress display, not two).
-// Peaks come from the AudioBuffer the load already decoded
-// (lib/waveform.js computePeaks), cached per track id for the
+// The envelope comes from the AudioBuffer the load already
+// decoded (lib/waveform.js computeEnvelope: per-column RMS
+// energy, Dec 8, 2026, so kick-drum transients no longer
+// dominate the shape the way per-column peaks did), cached
+// per track id for the
 // session so a repeat play does not recompute them; the
 // prefetch / warm-cache path hands finishLoad the same decoded
 // buffer, so a prefetched track costs one computation, at its
@@ -9887,7 +9890,7 @@ async function initServerLink() {
 // holds, and a record with nothing shows a dash. Clicking
 // the BPM or KEY value edits it (wireMetaEdit); the END
 // value is a click-and-drag control (wireEndDrag).
-const waveformPeaksCache = new Map(); // trackId -> Float32Array peaks
+const waveformPeaksCache = new Map(); // trackId -> Float32Array envelope values (RMS per column)
 let waveformDrawnSig = '';             // last drawn signature (skip no-change redraws)
 let waveformScrubFraction = null;      // seek drag position, while state.seeking
 let endDrag = null;                    // END readout drag state (wireEndDrag), while dragging
@@ -9905,7 +9908,7 @@ function prepareWaveform(current) {
         return;
     }
     try {
-        current.peaks = Waveform.computePeaks(current.audioBuffer, Waveform.DEFAULT_BUCKETS);
+        current.peaks = Waveform.computeEnvelope(current.audioBuffer, Waveform.DEFAULT_BUCKETS);
     } catch (e) {
         current.peaks = null;
         return;
