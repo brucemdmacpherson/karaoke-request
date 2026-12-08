@@ -177,7 +177,7 @@
         // retention as the karaoke folder handle above, so it
         // re-attaches across reloads and only needs a one-click
         // Reconnect when permission lapses. The folder is global
-        // (one Mac, one filler folder), not per venue.
+        // (one machine, one filler folder), not per venue.
         saveFillerHandle: function (handle, name) {
             return put('handles', {
                 key: 'fillerFolder',

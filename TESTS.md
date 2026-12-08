@@ -257,7 +257,7 @@ rotation (Start Next Rotation, Add Rotation, pause/resume per
 singer), filler start/stop, and the singer-display ticker
 (text, on/off, next singers, count, format). Player-window
 (one click from the dashboard, "Open player" /
-"Open singer display") are everything needing the Mac's local
+"Open singer display") are everything needing the machine's local
 files: LYRX XML import, library search and metadata editing,
 player settings (karaoke folder, LYRX path, filler source and
 Spotify, placement, display background/branding), and per-track
@@ -330,8 +330,8 @@ server log.
   ticker controls; panel JS (`openPlayerWindow`,
   `playerToggleFiller`, `playerPauseSinger`,
   `playerSaveTicker`, `playerAddSong`, `PLAYER_OFFLINE_MS`);
-  the Mac constraint hint ("Sound still comes from the Mac",
-  background tab, dashboard must be open in the Mac's
+  the machine constraint hint ("Sound still comes from the machine",
+  background tab, dashboard must be open in the machine's
   browser); per-row Pause/Resume singer + NOW PLAYING
   highlight; the LYRX/library pointer to the player window;
   the 10-second poll interval.
@@ -352,7 +352,7 @@ plus L61's served stale timestamp, not by a DOM run); the real
 player handling the new command types (queue-add,
 rotation-next, rotation-add, pause-singer, filler, and the
 extra `ticker` type: server-side only, the player handler
-lands in integration); the real Mac player reporting its
+lands in integration); the real machine player reporting its
 `playerBaseUrl` (simulated here); real venue Wi-Fi / a live
 show; the v3.1-v3.5 suites in full (only the regression areas
 touched here were re-run: player sync/auth, link, revoke,
@@ -610,7 +610,7 @@ instead; the server learns filler state on the engine's next
 
 ## What was NOT tested in section O
 
-- **The real Chrome folder picker on the Mac.** The picker
+- **The real Chrome folder picker on the machine.** The picker
   dialog cannot be automated; the tests feed the engine a
   real OPFS folder handle (the exact retention path the picker
   feeds), so handle save / reload / re-attach is covered but
