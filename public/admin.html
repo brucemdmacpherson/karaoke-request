@@ -260,8 +260,10 @@
                  ONLY: renderShowMode hides this whole section in
                  Dashboard-only show mode (Bruce, Dec 7 2026: "No
                  need to have a player section if not using the
-                 player"). The show mode toggle below stays
-                 OUTSIDE the section so the mode can always be
+                 player"). The show mode toggle is NOT in here:
+                 it sits in its own card immediately after this
+                 section, outside it, so it stays visible in
+                 Dashboard-only mode and the mode can always be
                  switched back. -->
             <div id="playerSection">
             <h2 class="text-xl font-bold mt-10 mb-3 text-gray-800">🎛️ Player <span id="playerPanelVenue" class="text-sm font-semibold text-gray-500"></span></h2>
@@ -332,26 +334,30 @@
                     </div>
                 </div>
             </div>
-                <!-- PR 2 of the queue redesign: per-venue show
-                     mode (unset / built-in player / dashboard
-                     only), stored server-side, plus fresh
-                     heartbeat presence (never the sticky
-                     browserPlayer flag). -->
-                <div class="mt-4 pt-4 border-t border-gray-200">
-                    <div class="flex flex-wrap items-center gap-2">
-                        <label class="text-sm font-bold text-gray-700" for="showModeSel">Show mode</label>
-                        <select id="showModeSel" onchange="setShowMode(this.value)" class="px-2 py-1 border border-gray-300 rounded-lg text-sm">
-                            <option value="">Not set</option>
-                            <option value="player">Built-in player</option>
-                            <option value="dashboard">Dashboard only</option>
-                        </select>
-                        <span id="showModePresence" class="text-xs text-gray-500"></span>
-                        <span id="openPlayerPromptBar" class="hidden">
-                            <button onclick="openPlayerWindow('')" class="px-3 py-1.5 bg-gray-800 hover:bg-gray-700 text-white rounded-lg font-bold text-sm shadow-sm">Open player</button>
-                        </span>
-                    </div>
-                    <p class="text-xs text-gray-400 mt-1">Dashboard only runs the show from here, with no built-in player. Built-in player expects the player tab to be open.</p>
+            </div>
+            <!-- PR 2 of the queue redesign: per-venue show
+                 mode (unset / built-in player / dashboard
+                 only), stored server-side, plus fresh
+                 heartbeat presence (never the sticky
+                 browserPlayer flag). This block sits AFTER
+                 #playerSection, outside it, on purpose:
+                 renderShowMode hides the section in
+                 Dashboard-only mode, and the toggle must stay
+                 visible so the mode can be switched back. -->
+            <div class="bg-white rounded-xl border border-gray-200 shadow-sm p-5 mt-4">
+                <div class="flex flex-wrap items-center gap-2">
+                    <label class="text-sm font-bold text-gray-700" for="showModeSel">Show mode</label>
+                    <select id="showModeSel" onchange="setShowMode(this.value)" class="px-2 py-1 border border-gray-300 rounded-lg text-sm">
+                        <option value="">Not set</option>
+                        <option value="player">Built-in player</option>
+                        <option value="dashboard">Dashboard only</option>
+                    </select>
+                    <span id="showModePresence" class="text-xs text-gray-500"></span>
+                    <span id="openPlayerPromptBar" class="hidden">
+                        <button onclick="openPlayerWindow('')" class="px-3 py-1.5 bg-gray-800 hover:bg-gray-700 text-white rounded-lg font-bold text-sm shadow-sm">Open player</button>
+                    </span>
                 </div>
+                <p class="text-xs text-gray-400 mt-1">Dashboard only runs the show from here, with no built-in player. Built-in player expects the player tab to be open.</p>
             </div>
 
             <!-- v3.9.52: Sung Tonight lives at the bottom of the

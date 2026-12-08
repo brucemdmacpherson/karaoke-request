@@ -212,6 +212,53 @@ test('the markup wraps the Player panel in #playerSection and keeps the toggle o
         'the toggle renders after the section, outside it');
 });
 
+// --- Regression: measure the section's real span ---------
+// v3.9.80 shipped with the toggle block INSIDE #playerSection
+// even though the comments said it stayed outside, so picking
+// Dashboard only hid the toggle with the section and stranded
+// the operator with no way to switch back (Bruce filmed it on
+// the live dashboard, Dec 7, 2026). The markup test above did
+// not catch it: it sliced the HTML at the PR 2 comment, which
+// sat between the panel and the toggle INSIDE the section, so
+// the slice excluded the toggle while the toggle was still in
+// the hidden element. This test instead locates the section's
+// element span by div nesting, the same structure the browser
+// builds, so placement is measured rather than inferred from a
+// nearby comment.
+
+function divSpanByNesting(html, openTag) {
+    const start = html.indexOf(openTag);
+    assert.ok(start >= 0, openTag + ' exists in admin.html');
+    const tagRe = /<div\b|<\/div>/g;
+    tagRe.lastIndex = start;
+    let depth = 0;
+    let m;
+    while ((m = tagRe.exec(html)) !== null) {
+        depth += m[0] === '</div>' ? -1 : 1;
+        if (depth === 0) return { start, end: tagRe.lastIndex };
+    }
+    assert.fail('unbalanced div nesting after ' + openTag);
+}
+
+test('by div nesting, the show mode toggle sits outside #playerSection', () => {
+    const span = divSpanByNesting(ADMIN_HTML, '<div id="playerSection">');
+    const sectionHtml = ADMIN_HTML.slice(span.start, span.end);
+    assert.ok(sectionHtml.includes('id="playerPanel"'),
+        'the span measured is the Player section (it wraps the Player panel)');
+    const selIdx = ADMIN_HTML.indexOf('<select id="showModeSel"');
+    assert.ok(selIdx >= 0, 'the Show mode select still exists');
+    assert.ok(selIdx > span.end,
+        'the Show mode select renders after #playerSection closes, outside the section renderShowMode hides');
+    assert.ok(!sectionHtml.includes('id="showModeSel"'),
+        'the select is not inside the hidden section');
+    assert.ok(!sectionHtml.includes('id="showModePresence"'),
+        'the presence line is not inside the hidden section either');
+    assert.ok(!sectionHtml.includes('id="openPlayerPromptBar"'),
+        'the Open player prompt bar is not inside the hidden section either');
+    assert.ok(/<select id="showModeSel" onchange="setShowMode\(this\.value\)"/.test(ADMIN_HTML),
+        'the select is still wired to setShowMode');
+});
+
 // --- Live server: the mode persists on disk ----------------
 
 let LIVE = null;
