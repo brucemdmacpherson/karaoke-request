@@ -6,7 +6,8 @@
 // Design under test:
 //   - The setting is tickerSize, a PERCENTAGE of the shared
 //     base definition on :root in singer.html (text
-//     max(24px, 3.4vw); bar the text size plus 6 px, so 3 px
+//     max(24px, 3.4vw); bar the rendered line (text size x
+//     LINE_HEIGHT 1.2) plus 6 px, so 3 px
 //     of background sits above the line and 3 px below).
 //     PR #140's original base grew with the viewport height
 //     (vh); the growth term was rebased to the stage width
@@ -17,7 +18,7 @@
 //   - lib/ticker.js owns the math: clampSize cleans the stored
 //     value, sizeVars scales BOTH terms of the text value by
 //     the same factor and derives the bar from the scaled text
-//     (calc(<text> + 6px)), so the width growth survives at
+//     (calc(<text> * LINE_HEIGHT + 6px)), so the width growth survives at
 //     every size and the padding around the line never moves.
 //     (Before Dec 7, 2026 the bar scaled as its own max() at
 //     exactly twice the text; Bruce found the empty band too
@@ -64,42 +65,48 @@ test('clampSize: default, rounding, and clamping to the slider range', () => {
 test('sizeVars at 100 percent reproduces the base definition exactly', () => {
     const vars = Ticker.sizeVars(100);
     assert.strictEqual(vars.fontSize, 'max(24px, 3.4vw)');
-    assert.strictEqual(vars.barHeight, 'calc(max(24px, 3.4vw) + 6px)');
-    assert.strictEqual(Ticker.sizeVars(undefined).barHeight, 'calc(max(24px, 3.4vw) + 6px)',
+    assert.strictEqual(vars.barHeight, 'calc(max(24px, 3.4vw) * 1.2 + 6px)');
+    assert.strictEqual(Ticker.sizeVars(undefined).barHeight, 'calc(max(24px, 3.4vw) * 1.2 + 6px)',
         'an unset size is the base definition');
     // And that is the same sizing singer.html carries as its
     // static :root default (the bar there is the font variable
     // plus the same 6 px), so the default setting changes
     // nothing.
-    assert.ok(singerHtml.includes(':root { --ticker-bar-height: calc(var(--ticker-font-size) + 6px); --ticker-font-size: max(24px, 3.4vw); --ticker-bottom-inset: 5px; }'),
+    assert.ok(singerHtml.includes(':root { --ticker-bar-height: calc(var(--ticker-font-size) * var(--ticker-line-height) + 6px); --ticker-font-size: max(24px, 3.4vw); --ticker-line-height: 1.2; --ticker-bottom-inset: 5px; }'),
         'singer.html static default is the same sizing as sizeVars(100)');
 });
 
 test('sizeVars scales both terms of the text value by the one factor and derives the bar from it', () => {
     assert.deepStrictEqual(Ticker.sizeVars(200), {
-        barHeight: 'calc(max(48px, 6.8vw) + 6px)', fontSize: 'max(48px, 6.8vw)'
+        barHeight: 'calc(max(48px, 6.8vw) * 1.2 + 6px)', fontSize: 'max(48px, 6.8vw)'
     });
     assert.deepStrictEqual(Ticker.sizeVars(50), {
-        barHeight: 'calc(max(12px, 1.7vw) + 6px)', fontSize: 'max(12px, 1.7vw)'
+        barHeight: 'calc(max(12px, 1.7vw) * 1.2 + 6px)', fontSize: 'max(12px, 1.7vw)'
     });
     assert.deepStrictEqual(Ticker.sizeVars(150), {
-        barHeight: 'calc(max(36px, 5.1vw) + 6px)', fontSize: 'max(36px, 5.1vw)'
+        barHeight: 'calc(max(36px, 5.1vw) * 1.2 + 6px)', fontSize: 'max(36px, 5.1vw)'
     });
     // Out-of-range requests land on the clamped extremes.
     assert.deepStrictEqual(Ticker.sizeVars(1000), Ticker.sizeVars(200));
     assert.deepStrictEqual(Ticker.sizeVars(1), Ticker.sizeVars(50));
     // No float noise in the CSS at awkward percentages.
     assert.deepStrictEqual(Ticker.sizeVars(105), {
-        barHeight: 'calc(max(25.2px, 3.57vw) + 6px)', fontSize: 'max(25.2px, 3.57vw)'
+        barHeight: 'calc(max(25.2px, 3.57vw) * 1.2 + 6px)', fontSize: 'max(25.2px, 3.57vw)'
     });
 });
 
-test('the bar is the text plus a constant 6 px at every size', () => {
+test('the bar is the rendered line plus a constant 6 px at every size', () => {
+    // Dec 7, 2026: the line the browser renders is the font
+    // size x LINE_HEIGHT (see lib/ticker.js: a 1 em line box
+    // clips the fonts' 1.12-1.19 em glyph box), so the bar is
+    // that line plus the constant pad, and the pad itself is
+    // never a proportion of the size.
     assert.strictEqual(Ticker.BAR_PAD_PX, 6, 'the padding constant is 6 px total (3 px a side)');
+    assert.strictEqual(Ticker.LINE_HEIGHT, 1.2, 'the line-height constant matches singer.html');
     for (const pct of [50, 75, 100, 125, 160, 200]) {
         const vars = Ticker.sizeVars(pct);
-        assert.strictEqual(vars.barHeight, 'calc(' + vars.fontSize + ' + 6px)',
-            pct + '%: bar height is the scaled font size plus the constant 6 px, never a proportion of it');
+        assert.strictEqual(vars.barHeight, 'calc(' + vars.fontSize + ' * ' + Ticker.LINE_HEIGHT + ' + 6px)',
+            pct + '%: bar height is the scaled line (font x LINE_HEIGHT) plus the constant 6 px');
     }
 });
 

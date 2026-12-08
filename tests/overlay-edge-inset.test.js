@@ -5,10 +5,16 @@
 // path (lib/overlays.js styleFor, the one function the
 // singer display and the player preview mirror both use):
 // every edge offset styleFor emits is floored at
-// EDGE_MIN_INSET_PX. Stored positions are untouched; today
-// only the bottom-anchored positions move (they sat at 0 px
-// since v3.9.54, flush on the ticker); top/left/right
-// already sit at 12 px, above the floor.
+// EDGE_MIN_INSET_PX. Stored positions are untouched;
+// top/left/right already sit at 12 px, above the floor.
+// Dec 7, 2026 supersedes the bottom placement: bottom
+// anchors sat at 0 px since v3.9.54 (flush on the ticker),
+// then at the 5 px floor, but the QR codes there still
+// shared the ticker band and the scrolling text covered
+// them, so bottom anchors now clear the whole ticker zone
+// (bar height + bottom inset + the 5 px floor as the gap),
+// expressed as a calc() over singer.html's ticker variables
+// (Overlays.BOTTOM_ANCHOR_CLEARANCE).
 // Run with: npm test
 'use strict';
 const test = require('node:test');
@@ -44,9 +50,12 @@ test('every grid position keeps at least 5 px from every edge it anchors to', ()
     }
 });
 
-test('bottom-anchored overlays now sit 5 px up instead of flush on the edge', () => {
+test('bottom-anchored overlays clear the ticker zone instead of sitting in its band', () => {
+    assert.equal(Overlays.BOTTOM_ANCHOR_CLEARANCE,
+        'calc(var(--ticker-bar-height) + var(--ticker-bottom-inset) + 5px)',
+        'the clearance is the bar height plus its bottom inset plus the 5 px floor');
     for (const pos of ['bottom-left', 'bottom-center', 'bottom-right']) {
-        assert.equal(styleFor(pos).bottom, '5px', pos + ' bottom inset');
+        assert.equal(styleFor(pos).bottom, Overlays.BOTTOM_ANCHOR_CLEARANCE, pos + ' bottom clearance');
     }
 });
 
@@ -59,11 +68,11 @@ test('positions already beyond the floor are unchanged', () => {
     assert.equal(mid.top, '50%', 'middle positions keep their transform centering');
     const c = styleFor('center');
     assert.equal(c.left, '50%', 'center keeps its horizontal centering');
-    assert.equal(c.bottom, '5px', 'center anchors through the bottom branch, so the floor applies there too');
+    assert.equal(c.bottom, Overlays.BOTTOM_ANCHOR_CLEARANCE, 'center anchors through the bottom branch, so the ticker clearance applies there too');
 });
 
 test('text overlays get the same floor', () => {
     const s = Overlays.styleFor({ type: 'text', text: 'Hi', position: 'bottom-left', size: 48, rotation: 0, opacity: 100 });
-    assert.equal(s.bottom, '5px');
+    assert.equal(s.bottom, Overlays.BOTTOM_ANCHOR_CLEARANCE);
     assert.equal(s.left, '12px');
 });

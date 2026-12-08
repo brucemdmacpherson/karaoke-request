@@ -34,10 +34,13 @@
 // Dec 7, 2026 (Bruce): the bar no longer doubles the text.
 // The original bar definition (max(48px, 6.8vw)) was exactly
 // twice the font size and left a wide band of empty background
-// above and below the line; the bar now hugs the text at the
-// font size plus 6 px (3 px above, 3 px below), so the same
-// widths give a 49.5 px bar at 1280 px and a 71.3 px bar at
-// 1920 px. The padding itself is pinned in
+// above and below the line; the bar now hugs the text. Later
+// that day the hug was rebased from the font size to the
+// rendered line (font size x line-height 1.2) plus 6 px,
+// because a 1 em line box clips the fonts' glyph box (see
+// tests/ticker-hug.test.js), so the same widths give a
+// 58.2 px bar at 1280 px and an 84.3 px bar at 1920 px. The
+// padding itself is pinned in
 // tests/ticker-bar-padding.test.js.
 // Run with: npm test
 'use strict';
@@ -63,40 +66,42 @@ test('the ticker size is defined once, as shared :root variables', () => {
     const fontDefs = singerHtml.match(/--ticker-font-size:/g) || [];
     assert.strictEqual(barDefs.length, 1, 'exactly one --ticker-bar-height definition');
     assert.strictEqual(fontDefs.length, 1, 'exactly one --ticker-font-size definition');
-    assert.ok(singerHtml.includes(':root { --ticker-bar-height: calc(var(--ticker-font-size) + 6px); --ticker-font-size: max(24px, 3.4vw); --ticker-bottom-inset: 5px; }'),
-        'the shared definition: the bar is the font size plus 6 px; the font keeps its 24 px floor and 3.4vw growth');
+    assert.ok(singerHtml.includes(':root { --ticker-bar-height: calc(var(--ticker-font-size) * var(--ticker-line-height) + 6px); --ticker-font-size: max(24px, 3.4vw); --ticker-line-height: 1.2; --ticker-bottom-inset: 5px; }'),
+        'the shared definition: the bar is the rendered line (font size x line-height) plus 6 px; the font keeps its 24 px floor and 3.4vw growth');
 });
 
 test('the width-based definition resolves to the stage-proportioned sizes, floored at the old pixels', () => {
     // Resolve the definition the way the browser does at a
     // given surface width: the font is max(px, vw) straight
-    // from the :root definition, and the bar is that resolved
-    // font size plus the constant 6 px.
-    assert.ok(singerHtml.includes('--ticker-bar-height: calc(var(--ticker-font-size) + 6px)'),
-        'the bar height is the font size plus 6 px');
+    // from the :root definition, and the bar is the rendered
+    // line (that font x the line-height) plus the constant 6 px.
+    assert.ok(singerHtml.includes('--ticker-bar-height: calc(var(--ticker-font-size) * var(--ticker-line-height) + 6px)'),
+        'the bar height is the rendered line plus 6 px');
     const m = singerHtml.match(/--ticker-font-size: max\((\d+)px, ([\d.]+)vw\)/);
     assert.ok(m, 'the :root font definition parses as max(px floor, vw growth)');
+    const lh = Number(singerHtml.match(/--ticker-line-height: ([\d.]+)/)[1]);
     const fontPx = Number(m[1]), fontVw = Number(m[2]);
     const at = (width) => {
         const font = Math.max(fontPx, fontVw * width / 100);
-        return { bar: font + 6, font };
+        return { bar: font * lh + 6, font };
     };
     const round2 = (n) => Math.round(n * 100) / 100;
     // Narrow surfaces (the embedded preview included) keep the
     // old fixed text size exactly: the text never shrinks below
     // it, it just stops being pinned there on wider stages, and
-    // the bar hugs it (24 px of text in a 30 px bar).
-    assert.deepStrictEqual(at(590), { bar: 30, font: 24 },
-        'at preview width the font floor holds and the bar is the font plus 6 px');
+    // the bar hugs its line (24 px of text, a 28.8 px line, in
+    // a 34.8 px bar).
+    assert.deepStrictEqual(at(590), { bar: 34.8, font: 24 },
+        'at preview width the font floor holds and the bar is the line plus 6 px');
     assert.deepStrictEqual(
         { bar: round2(at(720).bar), font: round2(at(720).font) },
-        { bar: 30.48, font: 24.48 },
+        { bar: 35.38, font: 24.48 },
         'even a 720 px-wide surface is already off the floor');
     // The singer display at the sizes Bruce runs.
     assert.strictEqual(round2(at(1280).font), 43.52, '1280 px wide: 43.5 px text (was pinned at 24 px)');
-    assert.strictEqual(round2(at(1280).bar), 49.52, '1280 px wide: the bar is the text plus 6 px (was 87 px, exactly double the text)');
+    assert.strictEqual(round2(at(1280).bar), 58.22, '1280 px wide: the bar is the 52.2 px line plus 6 px (was 87 px, exactly double the text)');
     assert.strictEqual(round2(at(1920).font), 65.28, '1920 px wide: 65.3 px text (was 32.4 px under the vh term)');
-    assert.strictEqual(round2(at(1920).bar), 71.28, '1920 px wide: the bar is the text plus 6 px (was 130.6 px, exactly double the text)');
+    assert.strictEqual(round2(at(1920).bar), 84.34, '1920 px wide: the bar is the 78.3 px line plus 6 px (was 130.6 px, exactly double the text)');
 });
 
 test('the ticker bar and text consume the shared definition, not fixed pixels', () => {
@@ -118,16 +123,17 @@ test('the ticker content is vertically centered within the bar at any bar height
     // baseline. The centering is structural, not size-derived:
     // the bar is a flex container with align-items: center
     // (singer.js shows it as display: flex), and the text span
-    // carries a font-relative line-height of 1, so the centering
-    // holds at every bar height the slider (50-200%) and the
-    // width-based sizing produce. This replaces the old
-    // line-height-equals-bar-height trick.
+    // carries the shared font-relative line-height variable
+    // (1.2, the value the bar height is also derived from), so
+    // the centering holds at every bar height the slider
+    // (50-200%) and the width-based sizing produce. This
+    // replaces the old line-height-equals-bar-height trick.
     const bar = rule('#tickerBar');
     assert.ok(bar.includes('align-items: center'),
         'the bar centers its content vertically: ' + bar);
     const text = rule('#tickerText');
-    assert.ok(text.includes('line-height: 1;'),
-        'the ticker text line-height is font-relative, not the bar height: ' + text);
+    assert.ok(text.includes('line-height: var(--ticker-line-height);'),
+        'the ticker text line-height is the shared variable the bar is derived from, not the bar height: ' + text);
     assert.ok(!text.includes('line-height: var(--ticker-bar-height)'),
         'the line-height-equals-bar-height trick is gone: ' + text);
     assert.ok(text.includes('flex: none'),
