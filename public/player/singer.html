@@ -30,16 +30,37 @@
        the font size) left a wide band of empty background
        above and below the scrolling line (at 1920 px wide,
        65.3 px of text sat in a 130.6 px bar). The bar now
-       hugs the text: its height is the font size plus 6 px,
-       and because the text span's line-height is 1 and the
-       bar centers it (align-items: center), that leaves 3 px
-       of background above the line and 3 px below, at every
-       width: at 1280 px wide the text is 43.5 px in a 49.5 px
-       bar, at 1920 px wide 65.3 px in a 71.3 px bar. The bar
-       height, the text size, the content area's bottom
-       reserve, and the full-screen status offset all read
-       these two variables. */
-    :root { --ticker-bar-height: calc(var(--ticker-font-size) + 6px); --ticker-font-size: max(24px, 3.4vw); --ticker-bottom-inset: 5px; }
+       hugs the text.
+       Dec 7, 2026, later (live failure of the font + 6 px bar
+       shipped earlier that day): the bar was the font size
+       plus 6 px on the assumption that line-height: 1 makes
+       the rendered line exactly one font size tall. It does
+       not: a font's glyph box (ascent + descent, the box the
+       descenders paint in) is 1.12 to 1.19 em for every font
+       in this page's stack, and the excess over 1 em grows
+       with the font size while the 6 px pad does not. Measured
+       in headless Chromium at 1920 px wide: at 100% the glyph
+       box was 73 px in the 71.3 px bar (clipped top and bottom
+       by overflow: hidden, the visible letters sitting low
+       with a tall empty band above them), and at 200% it was
+       146 px in the 136.5 px bar, its descender edge 0.6 px
+       from the viewport bottom, past the bar's edge and the
+       5 px inset alike. The bar is now sized from the line
+       the browser actually renders: the span's line-height is
+       --ticker-line-height (1.2, at or above the glyph-box
+       ratio of every font in the stack, so the glyph box fits
+       inside the line box), and the bar height is that line
+       height plus 6 px, 3 px of background above the line and
+       3 px below, the flex centring (align-items: center)
+       splitting it evenly: at 1280 px wide the line is 52.2 px
+       in a 58.2 px bar, at 1920 px wide 78.3 px in an 84.3 px
+       bar. The bar height, the text size, the line-height, the
+       content area's bottom reserve, the stage surfaces'
+       height, and the full-screen status offset all read
+       these variables, and lib/ticker.js sizeVars builds the
+       slider path from the same LINE_HEIGHT and pad constants
+       (cross-checked in tests/ticker-hug.test.js). */
+    :root { --ticker-bar-height: calc(var(--ticker-font-size) * var(--ticker-line-height) + 6px); --ticker-font-size: max(24px, 3.4vw); --ticker-line-height: 1.2; --ticker-bottom-inset: 5px; }
     #content { position: relative; z-index: 1; height: calc(100vh - var(--ticker-bar-height) - var(--ticker-bottom-inset)); display: flex; flex-direction: column; }
     /* Title card fit (Dec 7, 2026): the singer name and the song
        line are the title card shown before the lyrics. Their base
@@ -58,8 +79,18 @@
        both. */
     #singerName { font-size: min(9vh, 72px); font-weight: bold; color: #ffd23f; padding: 2vh 10px 0; min-height: 11vh; max-width: 100%; overflow-wrap: break-word; }
     #songTitle { font-size: min(4vh, 32px); color: #ccc; padding: 0 10px; max-width: 100%; overflow-wrap: break-word; }
-    #cdgCanvas { position: fixed; inset: 0; width: 100%; height: 100%; background: #000; image-rendering: pixelated; }
-    #videoEl { position: fixed; inset: 0; width: 100%; height: 100%; background: #000; display: none; object-fit: fill; }
+    /* Stage surfaces (Dec 7, 2026): the CDG canvas and the
+       video element used to be fixed at inset: 0 / height:
+       100%, the FULL viewport height, so their bottom strip
+       ran under the ticker zone no matter what #content
+       reserved above it: QR codes and graphics drawn at the
+       bottom of a CDG frame or video were covered by the
+       scrolling ticker. They now stop at the top of the
+       ticker zone, the same reserve #content makes (bar
+       height plus its bottom inset), so stage content sits
+       above the ticker at every ticker size. */
+    #cdgCanvas { position: fixed; top: 0; left: 0; width: 100%; height: calc(100vh - var(--ticker-bar-height) - var(--ticker-bottom-inset)); background: #000; image-rendering: pixelated; }
+    #videoEl { position: fixed; top: 0; left: 0; width: 100%; height: calc(100vh - var(--ticker-bar-height) - var(--ticker-bottom-inset)); background: #000; display: none; object-fit: fill; }
     #lyricsBox { margin: 3vh auto 0; width: min(90vw, 900px); display: none; }
     #lyricsBox .lrc-prev, #lyricsBox .lrc-next { font-size: min(3.5vh, 28px); color: #888; }
     #lyricsBox .lrc-now { font-size: min(6vh, 48px); font-weight: bold; color: #fff; margin: 1vh 0; }
@@ -86,15 +117,18 @@
        surfaces, and the ticker content is vertically centered
        within the bar: the bar is a flex container
        (align-items: center, shown as display: flex by singer.js)
-       and the text span's line-height is 1, replacing the old
-       line-height-equals-bar-height trick, so the scrolling line
-       sits in the middle of the bar at every size the slider
-       and the width-based sizing produce. */
+       and the text span's line-height is the shared
+       --ticker-line-height (1.2; it was 1 until the Dec 7, 2026
+       live failure showed a 1 em line box clips the fonts'
+       1.12-1.19 em glyph box, see the :root note), replacing
+       the old line-height-equals-bar-height trick, so the
+       scrolling line sits in the middle of the bar at every
+       size the slider and the width-based sizing produce. */
     /* v3.9.45: no top border on the ticker bar; the gold line above
        the ticker text is gone on both the singer display and the
        embedded preview (same page). Text, size, and position are
        unchanged. */
-    #tickerText { display: inline-block; white-space: nowrap; line-height: 1; flex: none; font-size: var(--ticker-font-size); color: #fff; padding-left: 0; animation: ticker-scroll 30s linear infinite; will-change: transform; }
+    #tickerText { display: inline-block; white-space: nowrap; line-height: var(--ticker-line-height); flex: none; font-size: var(--ticker-font-size); color: #fff; padding-left: 0; animation: ticker-scroll 30s linear infinite; will-change: transform; }
     @keyframes ticker-scroll { from { transform: translateX(0); } to { transform: translateX(-50%); } }
     /* Singer-display background + logo (v3.9.3): the background sits
        behind the stage (the CDG canvas and video keep their own
@@ -105,12 +139,15 @@
     #logoImg { position: fixed; top: 12px; left: 12px; z-index: 2; max-height: 20vh; max-width: 30vw; display: none; }
     /* Video overlays layer (v3.9.5): LYRX-style overlays sit above
        the background (z-index 0) and the stage content (z-index 1).
-       v3.9.54: the layer now also paints ABOVE the ticker bar
-       (z-index 3), at z-index 4, so a bottom-anchored graphic
-       reaches the bottom of the screen and overlaps the ticker
-       instead of ending above it; the full screen button and its
-       status move up to z-index 5 so they stay on top. Disabled
-       overlays are not rendered at all. */
+       v3.9.54: the layer paints ABOVE the ticker bar (z-index 3),
+       at z-index 4; the full screen button and its status sit at
+       z-index 5 so they stay on top. Dec 7, 2026 supersedes the
+       v3.9.54 bottom-anchor behaviour: bottom-anchored overlays
+       (the QR codes) no longer sit IN the ticker band overlapping
+       the scrolling text; lib/overlays.js styleFor anchors them
+       above the ticker zone (bar height + bottom inset + the
+       5 px edge inset), so the ticker never runs over them.
+       Disabled overlays are not rendered at all. */
     #overlayLayer { position: fixed; inset: 0; z-index: 4; pointer-events: none; overflow: hidden; }
     #overlayLayer .overlay-el { position: absolute; margin: 0; }
     #overlayLayer img.overlay-el, #overlayLayer video.overlay-el { height: auto; display: block; }
