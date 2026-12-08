@@ -164,7 +164,7 @@ test('studio wiring: guard, confirmation, idempotent ID and publish gate are in 
     // remains the lib's two-file writer and is pinned by the
     // fake-folder tests above.
     assert.ok(admin.includes('KaraokeCreator.writeCreatorPackageFile'), 'collision-checked write path');
-    assert.ok(admin.includes('window.confirm'), 'explicit host confirmation for replacement');
+    assert.ok(admin.includes('confirmReplace: (details) => askConfirm('), 'explicit host confirmation for replacement (Dec 8, 2026: the in-page askConfirm, never a native dialog)');
     assert.ok(admin.includes('KaraokeCreator.resolveCreatorSaveId'), 'one ID across retries');
     assert.ok(admin.includes('KaraokeCreator.shouldPublishCreatorSave'), 'publish only after the package write');
     assert.ok(admin.includes('was NOT overwritten'), 'blocked save is surfaced plainly');

@@ -55,7 +55,9 @@ function makeDashboard(responder) {
             activeElement: null,
             getElementById: (id) => elements[id] || null
         },
-        alert: (msg) => { alerts.push(String(msg)); },
+        // Dec 8, 2026: failures surface through the in-page
+        // notice now, never a native dialog.
+        showAdminNotice: (msg) => { alerts.push(String(msg)); },
         currentActiveVenueData: { id: 42, name: 'Village Idiot' },
         adminFetch: async (url, opts = {}) => { calls.push({ url, opts }); return responder(url, opts); }
     };

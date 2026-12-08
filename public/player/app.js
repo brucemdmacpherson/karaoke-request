@@ -139,6 +139,50 @@ function fmtTime(s) {
 }
 
 function setStatus(text) { $('statusLine').textContent = text; }
+
+// --- In-page notices and confirmations (Dec 8, 2026) ---
+// Bruce's standing rule: no native browser dialogs anywhere
+// in the app. A native dialog blocks the renderer main
+// thread the karaoke audio path shares, which is exactly
+// the stutter Bruce isolated to dialog moments on Dec 8.
+// The player's two yes/no questions (restore the library
+// from the server backup, clear the whole queue) now go
+// through askPlayerConfirm, an in-page modal; informational
+// messages use the status line as before, or
+// showPlayerNotice for a transient banner.
+let playerNoticeTimer = null;
+function showPlayerNotice(message) {
+    const el = $('playerNotice');
+    if (!el) { setStatus(message); return; }
+    el.textContent = message;
+    el.style.display = 'block';
+    if (playerNoticeTimer) clearTimeout(playerNoticeTimer);
+    playerNoticeTimer = setTimeout(() => { el.style.display = 'none'; }, 5000);
+}
+let playerConfirmResolve = null;
+let playerConfirmWired = false;
+function settlePlayerConfirm(value) {
+    const modal = $('playerConfirmModal');
+    if (modal) modal.style.display = 'none';
+    const resolve = playerConfirmResolve;
+    playerConfirmResolve = null;
+    if (resolve) resolve(value);
+}
+function askPlayerConfirm(message) {
+    return new Promise((resolve) => {
+        const modal = $('playerConfirmModal');
+        if (!modal) { resolve(false); return; }
+        if (!playerConfirmWired) {
+            playerConfirmWired = true;
+            $('playerConfirmOk').addEventListener('click', () => settlePlayerConfirm(true));
+            $('playerConfirmCancel').addEventListener('click', () => settlePlayerConfirm(false));
+        }
+        if (playerConfirmResolve) settlePlayerConfirm(false);
+        playerConfirmResolve = resolve;
+        $('playerConfirmText').textContent = message;
+        modal.style.display = 'flex';
+    });
+}
 function setFolderStatus(text) { $('folderLine').textContent = text; }
 
 // --- audio ---------------------------------------------------------------
@@ -9800,7 +9844,7 @@ async function writeBackXml() {
 // path when this browser's IndexedDB library is lost).
 async function restoreBackup() {
     if (!state.link) { setStatus('Link the player to the show first.'); return; }
-    if (!confirm('Replace the local library with the server backup? The library in this browser will be replaced.')) return;
+    if (!(await askPlayerConfirm('Replace the local library with the server backup? The library in this browser will be replaced.'))) return;
     setStatus('Fetching the server backup...');
     let backup = null;
     try { backup = await state.link.fetchBackup(); } catch (e) {}
@@ -10551,8 +10595,8 @@ function wireUI() {
         $('editPanel').style.display = 'none';
         editingTrackId = null;
     });
-    $('clearQueueBtn').addEventListener('click', () => {
-        if (!confirm('Clear the whole queue?')) return;
+    $('clearQueueBtn').addEventListener('click', async () => {
+        if (!(await askPlayerConfirm('Clear the whole queue?'))) return;
         state.queue.clear();
         saveQueueSession();
         refreshQueue();

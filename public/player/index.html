@@ -743,6 +743,33 @@
 <script src="lib/serverlink.js"></script>
 <script src="lib/xmlwrite.js"></script>
 <script src="overlays.js"></script>
+<!-- In-page notice + confirmation (Dec 8, 2026): the player never
+     uses the browser's native dialogs; showPlayerNotice /
+     askPlayerConfirm in app.js drive these. -->
+<div id="playerNotice" style="display:none; position:fixed; top:14px; left:50%; transform:translateX(-50%); z-index:200; max-width:520px; padding:10px 16px; border-radius:8px; background:#1f2937; color:#fff; font:600 14px system-ui, sans-serif; box-shadow:0 8px 24px rgba(0,0,0,0.4);"></div>
+<div id="playerConfirmModal" style="display:none; position:fixed; inset:0; z-index:210; background:rgba(0,0,0,0.55); align-items:center; justify-content:center;">
+    <div style="background:#fff; border-radius:12px; max-width:440px; width:calc(100% - 32px); padding:20px; font-family:system-ui, sans-serif;">
+        <p id="playerConfirmText" style="margin:0; color:#1f2937; font-weight:600; white-space:pre-line;"></p>
+        <div style="display:flex; justify-content:flex-end; gap:8px; margin-top:18px;">
+            <button id="playerConfirmCancel" style="padding:8px 16px; border:none; border-radius:8px; background:#e5e7eb; color:#1f2937; font-weight:600; cursor:pointer;">Cancel</button>
+            <button id="playerConfirmOk" style="padding:8px 16px; border:none; border-radius:8px; background:#4f46e5; color:#fff; font-weight:600; cursor:pointer;">OK</button>
+        </div>
+    </div>
+</div>
+<!-- The overlay editor's own in-page confirmation (Dec 8, 2026),
+     driven by askEditorConfirm / askEditorName in overlays.js. -->
+<div id="editorConfirmModal" style="display:none; position:fixed; inset:0; z-index:220; background:rgba(0,0,0,0.55); align-items:center; justify-content:center;">
+    <div style="background:#fff; border-radius:12px; max-width:440px; width:calc(100% - 32px); padding:20px; font-family:system-ui, sans-serif;">
+        <p id="editorConfirmText" style="margin:0; color:#1f2937; font-weight:600; white-space:pre-line;"></p>
+        <div id="editorConfirmInputWrap" style="display:none; margin-top:12px;">
+            <input id="editorConfirmInput" type="text" style="width:100%; box-sizing:border-box; border:1px solid #d1d5db; border-radius:8px; padding:8px 12px;">
+        </div>
+        <div style="display:flex; justify-content:flex-end; gap:8px; margin-top:18px;">
+            <button id="editorConfirmCancel" style="padding:8px 16px; border:none; border-radius:8px; background:#e5e7eb; color:#1f2937; font-weight:600; cursor:pointer;">Cancel</button>
+            <button id="editorConfirmOk" style="padding:8px 16px; border:none; border-radius:8px; background:#4f46e5; color:#fff; font-weight:600; cursor:pointer;">OK</button>
+        </div>
+    </div>
+</div>
 <script type="module" src="app.js"></script>
 </body>
 </html>
