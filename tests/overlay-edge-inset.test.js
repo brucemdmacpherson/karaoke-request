@@ -7,14 +7,13 @@
 // every edge offset styleFor emits is floored at
 // EDGE_MIN_INSET_PX. Stored positions are untouched;
 // top/left/right already sit at 12 px, above the floor.
-// Dec 7, 2026 supersedes the bottom placement: bottom
-// anchors sat at 0 px since v3.9.54 (flush on the ticker),
-// then at the 5 px floor, but the QR codes there still
-// shared the ticker band and the scrolling text covered
-// them, so bottom anchors now clear the whole ticker zone
-// (bar height + bottom inset + the 5 px floor as the gap),
-// expressed as a calc() over singer.html's ticker variables
-// (Overlays.BOTTOM_ANCHOR_CLEARANCE).
+// Dec 7, 2026 lifted bottom anchors clear of the ticker
+// zone (bar height + bottom inset + the 5 px floor), but
+// Dec 8, 2026 Bruce corrected the record: he never asked
+// for the overlay layer to stop above the ticker. Bottom
+// anchors are the standard 12 px edge padding again
+// (Overlays.BOTTOM_ANCHOR_CLEARANCE), so the QR codes sit
+// at the bottom of the full-screen layer, over the ticker.
 // Run with: npm test
 'use strict';
 const test = require('node:test');
@@ -50,12 +49,17 @@ test('every grid position keeps at least 5 px from every edge it anchors to', ()
     }
 });
 
-test('bottom-anchored overlays clear the ticker zone instead of sitting in its band', () => {
-    assert.equal(Overlays.BOTTOM_ANCHOR_CLEARANCE,
-        'calc(var(--ticker-bar-height) + var(--ticker-bottom-inset) + 5px)',
-        'the clearance is the bar height plus its bottom inset plus the 5 px floor');
+test('bottom-anchored overlays sit at the bottom of the screen, over the ticker, with padding below', () => {
+    // Dec 8, 2026 supersedes the Dec 7 placement (bar height +
+    // bottom inset + 5 px, above the ticker zone): Bruce never
+    // asked for the overlay layer to stop above the ticker.
+    // Bottom anchors are the standard 12 px edge padding, so
+    // the QR codes sit at the bottom of the full-screen layer,
+    // over the ticker band.
+    assert.equal(Overlays.BOTTOM_ANCHOR_CLEARANCE, '12px',
+        'the bottom anchor is the standard edge padding, not a ticker-zone clearance');
     for (const pos of ['bottom-left', 'bottom-center', 'bottom-right']) {
-        assert.equal(styleFor(pos).bottom, Overlays.BOTTOM_ANCHOR_CLEARANCE, pos + ' bottom clearance');
+        assert.equal(styleFor(pos).bottom, '12px', pos + ' bottom padding');
     }
 });
 
@@ -68,7 +72,7 @@ test('positions already beyond the floor are unchanged', () => {
     assert.equal(mid.top, '50%', 'middle positions keep their transform centering');
     const c = styleFor('center');
     assert.equal(c.left, '50%', 'center keeps its horizontal centering');
-    assert.equal(c.bottom, Overlays.BOTTOM_ANCHOR_CLEARANCE, 'center anchors through the bottom branch, so the ticker clearance applies there too');
+    assert.equal(c.bottom, Overlays.BOTTOM_ANCHOR_CLEARANCE, 'center anchors through the bottom branch, so the bottom padding applies there too');
 });
 
 test('text overlays get the same floor', () => {

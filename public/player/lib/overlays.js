@@ -123,30 +123,30 @@
         return Math.max(EDGE_MIN_INSET_PX, px) + 'px';
     }
 
-    // Bottom anchors and the ticker zone (Dec 7, 2026, live
-    // failure on v3.9.78): bottom-anchored overlays are the QR
-    // codes, and they used to anchor at the 5 px edge inset,
-    // INSIDE the ticker band at the bottom of the screen, so
-    // the scrolling ticker ran at the same height as the QR
-    // codes and periodically covered them (on CDG frames,
-    // title cards, and the idle screen alike). That supersedes
-    // the Dec 5, 2026 "5 px up, still over the ticker area"
-    // placement. Bottom anchors now sit ABOVE the ticker zone:
-    // the bar's height plus its bottom inset plus the 5 px
-    // edge inset as the gap above the bar. The value is a CSS
-    // calc() over singer.html's shared ticker variables (this
-    // render path only ever paints inside singer.html, where
-    // those variables are defined), so the clearance tracks
-    // the ticker size slider and the surface width on its own,
-    // with no second copy of the sizing math here.
-    var BOTTOM_ANCHOR_CLEARANCE =
-        'calc(var(--ticker-bar-height) + var(--ticker-bottom-inset) + ' + EDGE_MIN_INSET_PX + 'px)';
+    // Bottom anchors (Dec 8, 2026, Bruce's correction): the
+    // overlay layer is a fixed full-screen box that paints
+    // ABOVE the ticker bar, and bottom-anchored overlays (the
+    // QR codes) anchor at the bottom of that layer with the
+    // standard 12 px edge padding below them, like every
+    // other edge. History: they sat at the 5 px edge inset
+    // until Dec 7, 2026, when they were lifted clear of the
+    // ticker zone (bar height + bottom inset + 5 px) on the
+    // reading that the ticker covering them was the failure.
+    // Bruce corrected the record on Dec 8: he never asked
+    // for the overlay layer to stop above the ticker; his
+    // standing spec is the opposite, the overlay carrying
+    // the QR codes runs to the bottom of the screen, over
+    // the ticker, with padding on the bottom. The ticker
+    // keeps its own sizing and behaviour, untouched; the
+    // layer simply paints over its band again.
+    var BOTTOM_ANCHOR_CLEARANCE = edgeInset(12);
 
     // CSS for one overlay element. The layer is a fixed full-window
     // box; the anchor picks the corner/edge and the centering
     // translate (where the anchor is centered) is combined with the
-    // rotation into one transform. Bottom anchors clear the
-    // ticker zone (see BOTTOM_ANCHOR_CLEARANCE above). Size is
+    // rotation into one transform. Bottom anchors sit at the
+    // layer's bottom edge over the ticker (see
+    // BOTTOM_ANCHOR_CLEARANCE above). Size is
     // width in vw for image/video and font size in px for text.
     function styleFor(ov) {
         var o = normalizeOverlay(ov);
