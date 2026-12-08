@@ -245,6 +245,56 @@ function updateVolumeLabels() {
     setPct('fillerVolumeValuePlayback', fillerVolumeLevel());
 }
 
+// Filler volume drags (Dec 8, 2026): the two filler volume
+// sliders used to run the full apply on every input tick:
+// saveSetting (an IndexedDB write plus a settings broadcast
+// plus a queue broadcast), applySettingsToUI (a repaint of
+// the whole settings panel), and the three gain applies.
+// Dragging the filler volume while a karaoke track played
+// stuttered the karaoke track (Bruce live, Dec 8): a burst
+// of main-thread work per tick, on the thread the karaoke
+// audio path shares; Spotify's own playback never stuttered
+// because it plays through its own element. A drag now
+// updates the in-memory value, the other slider copy, and
+// the percentage readouts immediately (all cheap), throttles
+// the gain applies to about five a second during the drag,
+// and persists exactly once, on release (the change event),
+// together with a final apply at the released value.
+let fillerVolumeApplyTimer = null;
+
+function applyFillerVolumeNow() {
+    applyGain();
+    applySpotifyVolume();
+    applyFillerGain();
+}
+
+function onFillerVolumeInput(sourceEl) {
+    if (!sourceEl) return;
+    const v = Number(sourceEl.value) / 100;
+    if (!state.settings) state.settings = {};
+    state.settings.fillerVolume = v;
+    for (const id of ['fillerVolumeSlider', 'fillerVolumeSliderPlayback']) {
+        const el = $(id);
+        if (el && el !== sourceEl) el.value = sourceEl.value;
+    }
+    updateVolumeLabels();
+    if (fillerVolumeApplyTimer) return;
+    fillerVolumeApplyTimer = setTimeout(() => {
+        fillerVolumeApplyTimer = null;
+        applyFillerVolumeNow();
+    }, 200);
+    if (fillerVolumeApplyTimer && typeof fillerVolumeApplyTimer.unref === 'function') fillerVolumeApplyTimer.unref();
+}
+
+function onFillerVolumeChange(sourceEl) {
+    if (!sourceEl) return;
+    if (fillerVolumeApplyTimer) { clearTimeout(fillerVolumeApplyTimer); fillerVolumeApplyTimer = null; }
+    if (!state.settings) state.settings = {};
+    state.settings.fillerVolume = Number(sourceEl.value) / 100;
+    applyFillerVolumeNow();
+    saveSetting('fillerVolume', state.settings.fillerVolume);
+}
+
 // The ticker size setting as a clean percentage (lib/ticker.js
 // owns the range and the default: 50..200, 100 = the size the
 // singer display has today). Read through here so the slider,
@@ -10563,18 +10613,15 @@ function wireUI() {
     // A separate setting from the karaoke volume above: it
     // multiplies only the filler paths, and it persists as a
     // global setting, so the dashboard slider shares it.
-    // saveSetting updates state.settings at once, so the
-    // re-apply below uses the new value immediately.
     // v3.9.36: the re-apply also writes the playback-controls
     // copy of the slider, so the two stay in sync while either
-    // is dragged.
-    $('fillerVolumeSlider').addEventListener('input', () => {
-        saveSetting('fillerVolume', Number($('fillerVolumeSlider').value) / 100);
-        applySettingsToUI();
-        applyGain();
-        applySpotifyVolume();
-        applyFillerGain();
-    });
+    // is dragged. Dec 8, 2026: the per-tick work is throttled
+    // (see onFillerVolumeInput above): the value, the sibling
+    // slider, and the readouts update at once, the gain
+    // applies run about five times a second, and the persist
+    // happens once on release.
+    $('fillerVolumeSlider').addEventListener('input', () => onFillerVolumeInput($('fillerVolumeSlider')));
+    $('fillerVolumeSlider').addEventListener('change', () => onFillerVolumeChange($('fillerVolumeSlider')));
     // Ticker size slider (Settings, Ticker): a percentage of
     // the singer display's base ticker size, saved per venue
     // like the other ticker settings. saveSetting broadcasts
@@ -10591,13 +10638,8 @@ function wireUI() {
     // under the karaoke volume slider. Same setting as the
     // Settings slider above (and the dashboard slider): one
     // shared fillerVolume, re-applied to both copies on input.
-    $('fillerVolumeSliderPlayback').addEventListener('input', () => {
-        saveSetting('fillerVolume', Number($('fillerVolumeSliderPlayback').value) / 100);
-        applySettingsToUI();
-        applyGain();
-        applySpotifyVolume();
-        applyFillerGain();
-    });
+    $('fillerVolumeSliderPlayback').addEventListener('input', () => onFillerVolumeInput($('fillerVolumeSliderPlayback')));
+    $('fillerVolumeSliderPlayback').addEventListener('change', () => onFillerVolumeChange($('fillerVolumeSliderPlayback')));
     // v3.9.36: Start/Stop filler in the playback controls. Same
     // action as the dashboard Start filler button: setFiller is
     // the one function both paths use, and the next sync poll
