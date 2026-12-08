@@ -142,8 +142,11 @@ test('the next-track prefetch is aimed from load and from queue changes, and log
 test('Play consumes the next-track prefetch and a different cued track abandons it', () => {
     assert.ok(APP_JS.includes('nextPrefetch && nextPrefetch.trackId === track.id'),
         'loadTrack must check for a next-track prefetch of this track');
-    assert.ok(APP_JS.includes('await nextPrefetch.promise'),
-        'loadTrack must wait for an in-flight next-track prefetch');
+    // v3.9.82: the wait is bounded (raceReadTimeout), so a
+    // pre-read whose drive read never settles cannot hold
+    // the load forever; the pin follows the new shape.
+    assert.ok(APP_JS.includes('raceReadTimeout(nextPrefetch.promise,'),
+        'loadTrack must wait (bounded) for an in-flight next-track prefetch');
     assert.ok(APP_JS.includes('warmCache.queueId === item.queueId'),
         'the prefetch hit is keyed to the queue entry, not just the track');
     assert.ok(APP_JS.includes('nextPrefetch.queueId !== item.queueId'),
@@ -153,7 +156,10 @@ test('Play consumes the next-track prefetch and a different cued track abandons 
 });
 
 test('resolved file handles are cached per track for the session', () => {
-    assert.ok(APP_JS.includes('trackHandleCache.set(track.id, hit.handle)'),
+    // v3.9.82: fileForTrack resolves and opens under one
+    // bounded read and caches the handle it resolved; the
+    // pin follows the new local's name.
+    assert.ok(APP_JS.includes('trackHandleCache.set(track.id, resolved.handle)'),
         'fileForTrack caches the resolved handle by track id');
     assert.ok(APP_JS.includes('siblingHandleCache.set(key, entry.handle)'),
         'siblingFile caches the resolved handle by track and file name');
