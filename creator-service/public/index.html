@@ -1,0 +1,63 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Karaoke Creator</title>
+<style>
+    body { font-family: system-ui, -apple-system, sans-serif; margin: 0; background: #111827; color: #e5e7eb; }
+    main { max-width: 880px; margin: 0 auto; padding: 24px 16px 48px; }
+    h1 { font-size: 22px; margin: 0 0 4px; }
+    .sub { color: #9ca3af; font-size: 14px; margin-bottom: 20px; }
+    .card { background: #1f2937; border: 1px solid #374151; border-radius: 12px; padding: 16px; margin-bottom: 16px; }
+    label { display: block; font-size: 13px; color: #9ca3af; margin: 10px 0 4px; }
+    input, select { width: 100%; box-sizing: border-box; padding: 9px 10px; border-radius: 8px; border: 1px solid #4b5563; background: #111827; color: #e5e7eb; font-size: 14px; }
+    button { background: #e11d48; color: #fff; border: 0; border-radius: 8px; padding: 9px 16px; font-weight: 600; font-size: 14px; cursor: pointer; }
+    button.secondary { background: #374151; }
+    button:disabled { opacity: .45; cursor: default; }
+    .row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+    .job { display: flex; justify-content: space-between; gap: 10px; padding: 10px 0; border-bottom: 1px solid #374151; }
+    .job:last-child { border-bottom: 0; }
+    .muted { color: #9ca3af; font-size: 13px; }
+    .error { color: #fca5a5; font-size: 14px; min-height: 18px; }
+    .hidden { display: none; }
+</style>
+</head>
+<body>
+<main>
+    <h1>🎬 Karaoke Creator</h1>
+    <div class="sub">Build karaoke tracks here; finished packages register into the karaoke library on this machine.</div>
+
+    <div id="loginCard" class="card hidden">
+        <div style="font-weight:700">Owner login</div>
+        <label for="loginUser">Username</label>
+        <input id="loginUser" type="text" autocomplete="username">
+        <label for="loginPass">Password</label>
+        <input id="loginPass" type="password" autocomplete="current-password">
+        <div class="row" style="margin-top:14px">
+            <button id="loginBtn">Log in</button>
+            <span id="loginError" class="error"></span>
+        </div>
+    </div>
+
+    <div id="appCard" class="hidden">
+        <div class="card">
+            <div class="row" style="justify-content:space-between">
+                <div><b>Jobs</b> <span id="bridgeStatus" class="muted"></span></div>
+                <div class="row">
+                    <button id="newJobBtn">New job</button>
+                    <button id="logoutBtn" class="secondary">Log out</button>
+                </div>
+            </div>
+            <div id="jobList" style="margin-top:8px"></div>
+        </div>
+        <div class="card muted">
+            The full creation flow (download or upload, separation, AI sync,
+            the sync editor, Mode 2 rebrands, title cards) lands here step by
+            step; this page is the standalone service's home.
+        </div>
+    </div>
+</main>
+<script src="app.js"></script>
+</body>
+</html>
