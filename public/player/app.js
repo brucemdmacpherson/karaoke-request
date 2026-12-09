@@ -190,7 +190,10 @@ function ensureAudio() {
     if (!audioCtx) {
         audioCtx = new (window.AudioContext || window.webkitAudioContext)();
         gainNode = audioCtx.createGain();
-        gainNode.gain.value = state.volume * fadeLevel;
+        // The same guarded gain computation applyGain
+        // maintains (see there for the guard's reason).
+        gainNode.gain.value = (typeof karaokeGainValue === 'function')
+            ? karaokeGainValue() : state.volume * fadeLevel;
         gainNode.connect(audioCtx.destination);
         // v3.9.29: silence / dead-air cutover. The analyser sits
         // between the playback node and the gain stage, so it
@@ -261,16 +264,72 @@ const spotifyFadeGen = { n: 0 }; // Spotify volume ramps
 // (localFillerFadeGen, with the deck below): its fades are
 // independent of both families above.
 
+// --- per-track volume trim (lib/trackvolume.js) ---------------------------
+// Bruce (Dec 8, 2026): a third volume bar for the loaded track
+// itself, saved on the track's record, because not all tracks
+// are gained the same. The record carries `trackVolume`, a
+// gain multiplier 0..2 (absent = 1, the track's own recorded
+// level); the slider presents it as a plain 0..100 bar whose
+// middle (50) is unity and whose right end is 200% (the lib
+// holds the mapping). The trim multiplies ONLY the karaoke
+// gain stage: the filler paths (the Spotify SDK volume, the
+// local filler deck's own gain) never read it, and the
+// overall volume's behavior is unchanged.
+const TrackVolumeLib = window.KaraokeTrackVolume || null;
+function clampTrackVolumeGain(v) {
+    return TrackVolumeLib ? TrackVolumeLib.clampGain(v)
+        : (isFinite(Number(v)) ? Math.max(0, Math.min(2, Number(v))) : 1);
+}
+function clampTrackVolumePosition(pos) {
+    return TrackVolumeLib ? TrackVolumeLib.clampPosition(pos)
+        : (isFinite(Number(pos)) ? Math.max(0, Math.min(100, Math.round(Number(pos)))) : 50);
+}
+function trackVolumeGainOf(track) {
+    return TrackVolumeLib ? TrackVolumeLib.gainOf(track)
+        : clampTrackVolumeGain(track ? track.trackVolume : undefined);
+}
+function trackVolumeGainForPosition(pos) {
+    return TrackVolumeLib ? TrackVolumeLib.gainForPosition(pos)
+        : clampTrackVolumePosition(pos) * 2 / 100;
+}
+function trackVolumePositionForGain(gain) {
+    return TrackVolumeLib ? TrackVolumeLib.positionForGain(gain)
+        : Math.round(clampTrackVolumeGain(gain) * 50);
+}
+// The loaded track's trim, mirroring trackSyncOffsetMs: the
+// current holder's seeded (or freshly dragged) value first,
+// the library record behind it, unity when there is no
+// library track on stage (nothing loaded, filler, or a
+// manually picked file).
+function currentTrackVolumeGain() {
+    const c = state.current;
+    if (!c) return 1;
+    if (typeof c.trackVolumeGain === 'number') return clampTrackVolumeGain(c.trackVolumeGain);
+    const track = (c.trackId && state.libraryById) ? state.libraryById.get(c.trackId) : null;
+    return trackVolumeGainOf(track);
+}
+// The one karaoke gain computation: overall volume x the
+// loaded track's trim x the karaoke fade. ensureAudio seeds
+// a fresh context with it and applyGain maintains it.
+function karaokeGainValue() {
+    return state.volume * currentTrackVolumeGain() * fadeLevel;
+}
+
 function applyGain() {
-    // The karaoke path's gain: the karaoke volume and the
-    // karaoke fade, nothing else. Local filler used to play
-    // through this gain too (v3.9.28 multiplied the filler
-    // volume in when the current track was a filler pseudo
-    // item); it now has its own context and gain (the filler
-    // deck, see applyFillerGain), so a karaoke fade can never
-    // duck the filler and the filler volume never touches a
-    // singer's track.
-    if (gainNode) gainNode.gain.value = state.volume * fadeLevel;
+    // The karaoke path's gain: the karaoke volume, the loaded
+    // track's trim, and the karaoke fade, nothing else. Local
+    // filler used to play through this gain too (v3.9.28
+    // multiplied the filler volume in when the current track
+    // was a filler pseudo item); it now has its own context
+    // and gain (the filler deck, see applyFillerGain), so a
+    // karaoke fade can never duck the filler and the filler
+    // volume never touches a singer's track.
+    // Guarded: several test harnesses extract applyGain on
+    // its own, without the trim helpers in scope; there the
+    // gain is the pre-trim product, which is also the truth
+    // whenever no track is loaded.
+    if (gainNode) gainNode.gain.value = (typeof karaokeGainValue === 'function')
+        ? karaokeGainValue() : state.volume * fadeLevel;
 }
 
 // v3.9.52: every volume slider gets a percentage readout next
@@ -1198,6 +1257,76 @@ async function setTrackSyncOffsetMs(ms) {
     }
     if (!state.playing) updateLyricsDisplay();
 }
+// Paint the Track volume bar from the loaded track: the
+// slider stands at the position the track's saved trim maps
+// to (50, the middle, for an untouched track), the readout
+// shows that position like the other bars show theirs, and
+// the bar is disabled when no library track is on stage
+// (nothing loaded, filler, or a manually picked file), so a
+// stray drag can never write a trim onto nothing, or onto
+// the wrong record.
+function updateTrackVolumeUI() {
+    const slider = $('trackVolumeSlider');
+    if (!slider) return;
+    const pos = trackVolumePositionForGain(currentTrackVolumeGain());
+    slider.value = String(pos);
+    const val = $('trackVolumeValue'); if (val) val.textContent = pos + '%';
+    const hasTrack = !!(state.current && state.current.trackId && state.libraryById &&
+        state.libraryById.get(state.current.trackId));
+    slider.disabled = !hasTrack;
+}
+// The bar's drag: live gain only, on the loaded track's
+// holder, the drag discipline the overall volume set in
+// v3.9.89 (the record is never written per tick). The
+// release persists (persistTrackVolume below). The drag
+// remembers which track it started on: a load landing
+// mid-drag retargets the stage, and the released value
+// belongs to the track it was set for.
+let trackVolumeDragTrackId = null;
+function onTrackVolumeInput() {
+    const slider = $('trackVolumeSlider');
+    const c = state.current;
+    if (!slider || !c || !c.trackId) return;
+    trackVolumeDragTrackId = c.trackId;
+    c.trackVolumeGain = trackVolumeGainForPosition(slider.value);
+    applyGain();
+    const val = $('trackVolumeValue');
+    if (val) val.textContent = clampTrackVolumePosition(slider.value) + '%';
+}
+// The bar's release: the trim lands on the loaded track's
+// record (the middle of the bar REMOVES the field: unity is
+// its absence), persists to IndexedDB, writes through to the
+// server library file, and joins the backup dirty set, the
+// same three steps every per-track edit takes (BPM, key,
+// audio end). A release whose drag started on a different
+// track writes nothing.
+async function persistTrackVolume() {
+    const slider = $('trackVolumeSlider');
+    const c = state.current;
+    if (!slider || !c || !c.trackId) return;
+    if (trackVolumeDragTrackId && trackVolumeDragTrackId !== c.trackId) {
+        trackVolumeDragTrackId = null;
+        updateTrackVolumeUI();
+        return;
+    }
+    trackVolumeDragTrackId = null;
+    const track = state.libraryById ? state.libraryById.get(c.trackId) : null;
+    if (!track) { updateTrackVolumeUI(); return; }
+    const gain = trackVolumeGainForPosition(slider.value);
+    c.trackVolumeGain = gain;
+    const recVal = TrackVolumeLib ? TrackVolumeLib.recordValueForGain(gain)
+        : (Math.round(clampTrackVolumeGain(gain) * 100) / 100 === 1 ? null
+            : Math.round(clampTrackVolumeGain(gain) * 100) / 100);
+    if (recVal === null) delete track.trackVolume;
+    else track.trackVolume = recVal;
+    try { await DB.putTrack(sanitiseTrack(track)); } catch (e) {}
+    pushTrackToServer(track);
+    markBackupDirty();
+    loadLog('track volume set', 'trim=' + Math.round(gain * 100) + '%; track=' +
+        (track.artist ? track.artist + ' - ' : '') + track.title);
+    applyGain();
+    updateTrackVolumeUI();
+}
 async function setSystemSyncOffsetMs(ms) {
     await saveSetting('systemSyncOffsetMs', clampSyncMs(ms));
     updateSyncUI();
@@ -1594,6 +1723,7 @@ function applySettingsToUI() {
     updateVolumeLabels();
     setChecked('autoMusicPlaybackChk', s.autoMusic);
     updateSyncUI();
+    updateTrackVolumeUI();
     updateFillerToggleBtn();
     updateFillerFolderUI();
 }
@@ -2618,6 +2748,17 @@ async function importXml() {
             if (isFinite(prevStartMs) && prevStartMs >= 0) {
                 rec.audioStartMs = Math.round(prevStartMs);
             }
+            // The per-track volume trim carries the same way:
+            // the XML has no volume field, so the host's saved
+            // trim is the only one there is, and losing it on a
+            // re-import would silently reset every trimmed
+            // track to its recorded level. Unity is the field's
+            // absence, so only a real trim carries.
+            const prevVol = Number(prevAny.trackVolume);
+            if (isFinite(prevVol) && prevVol > 0 && prevVol <= 2) {
+                const prevVolRounded = Math.round(prevVol * 100) / 100;
+                if (prevVolRounded !== 1) rec.trackVolume = prevVolRounded;
+            }
             if (prevAny.autoAnalysed) rec.autoAnalysed = true;
             const prevVer = Number(prevAny.analysisVersion);
             if (isFinite(prevVer) && prevVer > 0) rec.analysisVersion = Math.floor(prevVer);
@@ -2812,6 +2953,20 @@ function sanitiseTrack(rec) {
     // it persists through IndexedDB and (via backupForPush, which
     // also goes through this shape) the server library backup.
     out.syncOffsetMs = clampSyncMs(rec ? rec.syncOffsetMs : 0);
+    // Per-track volume trim (lib/trackvolume.js): a gain
+    // multiplier 0..2, normalised on every serialize the same
+    // way, so it persists through IndexedDB and the server
+    // library file. Unity is the field's ABSENCE: a no-op trim
+    // is dropped here, so untouched records stay clean and a
+    // slider returned to the middle clears the saved trim
+    // everywhere the record travels. Zero is a real trim (the
+    // host muted the track), so the keep test is not a
+    // truthiness one.
+    const trackVolVal = Number(rec ? rec.trackVolume : NaN);
+    const trackVolRounded = isFinite(trackVolVal)
+        ? Math.round(Math.max(0, Math.min(2, trackVolVal)) * 100) / 100 : NaN;
+    if (isFinite(trackVolRounded) && trackVolRounded !== 1) out.trackVolume = trackVolRounded;
+    else delete out.trackVolume;
     // Detected / manual BPM (lib/analysis.js): normalised the
     // same way. bpmManual marks a value the host typed in, so
     // detection never replaces it; autoAnalysed marks that the
@@ -4300,6 +4455,10 @@ async function loadTrackLoad(item, autoplay, depth, fadeInMs, fadeOutMs, gen) {
         album: track.lyrxAlbum || '', // v3.9.52: for the preview line
         singer: item.singer || '',
         syncOffsetMs: clampSyncMs(track.syncOffsetMs),
+        // The track's saved volume trim, seeded like the sync
+        // offset: the gain path reads the holder, so the trim
+        // is in force from the track's first frame.
+        trackVolumeGain: trackVolumeGainOf(track),
         audioBuffer: null, cdgData: null,
         videoUrl: null, audioUrl: null, cdgUrl: null,
         useVideoAudio: true, lyrics: null, lyricsText: null
@@ -5512,6 +5671,13 @@ function finishLoad(current, autoplay) {
     prepareWaveform(current);
     updateProgress();
     updateSyncUI();
+    // The Track volume bar follows the loaded track, and the
+    // gain re-applies so a trim difference between the last
+    // track and this one is in force before the first frame
+    // sounds (the holder was seeded at load; this lands it on
+    // an already-running context).
+    updateTrackVolumeUI();
+    applyGain();
     updateLyricsDisplay();
     updatePlayButton();
     broadcastSong();
@@ -10816,6 +10982,17 @@ function wireUI() {
     $('pitchDownBtn').addEventListener('click', () => setPitch(state.pitch - 1));
     $('pitchUpBtn').addEventListener('click', () => setPitch(state.pitch + 1));
     $('pitchResetBtn').addEventListener('click', () => setPitch(0));
+    // Per-track volume trim (Dec 8, 2026): the third volume
+    // bar, in the playback controls under the filler volume.
+    // The drag applies the loaded track's trim live and writes
+    // nothing; the release saves the trim onto the track's
+    // record (onTrackVolumeInput / persistTrackVolume, beside
+    // the sync controls' functions). Wired here with the other
+    // per-track control, not beside the volume sliders: the
+    // volume-persistence tests extract the volume/filler
+    // wiring region verbatim, and this bar is not part of it.
+    $('trackVolumeSlider').addEventListener('input', onTrackVolumeInput);
+    $('trackVolumeSlider').addEventListener('change', () => { persistTrackVolume(); });
     const trackSyncSlider = $('trackSyncSlider');
     if (trackSyncSlider) trackSyncSlider.addEventListener('input', () => { setTrackSyncOffsetMs(Number(trackSyncSlider.value)); });
     const trackSyncResetBtn = $('trackSyncResetBtn');

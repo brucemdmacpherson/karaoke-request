@@ -253,6 +253,16 @@ main {
    playback controls: filler volume, Start/Stop filler, auto start. */
 .filler-controls { display: flex; gap: 12px; justify-content: center; align-items: center; flex-wrap: wrap; margin-top: 8px; }
 .filler-controls button { font-size: 18px; padding: 10px 18px; }
+/* Per-track volume trim (Dec 8, 2026): the third volume bar,
+   under the filler controls, same row shape. The slider's
+   middle is the track's normal level (the mapping doubles
+   the bar's travel), so the bar carries a tick at its center:
+   the wrapper is the positioning context and the tick sits at
+   the travel's midpoint, under the thumb's center position
+   when the slider stands at 50. */
+.track-volume-controls { display: flex; gap: 12px; justify-content: center; align-items: center; flex-wrap: wrap; margin-top: 8px; }
+.centered-slider { position: relative; display: inline-block; vertical-align: middle; }
+.centered-slider .center-tick { position: absolute; left: 50%; bottom: -5px; width: 2px; height: 5px; margin-left: -1px; background: #ffd23f; pointer-events: none; }
 /* Waveform progress (feature/waveform-progress): the canvas
    is drawn by app.js (drawWaveform) at the element's live
    width, so it follows the transport panel on resize. The
