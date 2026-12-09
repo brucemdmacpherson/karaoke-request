@@ -43,7 +43,7 @@ const state = {
     libraryById: new Map(),
     queue: null,            // KaraokeQueue instance (its state.nowPlaying is the source of truth)
     pitch: 0,
-    volume: 0.9,
+    volume: 0.5,
     playing: false,
     position: 0,
     duration: 0,
@@ -1418,11 +1418,23 @@ const DEFAULT_SETTINGS = {
     // The folder handle itself lives in the 'handles' store
     // (key 'fillerFolder'); only the name travels in settings.
     fillerFolderName: '',
+    // Overall (karaoke) volume: 0..1, the Player volume
+    // slider's level, mirrored live in state.volume. It used
+    // to live ONLY in state, re-initialized on every load, so
+    // the slider reset between shows. Bruce (Dec 8, 2026):
+    // both volumes are retained show to show, and both start
+    // at 50% when nothing was ever saved. Persisted as a
+    // global setting (one machine, one output level, like the
+    // filler volume below); loadSettings restores it into
+    // state.volume, and the slider persists it on release.
+    volume: 0.5,
     // Filler volume (v3.9.28): 0..1, multiplies ONLY the filler
     // paths (local filler through applyGain, Spotify filler
     // through applySpotifyVolume). Karaoke tracks keep using
     // state.volume (the Player volume slider) unchanged.
-    fillerVolume: 0.9,
+    // Default 0.5 since Dec 8, 2026 (Bruce, above); it was
+    // 0.9 before.
+    fillerVolume: 0.5,
     // System sync (audio/lyrics sync): one player-level offset
     // in milliseconds, -300..+300, added to the loaded track's
     // own syncOffsetMs to form the effective graphics offset
@@ -1433,15 +1445,16 @@ const DEFAULT_SETTINGS = {
 // Per-venue display settings (v3.9.8): the ticker, background
 // image/video, overlays, and logo follow the venue the player is
 // running for, so each venue keeps its own look. The keys are
-// namespaced by venueId (see lib/db.js for the scheme). Three
+// namespaced by venueId (see lib/db.js for the scheme). A few
 // settings stay global: the Spotify client ID, because the
 // Spotify account (tokens in the 'meta' store) is shared across
 // venues, exactly like the library and the folder handle; and
 // the filler folder name, because the filler folder is one machine
-// folder, not a per-venue choice; and the filler volume
-// (v3.9.28), because it is one machine's output level, like the
-// folder, so the dashboard and the player always share it.
-const GLOBAL_SETTING_KEYS = { spotifyClientId: true, fillerFolderName: true, fillerVolume: true, systemSyncOffsetMs: true };
+// folder, not a per-venue choice; and the volume levels (the
+// filler volume, v3.9.28, and the overall karaoke volume),
+// because they are one machine's output levels, like the
+// folder, so the dashboard and the player always share them.
+const GLOBAL_SETTING_KEYS = { spotifyClientId: true, fillerFolderName: true, fillerVolume: true, volume: true, systemSyncOffsetMs: true };
 
 function venueSettingKey(name) {
     if (GLOBAL_SETTING_KEYS[name]) return 'settings:' + name;
@@ -1521,6 +1534,17 @@ async function loadSettings() {
     // land before applySettingsToUI, which paints the filler
     // toggle button from state.filler.
     state.filler = !!state.settings.filler;
+    // The overall volume restores with the settings (Bruce,
+    // Dec 8, 2026: retained show to show). state.volume is the
+    // live level every gain path reads, so the stored setting
+    // lands there before the UI paints and before anything can
+    // sound. The settings object already carries the default
+    // (0.5) when nothing was ever stored; the clamp only guards
+    // a corrupt stored value. Kept inline (no helper) so the
+    // extracted-harness tests that run loadSettings alone keep
+    // working.
+    const storedVolume = Number(state.settings.volume);
+    state.volume = isFinite(storedVolume) ? Math.max(0, Math.min(1, storedVolume)) : 0.5;
     applySettingsToUI();
 }
 
@@ -1560,6 +1584,12 @@ function applySettingsToUI() {
     // so they are written here too; either copy follows a change
     // made in the other copy, in Settings, or on the dashboard.
     set('fillerVolumeSliderPlayback', Math.round(fillerVolumeLevel() * 100));
+    // The karaoke volume slider paints from state.volume,
+    // which loadSettings restored from the persisted setting,
+    // so a reopened player shows the level the last show left
+    // (and the first sound matches the slider, because the gain
+    // paths read the same state.volume).
+    set('volumeSlider', Math.round(Math.max(0, Math.min(1, Number(state.volume) || 0)) * 100));
     // v3.9.52: the percentage readouts next to the sliders.
     updateVolumeLabels();
     setChecked('autoMusicPlaybackChk', s.autoMusic);
@@ -8365,12 +8395,12 @@ function fillerConfigured() {
 }
 
 // Filler volume (v3.9.28): the filler level, 0..1, clamped.
-// Defaults to 0.9, the same as the karaoke volume. The setting
+// Defaults to 0.5, the same as the karaoke volume. The setting
 // is global (one machine, one output), so the dashboard slider and
 // the player slider always read the same value.
 function fillerVolumeLevel() {
     const v = state.settings ? Number(state.settings.fillerVolume) : NaN;
-    return isFinite(v) ? Math.max(0, Math.min(1, v)) : 0.9;
+    return isFinite(v) ? Math.max(0, Math.min(1, v)) : 0.5;
 }
 
 // Fade out whichever filler is playing (local track or Spotify)
@@ -10696,6 +10726,11 @@ function wireUI() {
     }
     $('volumeSlider').addEventListener('input', () => {
         state.volume = Number($('volumeSlider').value) / 100;
+        // Mirror into the settings object in memory (the
+        // persist happens once on release, below), so a settings
+        // repaint mid-drag cannot paint a stale level and the
+        // sync payload never reports one either.
+        if (state.settings) state.settings.volume = state.volume;
         // applyGain / applySpotifyVolume / applyFillerGain
         // multiply by the current fade level, so moving the
         // slider mid-fade does not cancel the fade or jump the
@@ -10704,6 +10739,14 @@ function wireUI() {
         applySpotifyVolume();
         applyFillerGain();
         updateVolumeLabels(); // v3.9.52: the percentage readout
+    });
+    // The overall volume persists once, on release (Bruce,
+    // Dec 8, 2026: retained show to show), the same
+    // release-persist the filler volume uses. The drag itself
+    // stays gain-only per tick, like it has always been.
+    $('volumeSlider').addEventListener('change', () => {
+        state.volume = Number($('volumeSlider').value) / 100;
+        saveSetting('volume', state.volume);
     });
     // v3.9.28: filler volume slider (Settings, Filler music).
     // A separate setting from the karaoke volume above: it

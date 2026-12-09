@@ -511,7 +511,7 @@
     // token; it must call back with a fresh access token.
     function createSdkPlayer(opts) {
         var getOAuthToken = opts.getOAuthToken;
-        var volume = (opts.volume === undefined) ? 0.9 : opts.volume;
+        var volume = (opts.volume === undefined) ? 0.5 : opts.volume;
         var onReady = opts.onReady || function () {};
         var onNotReady = opts.onNotReady || null;
         var onStateChange = opts.onStateChange || function () {};
