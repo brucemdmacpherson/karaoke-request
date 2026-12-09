@@ -215,6 +215,108 @@ test('server auto-sync: a missing Tesseract is a clear job error, not a hang', a
     assert.match(job.error, /Tesseract is not installed on the server/);
 });
 
+// --- The kept-video pick (Dec 9, 2026) ----------------------
+// --keep-video also keeps the audio-only format the MP3 was
+// extracted from (source.f251.webm in the live job), and the
+// old first-match pick chose it: auto-sync fed ffmpeg an
+// audio-only file and died with "Output file does not contain
+// any stream". The pick now probes candidates with ffprobe.
+function writeFakePickTools(dir, withVideo) {
+    const ytdlp = `#!/usr/bin/env node
+const fs = require('fs');
+const args = process.argv.slice(2);
+const tpl = args[args.indexOf('-o') + 1];
+fs.writeFileSync(tpl.replace('%(ext)s', 'mp3'), 'FAKEAUDIO');
+fs.writeFileSync(tpl.replace('%(ext)s', 'f251.webm'), 'FAKEAUDIOONLY');
+${withVideo ? "fs.writeFileSync(tpl.replace('%(ext)s', 'mp4'), 'FAKEVIDEO');" : ''}
+console.log(JSON.stringify({ title: "Karaoke Artist - Karaoke Song (Karaoke Version)", uploader: "Karaoke Artist" }));
+`;
+    // ffprobe: a video stream exists only in the .mp4.
+    const ffprobe = `#!/usr/bin/env node
+const file = process.argv[process.argv.length - 1];
+if (/\\.mp4$/i.test(file)) process.stdout.write('video\\n');
+`;
+    // ffmpeg: records its argv (so the test can see WHICH file
+    // auto-sync sampled) and writes the two canned frames.
+    const ffmpeg = `#!/usr/bin/env node
+const fs = require('fs');
+const path = require('path');
+const args = process.argv.slice(2);
+fs.writeFileSync(path.join(path.dirname(process.argv[1]), 'ffmpeg-argv.json'), JSON.stringify(args));
+const pattern = args[args.length - 1];
+['First fake line', 'First fake line'].forEach((text, i) => {
+    const name = pattern.replace('%05d', String(i + 1).padStart(5, '0'));
+    fs.mkdirSync(path.dirname(name), { recursive: true });
+    fs.writeFileSync(name, text);
+});
+`;
+    const tesseract = `#!/usr/bin/env node
+const fs = require('fs');
+process.stdout.write(fs.readFileSync(process.argv[2], 'utf8'));
+`;
+    const tools = {
+        ytdlp: path.join(dir, 'fake-yt-dlp'),
+        ffprobe: path.join(dir, 'fake-ffprobe'),
+        ffmpeg: path.join(dir, 'fake-ffmpeg'),
+        tesseract: path.join(dir, 'fake-tesseract')
+    };
+    fs.writeFileSync(tools.ytdlp, ytdlp, { mode: 0o755 });
+    fs.writeFileSync(tools.ffprobe, ffprobe, { mode: 0o755 });
+    fs.writeFileSync(tools.ffmpeg, ffmpeg, { mode: 0o755 });
+    fs.writeFileSync(tools.tesseract, tesseract, { mode: 0o755 });
+    return tools;
+}
+async function makePickJob(t, tools) {
+    const srv = await startServer({ env: {
+        KARAOKE_CREATOR_YTDLP: tools.ytdlp,
+        KARAOKE_CREATOR_FFPROBE: tools.ffprobe,
+        KARAOKE_CREATOR_FFMPEG: tools.ffmpeg,
+        KARAOKE_CREATOR_TESSERACT: tools.tesseract
+    } });
+    t.after(async () => { await srv.stop(); });
+    const owner = await srv.login();
+    const r = await srv.request('POST', '/api/setup/venue', { name: 'Pick Venue' }, { token: owner });
+    const venueId = r.json.venue.id;
+    const vp = (s) => `/api/admin/venues/${encodeURIComponent(venueId)}/${s}`;
+    const jr = await srv.request('POST', vp('creator/jobs'), { url: 'https://youtu.be/dQw4w9WgXcQ' }, { token: owner });
+    const jobId = jr.json.job.id;
+    let job = null;
+    for (let i = 0; i < 100; i++) {
+        const g = await srv.request('GET', vp(`creator/jobs/${jobId}`), undefined, { token: owner });
+        job = g.json.job;
+        if (job.status === 'ready' || job.status === 'error') break;
+        await sleep(100);
+    }
+    assert.equal(job.status, 'ready');
+    return { srv, owner, venueId, vp, jobId, job };
+}
+
+test('video pick: the kept audio-only file is not mistaken for the video', async (t) => {
+    const toolDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pick-tools-'));
+    t.after(() => { fs.rmSync(toolDir, { recursive: true, force: true }); });
+    const tools = writeFakePickTools(toolDir, true);
+    const { srv, owner, venueId, vp, jobId, job } = await makePickJob(t, tools);
+    assert.equal(job.hasVideo, true, 'the job kept a video');
+    const r = await srv.request('POST', vp(`creator/jobs/${jobId}/auto-sync`), { lyrics: 'First fake line\nSecond fake line' }, { token: owner });
+    assert.equal(r.status, 200);
+    const done = await waitForAutoSync(srv, owner, venueId, jobId);
+    assert.ok(done.autoSync, 'auto-sync produced its draft from the sampled frames');
+    const argv = JSON.parse(fs.readFileSync(path.join(toolDir, 'ffmpeg-argv.json'), 'utf8'));
+    const input = argv[argv.indexOf('-i') + 1];
+    assert.ok(/source\.mp4$/i.test(input), 'auto-sync sampled the real video file, not the audio-only keep: ' + input);
+});
+
+test('video pick: when every kept file is audio-only, the job honestly has no video', async (t) => {
+    const toolDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pick-tools-'));
+    t.after(() => { fs.rmSync(toolDir, { recursive: true, force: true }); });
+    const tools = writeFakePickTools(toolDir, false);
+    const { srv, owner, vp, jobId, job } = await makePickJob(t, tools);
+    assert.equal(job.hasVideo, false, 'no candidate carries a video stream, so no video is claimed');
+    const r = await srv.request('POST', vp(`creator/jobs/${jobId}/auto-sync`), { lyrics: 'First fake line' }, { token: owner });
+    assert.equal(r.status, 400);
+    assert.match(r.json.error, /needs the downloaded video/, 'the refusal is the clear no-video message, not an ffmpeg failure');
+});
+
 test('studio: the karaoke-source toggle wires skip-vocals and auto-sync', () => {
     assert.ok(admin.includes('id="creatorKaraokeToggle"'));
     assert.ok(admin.includes('id="creatorSkipBtn"'));

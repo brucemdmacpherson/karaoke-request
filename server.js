@@ -3394,6 +3394,7 @@ const CREATOR_SEPARATOR_MODEL = process.env.KARAOKE_CREATOR_SEPARATOR_MODEL || '
 const CREATOR_MDX_BIN = process.env.KARAOKE_CREATOR_MDX_BIN || 'audio-separator';
 const CREATOR_MDX_MODEL = process.env.KARAOKE_CREATOR_MDX_MODEL || 'UVR-MDX-NET-Inst_HQ_3';
 const CREATOR_FFMPEG = process.env.KARAOKE_CREATOR_FFMPEG || 'ffmpeg';
+const CREATOR_FFPROBE = process.env.KARAOKE_CREATOR_FFPROBE || 'ffprobe';
 const CREATOR_TESSERACT = process.env.KARAOKE_CREATOR_TESSERACT || 'tesseract';
 const CREATOR_TOOLS_URL = String(process.env.KARAOKE_CREATOR_TOOLS_URL || '').replace(/\/+$/, '');
 // The app-owned Python virtual environment for the Creator's
@@ -3425,6 +3426,22 @@ function resolveCreatorBin(configured) {
         try { if (fs.existsSync(venvBin)) return venvBin; } catch (e) {}
     }
     return name;
+}
+// Probe one downloaded file for a video stream with ffprobe
+// (the extraction kept-video pick below): true when a video
+// stream is present, false when ffprobe read the file and
+// found none, null when the probe itself could not run
+// (ffprobe missing or errored), so the caller can fall back
+// instead of guessing.
+function creatorProbeHasVideoStream(filePath) {
+    try {
+        const r = spawnSync(resolveCreatorBin(CREATOR_FFPROBE), [
+            '-v', 'error', '-select_streams', 'v:0',
+            '-show_entries', 'stream=codec_type', '-of', 'csv=p=0', filePath
+        ], { timeout: 10000, windowsHide: true, encoding: 'utf8' });
+        if (!r || r.error || r.status !== 0) return null;
+        return String(r.stdout || '').split('\n').some(l => l.trim() === 'video');
+    } catch (e) { return null; }
 }
 function creatorDefaultEngine() {
     return String(process.env.KARAOKE_CREATOR_ENGINE || '').toLowerCase() === 'demucs' ? 'demucs' : 'mdx';
@@ -3908,7 +3925,27 @@ async function runCreatorExtraction(job) {
     const mp3 = files.find(f => /^source\..+\.mp3$/i.test(f)) || files.find(f => f.toLowerCase() === 'source.mp3');
     if (!mp3) throw new Error('yt-dlp finished but produced no audio file.');
     job.sourceFile = mp3;
-    const video = files.find(f => /^source\./i.test(f) && !/\.mp3$/i.test(f) && !/\.(json|part|ytdl|webp|jpg|png)$/i.test(f));
+    // The kept-video pick must land on a file that actually
+    // carries a video stream (Dec 9, 2026): --keep-video also
+    // keeps the audio-only format the MP3 was extracted from
+    // (source.f251.webm in the live job), and the old
+    // first-match pick chose it, so auto-sync fed ffmpeg an
+    // audio-only file and died with "Output file does not
+    // contain any stream". Candidates are probed with ffprobe:
+    // the first confirmed video stream wins; a candidate the
+    // probe cannot read (ffprobe missing or errored) keeps the
+    // old first-match behaviour as a fallback; and when every
+    // candidate probes as audio-only, videoFile stays unset,
+    // so auto-sync reports that the job has no video instead
+    // of ffmpeg's cryptic failure.
+    const videoCandidates = files.filter(f => /^source\./i.test(f) && !/\.mp3$/i.test(f) && !/\.(json|part|ytdl|webp|jpg|png)$/i.test(f));
+    let video = null, unprobable = null;
+    for (const f of videoCandidates) {
+        const has = creatorProbeHasVideoStream(path.join(dir, f));
+        if (has === true) { video = f; break; }
+        if (has === null && !unprobable) unprobable = f;
+    }
+    if (!video) video = unprobable;
     if (video) job.videoFile = video;
     if (meta.title || meta.artist || meta.track) {
         const guess = Creator.guessFromVideoInfo(meta);
