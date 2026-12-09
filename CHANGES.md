@@ -1,5 +1,11 @@
 ## Unreleased
 
+# Karaoke Request System v3.9.88 - Changes (2026-12-09)
+
+Change record: `2026-12-09 | Release | GitHub Actions | workflow | v3.9.88: The bare root is now a venue entry screen, not a default venue's singer page.`
+
+## NEW in v3.9.88
+
 - **The bare root is now a venue entry screen, not a default venue's singer page.** Bruce, Dec 8, 2026: opening the site address with nothing after it used to land on his current venue's singer page, because the singer page loaded its config with no venue named and the server's public fallback answered with the owner's active venue. The singer page now binds only from the URL: a `?venue=` link binds directly and a `?code=` link (what the QR codes carry) resolves first, both exactly as before, but a bare root (or a code that does not resolve) shows an "Enter Venue ID" entry screen and loads no venue data at all, so no venue name, logo, or branding appears before a code is entered. The entry box accepts the short venue code or a full venue ID (the lookup endpoint now reports which one matched, so the page lands on the canonical URL), and a wrong entry stays on the entry screen with an in-page error. The entry card is responsive: centered on desktop widths, full-width on phones. The server fallback itself is unchanged and still serves the other public pages; the dashboard, the queue page's venue links, and the player's own venue binding are untouched. Tests: new tests/venue-entry-landing.test.js boots a throwaway server and covers the code and ID lookups, the not-found answer, the direct-link config routes, and the served entry screen and boot gate.
 
 # Karaoke Request System v3.9.87 - Changes (2026-12-09)
