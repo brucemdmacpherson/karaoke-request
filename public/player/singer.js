@@ -226,10 +226,30 @@
         lastTickerSizeKey = sizeKey;
     }
 
+    // The ticker speed setting (player settings, per venue; Bruce,
+    // Dec 8, 2026: the scroll was too fast): a percentage of the
+    // base pace, cleaned and turned into a duration by lib/ticker.js
+    // (clampSpeed / scrollSeconds) when updateTicker builds the
+    // strip. The duration is only computed at build time, and
+    // updateTicker keeps the built strip while the text is
+    // unchanged, so a speed change on its own has to invalidate
+    // the strip (keeping the elapsed offset, the same handoff
+    // applyTickerSize uses) or it would not take effect until the
+    // ticker text happened to change. Runs wherever settings land,
+    // next to applyTickerSize.
+    var lastTickerSpeedKey = null;
+    function applyTickerSpeed() {
+        if (!window.Ticker || !window.Ticker.clampSpeed) return;
+        var key = String(window.Ticker.clampSpeed(settings ? settings.tickerSpeed : undefined));
+        if (lastTickerSpeedKey !== null && key !== lastTickerSpeedKey) invalidateTickerLayout();
+        lastTickerSpeedKey = key;
+    }
+
     function applySettings(s) {
         if (!s) return;
         settings = s;
         applyTickerSize();
+        applyTickerSpeed();
         updateTicker();
         // The operator just saved or cleared a media file; re-read
         // IndexedDB so the background/logo update live.
@@ -577,8 +597,14 @@
                 span.textContent += unit + unit;
             }
         }
-        // Speed scales with length: about 40 characters per second.
-        var seconds = Math.max(15, Math.round(span.textContent.length / 40));
+        // Speed scales with length: about 40 characters per
+        // second at 100%, scaled by the ticker speed setting
+        // (lib/ticker.js scrollSeconds: the 70% default stretches
+        // the duration, 150% compresses it). The inline fallback
+        // is the old unscaled pace if the lib is somehow absent.
+        var seconds = (window.Ticker && window.Ticker.scrollSeconds)
+            ? window.Ticker.scrollSeconds(span.textContent.length, settings ? settings.tickerSpeed : undefined)
+            : Math.max(15, Math.round(span.textContent.length / 40));
         // Restart the animation so the new content takes effect.
         // The shorthand reset wipes every animation longhand,
         // including the duration, so set the duration AFTER the
@@ -625,6 +651,7 @@
         // next-singers list itself arrives.
         if (msg.settings) settings = msg.settings;
         applyTickerSize();
+        applyTickerSpeed();
         // v3.9.39: the operator's queue message carries idle:true
         // when nothing is playing (it always did; nobody read it).
         // Going idle here covers every path that clears the track
