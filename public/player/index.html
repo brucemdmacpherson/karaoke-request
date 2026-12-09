@@ -448,6 +448,22 @@
             <div class="output-device-controls">
                 <label>Output device <select id="karaokeOutputDeviceSel"></select></label>
                 <span class="hint" id="karaokeOutputDeviceNote">Karaoke tracks only; filler music keeps its own output.</span>
+                <!-- Device list unlock (Dec 9, 2026): Chrome only
+                     lists the machine's audio output devices for
+                     a page allowed to use the microphone, so
+                     until then the dropdown can only offer the
+                     system default. This button opens the in-page
+                     explanation; Continue runs the ask (the mic
+                     is stopped the moment the list is read). -->
+                <button id="showAudioDevicesBtn" type="button" style="display:none">Show audio devices</button>
+                <div id="deviceUnlockBox" style="display:none">
+                    <p class="hint" id="deviceUnlockText">Chrome only lists this machine's audio output devices for a page that is allowed to use the microphone. The player never records anything: it asks for the microphone, reads the device list, and switches the microphone straight back off. Without the permission, only System default can be shown.</p>
+                    <p class="hint" id="deviceUnlockStatus" style="color:#ffd23f"></p>
+                    <div class="row">
+                        <button id="deviceUnlockContinueBtn" type="button" class="primary">Continue</button>
+                        <button id="deviceUnlockCancelBtn" type="button">Not now</button>
+                    </div>
+                </div>
             </div>
             <div class="sync-controls">
                 <label>Track sync <input type="range" id="trackSyncSlider" min="-3000" max="3000" step="10" value="0"> <span id="trackSyncValue" class="value">0 ms</span></label>
@@ -555,6 +571,17 @@
                     <button id="spotifyRefreshPlaylistsBtn" type="button">Refresh playlists</button></div>
                 <p class="hint">Spotify playback needs a Premium account. Register this server's redirect URI in your Spotify developer app (Dashboard, your app, Edit Settings, Redirect URIs). The URI comes from the server's .env (SPOTIFY_REDIRECT_URI) and must match exactly: <code id="spotifyRedirectUriText">not configured on this server</code> <span id="spotifyRedirectDerived"></span></p>
                 <p class="hint" id="spotifyStatusLine"></p>
+            </div>
+            <!-- Permissions (Dec 9, 2026): every browser
+                 permission this player uses, in one place, with
+                 its state and its ask. Bruce: "we need to code
+                 all the permissions we're using to ask for
+                 permission." Rows are painted by
+                 paintPermissionsPanel from lib/permissions.js. -->
+            <div>
+                <h3>Permissions</h3>
+                <div id="permissionsList"></div>
+                <p class="hint">The browser permissions this player uses, and what each one is for. Nothing is asked for until you press its Allow button or use the feature that needs it. A permission the browser shows as Blocked has to be allowed again in the browser's site settings; the player cannot re-ask for it.</p>
             </div>
         </div>
     </section>
@@ -764,6 +791,7 @@
 <script src="lib/sync.js"></script>
 <script src="lib/trackvolume.js"></script>
 <script src="lib/audiodevice.js"></script>
+<script src="lib/permissions.js"></script>
 <script src="lib/keyname.js"></script>
 <script src="lib/waveform.js"></script>
 <script src="lib/analysis.js"></script>
