@@ -1,0 +1,1 @@
+{"description":"Standalone Karaoke Creator service (PlexServer only): builds karaoke tracks away from the show server and registers them into the karaoke install over its localhost API.","license":"ISC","main":"server.js","name":"karaoke-creator-service","scripts":{"start":"node server.js"},"type":"commonjs","version":"0.1.0"}
