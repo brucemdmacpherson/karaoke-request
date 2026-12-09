@@ -263,9 +263,10 @@ async function loadEngine() {
         await sleep(50);
     }
     sandbox.window.__engine.setFilterPositionForTest = (seconds) => {
-        const filter = sandbox.window.__lastSimpleFilter;
-        assert.ok(filter, 'a playback filter exists');
-        filter.sourcePosition = Math.floor(seconds * filter.source.buffer.sampleRate);
+        // Buffered playback (Dec 9, 2026): the position no
+        // longer lives on a pipeline filter; it derives from
+        // the audio context clock, re-based via the player hook.
+        sandbox.window.__engine.playback.setPositionForTest(seconds);
     };
     sandbox.window.__engine.__logEntries = () => sandbox.KaraokeLoadLog.entries();
     sandbox.window.__engine.__audioContexts = () => FakeAudioContext.instances;

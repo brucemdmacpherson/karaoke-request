@@ -125,6 +125,11 @@ class FakeAudioContext {
             getByteTimeDomainData: (arr) => { for (let i = 0; i < arr.length; i++) arr[i] = 200; }
         };
     }
+    createBufferSource() {
+        // Buffered playback (Dec 9, 2026): the karaoke path
+        // plays through a plain buffer source.
+        return { buffer: null, onended: null, connect: () => {}, disconnect: () => {}, start: () => {}, stop: () => {} };
+    }
     async decodeAudioData() { return { duration: 180, sampleRate: 44100, numberOfChannels: 2 }; }
 }
 

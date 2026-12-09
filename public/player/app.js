@@ -3,20 +3,22 @@
 // Chrome tab, reads the LYRX database.xml and the song files
 // straight from the karaoke folder Bruce picks (File System Access
 // API), plays CDG (mp3+g) and video from File handles via blob
-// URLs, pitch shifts with SoundTouch, and drives the singer
-// display window over a BroadcastChannel. The library lives in
-// IndexedDB; the folder handle is retained there too, so the
-// folder re-attaches night to night without a new picker. Closing
-// the tab ends the session; nothing runs in the background.
+// URLs, pitch shifts with SoundTouch (rendered ahead into a
+// buffer at load, never in real time; see renderPitchBuffer),
+// and drives the singer display window over a BroadcastChannel.
+// The library lives in IndexedDB; the folder handle is retained
+// there too, so the folder re-attaches night to night without a
+// new picker. Closing the tab ends the session; nothing runs in
+// the background.
 // Reuses the Node player's browser code: cdg.js (CDG decoder),
-// vendor/soundtouch.js (pitch), vendor/jszip.min.js (zip CDG),
+// vendor/soundtouch.js (pitch render), vendor/jszip.min.js (zip CDG),
 // lrc.js (synced lyrics), ticker.js (singer ticker), and the
 // queue/rotation rules (lib/queue.js). vendor/zip-native.min.js
 // (zip.js) is the Deflate64 fallback zip reader, lazy-loaded by
 // openZipArchive only when JSZip refuses an archive. Server-only
 // features are not here: no request-server sync, no Spotify, no
 // stems, no key detection, no filler. Those are future phases.
-import { SoundTouch, SimpleFilter, WebAudioBufferSource, getWebAudioNode } from './vendor/soundtouch.js';
+import { SoundTouch, SimpleFilter, WebAudioBufferSource } from './vendor/soundtouch.js';
 
 const $ = id => document.getElementById(id);
 const BC_NAME = 'karaoke-browser-player';
@@ -82,7 +84,20 @@ const state = {
 
 let audioCtx = null, gainNode = null, analyserNode = null;
 let analyserBuf = null; // reused time-domain scratch buffer for the silence check (v3.9.29)
-let soundTouch = null, filter = null, webNode = null;
+// Buffered playback (Dec 9, 2026): the karaoke track plays
+// through a plain AudioBufferSourceNode, never through a
+// real-time processing chain. playNode is the live source node;
+// the position clock is playStartOffset (the track position the
+// node started at) plus the audio context clock's advance since
+// playStartCtxTime. A pitch shift is rendered into a buffer
+// ahead of playback (renderPitchBuffer / preparePlayBuffer), so
+// no SoundTouch instance and no ScriptProcessor ever sits in
+// the play path, at pitch 0 or shifted.
+let playNode = null;
+let playStartCtxTime = 0;
+let playStartOffset = 0;
+let pitchSwapPromise = null; // a mid-track pitch re-render in flight (applyPitch)
+let startRenderGen = 0;      // supersedes a deferred startAtAfterRender
 let decoder = window.CdgDecoder.createDecoder();
 let lastCdgPacket = 0;
 let singerWindow = null;
@@ -1621,8 +1636,17 @@ async function firePreloadedFiller(p, fadeMs, forLoadWindow, startGen) {
 }
 
 function currentPosition() {
-    if (state.playing && filter && state.current && state.current.audioBuffer) {
-        return filter.sourcePosition / state.current.audioBuffer.sampleRate;
+    // Buffered playback (Dec 9, 2026): while a source node is
+    // live, the position is the audio context clock, which the
+    // rendering thread advances whether or not the main thread
+    // (and tick()) is running: playStartOffset plus the clock's
+    // advance since the node started, clamped to the track.
+    // Before this, the position was the SoundTouch pipeline's
+    // ingestion position, which ran ahead of the audible output
+    // by whatever the pipeline held in its buffers.
+    if (state.playing && playNode && audioCtx && state.current && state.current.audioBuffer) {
+        const pos = playStartOffset + (audioCtx.currentTime - playStartCtxTime);
+        return Math.max(0, Math.min(pos, state.current.audioBuffer.duration));
     }
     return state.position;
 }
@@ -3715,12 +3739,15 @@ async function siblingFile(track, fileName) {
 }
 
 function stopNode() {
-    if (webNode) {
-        try { webNode.disconnect(); } catch (e) {}
-        webNode = null;
+    if (playNode) {
+        const node = playNode;
+        playNode = null;
+        // Clear the end callback before stopping: a host stop is
+        // not a track end, and the handler must not fire for it.
+        node.onended = null;
+        try { node.stop(); } catch (e) {}
+        try { node.disconnect(); } catch (e) {}
     }
-    filter = null;
-    soundTouch = null;
 }
 
 // v3.9.26: re-entrancy guard for onTrackEnded. The end of a track
@@ -3744,21 +3771,181 @@ let trackEnding = false;
 // by finishLoad (a fresh track is cued, never stopped).
 let stageStopped = false;
 
-// v3.9.26: the SoundTouch pipeline ran dry (extract() returned 0
-// frames, so the last audible sample has been delivered).
-// getWebAudioNode calls filter.onEnd() at that point; this is the
-// callback startAt passes to SimpleFilter. Only act when a track
-// is actually playing and the source is nearly consumed: a
-// spurious empty buffer mid-track, or a stale callback from a
-// node replaced by a seek, must not end the song early. At the
-// true end the source is fully consumed, so the position is at
-// the duration; 2 s of slack covers the pipeline tail (the last
-// ~0.5 s of source frames sit in the Stretch input buffer and
-// are never output).
-function onAudioPipelineEnded() {
+// The play path's buffer for the current holder at the pitch
+// in force (Dec 9, 2026). A full-track render wins over a
+// from-position segment (it serves every offset); a segment
+// serves seeks at or after its base. Anything else is the
+// decoded buffer itself: at pitch 0 that IS the design (the
+// whole song, held in memory, played plain), and at a nonzero
+// pitch it is the logged fallback for a render that should
+// have been prepared by the load path, a Play press, or a
+// pitch change, so a missing render degrades to unshifted
+// playback instead of silence.
+function playBufferFor(c) {
+    if (state.pitch && c.playBuffer && c.playPitch === state.pitch) {
+        return { buffer: c.playBuffer, base: 0 };
+    }
+    if (state.pitch && c.playSegment && c.playSegment.pitch === state.pitch) {
+        return { buffer: c.playSegment.buffer, base: c.playSegment.base };
+    }
+    if (state.pitch) {
+        loadLog('pitch render missing at start',
+            'no rendered buffer for semitones=' + state.pitch + '; playing the track unshifted');
+    }
+    return { buffer: c.audioBuffer, base: 0 };
+}
+
+// Buffered playback (Dec 9, 2026): render a pitch shift over a
+// whole decoded buffer into a NEW AudioBuffer, ahead of
+// playback, by driving the vendored SoundTouch through the
+// same SimpleFilter extract loop primePitchEngine warms up
+// with. This replaces the real-time pipeline Bruce's Dec 9
+// test convicted: every track used to play live through
+// SoundTouch via a ScriptProcessorNode (4096-frame blocks,
+// ~85 ms at 48 kHz, filled just in time by a JS callback), and
+// SoundTouch's overlap-add is not transparent even at pitch 0,
+// so vocals came out colored ("wrong inflections") on the
+// track path only, on every output. Now the shift, when one is
+// asked for, is baked into a buffer at load/stage time and
+// playback is a plain source node at every pitch. The loop
+// yields in small slices on a time budget (the standing
+// change-track rule: a playing track has absolute priority),
+// and the render is logged with its cost so a live test can
+// see what a key change costs on the show machine. The
+// rendered tail runs a fraction of a second short of the
+// source (the Stretch strands its last input window, exactly
+// as the real-time pipeline never output it), so the duration
+// is approximately the source's, never exact.
+const PITCH_RENDER_CHUNK_FRAMES = 8192;
+const PITCH_RENDER_YIELD_MS = 12;
+async function renderPitchBuffer(buffer, semitones) {
+    if (!buffer || !semitones) return null;
+    ensureAudio();
+    const t0 = performance.now();
+    const st = new SoundTouch();
+    st.pitchSemitones = semitones;
+    const filter = new SimpleFilter(new WebAudioBufferSource(buffer), st);
+    const target = new Float32Array(PITCH_RENDER_CHUNK_FRAMES * 2);
+    const leftChunks = [], rightChunks = [];
+    let total = 0;
+    let lastYield = performance.now();
+    for (;;) {
+        const got = filter.extract(target, PITCH_RENDER_CHUNK_FRAMES);
+        if (got > 0) {
+            const l = new Float32Array(got), r = new Float32Array(got);
+            for (let i = 0; i < got; i++) { l[i] = target[i * 2]; r[i] = target[i * 2 + 1]; }
+            leftChunks.push(l); rightChunks.push(r); total += got;
+        }
+        if (got === 0) break; // source consumed and the pipe drained (or it cannot produce)
+        if (performance.now() - lastYield >= PITCH_RENDER_YIELD_MS) {
+            await new Promise(r => setTimeout(r, 0));
+            lastYield = performance.now();
+        }
+    }
+    if (!total) return null;
+    const out = audioCtx.createBuffer(2, total, buffer.sampleRate);
+    const lOut = out.getChannelData(0), rOut = out.getChannelData(1);
+    let at = 0;
+    for (let i = 0; i < leftChunks.length; i++) {
+        lOut.set(leftChunks[i], at); rOut.set(rightChunks[i], at); at += leftChunks[i].length;
+    }
+    loadLog('pitch render',
+        'semitones=' + semitones + '; source=' + buffer.duration.toFixed(2) + 's' +
+        '; rendered=' + (total / buffer.sampleRate).toFixed(2) + 's' +
+        '; renderMs=' + Math.round(performance.now() - t0));
+    return out;
+}
+
+// Copy of a decoded buffer from a position to its end (the
+// input for a mid-track pitch change's render, which only
+// needs the part of the song still to play).
+function sliceAudioBuffer(buffer, fromSec) {
+    const sr = buffer.sampleRate;
+    const start = Math.min(buffer.length, Math.max(0, Math.floor(fromSec * sr)));
+    const len = Math.max(0, buffer.length - start);
+    const out = audioCtx.createBuffer(buffer.numberOfChannels, len, sr);
+    for (let ch = 0; ch < buffer.numberOfChannels; ch++) {
+        out.copyToChannel(buffer.getChannelData(ch).subarray(start), ch, 0);
+    }
+    return out;
+}
+
+// Make sure the holder carries the playback buffer for the
+// pitch in force, rendering it first if needed. Pitch 0 needs
+// nothing (the decoded buffer is the playback buffer, and any
+// stale render or segment drops). A matching full render or a
+// matching from-position segment counts as prepared, unless
+// forceFull asks for the whole track (a seek before a
+// segment's base). Concurrent callers share one render per
+// pitch via the holder's promise. Rendered buffers live on the
+// holder only: nothing is cached across tracks, and a full
+// render supersedes (drops) any segment on the same holder.
+function preparePlayBuffer(holder, opts) {
+    if (!holder || !holder.audioBuffer) return Promise.resolve(false);
+    if (!state.pitch) {
+        holder.playBuffer = null; holder.playPitch = null; holder.playSegment = null;
+        return Promise.resolve(true);
+    }
+    if (holder.playBuffer && holder.playPitch === state.pitch) return Promise.resolve(true);
+    if (!(opts && opts.forceFull) && holder.playSegment && holder.playSegment.pitch === state.pitch) {
+        return Promise.resolve(true);
+    }
+    if (holder.playRenderPromise && holder.playRenderForPitch === state.pitch) {
+        return holder.playRenderPromise;
+    }
+    const pitch = state.pitch;
+    holder.playRenderForPitch = pitch;
+    holder.playRenderPromise = (async () => {
+        try {
+            const rendered = await renderPitchBuffer(holder.audioBuffer, pitch);
+            if (!rendered) return false;
+            holder.playBuffer = rendered;
+            holder.playPitch = pitch;
+            holder.playSegment = null;
+            return true;
+        } finally {
+            if (holder.playRenderForPitch === pitch) holder.playRenderPromise = null;
+        }
+    })();
+    return holder.playRenderPromise;
+}
+
+// startAt could not serve this offset at the pitch in force
+// with what the holder already carries (a seek before a
+// from-position segment's base, or no render yet): the caller
+// stops the node and defers the start until the full-track
+// render lands (startAtAfterRender).
+function playRouteNeedsRender(offset) {
+    const c = state.current;
+    if (!c || !c.audioBuffer || !state.pitch) return false;
+    if (c.playBuffer && c.playPitch === state.pitch) return false;
+    if (c.playSegment && c.playSegment.pitch === state.pitch) return offset < c.playSegment.base;
+    return true;
+}
+
+async function startAtAfterRender(offset) {
+    const c = state.current;
+    if (!c) return;
+    const gen = ++startRenderGen;
+    await preparePlayBuffer(c, { forceFull: true });
+    if (gen !== startRenderGen || state.current !== c || !state.playing || trackEnding || pitchSwapPromise) return;
+    startAt(offset);
+}
+
+// v3.9.26's end signal, re-homed: the source node's own ended
+// event. It is dispatched from the audio rendering thread's
+// completion, not from requestAnimationFrame, so a track still
+// ends on time while the tab is hidden, the property the
+// pipeline callback was added for. Only the live node's end
+// counts: stopNode clears the handler before a host stop, and
+// a node a seek or a pitch swap replaced is no longer
+// playNode, so its late end cannot end the song twice (the
+// trackEnding guard in onTrackEnded dedupes the rest).
+function onPlayNodeEnded(node) {
+    if (node !== playNode) return;
+    playNode = null;
     const c = state.current;
     if (!c || !c.audioBuffer || !state.playing) return;
-    if (!filter || filter.sourcePosition / c.audioBuffer.sampleRate < c.audioBuffer.duration - 2) return;
     onTrackEnded();
 }
 
@@ -3767,24 +3954,20 @@ function startAt(offset) {
     const c = state.current;
     if (!c || !c.audioBuffer) return;
     stopNode();
-    soundTouch = new SoundTouch();
-    soundTouch.pitchSemitones = state.pitch;
-    const source = new WebAudioBufferSource(c.audioBuffer);
-    // v3.9.26: pass the pipeline's own end signal through. Without
-    // a callback, filter.onEnd() was a noop, so a track ending
-    // while the tab was hidden (requestAnimationFrame paused, tick
-    // not running) was never noticed and the player sat in dead
-    // air. The audio callback keeps firing in a background tab,
-    // unlike tick().
-    filter = new SimpleFilter(source, soundTouch, onAudioPipelineEnded);
-    filter.sourcePosition = Math.floor(offset * c.audioBuffer.sampleRate);
-    stageStopped = false; // v3.9.52: playing again: no longer stopped
-    webNode = getWebAudioNode(audioCtx, filter);
+    const pb = playBufferFor(c);
+    const node = audioCtx.createBufferSource();
+    node.buffer = pb.buffer;
     // v3.9.29: through the analyser (silence measurement) into
     // the gain stage. The analyser is a pass-through; when it
     // does not exist (it is created in ensureAudio above) the
     // gain stage is the fallback, as before.
-    webNode.connect(analyserNode || gainNode);
+    node.connect(analyserNode || gainNode);
+    node.onended = () => onPlayNodeEnded(node);
+    playNode = node;
+    playStartOffset = offset;
+    playStartCtxTime = audioCtx.currentTime;
+    stageStopped = false; // v3.9.52: playing again: no longer stopped
+    node.start(0, Math.max(0, offset - pb.base));
     state.position = offset;
     state.playing = true;
     silenceSinceMs = 0; // a (re)start or seek restarts the silence clock
@@ -3855,7 +4038,18 @@ function seekTo(t) {
         decoder.render(cdgCtx);
     }
     if (state.playing) {
-        startAt(t);
+        if (playRouteNeedsRender(t)) {
+            // The offset is not servable yet (a seek back past
+            // a pitch segment's base, or the render is still
+            // outstanding): stop the node now so the old audio
+            // does not play on under the new position, and let
+            // the start land when the full render does.
+            stopNode();
+            state.position = t;
+            startAtAfterRender(t);
+        } else {
+            startAt(t);
+        }
     } else if (c.kind === 'video') {
         videoEl.currentTime = t;
     }
@@ -4400,26 +4594,31 @@ function loadLog(event, detail) {
 }
 
 // --- playback stall watch (Dec 6, 2026) -----------------------
-// The karaoke path runs through a ScriptProcessorNode (the
-// SoundTouch pitch pipe), so its audio callback lives on the
-// main thread: any main-thread block longer than one processor
-// buffer (~93 ms) starves the output and the room hears a
-// digital-zero gap, even with the track fully decoded in
-// memory. Bruce's session-3 recording held two such gaps
-// (0.17 s, 0.14 s) that aligned with nothing in the log. This
-// watch samples the consumed position (currentPosition, which
-// only advances when the audio callback pulls the pipeline)
+// Retired failure mode (Dec 9, 2026): this watch was built for
+// the ScriptProcessorNode pitch pipe, whose audio callback
+// lived on the main thread, so any main-thread block longer
+// than one processor buffer (~93 ms) starved the output and
+// the room heard a digital-zero gap (Bruce's session-3
+// recording held two, 0.17 s and 0.14 s). Buffered playback
+// deleted that path: a plain source node renders on the audio
+// thread, and the position it is sampled against now comes
+// from the audio context clock, which the main thread cannot
+// starve. The watch is kept, deliberately, for the failure
+// that remains possible: the audio clock itself freezing (a
+// hung output device, an interrupted context), which shows up
+// as the sampled position falling behind the wall clock with
+// an analyser digital-zero gap as corroboration. A main-thread
+// freeze alone no longer stalls the audio and no longer reads
+// as drift, because the position clock kept perfect time
+// through it. This watch samples the position (currentPosition)
 // against the wall clock from tick() and from the hidden-tab
 // interval, and logs a "playback stall" line with the stall
 // size, the song position, and the most recent logged activity
 // whenever the lib confirms a stall episode (sustained drift
 // growth, or softer growth corroborated by a recent long
-// task; lib/stallwatch.js has the full retune note: the
-// position it samples is the filter's ingestion position,
-// which advances in ~371 ms chunks, so a per-sample drift
-// rule fired on healthy playback). Sampling is two
-// clock reads and a compare; the watch never touches the
-// audio path itself.
+// task; lib/stallwatch.js has the full retune note). Sampling
+// is two clock reads and a compare; the watch never touches
+// the audio path itself.
 //
 // Enrichment (Dec 7, 2026): Bruce's capture analysis showed
 // the head of a track is intentional silence (the title
@@ -5351,6 +5550,19 @@ async function loadTrackLoad(item, autoplay, depth, fadeInMs, fadeOutMs, gen) {
     // to show. Say so (and tell the singer display via cdgEmpty)
     // instead of playing the music against a silent black screen.
     if (current.kind === 'cdg' && current.cdgData) checkCdgData(current);
+    // Buffered playback (Dec 9, 2026): a pitch shift is
+    // rendered into the track's playback buffer here, at load
+    // time, while the filler still covers; playback itself is
+    // then a plain source node. Pitch 0 renders nothing. The
+    // render yields in slices, so a track playing on stage
+    // keeps its priority throughout.
+    await preparePlayBuffer(current);
+    if (gen !== loadGeneration) {
+        releaseLoadingQueue(gen, item.queueId);
+        releaseTrackBlobUrls(current);
+        loadLog('load superseded', 'a newer load replaced this one during its pitch render');
+        return false;
+    }
     // Dec 6, 2026: the commit point. The load is known-good
     // and this track is about to take the stage, so the filler
     // stop that used to run at load start runs here (see the
@@ -5539,6 +5751,9 @@ async function loadManualFiles(fileList) {
     // previous track's retained warm copy (stagedCache) no
     // longer belongs to the track on stage and drops.
     stagedCache = null;
+    // Buffered playback (Dec 9, 2026): the same load-time pitch
+    // render as the library path, at the pitch in force.
+    await preparePlayBuffer(current);
     return finishLoad(current, true);
 }
 
@@ -10598,6 +10813,11 @@ async function resumePlayback() {
     }
     if (state.playing) return;
     if (state.current.audioBuffer) {
+        // Buffered playback (Dec 9, 2026): a pitch change made
+        // while the track sat staged pre-renders in the
+        // background; a Play that beats it awaits the render
+        // here instead of starting unshifted.
+        await preparePlayBuffer(state.current);
         startAt(state.position);
     } else if (state.current.kind === 'video') {
         videoEl.play().catch(() => {});
@@ -11075,8 +11295,68 @@ function setPitchDisplay(n) {
 
 function applyPitch(n) {
     n = Math.max(-5, Math.min(5, Math.round(n)));
+    const changed = n !== state.pitch;
     setPitchDisplay(n);
-    if (soundTouch) soundTouch.pitchSemitones = n;
+    if (!changed) return;
+    const c = state.current;
+    if (!c || !c.audioBuffer) return;
+    // A load is staging a track: the load path renders for the
+    // incoming track at the pitch in force (preparePlayBuffer),
+    // so a request pitch applied mid-load (loadTrackLoad) must
+    // not touch what is on stage.
+    if (state.loadingQueueId) return;
+    if (state.playing && !isFillerCurrent()) {
+        // Mid-track: the shift is rendered from the current
+        // position onward, then playback swaps to it (a short
+        // gap, logged there). The promise is tracked so a
+        // deferred seek start does not race the swap's restart.
+        const p = applyPitchWhilePlaying(n);
+        pitchSwapPromise = p;
+        p.catch(() => {}).then(() => { if (pitchSwapPromise === p) pitchSwapPromise = null; });
+    } else if (!state.playing) {
+        // Staged but silent: the holder's render and segment
+        // are for the old pitch. Drop both and pre-render the
+        // new pitch in the background, so Play starts at once;
+        // a Play that beats the render awaits it instead
+        // (resumePlayback's preparePlayBuffer call).
+        c.playBuffer = null; c.playPitch = null; c.playSegment = null;
+        preparePlayBuffer(c).catch(() => {});
+    }
+}
+
+// A pitch change while a track is playing (Dec 9, 2026). The
+// old pipeline took the new semitones live; the buffered path
+// renders the rest of the song at the new pitch from the
+// current position, then restarts playback on the rendered
+// segment. The gap is the render time (logged), and any
+// superseding action in the meantime (a pause, a stop, a new
+// track, a seek's own deferred start, another pitch change)
+// abandons the restart instead of stomping it.
+async function applyPitchWhilePlaying(n) {
+    const c = state.current;
+    if (!c || !c.audioBuffer) return;
+    const pos = currentPosition();
+    const gen = startRenderGen;
+    stopNode();
+    state.position = pos;
+    if (n === 0) {
+        c.playSegment = null;
+        loadLog('pitch change', 'semitones=0; the rest of the track plays unshifted from ' + pos.toFixed(1) + 's');
+    } else {
+        const t0 = performance.now();
+        const rendered = await renderPitchBuffer(sliceAudioBuffer(c.audioBuffer, pos), n);
+        if (rendered) {
+            c.playSegment = { buffer: rendered, base: pos, pitch: n };
+            loadLog('pitch change rendered',
+                'semitones=' + n + '; from position ' + pos.toFixed(1) + 's' +
+                '; gapMs=' + Math.round(performance.now() - t0) + ' while the rest of the track rendered');
+        } else {
+            loadLog('pitch change failed',
+                'the render for semitones=' + n + ' produced no audio; restarting unshifted at ' + pos.toFixed(1) + 's');
+        }
+    }
+    if (state.current !== c || state.pitch !== n || !state.playing || trackEnding || gen !== startRenderGen) return;
+    startAt(pos);
 }
 
 function setPitch(n) {
@@ -12409,6 +12689,20 @@ async function init() {
         adoptOrDeferLibraryUpserts, flushDeferredLibraryUpserts,
         getDeferredLibraryUpserts: () => deferredLibraryUpserts.slice(),
         samplePlaybackStall, getStallWatch: () => stallWatch,
+        // Buffered playback (Dec 9, 2026): the plain-source play
+        // path and the pitch render, so tests can pin the
+        // architecture (no SoundTouch, no ScriptProcessor in the
+        // play path), drive the position clock, and re-base it
+        // the way the old filter-position hook did.
+        playback: {
+            currentPosition, renderPitchBuffer, preparePlayBuffer, playBufferFor, setPitch, applyPitch,
+            getPlayNode: () => playNode, getSwapPromise: () => pitchSwapPromise,
+            setPositionForTest: (seconds) => {
+                playStartOffset = seconds;
+                if (audioCtx) playStartCtxTime = audioCtx.currentTime;
+                state.position = seconds;
+            }
+        },
         releaseTrackBlobUrls,
         // v3.9.29: silence / dead-air cutover.
         checkSilenceCutover, onSilenceCutover, fillerLooksStartable,

@@ -156,6 +156,11 @@ class FakeAudioContext {
             getByteTimeDomainData: (arr) => { for (let i = 0; i < arr.length; i++) arr[i] = 128; }
         };
     }
+    createBufferSource() {
+        // Buffered playback (Dec 9, 2026): the karaoke path
+        // plays through a plain buffer source.
+        return { buffer: null, onended: null, connect: () => {}, disconnect: () => {}, start: () => {}, stop: () => {} };
+    }
     async decodeAudioData() { return syntheticDecodedBuffer(); }
 }
 
@@ -255,9 +260,10 @@ async function loadEngine() {
     }
     const engine = sandbox.window.__engine;
     engine.setFilterPositionForTest = (seconds) => {
-        const filter = sandbox.window.__lastSimpleFilter;
-        assert.ok(filter, 'a playback filter exists');
-        filter.sourcePosition = Math.floor(seconds * filter.source.buffer.sampleRate);
+        // Buffered playback (Dec 9, 2026): the position no
+        // longer lives on a pipeline filter; it derives from
+        // the audio context clock, re-based via the player hook.
+        engine.playback.setPositionForTest(seconds);
     };
     engine.__logEntries = () => sandbox.KaraokeLoadLog.entries();
     return { engine, els, db, sandbox, putCount: () => putCount };

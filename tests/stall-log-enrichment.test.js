@@ -302,6 +302,11 @@ class FakeAudioContext {
             getByteTimeDomainData: (arr) => { for (let i = 0; i < arr.length; i++) arr[i] = 128; }
         };
     }
+    createBufferSource() {
+        // Buffered playback (Dec 9, 2026): the karaoke path
+        // plays through a plain buffer source.
+        return { buffer: null, onended: null, connect: () => {}, disconnect: () => {}, start: () => {}, stop: () => {} };
+    }
     async decodeAudioData() { return syntheticDecodedBuffer(); }
 }
 
@@ -473,10 +478,13 @@ test('player wiring: the marker is detected, logged in m:ss, persisted, and clas
         const clean = engine.sync.sanitiseTrack(track);
         assert.strictEqual(clean.audioStartMs, track.audioStartMs, 'sanitiseTrack keeps the stored start');
 
-        const filters = sandbox.window.__filters || [];
-        assert.ok(filters.length >= 1, 'a pipeline filter exists');
-        const filter = filters[filters.length - 1];
-        const sr = engine.state.current.audioBuffer.sampleRate;
+        // Buffered playback (Dec 9, 2026): the sampled position
+        // is the audio context clock; advancing the fake
+        // context's currentTime is playback, freezing it is
+        // the stall.
+        const ctx = engine.outputDevice.getContext();
+        assert.ok(ctx, 'the karaoke context exists');
+        assert.ok(engine.playback.getPlayNode(), 'a plain source node is playing');
 
         // A freeze INSIDE the silent header (the position
         // sits at 0s, marker 2s), corroborated by a long task
@@ -497,7 +505,7 @@ test('player wiring: the marker is detected, logged in m:ss, persisted, and clas
 
         // Healthy lockstep past the marker (position ~2.2s).
         for (let i = 0; i < 2; i++) {
-            filter.sourcePosition += Math.floor(sr * 1.1);
+            ctx.currentTime += 1.1;
             await sleep(1100);
             engine.samplePlaybackStall();
         }
