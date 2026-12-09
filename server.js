@@ -3687,39 +3687,51 @@ async function creatorCapabilitiesReport() {
     };
 }
 // Native-install machinery: which pip is available decides the
-// plan (lib planToolInstall). Cached: the answer is stable.
+// plan (lib planToolInstall). Only a POSITIVE probe result is
+// cached (Dec 9, 2026): the Dec 9 live session installed
+// python3-venv via apt, pressed Install again, and got the
+// identical manual-step note, because the first probe's false
+// had been cached for the life of the process and only a
+// service restart cleared it. A negative result is re-probed
+// on the next call, so installing the named package and
+// pressing Install again works with no restart, matching what
+// the panel tells the user to do. The probes are cheap
+// spawnSync calls made only on capabilities/install requests,
+// never in a hot path.
 let creatorPipCache;
+let creatorVenvCache;
 // Whether this machine can create the app venv at all
 // (Dec 8, 2026): on externally-managed Debian/Ubuntu, the
 // venv machinery (ensurepip) lives in the python3-venv
 // package, and without it `python3 -m venv` fails mid-plan.
-// Probed once by importing the two modules the create step
-// needs; when unavailable, the install plan surfaces the
-// named manual apt step instead of a raw venv failure.
-let creatorVenvCache;
+// Probed by importing the two modules the create step needs;
+// when unavailable, the install plan surfaces the named
+// manual apt step instead of a raw venv failure.
 function creatorVenvAvailable() {
-    if (creatorVenvCache !== undefined) return creatorVenvCache;
-    creatorVenvCache = false;
+    if (creatorVenvCache === true) return true;
+    let ok = false;
     try {
         const r = spawnSync('python3', ['-c', 'import ensurepip, venv'], { timeout: 5000, windowsHide: true, stdio: 'ignore' });
-        if (r && !r.error && r.status === 0) creatorVenvCache = true;
+        if (r && !r.error && r.status === 0) ok = true;
     } catch (e) {}
-    return creatorVenvCache;
+    if (ok) creatorVenvCache = true;
+    return ok;
 }
 function creatorPipKind() {
-    if (creatorPipCache !== undefined) return creatorPipCache;
-    creatorPipCache = null;
+    if (creatorPipCache) return creatorPipCache;
+    let kind = null;
     try {
         const r = spawnSync('python3', ['-m', 'pip', '--version'], { timeout: 5000, windowsHide: true, stdio: 'ignore' });
-        if (r && !r.error && r.status === 0) creatorPipCache = 'python3';
+        if (r && !r.error && r.status === 0) kind = 'python3';
     } catch (e) {}
-    if (!creatorPipCache) {
+    if (!kind) {
         try {
             const r = spawnSync('pip3', ['--version'], { timeout: 5000, windowsHide: true, stdio: 'ignore' });
-            if (r && !r.error && r.status === 0) creatorPipCache = 'pip3';
+            if (r && !r.error && r.status === 0) kind = 'pip3';
         } catch (e) {}
     }
-    return creatorPipCache;
+    if (kind) creatorPipCache = kind;
+    return kind;
 }
 // The one install run's state. Progress lines land in `log`
 // and the studio polls them into its diagnostic log. Nothing
