@@ -1,0 +1,591 @@
+// Mode 2 timing extraction: the timing source's on-screen
+// lyrics supply the timing, the known lyrics supply the words.
+//
+// Reused from the old dashboard Creator (removed in PR #230,
+// recovered from git history at the pre-extraction tree): the
+// OCR text fold, the Levenshtein/word-overlap line similarity
+// and the ordered fuzzy matcher in lib/creator.js
+// (foldOcrText / lyricSimilarity / detectLineEvents /
+// matchOcrEvents). The old boundary only ever reported
+// appearance timing (its own comment: the matcher's
+// sweep-preference "activates when a boundary supplies
+// highlight marks, which needs a colour-analysis pass the
+// stock tools here do not provide"). This module is that
+// colour-analysis pass plus the per-word sweep consumption
+// the spec decided for v1 (Dec 9, 2026):
+//
+//   - The OCR boundary samples frames (ffmpeg), reads words
+//     and their boxes (tesseract TSV), and measures each word's
+//     mean text colour from the frame pixels. Across the video
+//     the words' colours cluster into the unswept and swept
+//     colours; which cluster is the sweep is decided by time
+//     (within a repeated line+word, the colour that ARRIVES
+//     later is the sweep), and each word's swept fraction is
+//     its colour's projection onto the unswept->swept axis.
+//   - buildSweepEvents turns observations into line events
+//     carrying per-word first-swept marks (the highlight data
+//     the matcher consumes), mirroring detectLineEvents' gap
+//     and flicker rules.
+//   - matchExtraction stamps word timings from the marks when
+//     a line's sweep reads cleanly; a line whose sweep cannot
+//     be read degrades to appearance timing with its words
+//     interpolated across the line's window, and is FLAGGED in
+//     the report so Bruce checks those lines first. A video
+//     whose sweep cannot be read at all still produces a
+//     draft, never a dead end.
+//   - Count-in ("-") lines are excluded from matching (the
+//     model's rule, same as alignment): they fold to nothing
+//     and are never matched targets.
+//
+// Observation shape (what a boundary emits, what the pure
+// functions consume):
+//   { t, lines: [{ text, highlighted?, words:
+//       [{ text, swept, colour? }] }] }
+// `swept` is the boundary's per-word verdict for that frame;
+// `colour` is the swept colour observed for that word (an
+// [r,g,b] triple) when swept, used only as a duet hint.
+'use strict';
+const fs = require('node:fs');
+const path = require('node:path');
+const { spawn } = require('node:child_process');
+const Creator = require('./creator.js');
+const Align = require('./align.js');
+
+function roundCentis(t) { return Math.round((Number(t) || 0) * 100) / 100; }
+
+// --- Sweep events -------------------------------------------
+// Same instance rules as Creator.detectLineEvents: a line
+// that vanishes for more than GAP seconds and returns is a
+// new event (chorus repeats); one-frame flicker is dropped
+// unless the sweep marked it. On top of that, each instance
+// records the first time each word position was seen swept.
+const EVENT_GAP_S = 5;
+
+function frameInterval(observations) {
+    const ts = (observations || []).map(o => o && o.t).filter(t => typeof t === 'number').sort((a, b) => a - b);
+    if (ts.length < 2) return 0.5;
+    const gaps = [];
+    for (let i = 1; i < ts.length; i++) if (ts[i] > ts[i - 1]) gaps.push(ts[i] - ts[i - 1]);
+    if (!gaps.length) return 0.5;
+    gaps.sort((a, b) => a - b);
+    return gaps[Math.floor(gaps.length / 2)];
+}
+
+function buildSweepEvents(observations) {
+    const interval = frameInterval(observations);
+    const instances = [];
+    const open = Object.create(null);
+    (observations || []).forEach((obs) => {
+        if (!obs || typeof obs.t !== 'number') return;
+        (obs.lines || []).forEach((line) => {
+            const text = typeof line === 'string' ? line : (line && line.text) || '';
+            const key = Creator.foldOcrText(text);
+            if (!key) return;
+            let inst = open[key];
+            if (!inst || obs.t - inst.lastT > EVENT_GAP_S) {
+                inst = {
+                    text, appearT: obs.t, singT: null, lastT: obs.t, seen: 0,
+                    wordMarks: Object.create(null), wordCount: 0,
+                    colourVotes: Object.create(null)
+                };
+                instances.push(inst);
+                open[key] = inst;
+            }
+            inst.seen++;
+            inst.lastT = obs.t;
+            const words = (line && Array.isArray(line.words)) ? line.words : [];
+            if (words.length > inst.wordCount) inst.wordCount = words.length;
+            let anySwept = false;
+            words.forEach((w, wi) => {
+                if (w && w.swept) {
+                    anySwept = true;
+                    if (inst.wordMarks[wi] === undefined) inst.wordMarks[wi] = obs.t;
+                    if (Array.isArray(w.colour)) {
+                        const ck = w.colour.map(c => Math.round(c / 32)).join(',');
+                        inst.colourVotes[ck] = (inst.colourVotes[ck] || 0) + 1;
+                        inst.colourByKey = inst.colourByKey || Object.create(null);
+                        inst.colourByKey[ck] = w.colour;
+                    }
+                }
+            });
+            if ((line && line.highlighted) || anySwept) {
+                if (inst.singT === null) inst.singT = obs.t;
+            }
+        });
+    });
+    return instances
+        .filter(ev => ev.seen >= 2 || ev.singT !== null)
+        .map(ev => {
+            let colourHint = null;
+            let best = 0;
+            for (const ck of Object.keys(ev.colourVotes)) {
+                if (ev.colourVotes[ck] > best) { best = ev.colourVotes[ck]; colourHint = ev.colourByKey[ck]; }
+            }
+            return {
+                text: ev.text,
+                appearT: ev.appearT,
+                singT: ev.singT,
+                endT: roundCentis(ev.lastT + interval),
+                wordCount: ev.wordCount,
+                wordMarks: Object.keys(ev.wordMarks)
+                    .map(k => ({ index: Number(k), t: ev.wordMarks[k] }))
+                    .sort((a, b) => a.index - b.index),
+                colourHint
+            };
+        })
+        .sort((a, b) => a.appearT - b.appearT);
+}
+
+// Judge one event's marks as a usable sweep for a line of
+// `wordTotal` known words: enough marks, in time order, and
+// the mark curve spans the line. Returns { ok, reason }.
+function judgeSweep(event, wordTotal) {
+    const marks = event.wordMarks || [];
+    if (!marks.length) return { ok: false, reason: 'no sweep marks were read for this line' };
+    const need = Math.max(1, Math.ceil(wordTotal * 0.5));
+    if (marks.length < need) {
+        return { ok: false, reason: 'only ' + marks.length + ' of ' + wordTotal + ' words showed a readable sweep' };
+    }
+    let violations = 0;
+    for (let i = 1; i < marks.length; i++) if (marks[i].t < marks[i - 1].t - 0.05) violations++;
+    if (violations > 1) return { ok: false, reason: 'the sweep marks were out of order' };
+    return { ok: true, reason: null };
+}
+
+// Word start times from a mark curve: marks are (observed
+// word index, t); known word k sits at fraction k/(n-1) of
+// the line, observed word i at i/(m-1). Interpolate the curve
+// at each known word's fraction; outside the curve's span,
+// clamp to the line window edges.
+function wordStartsFromMarks(event, wordTotal, lineStart, lineEnd) {
+    const marks = event.wordMarks;
+    const m = Math.max(2, event.wordCount || marks.length + 1);
+    const pts = marks.map(mk => ({ f: mk.index / (m - 1), t: mk.t }));
+    const starts = [];
+    for (let k = 0; k < wordTotal; k++) {
+        const f = wordTotal > 1 ? k / (wordTotal - 1) : 0;
+        let t;
+        const lastPt = pts[pts.length - 1];
+        if (f <= pts[0].f) t = k === 0 ? lineStart : pts[0].t;
+        else if (f >= lastPt.f) {
+            // At the last mark: the mark's own time. Beyond it
+            // (words the OCR saw fewer of), run out toward the
+            // line end at the same proportional pace.
+            t = lastPt.f >= 1 || f === lastPt.f
+                ? lastPt.t
+                : lastPt.t + (lineEnd - lastPt.t) * ((f - lastPt.f) / (1 - lastPt.f));
+        } else {
+            t = pts[pts.length - 1].t;
+            for (let i = 1; i < pts.length; i++) {
+                if (f <= pts[i].f) {
+                    const span = pts[i].f - pts[i - 1].f;
+                    const u = span > 0 ? (f - pts[i - 1].f) / span : 0;
+                    t = pts[i - 1].t + (pts[i].t - pts[i - 1].t) * u;
+                    break;
+                }
+            }
+        }
+        starts.push(roundCentis(Math.max(lineStart, Math.min(t, lineEnd))));
+    }
+    // Marks must never run backwards in the stamped draft.
+    for (let k = 1; k < starts.length; k++) if (starts[k] < starts[k - 1]) starts[k] = starts[k - 1];
+    return starts;
+}
+
+// --- Duet colour hint ---------------------------------------
+// MAY suggest a singer tag from the timing source's own duet
+// colours (spec: a hint only, Bruce's tag to correct). The
+// editor's pairs are blue for Singer 1 and pink for Singer 2,
+// so only those hues suggest; a plain red/yellow/green sweep
+// suggests nothing.
+function suggestSingerTag(rgb) {
+    if (!Array.isArray(rgb) || rgb.length < 3) return null;
+    const r = rgb[0] / 255, g = rgb[1] / 255, b = rgb[2] / 255;
+    const max = Math.max(r, g, b), min = Math.min(r, g, b);
+    const d = max - min;
+    if (d < 0.25) return null; // not saturated enough to be a duet colour
+    let h;
+    if (max === r) h = ((g - b) / d) % 6;
+    else if (max === g) h = (b - r) / d + 2;
+    else h = (r - g) / d + 4;
+    h *= 60; if (h < 0) h += 360;
+    if (h >= 190 && h <= 260) return 'singer1';
+    if (h >= 280 && h <= 350) return 'singer2';
+    return null;
+}
+
+// --- Matching ------------------------------------------------
+// The ordered fuzzy match from the old Creator (in-order scan,
+// 0.55 threshold, never looks behind the last match taken),
+// extended from line stamps to word timings with the per-line
+// sweep/appearance decision. knownLines are the session's
+// line texts; count-in lines are excluded as targets.
+const MATCH_THRESHOLD = 0.55;
+
+function matchExtraction(knownLines, events) {
+    const known = [];
+    (knownLines || []).forEach((line, i) => {
+        if (Align.isCountInLine(line)) return;
+        if (Creator.foldOcrText(line)) known.push({ i, text: line });
+    });
+    const perLine = Object.create(null);
+    const matched = [];
+    const unmatchedOcr = [];
+    let cursor = 0;
+    (events || []).forEach((ev) => {
+        let best = null;
+        for (let j = cursor; j < known.length; j++) {
+            const sc = Creator.lyricSimilarity(ev.text, known[j].text);
+            if (!best || sc > best.score) best = { pos: j, score: sc };
+            if (sc >= 0.92) break;
+        }
+        if (best && best.score >= MATCH_THRESHOLD) {
+            const lineIndex = known[best.pos].i;
+            const lineStart = ev.singT !== null && ev.singT !== undefined ? ev.singT : ev.appearT;
+            perLine[lineIndex] = {
+                lineIndex, score: best.score, event: ev,
+                start: roundCentis(lineStart), end: roundCentis(ev.endT || lineStart + 3)
+            };
+            matched.push(perLine[lineIndex]);
+            cursor = best.pos + 1;
+        } else {
+            unmatchedOcr.push(ev.text);
+        }
+    });
+    // A line's window ends where the next matched line starts
+    // when that is later (the sweep window the fallback
+    // interpolates across).
+    const ordered = matched.slice().sort((a, b) => a.lineIndex - b.lineIndex);
+    ordered.forEach((entry, k) => {
+        const next = ordered[k + 1];
+        // The window never runs into the next matched line.
+        if (next && next.start > entry.start && next.start < entry.end) entry.end = next.start;
+        if (entry.end <= entry.start) entry.end = roundCentis(entry.start + 2);
+    });
+
+    const degraded = [];
+    const sweptLines = [];
+    for (const entry of ordered) {
+        const wordTotal = String(knownLines[entry.lineIndex]).split(/\s+/).filter(Boolean).length;
+        const verdict = judgeSweep(entry.event, wordTotal);
+        let starts;
+        if (verdict.ok) {
+            starts = wordStartsFromMarks(entry.event, wordTotal, entry.start, entry.end);
+            entry.mode = 'sweep';
+            sweptLines.push(entry.lineIndex);
+        } else {
+            starts = [];
+            for (let k = 0; k < wordTotal; k++) {
+                starts.push(roundCentis(entry.start + (entry.end - entry.start) * (wordTotal > 1 ? k / wordTotal : 0)));
+            }
+            entry.mode = 'appearance';
+            entry.degradedReason = verdict.reason;
+            degraded.push({ lineIndex: entry.lineIndex, text: knownLines[entry.lineIndex], reason: verdict.reason });
+        }
+        entry.words = starts.map((s, k) => ({
+            start: s,
+            end: k + 1 < starts.length ? starts[k + 1] : entry.end
+        }));
+        entry.singerHint = suggestSingerTag(entry.event.colourHint);
+    }
+    const matchedIdx = Object.create(null);
+    matched.forEach(m => { matchedIdx[m.lineIndex] = true; });
+    const unmatchedLines = known.filter(k => !matchedIdx[k.i]).map(k => k.i);
+    return { perLine, matched: ordered, degraded, sweptLines, unmatchedLines, unmatchedOcr };
+}
+
+// The whole draft: a word session for the known lyrics with
+// the extraction applied, plus the report the job shows.
+// Always returns a session: unmatched lines stay untimed for
+// the editor's Start Sync, degraded lines carry appearance
+// timing and a flag, never a dead end.
+function buildExtractionDraft(lyricsText, observations) {
+    const session = Creator.createWordSession(lyricsText);
+    const events = buildSweepEvents(observations);
+    const m = matchExtraction(session.lines.map(l => l.text), events);
+    for (const entry of m.matched) {
+        const line = session.lines[entry.lineIndex];
+        entry.words.forEach((w, wi) => {
+            if (line.words[wi]) {
+                line.words[wi].start = w.start;
+                line.words[wi].end = w.end;
+            }
+        });
+        if (entry.singerHint) line.singer = entry.singerHint;
+    }
+    return {
+        session,
+        report: {
+            matched: m.matched.map(e => ({ lineIndex: e.lineIndex, t: e.start, score: e.score, mode: e.mode })),
+            sweptLines: m.sweptLines,
+            degradedLines: m.degraded,
+            unmatchedLines: m.unmatchedLines,
+            unmatchedOcr: m.unmatchedOcr,
+            usable: m.matched.length >= 2
+        }
+    };
+}
+
+// --- Colour analysis (pure, synthetic-frame testable) --------
+// A word's swept fraction: project its mean text colour onto
+// the unswept->swept axis. 0 = fully unswept colour, 1 =
+// fully swept colour.
+function blendFraction(mean, unswept, swept) {
+    if (!mean || !unswept || !swept) return 0;
+    let num = 0, den = 0;
+    for (let c = 0; c < 3; c++) {
+        const axis = swept[c] - unswept[c];
+        num += (mean[c] - unswept[c]) * axis;
+        den += axis * axis;
+    }
+    if (den === 0) return 0;
+    return Math.max(0, Math.min(1, num / den));
+}
+
+// Two-colour clustering of word colour samples across the
+// whole video: k-means (k=2) over the samples weighted by
+// their text-pixel counts, seeded with the two most distant
+// samples. Returns [centroidA, centroidB] or null when the
+// samples do not separate into two colours.
+function clusterWordColours(samples) {
+    const pts = (samples || []).filter(s => s && Array.isArray(s.mean) && s.n > 0);
+    if (pts.length < 4) return null;
+    let seedA = pts[0], seedB = pts[0], bestD = -1;
+    for (const p of pts) for (const q of pts) {
+        const d = (p.mean[0] - q.mean[0]) ** 2 + (p.mean[1] - q.mean[1]) ** 2 + (p.mean[2] - q.mean[2]) ** 2;
+        if (d > bestD) { bestD = d; seedA = p; seedB = q; }
+    }
+    if (bestD < 30 * 30) return null; // effectively one colour: no sweep to read
+    let centroids = [seedA.mean.slice(), seedB.mean.slice()];
+    for (let iter = 0; iter < 12; iter++) {
+        const sums = [[0, 0, 0, 0], [0, 0, 0, 0]];
+        for (const p of pts) {
+            const dA = (p.mean[0] - centroids[0][0]) ** 2 + (p.mean[1] - centroids[0][1]) ** 2 + (p.mean[2] - centroids[0][2]) ** 2;
+            const dB = (p.mean[0] - centroids[1][0]) ** 2 + (p.mean[1] - centroids[1][1]) ** 2 + (p.mean[2] - centroids[1][2]) ** 2;
+            const s = dA <= dB ? sums[0] : sums[1];
+            s[0] += p.mean[0] * p.n; s[1] += p.mean[1] * p.n; s[2] += p.mean[2] * p.n; s[3] += p.n;
+        }
+        const next = sums.map(s => s[3] > 0 ? [s[0] / s[3], s[1] / s[3], s[2] / s[3]] : null);
+        if (!next[0] || !next[1]) return null;
+        const moved = Math.abs(next[0][0] - centroids[0][0]) + Math.abs(next[1][0] - centroids[1][0]);
+        centroids = next;
+        if (moved < 0.5) break;
+    }
+    return centroids;
+}
+
+// Which cluster is the SWEPT colour: within a repeated
+// (line, word) group seen across frames, the colour that
+// arrives LATER is the sweep crossing that word. Groups vote;
+// the majority cluster wins. Returns the winning centroid
+// index, or -1 when no group shows a colour change (no
+// readable sweep anywhere).
+function pickSweptCluster(groups, centroids) {
+    if (!centroids) return -1;
+    const votes = [0, 0];
+    for (const group of groups || []) {
+        if (!group || group.length < 3) continue;
+        const assign = (mean) => {
+            const dA = (mean[0] - centroids[0][0]) ** 2 + (mean[1] - centroids[0][1]) ** 2 + (mean[2] - centroids[0][2]) ** 2;
+            const dB = (mean[0] - centroids[1][0]) ** 2 + (mean[1] - centroids[1][1]) ** 2 + (mean[2] - centroids[1][2]) ** 2;
+            return dA <= dB ? 0 : 1;
+        };
+        const first = assign(group[0].mean);
+        const last = assign(group[group.length - 1].mean);
+        if (first !== last) votes[last]++;
+    }
+    if (votes[0] === votes[1]) return -1;
+    return votes[0] > votes[1] ? 0 : 1;
+}
+
+// Mean colour of the text pixels inside one box of a raw
+// RGB frame. Text pixels are the bright ones (the lyric
+// region of a karaoke video is dark behind bright text).
+function wordColourInFrame(frame, box, lumThreshold = 150) {
+    const { data, width, height } = frame;
+    const x0 = Math.max(0, Math.floor(box.x)), x1 = Math.min(width, Math.ceil(box.x + box.w));
+    const y0 = Math.max(0, Math.floor(box.y)), y1 = Math.min(height, Math.ceil(box.y + box.h));
+    let r = 0, g = 0, b = 0, n = 0;
+    for (let y = y0; y < y1; y++) {
+        for (let x = x0; x < x1; x++) {
+            const off = (y * width + x) * 3;
+            const lum = 0.2126 * data[off] + 0.7152 * data[off + 1] + 0.0722 * data[off + 2];
+            if (lum >= lumThreshold) { r += data[off]; g += data[off + 1]; b += data[off + 2]; n++; }
+        }
+    }
+    if (!n) return null;
+    return { mean: [r / n, g / n, b / n], n };
+}
+
+// Parse tesseract TSV output into lines of words with boxes.
+function parseTsvWords(tsv) {
+    const lines = String(tsv || '').split(/\r?\n/);
+    if (!lines.length) return [];
+    const header = lines[0].split('\t');
+    const col = (name) => header.indexOf(name);
+    const ci = {
+        level: col('level'), block: col('block_num'), par: col('par_num'),
+        line: col('line_num'), left: col('left'), top: col('top'),
+        width: col('width'), height: col('height'), text: col('text')
+    };
+    if (ci.level < 0 || ci.text < 0) return [];
+    const groups = new Map();
+    for (let i = 1; i < lines.length; i++) {
+        if (!lines[i].trim()) continue;
+        const f = lines[i].split('\t');
+        if (Number(f[ci.level]) !== 5) continue;
+        const text = (f[ci.text] || '').trim();
+        if (!text) continue;
+        const key = [f[ci.block], f[ci.par], f[ci.line]].join('/');
+        if (!groups.has(key)) groups.set(key, []);
+        groups.get(key).push({
+            text,
+            box: {
+                x: Number(f[ci.left]) || 0, y: Number(f[ci.top]) || 0,
+                w: Number(f[ci.width]) || 0, h: Number(f[ci.height]) || 0
+            }
+        });
+    }
+    return Array.from(groups.values()).map(words => ({
+        text: words.map(w => w.text).join(' '),
+        words
+    }));
+}
+
+// --- The OCR boundary ----------------------------------------
+// Real work: ffmpeg samples frames twice (PNG stills for
+// tesseract, a small raw RGB stream for colour), tesseract
+// reads each still as TSV. Every external step is injectable
+// so tests drive the boundary with fakes and never touch a
+// real video or OCR run.
+function spawnText(bin, argv, timeoutMs = 120000) {
+    return new Promise((resolve, reject) => {
+        const child = spawn(bin, argv, { windowsHide: true });
+        let out = '';
+        const timer = setTimeout(() => { child.kill('SIGKILL'); reject(new Error(bin + ' timed out')); }, timeoutMs);
+        child.stdout.on('data', d => { out += d; });
+        child.stderr.on('data', () => {});
+        child.on('error', (e) => { clearTimeout(timer); reject(e); });
+        child.on('close', (code) => {
+            clearTimeout(timer);
+            if (code === 0) resolve(out);
+            else reject(new Error(bin + ' exited with code ' + code));
+        });
+    });
+}
+
+function spawnBinary(bin, argv, timeoutMs = 20 * 60 * 1000) {
+    return new Promise((resolve, reject) => {
+        const child = spawn(bin, argv, { windowsHide: true });
+        const chunks = [];
+        const timer = setTimeout(() => { child.kill('SIGKILL'); reject(new Error(bin + ' timed out')); }, timeoutMs);
+        child.stdout.on('data', d => chunks.push(d));
+        child.stderr.on('data', () => {});
+        child.on('error', (e) => { clearTimeout(timer); reject(e); });
+        child.on('close', (code) => {
+            clearTimeout(timer);
+            if (code === 0) resolve(Buffer.concat(chunks));
+            else reject(new Error(bin + ' exited with code ' + code));
+        });
+    });
+}
+
+function createOcrBoundary({ ffmpeg = 'ffmpeg', ffprobe = 'ffprobe', tesseract = 'tesseract', runText, runBinary, probeSize } = {}) {
+    const text = runText || ((bin, argv, ms) => spawnText(bin, argv, ms));
+    const binary = runBinary || ((bin, argv, ms) => spawnBinary(bin, argv, ms));
+
+    async function videoSize(videoPath) {
+        if (probeSize) return probeSize(videoPath);
+        const out = await text(ffprobe, ['-v', 'error', '-select_streams', 'v:0', '-show_entries', 'stream=width,height', '-of', 'csv=p=0', videoPath], 30000);
+        const parts = String(out).trim().split(',').map(Number);
+        if (parts.length < 2 || !parts[0] || !parts[1]) throw new Error('ffprobe could not read the timing video dimensions.');
+        return { width: parts[0], height: parts[1] };
+    }
+
+    // Sample observations from a karaoke video. fps defaults
+    // to 3: fine enough to catch word sweeps on typical
+    // karaoke pacing, coarse enough to keep the OCR pass
+    // bounded. The lyric region crop (lower 60%) is the old
+    // boundary's, kept.
+    async function sampleObservations(videoPath, { workDir, fps = 3 } = {}) {
+        const framesDir = path.join(workDir, 'extract-frames');
+        fs.rmSync(framesDir, { recursive: true, force: true });
+        fs.mkdirSync(framesDir, { recursive: true });
+        const crop = 'crop=iw:ih*0.6:0:ih*0.4';
+        await text(ffmpeg, ['-y', '-v', 'error', '-i', videoPath, '-vf', 'fps=' + fps + ',' + crop, path.join(framesDir, 'frame-%05d.png')], 20 * 60 * 1000);
+        const frameFiles = fs.readdirSync(framesDir).filter(f => /^frame-\d+\.png$/i.test(f)).sort();
+        if (!frameFiles.length) throw new Error('ffmpeg sampled no frames from the timing video.');
+
+        const size = await videoSize(videoPath);
+        const rawW = 320;
+        const rawH = Math.max(2, Math.round(size.height * 0.6 * (rawW / size.width)));
+        const raw = await binary(ffmpeg, ['-y', '-v', 'error', '-i', videoPath, '-vf', 'fps=' + fps + ',' + crop + ',scale=' + rawW + ':' + rawH, '-f', 'rawvideo', '-pix_fmt', 'rgb24', 'pipe:1']);
+        const frameBytes = rawW * rawH * 3;
+        const rawFrames = Math.floor(raw.length / frameBytes);
+
+        // Pass 1: OCR + per-word colours, frame by frame.
+        const perFrame = [];
+        const colourSamples = [];
+        const groups = new Map(); // folded line + word index -> [{mean}...] in time order
+        const count = Math.min(frameFiles.length, rawFrames || frameFiles.length);
+        for (let i = 0; i < count; i++) {
+            const tsv = await text(tesseract, [path.join(framesDir, frameFiles[i]), 'stdout', '--psm', '6', 'tsv'], 60000);
+            const lines = parseTsvWords(tsv);
+            const frame = rawFrames > i
+                ? { data: raw.subarray(i * frameBytes, (i + 1) * frameBytes), width: rawW, height: rawH }
+                : null;
+            const scaleX = frame ? rawW / size.width : 1;
+            const scaleY = frame ? rawH / (size.height * 0.6) : 1;
+            const obsLines = lines.map(line => {
+                const words = line.words.map(w => {
+                    let colour = null;
+                    if (frame) {
+                        colour = wordColourInFrame(frame, {
+                            x: w.box.x * scaleX, y: w.box.y * scaleY,
+                            w: w.box.w * scaleX, h: w.box.h * scaleY
+                        });
+                    }
+                    if (colour) {
+                        colourSamples.push(colour);
+                        const gk = Creator.foldOcrText(line.text) + '#' + line.words.indexOf(w);
+                        if (!groups.has(gk)) groups.set(gk, []);
+                        groups.get(gk).push(colour);
+                    }
+                    return { text: w.text, colour };
+                });
+                return { text: line.text, words };
+            });
+            perFrame.push({ t: roundCentis(i / fps), lines: obsLines });
+        }
+
+        // Pass 2: cluster the colours, decide which is the
+        // sweep, and mark each word's swept verdict.
+        const centroids = clusterWordColours(colourSamples);
+        const sweptIdx = centroids ? pickSweptCluster(Array.from(groups.values()), centroids) : -1;
+        const sweptColour = sweptIdx >= 0 ? centroids[sweptIdx] : null;
+        const unsweptColour = sweptIdx >= 0 ? centroids[1 - sweptIdx] : null;
+        for (const obs of perFrame) {
+            for (const line of obs.lines) {
+                line.words = line.words.map(w => {
+                    let swept = false;
+                    if (sweptColour && w.colour) {
+                        swept = blendFraction(w.colour.mean, unsweptColour, sweptColour) > 0.5;
+                    }
+                    return { text: w.text, swept, colour: swept ? sweptColour : undefined };
+                });
+                line.highlighted = line.words.some(w => w.swept);
+            }
+        }
+        return perFrame.map(o => ({ t: o.t, lines: o.lines.map(l => ({ text: l.text, highlighted: l.highlighted, words: l.words })) }));
+    }
+
+    return { sampleObservations, videoSize };
+}
+
+module.exports = {
+    EVENT_GAP_S, MATCH_THRESHOLD,
+    frameInterval, buildSweepEvents, judgeSweep, wordStartsFromMarks,
+    suggestSingerTag, matchExtraction, buildExtractionDraft,
+    blendFraction, clusterWordColours, pickSweptCluster, wordColourInFrame,
+    parseTsvWords, createOcrBoundary
+};

@@ -45,6 +45,10 @@
             <div class="row" style="justify-content:space-between">
                 <div><b>Jobs</b> <span id="bridgeStatus" class="muted"></span></div>
                 <div class="row">
+                    <select id="newJobMode" style="width:auto">
+                        <option value="1">Mode 1: single source</option>
+                        <option value="2">Mode 2: audio swap / rebrand</option>
+                    </select>
                     <button id="newJobBtn">New job</button>
                     <button id="logoutBtn" class="secondary">Log out</button>
                 </div>
@@ -60,6 +64,7 @@
                 <div style="flex:1;min-width:180px"><label>Artist</label><input id="jobArtist" type="text"></div>
                 <div style="flex:1;min-width:180px"><label>Title</label><input id="jobTitle" type="text"></div>
             </div>
+            <div id="mode1PanelA">
             <label>Source: YouTube link</label>
             <div class="row">
                 <input id="jobUrl" type="text" placeholder="https://www.youtube.com/watch?v=..." style="flex:1;min-width:220px">
@@ -69,6 +74,44 @@
             <div class="row">
                 <input id="jobFile" type="file" style="flex:1;min-width:220px">
                 <button id="jobUploadBtn">Upload</button>
+            </div>
+            </div>
+            <div id="mode2Panel" class="hidden">
+                <label>Audio source (the audio the package will carry): YouTube link</label>
+                <div class="row">
+                    <input id="m2AudioUrl" type="text" placeholder="https://www.youtube.com/watch?v=..." style="flex:1;min-width:220px">
+                    <button id="m2AudioDownloadBtn">Download</button>
+                </div>
+                <label>…or upload the audio source file</label>
+                <div class="row">
+                    <input id="m2AudioFile" type="file" style="flex:1;min-width:220px">
+                    <button id="m2AudioUploadBtn">Upload</button>
+                </div>
+                <div id="m2AudioStatus" class="muted" style="margin-top:4px"></div>
+                <label>Timing source (the karaoke video whose on-screen lyrics are already synced)</label>
+                <div class="row">
+                    <input id="m2SameSource" type="checkbox" style="width:auto">
+                    <span>Same as the audio source (pure rebrand)</span>
+                </div>
+                <div id="m2TimingFields">
+                    <label>YouTube link</label>
+                    <div class="row">
+                        <input id="m2TimingUrl" type="text" placeholder="https://www.youtube.com/watch?v=..." style="flex:1;min-width:220px">
+                        <button id="m2TimingDownloadBtn">Download</button>
+                    </div>
+                    <label>…or upload the timing source video</label>
+                    <div class="row">
+                        <input id="m2TimingFile" type="file" style="flex:1;min-width:220px">
+                        <button id="m2TimingUploadBtn">Upload</button>
+                    </div>
+                </div>
+                <div id="m2TimingStatus" class="muted" style="margin-top:4px"></div>
+                <label>Timing extraction (reads the on-screen lyrics, sweep included; no separation in this mode)</label>
+                <div class="row">
+                    <button id="m2ExtractBtn">Extract timing</button>
+                    <button id="m2EditorBtn" class="secondary">Open sync editor</button>
+                </div>
+                <div id="m2ExtractInfo" style="margin-top:8px"></div>
             </div>
             <div id="jobStage" class="muted" style="margin-top:10px"></div>
             <pre id="jobLog" class="hidden" style="white-space:pre-wrap;background:#111827;border:1px solid #374151;border-radius:8px;padding:10px;font-size:12px;max-height:200px;overflow:auto"></pre>
@@ -80,6 +123,7 @@
                 <button id="jobFetchLyricsBtn" class="secondary">Look up lyrics</button>
                 <span id="jobLyricsNote" class="muted"></span>
             </div>
+            <div id="mode1PanelB">
             <label>Separation</label>
             <div class="row">
                 <select id="jobSepMode" style="width:auto">
@@ -99,6 +143,7 @@
                 <button id="jobEditorBtn" class="secondary">Open sync editor</button>
                 <span id="jobAlignNote" class="muted"></span>
             </div>
+            </div>
         </div>
         <div class="card">
             <div class="row" style="justify-content:space-between">
@@ -111,8 +156,8 @@
         </div>
         <div class="card muted">
             The full creation flow (download or upload, separation, AI sync,
-            the sync editor, Mode 2 rebrands, title cards) lands here step by
-            step; this page is the standalone service's home.
+            the sync editor, Mode 2 audio swaps and rebrands) lives here;
+            title cards land in a later step.
         </div>
     </div>
 </main>

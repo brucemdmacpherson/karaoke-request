@@ -191,7 +191,102 @@ async function refreshJob() {
         ? 'Draft ready: ' + job.alignInfo.stamped + ' words stamped (' + job.alignInfo.approximate + ' approximate), aligned against ' + job.alignInfo.alignedAgainst + '. Correct it in the sync editor.'
         : '';
     $('jobEditorBtn').onclick = () => { location.href = 'editor.html?job=' + encodeURIComponent(job.id); };
+    renderMode2(job);
 }
+
+// --- Job detail (Mode 2 flow) --------------------------------
+function slotText(slot) {
+    if (!slot) return 'not set yet';
+    return (slot.kind === 'url' ? 'YouTube link' : 'uploaded file') + ': ' + (slot.videoFile || slot.mp3 || '') + (slot.linkedFromAudio ? ' (same as the audio source)' : '');
+}
+
+function renderMode2(job) {
+    const isMode2 = job.mode === 2;
+    $('mode1PanelA').classList.toggle('hidden', isMode2);
+    $('mode1PanelB').classList.toggle('hidden', isMode2);
+    $('mode2Panel').classList.toggle('hidden', !isMode2);
+    if (!isMode2) return;
+    const m2 = job.mode2 || {};
+    $('m2AudioStatus').textContent = 'Audio source: ' + slotText(m2.audio);
+    $('m2TimingStatus').textContent = 'Timing source: ' + slotText(m2.timing);
+    if (document.activeElement !== $('m2SameSource')) $('m2SameSource').checked = !!m2.sameSource;
+    $('m2TimingFields').classList.toggle('hidden', !!m2.sameSource);
+    if (document.activeElement !== $('m2AudioUrl') && m2.audio && m2.audio.url) $('m2AudioUrl').value = m2.audio.url;
+    if (document.activeElement !== $('m2TimingUrl') && m2.timing && m2.timing.url) $('m2TimingUrl').value = m2.timing.url;
+    $('m2EditorBtn').onclick = () => { location.href = 'editor.html?job=' + encodeURIComponent(job.id); };
+    const info = $('m2ExtractInfo');
+    info.innerHTML = '';
+    const ex = job.extractInfo;
+    if (!ex) return;
+    const lines = [];
+    lines.push('Extraction: ' + ex.matched + ' lines matched, ' + (ex.sweptLines || []).length + ' with per-word sweep timing.');
+    const off = ex.offset || {};
+    if (off.measured) {
+        lines.push('Offset: the timing source runs ' + Math.abs(off.offsetFirst).toFixed(1) + ' s ' + (off.offsetFirst >= 0 ? 'later' : 'earlier') +
+            ' at the first line, ' + Math.abs(off.offsetLast).toFixed(1) + ' s ' + (off.offsetLast >= 0 ? 'later' : 'earlier') + ' at the last' +
+            (off.stretchApplied ? ' (drift ' + off.drift.toFixed(1) + ' s: a linear stretch was applied)' : ' (no drift)') + '. The shift has been applied to the draft.');
+    } else if (off.note) {
+        lines.push('Offset: ' + off.note);
+    }
+    for (const text of lines) {
+        const div = document.createElement('div');
+        div.className = 'muted';
+        div.textContent = text;
+        info.appendChild(div);
+    }
+    if (ex.degradedLines && ex.degradedLines.length) {
+        const head = document.createElement('div');
+        head.style.marginTop = '6px';
+        head.textContent = '⚠ Lines whose sweep could not be read (appearance timing only — check these first in the editor):';
+        info.appendChild(head);
+        for (const d of ex.degradedLines) {
+            const div = document.createElement('div');
+            div.className = 'muted';
+            div.textContent = 'Line ' + (d.lineIndex + 1) + ': “' + d.text + '” — ' + d.reason;
+            info.appendChild(div);
+        }
+    }
+    if (ex.unmatchedLines && ex.unmatchedLines.length) {
+        const div = document.createElement('div');
+        div.className = 'muted';
+        div.textContent = 'Lines never seen on screen (left untimed): ' + ex.unmatchedLines.map(i => i + 1).join(', ');
+        info.appendChild(div);
+    }
+}
+
+async function mode2Upload(slot, fileInput) {
+    const file = fileInput.files[0];
+    if (!file) return;
+    const form = new FormData();
+    form.append('slot', slot);
+    form.append('file', file);
+    const res = await fetch('api/jobs/' + encodeURIComponent(currentJobId) + '/mode2/upload', { method: 'POST', body: form });
+    if (!res.ok) { const j = await res.json().catch(() => ({})); alert(j.error || ('HTTP ' + res.status)); return; }
+    refreshJob();
+}
+
+$('m2AudioDownloadBtn').onclick = async () => {
+    await api('POST', 'api/jobs/' + encodeURIComponent(currentJobId) + '/mode2/source-url', { slot: 'audio', url: $('m2AudioUrl').value });
+    refreshJob();
+};
+$('m2TimingDownloadBtn').onclick = async () => {
+    await api('POST', 'api/jobs/' + encodeURIComponent(currentJobId) + '/mode2/source-url', { slot: 'timing', url: $('m2TimingUrl').value });
+    refreshJob();
+};
+$('m2AudioUploadBtn').onclick = () => mode2Upload('audio', $('m2AudioFile'));
+$('m2TimingUploadBtn').onclick = () => mode2Upload('timing', $('m2TimingFile'));
+$('m2SameSource').onchange = async () => {
+    try {
+        await api('POST', 'api/jobs/' + encodeURIComponent(currentJobId) + '/mode2/same-source', { same: $('m2SameSource').checked });
+    } catch (e) {
+        alert(e.message);
+    }
+    refreshJob();
+};
+$('m2ExtractBtn').onclick = async () => {
+    await api('POST', 'api/jobs/' + encodeURIComponent(currentJobId) + '/extract', {});
+    refreshJob();
+};
 
 $('jobCloseBtn').onclick = closeJob;
 $('jobDownloadBtn').onclick = async () => {
@@ -259,7 +354,7 @@ $('loginBtn').onclick = async () => {
 };
 $('loginPass').addEventListener('keydown', (e) => { if (e.key === 'Enter') $('loginBtn').click(); });
 $('logoutBtn').onclick = async () => { await api('POST', 'api/logout'); showLogin(); };
-$('newJobBtn').onclick = async () => { await api('POST', 'api/jobs', { mode: 1 }); loadJobs(); };
+$('newJobBtn').onclick = async () => { await api('POST', 'api/jobs', { mode: Number($('newJobMode').value) || 1 }); loadJobs(); };
 
 (async () => {
     try {

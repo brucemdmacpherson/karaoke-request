@@ -1,0 +1,390 @@
+// Mode 2 (Creator rebuild step 6): two-source jobs, timing
+// extraction via the OCR boundary with per-word sweep marks
+// and per-line appearance fallback, offset/drift measurement
+// by envelope cross-correlation, and the extraction draft's
+// handoff to the Sync Editor (draftSource 'extraction').
+// ffmpeg / tesseract / PCM decoding are faked at the same
+// boundaries the existing creator tests fake — no live
+// YouTube, no real OCR.
+'use strict';
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const test = require('node:test');
+
+const Extract = require('../creator-service/lib/extract.js');
+const Offset = require('../creator-service/lib/offset.js');
+const Creator = require('../creator-service/lib/creator.js');
+const { JobStore } = require('../creator-service/lib/jobs.js');
+const { Pipeline } = require('../creator-service/lib/pipeline.js');
+const { createCreatorServer } = require('../creator-service/server.js');
+
+// --- observation builders ------------------------------------
+// A karaoke video at 2 fps: each line appears, then the sweep
+// crosses its words one by one. sweptAt maps word index ->
+// the frame time it turns.
+function lineObs(text, appearT, sweptAt, colour) {
+    const words = text.split(' ');
+    const obs = [];
+    const times = [appearT];
+    for (const t of Object.values(sweptAt || {})) if (!times.includes(t)) times.push(t);
+    times.sort((a, b) => a - b);
+    for (const t of times) {
+        obs.push({
+            t,
+            lines: [{
+                text,
+                highlighted: Object.keys(sweptAt || {}).some(k => sweptAt[k] <= t),
+                words: words.map((w, i) => ({
+                    text: w,
+                    swept: sweptAt && sweptAt[i] !== undefined && sweptAt[i] <= t,
+                    colour: sweptAt && sweptAt[i] !== undefined && sweptAt[i] <= t ? colour : undefined
+                }))
+            }]
+        });
+    }
+    return obs;
+}
+
+function songObservations() {
+    return [
+        ...lineObs('Hello brave world', 10, { 0: 10.5, 1: 11, 2: 11.5 }),
+        ...lineObs('Second line sings', 14, { 0: 14.5, 1: 15, 2: 15.5 }),
+        // Third line: on screen, never swept (the fallback case).
+        { t: 20, lines: [{ text: 'Third quiet line', highlighted: false, words: [{ text: 'Third', swept: false }, { text: 'quiet', swept: false }, { text: 'line', swept: false }] }] },
+        { t: 21, lines: [{ text: 'Third quiet line', highlighted: false, words: [{ text: 'Third', swept: false }, { text: 'quiet', swept: false }, { text: 'line', swept: false }] }] },
+        { t: 22, lines: [{ text: 'Third quiet line', highlighted: false, words: [{ text: 'Third', swept: false }, { text: 'quiet', swept: false }, { text: 'line', swept: false }] }] }
+    ];
+}
+
+const LYRICS = '- - -\nHello brave world\nSecond line sings\nThird quiet line\nNever seen line';
+
+test('mode2 extract: sweep marks stamp per-word timings; the unswept line degrades and is flagged', () => {
+    const { session, report } = Extract.buildExtractionDraft(LYRICS, songObservations());
+    // Count-in line: excluded from matching, never timed, never "unmatched".
+    assert.equal(session.lines[0].words.every(w => w.start === null), true);
+    assert.equal(report.unmatchedLines.includes(0), false);
+    // Swept lines take their word starts from the sweep marks.
+    assert.deepEqual(session.lines[1].words.map(w => w.start), [10.5, 11, 11.5]);
+    assert.deepEqual(session.lines[2].words.map(w => w.start), [14.5, 15, 15.5]);
+    assert.ok(report.sweptLines.includes(1) && report.sweptLines.includes(2));
+    // The unswept line degrades to appearance timing, evenly
+    // interpolated across its window, and is FLAGGED.
+    const third = session.lines[3];
+    assert.equal(third.words[0].start, 20);
+    assert.ok(third.words[1].start > third.words[0].start && third.words[2].start > third.words[1].start);
+    assert.equal(report.degradedLines.length, 1);
+    assert.equal(report.degradedLines[0].lineIndex, 3);
+    assert.match(report.degradedLines[0].reason, /no sweep marks/);
+    // A line never seen on screen stays untimed and is reported.
+    assert.equal(session.lines[4].words.every(w => w.start === null), true);
+    assert.deepEqual(report.unmatchedLines, [4]);
+    assert.equal(report.usable, true);
+});
+
+test('mode2 extract: a video with no readable sweep at all still produces a draft', () => {
+    const obs = [
+        { t: 5, lines: [{ text: 'Hello brave world', highlighted: false, words: [] }] },
+        { t: 6, lines: [{ text: 'Hello brave world', highlighted: false, words: [] }] },
+        { t: 9, lines: [{ text: 'Second line sings', highlighted: false, words: [] }] },
+        { t: 10, lines: [{ text: 'Second line sings', highlighted: false, words: [] }] }
+    ];
+    const { session, report } = Extract.buildExtractionDraft('Hello brave world\nSecond line sings', obs);
+    assert.equal(report.matched.length, 2);
+    assert.equal(report.degradedLines.length, 2);
+    assert.equal(session.lines[0].words[0].start, 5);
+    assert.equal(session.lines[1].words[0].start, 9);
+});
+
+test('mode2 extract: partial sweep coverage degrades only that line', () => {
+    const obs = [
+        ...lineObs('Hello brave world', 10, { 0: 10.5 }), // 1 of 3 words swept
+        ...lineObs('Second line sings', 14, { 0: 14.5, 1: 15, 2: 15.5 })
+    ];
+    const { report } = Extract.buildExtractionDraft('Hello brave world\nSecond line sings', obs);
+    assert.deepEqual(report.degradedLines.map(d => d.lineIndex), [0]);
+    assert.match(report.degradedLines[0].reason, /only 1 of 3/);
+    assert.deepEqual(report.sweptLines, [1]);
+});
+
+test('mode2 extract: duet colour hint suggests singer tags only for blue/pink sweeps', () => {
+    assert.equal(Extract.suggestSingerTag([40, 90, 230]), 'singer1');
+    assert.equal(Extract.suggestSingerTag([240, 90, 170]), 'singer2');
+    assert.equal(Extract.suggestSingerTag([250, 220, 60]), null); // yellow sweep: no hint
+    assert.equal(Extract.suggestSingerTag([240, 240, 240]), null); // white: not saturated
+    const obs = lineObs('Hello brave world', 10, { 0: 10.5, 1: 11, 2: 11.5 }, [40, 90, 230]);
+    const { session } = Extract.buildExtractionDraft('Hello brave world', obs);
+    assert.equal(session.lines[0].singer, 'singer1');
+});
+
+test('mode2 colour: blend fraction, clustering and the swept-cluster vote on synthetic samples', () => {
+    const unswept = [240, 240, 240], swept = [250, 200, 40];
+    assert.equal(Extract.blendFraction(unswept, unswept, swept), 0);
+    assert.equal(Extract.blendFraction(swept, unswept, swept), 1);
+    assert.ok(Math.abs(Extract.blendFraction([245, 220, 140], unswept, swept) - 0.5) < 0.05);
+    // Samples: half near white, half near yellow.
+    const samples = [];
+    for (let i = 0; i < 10; i++) samples.push({ mean: [238 + i % 3, 238, 236], n: 20 });
+    for (let i = 0; i < 10; i++) samples.push({ mean: [248, 198 + i % 3, 42], n: 20 });
+    const centroids = Extract.clusterWordColours(samples);
+    assert.ok(centroids, 'two clusters found');
+    // Groups: each word starts white and ends yellow -> yellow is the sweep.
+    const groups = [
+        [{ mean: [240, 240, 240], n: 5 }, { mean: [244, 219, 141], n: 5 }, { mean: [250, 200, 40], n: 5 }],
+        [{ mean: [239, 241, 238], n: 5 }, { mean: [246, 215, 130], n: 5 }, { mean: [249, 201, 41], n: 5 }]
+    ];
+    const idx = Extract.pickSweptCluster(groups, centroids);
+    assert.ok(idx >= 0);
+    const c = centroids[idx];
+    assert.ok(c[0] > 240 && c[1] > 180 && c[1] < 215 && c[2] < 80, 'the yellow centroid is the sweep: ' + c);
+    // One colour only: no sweep to read.
+    assert.equal(Extract.clusterWordColours(samples.slice(0, 10).map(s => ({ mean: [240, 240, 240], n: 5 }))), null);
+});
+
+test('mode2 colour: wordColourInFrame reads the bright text pixels inside a box', () => {
+    const width = 8, height = 4;
+    const data = new Uint8Array(width * height * 3);
+    // Paint a 3x2 yellow block at (2,1) on a black frame.
+    for (let y = 1; y < 3; y++) for (let x = 2; x < 5; x++) {
+        const off = (y * width + x) * 3;
+        data[off] = 250; data[off + 1] = 200; data[off + 2] = 40;
+    }
+    const inside = Extract.wordColourInFrame({ data, width, height }, { x: 2, y: 1, w: 3, h: 2 });
+    assert.deepEqual(inside.mean, [250, 200, 40]);
+    assert.equal(inside.n, 6);
+    assert.equal(Extract.wordColourInFrame({ data, width, height }, { x: 6, y: 0, w: 2, h: 2 }), null);
+});
+
+test('mode2 ocr: parseTsvWords groups words into lines with boxes', () => {
+    const tsv = [
+        'level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext',
+        '5\t1\t1\t1\t1\t1\t10\t20\t40\t12\t95\tHello',
+        '5\t1\t1\t1\t1\t2\t55\t20\t45\t12\t93\tbrave',
+        '5\t1\t1\t1\t2\t1\t10\t40\t50\t12\t90\tSecond'
+    ].join('\n');
+    const lines = Extract.parseTsvWords(tsv);
+    assert.equal(lines.length, 2);
+    assert.equal(lines[0].text, 'Hello brave');
+    assert.equal(lines[0].words[1].box.x, 55);
+});
+
+// --- offset ---------------------------------------------------
+function pulseEnv(pulses, totalSec, hopSec = 0.05) {
+    const env = new Float32Array(Math.ceil(totalSec / hopSec));
+    for (const [t, amp] of pulses) {
+        const i = Math.round(t / hopSec);
+        // A distinctive burst shape so correlation has something to lock onto.
+        for (let k = 0; k < 6; k++) if (env[i + k] !== undefined) env[i + k] = amp * (1 - k * 0.12);
+    }
+    return env;
+}
+
+test('mode2 offset: a pure shift measures equal offsets at both anchors, no stretch', () => {
+    const hopSec = 0.05;
+    const shape = [[5, 1], [12, 0.7], [20, 0.9], [31, 0.6], [44, 1], [58, 0.8], [70, 0.65], [85, 0.95]];
+    const timing = pulseEnv(shape, 100, hopSec);
+    const audio = pulseEnv(shape.map(([t, a]) => [t + 2.3, a]), 100, hopSec);
+    const m = Offset.measureOffset({ timingEnv: timing, audioEnv: audio, hopSec, firstLineT: 5, lastLineT: 85 });
+    assert.ok(m, 'measured');
+    assert.ok(Math.abs(m.offsetFirst - 2.3) <= 0.1, 'offsetFirst ' + m.offsetFirst);
+    assert.ok(Math.abs(m.offsetLast - 2.3) <= 0.1, 'offsetLast ' + m.offsetLast);
+    assert.equal(m.stretchApplied, false);
+    assert.equal(m.b, 1);
+});
+
+test('mode2 offset: disagreeing anchors surface drift and the stretch maps timings', () => {
+    const hopSec = 0.05;
+    const shape = [[5, 1], [12, 0.7], [20, 0.9], [31, 0.6], [44, 1], [58, 0.8], [70, 0.65], [85, 0.95]];
+    // Audio source: timing * 1.02 + 1.0 (starts 1s late, runs 2% slow).
+    const audio = pulseEnv(shape.map(([t, a]) => [t * 1.02 + 1.0, a]), 110, hopSec);
+    const timing = pulseEnv(shape, 100, hopSec);
+    const m = Offset.measureOffset({ timingEnv: timing, audioEnv: audio, hopSec, firstLineT: 5, lastLineT: 85 });
+    assert.ok(m, 'measured');
+    assert.ok(Math.abs(m.offsetFirst - 1.1) <= 0.15, 'offsetFirst ' + m.offsetFirst);
+    assert.ok(Math.abs(m.offsetLast - 2.7) <= 0.15, 'offsetLast ' + m.offsetLast);
+    assert.ok(m.drift > Offset.DRIFT_THRESHOLD_S, 'drift surfaced: ' + m.drift);
+    assert.equal(m.stretchApplied, true);
+    assert.ok(Math.abs(m.b - 1.02) < 0.005, 'stretch factor ' + m.b);
+    // The map sends a timing-source stamp to its audio-source time.
+    const session = Creator.createWordSession('One line');
+    session.lines[0].words[0].start = 44; session.lines[0].words[0].end = 44.5;
+    Offset.applyTimeMap(session, m);
+    assert.ok(Math.abs(session.lines[0].words[0].start - (44 * 1.02 + 1.0)) <= 0.15, 'mapped ' + session.lines[0].words[0].start);
+});
+
+test('mode2 offset: silence measures nothing (the caller keeps timings unshifted)', () => {
+    const silent = new Float32Array(2000);
+    assert.equal(Offset.measureOffset({ timingEnv: silent, audioEnv: silent, hopSec: 0.05, firstLineT: 5, lastLineT: 50 }), null);
+});
+
+// --- pipeline end to end (fake boundaries) ---------------------
+function writeBin(dir, name, body) {
+    const p = path.join(dir, name);
+    fs.writeFileSync(p, '#!/bin/sh\n' + body + '\n', { mode: 0o755 });
+    return p;
+}
+
+function fakeBins(root) {
+    const binDir = path.join(root, 'fakebin');
+    fs.mkdirSync(binDir, { recursive: true });
+    const ffmpeg = writeBin(binDir, 'ffmpeg', 'for last; do :; done; prev=""; for a in "$@"; do if [ "$prev" = "-i" ]; then cp "$a" "$last"; fi; prev="$a"; done; exit 0');
+    const ffprobe = writeBin(binDir, 'ffprobe', 'for last; do :; done; case "$last" in *.mp4) echo video;; *) echo audio;; esac; exit 0');
+    return { ffmpeg, ffprobe, ytdlp: path.join(binDir, 'yt-dlp'), audioSeparator: '', demucs: '', venvPython: '' };
+}
+
+// Synthetic PCM: bursts at the given seconds (8 kHz mono).
+function pcmWithBursts(times, totalSec = 40) {
+    const rate = 8000;
+    const pcm = new Float32Array(Math.floor(totalSec * rate));
+    for (const t of times) {
+        const start = Math.floor(t * rate);
+        for (let i = 0; i < 2400 && start + i < pcm.length; i++) pcm[start + i] = 0.8 * (1 - i / 2400);
+    }
+    return pcm;
+}
+
+function fakeDecodePcm() {
+    // Timing audio bursts at the observed line starts; the
+    // audio source carries the same bursts 1.5 s later.
+    return async (file) => {
+        if (file.includes('timingsrc')) return pcmWithBursts([10.5, 14.5, 20.5, 25, 30, 35]);
+        return pcmWithBursts([12, 16, 22, 26.5, 31.5, 36.5]);
+    };
+}
+
+async function mode2Job(t, extraOpts) {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'creator-m2-'));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const store = new JobStore(path.join(root, 'jobs'));
+    const job = store.create({ mode: 2, artist: 'A', title: 'T' });
+    const pipeline = new Pipeline(Object.assign({
+        store, bins: fakeBins(root), venvDir: path.join(root, 'venv'),
+        modelDir: path.join(root, 'models'),
+        ocrBoundary: { sampleObservations: async () => songObservations() },
+        decodePcm: fakeDecodePcm()
+    }, extraOpts || {}));
+    return { root, store, job, pipeline };
+}
+
+async function upload(pipeline, store, job, slot, name, bytes) {
+    const p = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'm2up-')), name);
+    fs.writeFileSync(p, bytes);
+    await pipeline.acceptUploadSource(store.get(job.id), slot, { filename: name, path: p });
+}
+
+test('mode2 pipeline: two uploads + extraction produce an extraction draft with the offset applied', async (t) => {
+    const { store, job, pipeline } = await mode2Job(t);
+    await upload(pipeline, store, job, 'audio', 'song.mp3', 'audio bytes');
+    await upload(pipeline, store, job, 'timing', 'karaoke.mp4', 'video bytes');
+    let fresh = store.get(job.id);
+    assert.equal(fresh.mode2.audio.mp3, 'audiosrc.mp3');
+    assert.equal(fresh.mode2.timing.videoFile, 'timingsrc.mp4');
+    assert.equal(fresh.files.source, true, 'the audio source is the package audio (source.mp3)');
+    assert.ok(fs.existsSync(path.join(store.dir(job.id), 'source.mp3')));
+
+    fresh.lyrics = LYRICS;
+    store.save(fresh);
+    await pipeline.extract(store.get(job.id));
+    fresh = store.get(job.id);
+    assert.equal(fresh.status, 'extracted');
+    assert.equal(fresh.draftSource, 'extraction');
+    assert.ok(fresh.draft);
+    // Draft timings are in AUDIO-source time: the +1.5 s shift applied.
+    assert.ok(Math.abs(fresh.draft.lines[1].words[0].start - 12) <= 0.15, 'shifted start ' + fresh.draft.lines[1].words[0].start);
+    assert.equal(fresh.extractInfo.offset.measured, true);
+    assert.ok(Math.abs(fresh.extractInfo.offset.offsetFirst - 1.5) <= 0.15);
+    assert.equal(fresh.extractInfo.degradedLines.length, 1);
+    assert.equal(fresh.extractInfo.degradedLines[0].lineIndex, 3);
+});
+
+test('mode2 pipeline: pure rebrand links the timing source to the audio source', async (t) => {
+    const { store, job, pipeline } = await mode2Job(t);
+    // One uploaded karaoke video serves as both sources.
+    await upload(pipeline, store, job, 'audio', 'karaoke.mp4', 'video bytes');
+    pipeline.setSameSource(store.get(job.id), true);
+    let fresh = store.get(job.id);
+    assert.equal(fresh.mode2.sameSource, true);
+    assert.equal(fresh.mode2.timing.videoFile, 'audiosrc.mp4');
+    assert.equal(fresh.mode2.timing.linkedFromAudio, true);
+    fresh.lyrics = LYRICS;
+    store.save(fresh);
+    await pipeline.extract(store.get(job.id));
+    fresh = store.get(job.id);
+    assert.equal(fresh.status, 'extracted');
+    assert.equal(fresh.draftSource, 'extraction');
+    // Same audio on both sides: the measured offset is ~0.
+    assert.ok(Math.abs(fresh.extractInfo.offset.offsetFirst) <= 0.15, 'offset ' + fresh.extractInfo.offset.offsetFirst);
+});
+
+test('mode2 pipeline: extraction refuses honestly when a source is missing or has no video', async (t) => {
+    const { store, job, pipeline } = await mode2Job(t);
+    let fresh = store.get(job.id);
+    fresh.lyrics = LYRICS;
+    store.save(fresh);
+    await assert.rejects(() => pipeline.extract(store.get(job.id)), /no audio source/);
+    await upload(pipeline, store, job, 'audio', 'song.mp3', 'audio bytes');
+    // Timing source uploaded as audio-only: extraction must
+    // refuse with the no-video-stream message, not an ffmpeg error.
+    await upload(pipeline, store, job, 'timing', 'song.mp3', 'audio bytes');
+    await assert.rejects(() => pipeline.extract(store.get(job.id)), /no video stream/);
+    fresh = store.get(job.id);
+    assert.equal(fresh.stage.error.includes('no video stream'), true);
+});
+
+// --- editor handoff ---------------------------------------------
+function listen(server) {
+    return new Promise(r => server.listen(0, '127.0.0.1', () => r(server.address().port)));
+}
+
+async function call(base, method, p, body, cookie) {
+    const res = await fetch(base + p, {
+        method,
+        headers: Object.assign(body === undefined ? {} : { 'Content-Type': 'application/json' }, cookie ? { Cookie: cookie } : {}),
+        body: body === undefined ? undefined : JSON.stringify(body)
+    });
+    const text = await res.text();
+    let json = {};
+    try { json = JSON.parse(text); } catch (e) { /* text body */ }
+    return { status: res.status, json, text, cookie: res.headers.get('set-cookie') };
+}
+
+test('mode2 editor handoff: an extraction draft opens with Restore Extracted Sync', async (t) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'creator-m2-svc-'));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const svc = createCreatorServer({
+        dataDir: path.join(dir, 'data'),
+        jobsDir: path.join(dir, 'data', 'jobs'),
+        assetsDir: path.join(dir, 'data', 'assets'),
+        venvDir: path.join(dir, 'venv'),
+        modelDir: path.join(dir, 'data', 'models'),
+        ownerUsername: 'owner',
+        ownerPassword: 'creator-pw',
+        ownerConfigured: true,
+        karaokeBase: 'http://127.0.0.1:1',
+        karaokeUsername: '',
+        karaokePassword: '',
+        bridgeConfigured: false
+    });
+    const port = await listen(svc.server);
+    t.after(() => svc.server.close());
+    const base = 'http://127.0.0.1:' + port;
+    const login = await call(base, 'POST', '/api/login', { username: 'owner', password: 'creator-pw' });
+    assert.equal(login.status, 200);
+    const cookie = login.cookie.split(';')[0];
+
+    const job = svc.store.create({ mode: 2, artist: 'A', title: 'T' });
+    const { session } = Extract.buildExtractionDraft('Hello brave world', lineObs('Hello brave world', 10, { 0: 10.5, 1: 11, 2: 11.5 }));
+    job.draft = session;
+    job.timings = session;
+    job.draftSource = 'extraction';
+    job.extractInfo = { matched: 1, degradedLines: [], offset: { measured: true, offsetFirst: 1.5, offsetLast: 1.5, drift: 0, stretchApplied: false } };
+    svc.store.save(job);
+
+    const out = await call(base, 'GET', '/api/jobs/' + job.id + '/editor', undefined, cookie);
+    assert.equal(out.status, 200);
+    assert.equal(out.json.draftSource, 'extraction');
+    assert.equal(out.json.restoreLabel, 'Restore Extracted Sync');
+    assert.equal(out.json.draft.lines[0].words[0].start, 10.5);
+    assert.equal(out.json.hasStems, false, 'Mode 2 has no stems: the editor stem toggle stays absent');
+});

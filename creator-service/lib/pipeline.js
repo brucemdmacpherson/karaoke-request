@@ -12,6 +12,8 @@ const { spawn, spawnSync } = require('node:child_process');
 const Creator = require('./creator.js');
 const Tools = require('./tools.js');
 const Align = require('./align.js');
+const Extract = require('./extract.js');
+const Offset = require('./offset.js');
 
 function spawnCapture(bin, argv, { env, timeoutMs = 30 * 60 * 1000, onLine } = {}) {
     return new Promise((resolve, reject) => {
@@ -35,12 +37,17 @@ function spawnCapture(bin, argv, { env, timeoutMs = 30 * 60 * 1000, onLine } = {
 }
 
 class Pipeline {
-    constructor({ store, bins, venvDir, modelDir, alignRunnerPath }) {
+    constructor({ store, bins, venvDir, modelDir, alignRunnerPath, ocrBoundary, decodePcm }) {
         this.store = store;
-        this.bins = bins; // { ytdlp, ffmpeg, ffprobe, audioSeparator, demucs, venvPython }
+        this.bins = bins; // { ytdlp, ffmpeg, ffprobe, audioSeparator, demucs, venvPython, tesseract? }
         this.venvDir = venvDir;
         this.modelDir = modelDir;
         this.alignRunnerPath = alignRunnerPath || Align.RUNNER_PATH;
+        // Mode 2 boundaries, injectable for tests: the OCR
+        // boundary (frames + tesseract) and the PCM decoder
+        // the offset measurement runs on.
+        this.ocrBoundary = ocrBoundary || null;
+        this.decodePcm = decodePcm || null;
         this.registryCache = null;
         this.separationChain = Promise.resolve();
     }
@@ -74,31 +81,40 @@ class Pipeline {
     }
 
     // --- source ------------------------------------------------
+    // Download one YouTube link into a file prefix inside the
+    // job dir ('source' for Mode 1, 'audiosrc' / 'timingsrc'
+    // for Mode 2's two sources) and extract its audio to
+    // <prefix>.mp3. Returns { videoFile, meta }.
+    async downloadToPrefix(job, url, prefix) {
+        const dir = this.dir(job);
+        const log = this.stageLog(job);
+        if (!Creator.isYouTubeUrl(url)) throw new Error('That does not look like a YouTube link.');
+        let meta = null;
+        try {
+            const jsonOut = await spawnCapture(this.bins.ytdlp, ['--js-runtimes', 'node:' + process.execPath, '--dump-json', '--no-warnings', url], { timeoutMs: 120000 });
+            meta = JSON.parse(jsonOut.split('\n').filter(Boolean).pop());
+        } catch (e) { log('metadata probe failed (continuing): ' + e.message); }
+        await spawnCapture(this.bins.ytdlp, [
+            '--js-runtimes', 'node:' + process.execPath,
+            '-f', 'bv*+ba/b', '--no-warnings',
+            '-o', path.join(dir, prefix + '.%(ext)s'), url
+        ], { timeoutMs: 20 * 60 * 1000, onLine: log });
+        const video = this.pickVideoFile(dir, prefix);
+        if (!video) throw new Error('The download produced no media file.');
+        await this.extractAudio(job, video, prefix + '.mp3');
+        return { videoFile: video, meta };
+    }
+
     async download(job, url) {
         return this.runStage(job, 'download', async () => {
-            const dir = this.dir(job);
-            const log = this.stageLog(job);
-            if (!Creator.isYouTubeUrl(url)) throw new Error('That does not look like a YouTube link.');
-            let meta = null;
-            try {
-                const jsonOut = await spawnCapture(this.bins.ytdlp, ['--js-runtimes', 'node:' + process.execPath, '--dump-json', '--no-warnings', url], { timeoutMs: 120000 });
-                meta = JSON.parse(jsonOut.split('\n').filter(Boolean).pop());
-            } catch (e) { log('metadata probe failed (continuing): ' + e.message); }
+            const { videoFile, meta } = await this.downloadToPrefix(job, url, 'source');
             if (meta) {
                 const guess = Creator.guessFromVideoInfo(meta);
                 if (!job.artist && guess.artist) job.artist = guess.artist;
                 if (!job.title && guess.title) job.title = guess.title;
                 job.sourceMeta = { id: meta.id || null, durationSec: meta.duration || null, uploader: meta.uploader || null };
             }
-            await spawnCapture(this.bins.ytdlp, [
-                '--js-runtimes', 'node:' + process.execPath,
-                '-f', 'bv*+ba/b', '--no-warnings',
-                '-o', path.join(dir, 'source.%(ext)s'), url
-            ], { timeoutMs: 20 * 60 * 1000, onLine: log });
-            const video = this.pickVideoFile(dir);
-            if (!video) throw new Error('The download produced no media file.');
-            job.videoFile = video;
-            await this.extractAudio(job);
+            job.videoFile = videoFile;
             job.files = Object.assign({}, job.files, { source: true });
             job.status = 'sourced';
             this.store.save(job);
@@ -107,12 +123,13 @@ class Pipeline {
     }
 
     // The kept-video pick (PR #229's rule, ported): probe each
-    // source.* candidate with ffprobe; the first with a confirmed
-    // video stream wins; an unprobable candidate keeps the
-    // first-match fallback; all-audio-only means no video.
-    pickVideoFile(dir) {
+    // <prefix>.* candidate with ffprobe; the first with a
+    // confirmed video stream wins; an unprobable candidate
+    // keeps the first-match fallback; all-audio-only means no
+    // video.
+    pickVideoFile(dir, prefix = 'source') {
         const files = fs.readdirSync(dir)
-            .filter(f => f.startsWith('source.') && !/\.(mp3|json|part|ytdl|webp|jpg|png)$/i.test(f))
+            .filter(f => f.startsWith(prefix + '.') && !/\.(mp3|json|part|ytdl|webp|jpg|png)$/i.test(f))
             .sort();
         if (!files.length) return null;
         let fallback = null;
@@ -135,26 +152,36 @@ class Pipeline {
         }
     }
 
-    async extractAudio(job) {
+    async extractAudio(job, videoFile, outName = 'source.mp3') {
         const dir = this.dir(job);
-        const video = job.videoFile;
+        const video = videoFile || job.videoFile;
         if (!video) throw new Error('No source media to extract audio from.');
-        await spawnCapture(this.bins.ffmpeg, ['-y', '-v', 'error', '-i', path.join(dir, video), '-vn', '-codec:a', 'libmp3lame', '-b:a', '192k', path.join(dir, 'source.mp3')], { timeoutMs: 10 * 60 * 1000 });
+        await spawnCapture(this.bins.ffmpeg, ['-y', '-v', 'error', '-i', path.join(dir, video), '-vn', '-codec:a', 'libmp3lame', '-b:a', '192k', path.join(dir, outName)], { timeoutMs: 10 * 60 * 1000 });
+    }
+
+    // Receive one uploaded file under a prefix and extract its
+    // audio to <prefix>.mp3. Returns { file, hasVideo }.
+    async uploadToPrefix(job, file, prefix) {
+        const dir = this.dir(job);
+        const ext = path.extname(file.filename || '').toLowerCase() || '.bin';
+        const destName = prefix + ext;
+        const dest = path.join(dir, destName);
+        fs.renameSync(file.path, dest);
+        const hasVideo = this.probeHasVideo(dest);
+        if (hasVideo) {
+            await this.extractAudio(job, destName, prefix + '.mp3');
+        } else {
+            await spawnCapture(this.bins.ffmpeg, ['-y', '-v', 'error', '-i', dest, '-codec:a', 'libmp3lame', '-b:a', '192k', path.join(dir, prefix + '.mp3')], { timeoutMs: 10 * 60 * 1000 });
+        }
+        return { file: destName, hasVideo: !!hasVideo };
     }
 
     async acceptUpload(job, file) {
         return this.runStage(job, 'upload', async () => {
             const dir = this.dir(job);
-            const ext = path.extname(file.filename || '').toLowerCase() || '.bin';
-            const dest = path.join(dir, 'source' + ext);
-            fs.renameSync(file.path, dest);
-            job.videoFile = 'source' + ext;
-            const hasVideo = this.probeHasVideo(dest);
-            if (hasVideo) {
-                await this.extractAudio(job);
-            } else {
-                await spawnCapture(this.bins.ffmpeg, ['-y', '-v', 'error', '-i', dest, '-codec:a', 'libmp3lame', '-b:a', '192k', path.join(dir, 'source.mp3')], { timeoutMs: 10 * 60 * 1000 });
-            }
+            const { file: destName } = await this.uploadToPrefix(job, file, 'source');
+            job.videoFile = destName;
+            const dest = path.join(dir, destName);
             // Best-effort metadata prefill from the file's tags.
             try {
                 const r = spawnSync(this.bins.ffprobe, ['-v', 'error', '-show_entries', 'format_tags=artist,title', '-of', 'json', dest], { timeout: 15000, windowsHide: true });
@@ -275,6 +302,179 @@ class Pipeline {
             job.timings = session;
             job.alignInfo = { engine: 'ctc-forced-aligner', stamped: result.stamped, approximate: result.approximate, alignedAgainst: path.basename(vocalPath), at: new Date().toISOString() };
             job.status = 'aligned';
+            this.store.save(job);
+            return job;
+        });
+    }
+
+    // --- Mode 2: two sources + timing extraction -----------------
+    // A Mode 2 job carries mode2: { sameSource, audio, timing },
+    // each slot { kind: 'url'|'upload', url?, videoFile, mp3 }.
+    // The AUDIO slot's MP3 is the package audio: it is also
+    // copied to source.mp3, the name the editor, waveform and
+    // (later) packaging already read. The TIMING slot keeps its
+    // video (extraction samples its frames) and its own MP3
+    // (the offset measurement correlates against it). Pure
+    // rebrand = same source for both, via linkSameSource.
+    mode2Slot(job, slot) {
+        job.mode2 = job.mode2 || { sameSource: false, audio: null, timing: null };
+        return job.mode2[slot];
+    }
+
+    setSlot(job, slot, desc) {
+        job.mode2 = job.mode2 || { sameSource: false, audio: null, timing: null };
+        job.mode2[slot] = desc;
+        job.files = Object.assign({}, job.files, { [slot + 'Source']: true });
+        if (slot === 'audio') {
+            const dir = this.dir(job);
+            fs.copyFileSync(path.join(dir, desc.mp3), path.join(dir, 'source.mp3'));
+            job.files = Object.assign({}, job.files, { source: true });
+            job.videoFile = desc.videoFile;
+            job.status = 'sourced';
+        }
+        this.store.save(job);
+    }
+
+    async downloadSource(job, slot, url) {
+        if (slot !== 'audio' && slot !== 'timing') throw new Error('Unknown Mode 2 source slot: ' + slot);
+        return this.runStage(job, 'download-' + slot, async () => {
+            if (slot === 'timing' && job.mode2 && job.mode2.sameSource) {
+                this.linkSameSource(job);
+                return job;
+            }
+            const prefix = slot === 'audio' ? 'audiosrc' : 'timingsrc';
+            const { videoFile, meta } = await this.downloadToPrefix(job, url, prefix);
+            if (slot === 'audio' && meta) {
+                const guess = Creator.guessFromVideoInfo(meta);
+                if (!job.artist && guess.artist) job.artist = guess.artist;
+                if (!job.title && guess.title) job.title = guess.title;
+                job.sourceMeta = { id: meta.id || null, durationSec: meta.duration || null, uploader: meta.uploader || null };
+            }
+            this.setSlot(job, slot, {
+                kind: 'url', url, videoFile, mp3: prefix + '.mp3',
+                meta: meta ? { id: meta.id || null, durationSec: meta.duration || null } : null
+            });
+            return job;
+        });
+    }
+
+    async acceptUploadSource(job, slot, file) {
+        if (slot !== 'audio' && slot !== 'timing') throw new Error('Unknown Mode 2 source slot: ' + slot);
+        return this.runStage(job, 'upload-' + slot, async () => {
+            const prefix = slot === 'audio' ? 'audiosrc' : 'timingsrc';
+            const { file: destName } = await this.uploadToPrefix(job, file, prefix);
+            this.setSlot(job, slot, { kind: 'upload', videoFile: destName, mp3: prefix + '.mp3', meta: null });
+            return job;
+        });
+    }
+
+    // Pure rebrand: the timing source IS the audio source.
+    linkSameSource(job) {
+        const audio = this.mode2Slot(job, 'audio');
+        if (!audio || !audio.mp3) throw new Error('Set the audio source first: the timing source links to it.');
+        job.mode2.sameSource = true;
+        job.mode2.timing = Object.assign({}, audio, { linkedFromAudio: true });
+        job.files = Object.assign({}, job.files, { timingSource: true });
+        this.store.save(job);
+        return job;
+    }
+
+    setSameSource(job, same) {
+        job.mode2 = job.mode2 || { sameSource: false, audio: null, timing: null };
+        job.mode2.sameSource = !!same;
+        if (same) return this.linkSameSource(job);
+        job.mode2.timing = null;
+        this.store.save(job);
+        return job;
+    }
+
+    getOcrBoundary() {
+        if (this.ocrBoundary) return this.ocrBoundary;
+        this.ocrBoundary = Extract.createOcrBoundary({
+            ffmpeg: this.bins.ffmpeg,
+            ffprobe: this.bins.ffprobe,
+            tesseract: this.bins.tesseract || 'tesseract'
+        });
+        return this.ocrBoundary;
+    }
+
+    pcmDecoder() {
+        if (this.decodePcm) return this.decodePcm;
+        return (file) => Offset.decodeMonoPcm(this.bins.ffmpeg, file);
+    }
+
+    // Timing extraction: OCR the timing source's on-screen
+    // lyrics (with per-word sweep marks), match them to the
+    // known lyrics, measure the offset/drift against the audio
+    // source, and store the shifted result as the job's draft
+    // with draftSource 'extraction' so the Sync Editor opens
+    // it with Restore Extracted Sync. No separation exists in
+    // this mode. A failed offset measurement never blocks the
+    // draft: it lands unshifted and the job says so.
+    async extract(job) {
+        return this.runStage(job, 'extract', async () => {
+            const dir = this.dir(job);
+            const log = this.stageLog(job);
+            const lyrics = String(job.lyrics || '').trim();
+            if (!lyrics) throw new Error('Lyrics are required before extraction: every timing path times known lines.');
+            if (job.mode2 && job.mode2.sameSource && !this.mode2Slot(job, 'timing')) this.linkSameSource(job);
+            const timing = this.mode2Slot(job, 'timing');
+            const audio = this.mode2Slot(job, 'audio');
+            if (!audio || !audio.mp3) throw new Error('The job has no audio source yet.');
+            if (!timing || !timing.videoFile) throw new Error('The job has no timing source yet.');
+            const timingVideo = path.join(dir, timing.videoFile);
+            if (!fs.existsSync(timingVideo)) throw new Error('The timing source video file is missing.');
+            // The PR #229 lesson: the file sampled must be
+            // verified to carry a video stream before ffmpeg
+            // frame sampling is attempted on it.
+            if (this.probeHasVideo(timingVideo) === false) {
+                throw new Error('The timing source has no video stream to read on-screen lyrics from (it probed as audio-only).');
+            }
+            const observations = await this.getOcrBoundary().sampleObservations(timingVideo, { workDir: dir });
+            log('sampled ' + observations.length + ' frames from the timing source');
+            const { session, report } = Extract.buildExtractionDraft(lyrics, observations);
+            log('matched ' + report.matched.length + ' lines (' + report.sweptLines.length + ' with per-word sweep, ' + report.degradedLines.length + ' degraded to appearance timing)');
+
+            let offsetInfo = { measured: false, note: 'Offset was not measured.' };
+            if (report.matched.length) {
+                try {
+                    const decode = this.pcmDecoder();
+                    const hopSec = 0.05;
+                    const timingPcm = await decode(path.join(dir, timing.mp3));
+                    const audioPcm = await decode(path.join(dir, audio.mp3));
+                    const measured = Offset.measureOffset({
+                        timingEnv: Offset.envelopeFromSamples(timingPcm, 8000, hopSec),
+                        audioEnv: Offset.envelopeFromSamples(audioPcm, 8000, hopSec),
+                        hopSec,
+                        firstLineT: report.matched[0].t,
+                        lastLineT: report.matched[report.matched.length - 1].t
+                    });
+                    if (measured) {
+                        Offset.applyTimeMap(session, measured);
+                        offsetInfo = Object.assign({ measured: true }, measured);
+                        log('offset measured: ' + measured.offsetFirst + ' s at the first line, ' + measured.offsetLast + ' s at the last' + (measured.stretchApplied ? ' (drift ' + measured.drift + ' s: linear stretch applied)' : ''));
+                    } else {
+                        offsetInfo = { measured: false, note: 'The two audios did not correlate well enough to measure an offset; timings are unshifted.' };
+                        log(offsetInfo.note);
+                    }
+                } catch (e) {
+                    offsetInfo = { measured: false, note: 'Offset measurement failed (' + e.message + '); timings are unshifted.' };
+                    log(offsetInfo.note);
+                }
+            }
+            job.draft = session;
+            job.draftSource = 'extraction';
+            job.timings = session;
+            job.extractInfo = {
+                at: new Date().toISOString(),
+                matched: report.matched.length,
+                sweptLines: report.sweptLines,
+                degradedLines: report.degradedLines,
+                unmatchedLines: report.unmatchedLines,
+                unmatchedOcr: report.unmatchedOcr,
+                offset: offsetInfo
+            };
+            job.status = 'extracted';
             this.store.save(job);
             return job;
         });
