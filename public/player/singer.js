@@ -230,16 +230,6 @@
         if (!s) return;
         settings = s;
         applyTickerSize();
-        var bar = $('messageBar');
-        var msg = [];
-        if (s.showName) msg.push(s.showName);
-        if (s.announcement) msg.push(s.announcement);
-        if (msg.length) {
-            bar.textContent = msg.join(' - ');
-            bar.style.display = 'block';
-        } else {
-            bar.style.display = 'none';
-        }
         updateTicker();
         // The operator just saved or cleared a media file; re-read
         // IndexedDB so the background/logo update live.

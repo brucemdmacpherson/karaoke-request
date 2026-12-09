@@ -1360,8 +1360,6 @@ setInterval(() => {
 // --- settings --------------------------------------------------------------
 const DEFAULT_SETTINGS = {
     placement: 'bottom',
-    showName: '',
-    announcement: '',
     tickerEnabled: false,
     tickerText: '',
     tickerIncludeNext: true,
@@ -1538,8 +1536,6 @@ function applySettingsToUI() {
     if (!s) return;
     const set = (id, v) => { const el = $(id); if (el) el.value = v; };
     const setChecked = (id, v) => { const el = $(id); if (el) el.checked = !!v; };
-    set('showNameInput', s.showName);
-    set('announcementInput', s.announcement);
     setChecked('tickerEnabledChk', s.tickerEnabled);
     set('tickerTextInput', s.tickerText);
     setChecked('tickerIncludeNextChk', s.tickerIncludeNext);
@@ -10776,8 +10772,6 @@ function wireUI() {
         dropZone.classList.remove('over');
         await loadManualFiles(ev.dataTransfer.files);
     });
-    bindSetting('showNameInput', 'showName');
-    bindSetting('announcementInput', 'announcement');
     bindSetting('tickerEnabledChk', 'tickerEnabled', el => el.checked);
     bindSetting('tickerTextInput', 'tickerText');
     bindSetting('tickerIncludeNextChk', 'tickerIncludeNext', el => el.checked);
