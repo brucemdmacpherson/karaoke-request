@@ -56,6 +56,7 @@ function createCreatorServer(config) {
         alignRunnerPath: config.alignRunnerPath || undefined,
         bins: {
             ytdlp: binInVenv('yt-dlp', 'yt-dlp'),
+            tesseract: config.tesseractBin || 'tesseract',
             ffmpeg: config.ffmpegBin || 'ffmpeg',
             ffprobe: config.ffprobeBin || 'ffprobe',
             audioSeparator: binInVenv('audio-separator', 'audio-separator'),
@@ -348,7 +349,7 @@ function createCreatorServer(config) {
             // Mode 1 pipeline stages. Long stages run async: the
             // route answers 202 and the job's stage field carries
             // progress + the log tail for the page to poll.
-            const stageMatch = /^\/api\/jobs\/([A-Za-z0-9-]+)\/(source-url|upload|lyrics|lyrics\/fetch|separate|align|file\/[a-z]+)$/.exec(p);
+            const stageMatch = /^\/api\/jobs\/([A-Za-z0-9-]+)\/(source-url|upload|lyrics|lyrics\/fetch|separate|align|mode2\/source-url|mode2\/upload|mode2\/same-source|extract|file\/[a-z]+)$/.exec(p);
             if (stageMatch) {
                 const job = store.get(stageMatch[1]);
                 if (!job) return sendJson(res, 404, { error: 'No such job' });
@@ -388,9 +389,38 @@ function createCreatorServer(config) {
                 if (action === 'align' && req.method === 'POST') {
                     return runAsync(() => pipeline.align(job));
                 }
+                // Mode 2 (step 6): two sources, each a YouTube
+                // link or an uploaded file, then timing
+                // extraction. same-source expresses the pure
+                // rebrand (timing source = audio source).
+                if (action === 'mode2/source-url' && req.method === 'POST') {
+                    const body = await readJson(req);
+                    if (!body.url) return sendJson(res, 400, { error: 'A url is required.' });
+                    if (body.slot !== 'audio' && body.slot !== 'timing') return sendJson(res, 400, { error: 'slot must be "audio" or "timing".' });
+                    return runAsync(() => pipeline.downloadSource(job, body.slot, String(body.url)));
+                }
+                if (action === 'mode2/upload' && req.method === 'POST') {
+                    const { file, fields } = await parseMultipart(req, store.dir(job.id));
+                    if (!file) return sendJson(res, 400, { error: 'No file was uploaded.' });
+                    const slot = String(fields.slot || '');
+                    if (slot !== 'audio' && slot !== 'timing') return sendJson(res, 400, { error: 'slot must be "audio" or "timing".' });
+                    return runAsync(() => pipeline.acceptUploadSource(job, slot, file));
+                }
+                if (action === 'mode2/same-source' && req.method === 'POST') {
+                    const body = await readJson(req);
+                    try {
+                        pipeline.setSameSource(job, !!body.same);
+                    } catch (e) {
+                        return sendJson(res, 400, { error: e.message });
+                    }
+                    return sendJson(res, 200, { job: store.get(job.id) });
+                }
+                if (action === 'extract' && req.method === 'POST') {
+                    return runAsync(() => pipeline.extract(job));
+                }
                 if (action.startsWith('file/') && req.method === 'GET') {
                     const kind = action.slice(5);
-                    const names = { source: 'source.mp3', instrumental: 'instrumental.mp3', vocals: 'vocals.mp3' };
+                    const names = { source: 'source.mp3', instrumental: 'instrumental.mp3', vocals: 'vocals.mp3', timing: 'timingsrc.mp3' };
                     if (!names[kind]) return sendJson(res, 404, { error: 'Unknown file kind' });
                     const filePath = path.join(store.dir(job.id), names[kind]);
                     if (!fs.existsSync(filePath)) return sendJson(res, 404, { error: 'That file does not exist yet for this job.' });
