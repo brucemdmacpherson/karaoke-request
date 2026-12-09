@@ -187,6 +187,7 @@ function setFolderStatus(text) { $('folderLine').textContent = text; }
 
 // --- audio ---------------------------------------------------------------
 const AudioDeviceLib = window.KaraokeAudioDevice || null;
+const PermissionsLib = window.KaraokePermissions || null;
 
 // The saved karaoke output device ('' = the system default).
 // A global setting: one machine's hardware, persisted with
@@ -345,6 +346,7 @@ function paintOutputDeviceUI() {
             ? 'Karaoke tracks only; filler music keeps its own output. The device\'s latency is folded into the lyric sync automatically.'
             : 'This browser cannot choose an output device, so karaoke tracks use the system default output.';
     }
+    updateDeviceUnlockUI();
 }
 
 // Route the karaoke context to the saved device (or back to
@@ -412,6 +414,213 @@ async function handleOutputDeviceChange() {
     await refreshOutputDeviceList();
     await applyKaraokeOutputDevice('device change');
     paintOutputDeviceUI();
+    paintPermissionsPanel();
+}
+
+// --- permissions (Dec 9, 2026) -------------------------------------------
+// Bruce's directive: "we need to code all the permissions
+// we're using to ask for permission." The audit (see
+// lib/permissions.js) found four permission-gated
+// capabilities in the player: the microphone (never
+// recorded; Chrome unlocks the audio OUTPUT device list
+// only for a page allowed to use it), audio output
+// selection itself, and the two File System Access folder
+// handles (karaoke drive, filler folder). The Settings
+// panel lists all four with their state and their ask.
+//
+// The live bug this fixes first (Dec 9, 2026): the Output
+// device dropdown showed only "System default" on Bruce's
+// machine, which has eight outputs, because the page had
+// never held microphone permission and Chrome therefore
+// handed enumerateDevices nothing but the default entry.
+// The unlock below asks, with the explanation shown in the
+// page first, stops the mic the moment the list is read,
+// and re-lists: the devices then arrive WITH their names
+// ("Realtek USB2.0 Audio"), which also retires the "Output
+// N" placeholder naming from the Dec 8 build.
+
+let micPermissionState = 'unknown'; // granted | prompt | denied | unsupported | unknown
+let micPermissionWatchAttached = false;
+let permissionRowsCache = [];
+let deviceUnlockBoxOpen = false;
+
+async function refreshMicPermissionState() {
+    if (typeof navigator === 'undefined' || !navigator.mediaDevices ||
+        typeof navigator.mediaDevices.getUserMedia !== 'function') {
+        micPermissionState = 'unsupported';
+        return micPermissionState;
+    }
+    try {
+        if (navigator.permissions && typeof navigator.permissions.query === 'function') {
+            const st = await navigator.permissions.query({ name: 'microphone' });
+            if (st && typeof st.state === 'string') {
+                micPermissionState = st.state;
+                if (!micPermissionWatchAttached && typeof st.addEventListener === 'function') {
+                    micPermissionWatchAttached = true;
+                    st.addEventListener('change', () => {
+                        micPermissionState = st.state;
+                        updateDeviceUnlockUI();
+                        paintPermissionsPanel();
+                    });
+                }
+            }
+        }
+    } catch (e) { /* no queryable state: stays unknown until an ask answers it */ }
+    return micPermissionState;
+}
+
+// The device list is locked when the browser can route
+// audio and enumerate, the last enumeration still holds
+// nothing beyond the default, and the microphone has not
+// been allowed: exactly the state where the dropdown can
+// only offer "System default" and the unlock can help.
+function deviceListLocked() {
+    return karaokeOutputSupported() && karaokeDeviceList.length === 0 && micPermissionState !== 'granted';
+}
+
+function updateDeviceUnlockUI() {
+    const btn = $('showAudioDevicesBtn');
+    if (!btn) return;
+    btn.style.display = (deviceListLocked() && !deviceUnlockBoxOpen) ? '' : 'none';
+}
+
+function beginDeviceUnlock() {
+    const box = $('deviceUnlockBox');
+    if (!box) return;
+    const text = $('deviceUnlockText');
+    if (text && PermissionsLib) text.textContent = PermissionsLib.MIC_UNLOCK_EXPLANATION;
+    const status = $('deviceUnlockStatus');
+    if (status) status.textContent = '';
+    deviceUnlockBoxOpen = true;
+    box.style.display = '';
+    updateDeviceUnlockUI();
+}
+
+function cancelDeviceUnlock() {
+    deviceUnlockBoxOpen = false;
+    const box = $('deviceUnlockBox');
+    if (box) box.style.display = 'none';
+    updateDeviceUnlockUI();
+}
+
+// The ask itself: getUserMedia purely to unlock the
+// device list, every track stopped the moment the call
+// returns, then a fresh enumeration. Denial is a state,
+// not an error: the in-page status says the list stays
+// limited and the Permissions panel is the retry path
+// (and a blocked grant can only be lifted in the
+// browser's site settings).
+async function requestMicForDeviceList() {
+    cancelDeviceUnlock();
+    if (typeof navigator === 'undefined' || !navigator.mediaDevices ||
+        typeof navigator.mediaDevices.getUserMedia !== 'function') {
+        micPermissionState = 'unsupported';
+        loadLog('audio device list unlock unavailable', 'this browser cannot ask for the microphone, so the audio output list stays limited to System default');
+        paintPermissionsPanel();
+        return false;
+    }
+    let stream = null;
+    try {
+        stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    } catch (e) {
+        micPermissionState = 'denied';
+        loadLog('audio device list unlock denied', 'microphone access was not allowed, so the audio output list stays limited to System default; allow the microphone for this site to see every output device');
+        deviceUnlockBoxOpen = true;
+        const box = $('deviceUnlockBox');
+        if (box) box.style.display = '';
+        const status = $('deviceUnlockStatus');
+        if (status) status.textContent = 'The microphone was not allowed, so the device list is still limited to System default. You can try again here, or allow it later from the Permissions list in Settings.';
+        updateDeviceUnlockUI();
+        paintPermissionsPanel();
+        return false;
+    }
+    if (stream && typeof stream.getTracks === 'function') {
+        for (const t of stream.getTracks()) { try { t.stop(); } catch (e) {} }
+    }
+    micPermissionState = 'granted';
+    await refreshOutputDeviceList();
+    loadLog('audio device list unlocked', 'the microphone was allowed and switched straight back off; Chrome now lists ' + karaokeDeviceList.length + ' audio output device(s) for the dropdown');
+    updateDeviceUnlockUI();
+    paintPermissionsPanel();
+    return true;
+}
+
+// The panel's states, collected fresh at every paint:
+// the microphone from the Permissions API, the output
+// routing from support (plus the speaker-selection query
+// where the browser answers it), and each folder from its
+// retained handle (no handle: not picked yet).
+async function collectPermissionStates() {
+    await refreshMicPermissionState();
+    let outputState = 'unsupported';
+    if (karaokeOutputSupported()) {
+        outputState = 'granted';
+        try {
+            if (typeof navigator !== 'undefined' && navigator.permissions &&
+                typeof navigator.permissions.query === 'function') {
+                const st = await navigator.permissions.query({ name: 'speaker-selection' });
+                if (st && typeof st.state === 'string') outputState = st.state;
+            }
+        } catch (e) { /* browsers without the name: support is the state */ }
+    }
+    let karaokeState = 'not-set';
+    if (rootHandle) {
+        try { karaokeState = await rootHandle.queryPermission({ mode: 'read' }); }
+        catch (e) { karaokeState = 'unknown'; }
+    }
+    let fillerState = 'not-set';
+    if (fillerHandle) {
+        try { fillerState = await fillerHandle.queryPermission({ mode: 'read' }); }
+        catch (e) { fillerState = 'unknown'; }
+    }
+    return { microphone: micPermissionState, output: outputState, karaokeFolder: karaokeState, fillerFolder: fillerState };
+}
+
+async function paintPermissionsPanel() {
+    try {
+        const host = $('permissionsList');
+        if (!host || !PermissionsLib) return permissionRowsCache;
+        const rows = PermissionsLib.buildRows(await collectPermissionStates());
+        permissionRowsCache = rows;
+        host.innerHTML = '';
+        for (const row of rows) {
+            const div = document.createElement('div');
+            div.className = 'field';
+            const label = document.createElement('label');
+            label.textContent = row.title + ' — ' + row.stateLabel;
+            div.appendChild(label);
+            const p = document.createElement('p');
+            p.className = 'hint';
+            p.textContent = row.purpose;
+            div.appendChild(p);
+            if (row.canAsk) {
+                const b = document.createElement('button');
+                b.type = 'button';
+                b.textContent = row.askLabel;
+                b.setAttribute('data-perm-ask', row.id);
+                div.appendChild(b);
+            }
+            host.appendChild(div);
+        }
+        return rows;
+    } catch (e) {
+        return permissionRowsCache;
+    }
+}
+
+// One entry point for the panel's Allow buttons: each ask
+// runs the flow that already exists for that permission
+// (the unlock above, the folders' pick/reconnect flows),
+// then the panel repaints with the new state.
+async function askPermission(id) {
+    if (id === 'microphone') {
+        await requestMicForDeviceList();
+    } else if (id === 'karaoke-folder') {
+        if (rootHandle) await reconnectFolder(); else await pickFolder();
+    } else if (id === 'filler-folder') {
+        if (fillerHandle) await reconnectFillerFolder(); else await pickFillerFolder();
+    }
+    return paintPermissionsPanel();
 }
 
 // --- fades (v3.9.12) ---------------------------------------------------------
@@ -1994,6 +2203,10 @@ function applySettingsToUI() {
     // saved choice and the last enumeration (refreshed at boot
     // and on devicechange).
     paintOutputDeviceUI();
+    // Dec 9, 2026: the Permissions panel paints with the
+    // rest of the settings (its states are collected fresh
+    // on every paint).
+    paintPermissionsPanel();
     updateSyncUI();
     updateTrackVolumeUI();
     updateFillerToggleBtn();
@@ -11406,6 +11619,24 @@ function wireUI() {
     if (trackSyncResetBtn) trackSyncResetBtn.addEventListener('click', () => { setTrackSyncOffsetMs(0); });
     const outputDeviceSel = $('karaokeOutputDeviceSel');
     if (outputDeviceSel) outputDeviceSel.addEventListener('change', () => { setKaraokeOutputDevice(outputDeviceSel.value); });
+    // Dec 9, 2026: the device-list unlock. Going to pick a
+    // device while the list is still locked surfaces the
+    // in-page explanation; the buttons run or dismiss the
+    // ask, and the Permissions panel's Allow buttons route
+    // through askPermission.
+    if (outputDeviceSel) outputDeviceSel.addEventListener('focus', () => { if (deviceListLocked()) beginDeviceUnlock(); });
+    const showAudioDevicesBtn = $('showAudioDevicesBtn');
+    if (showAudioDevicesBtn) showAudioDevicesBtn.addEventListener('click', () => { beginDeviceUnlock(); });
+    const deviceUnlockContinueBtn = $('deviceUnlockContinueBtn');
+    if (deviceUnlockContinueBtn) deviceUnlockContinueBtn.addEventListener('click', () => { requestMicForDeviceList(); });
+    const deviceUnlockCancelBtn = $('deviceUnlockCancelBtn');
+    if (deviceUnlockCancelBtn) deviceUnlockCancelBtn.addEventListener('click', () => { cancelDeviceUnlock(); });
+    const permissionsList = $('permissionsList');
+    if (permissionsList) permissionsList.addEventListener('click', (ev) => {
+        const t = ev && ev.target;
+        const b = t && typeof t.closest === 'function' ? t.closest('[data-perm-ask]') : null;
+        if (b) askPermission(b.getAttribute('data-perm-ask'));
+    });
     const systemSyncSlider = $('systemSyncSlider');
     if (systemSyncSlider) systemSyncSlider.addEventListener('input', () => { setSystemSyncOffsetMs(Number(systemSyncSlider.value)); });
     const systemSyncResetBtn = $('systemSyncResetBtn');
@@ -11985,6 +12216,10 @@ async function init() {
     // applied when the context is built (warm-up) and at
     // construction, before the first track can play.
     refreshOutputDeviceList();
+    // Dec 9, 2026: learn the microphone permission state at
+    // boot (it decides whether the device list starts locked)
+    // and paint the Permissions panel with it.
+    refreshMicPermissionState().then(() => { updateDeviceUnlockUI(); paintPermissionsPanel(); }).catch(() => {});
     if (typeof navigator !== 'undefined' && navigator.mediaDevices && typeof navigator.mediaDevices.addEventListener === 'function') {
         navigator.mediaDevices.addEventListener('devicechange', () => { handleOutputDeviceChange().catch(() => {}); });
     }
@@ -12154,6 +12389,16 @@ async function init() {
             handleChange: handleOutputDeviceChange, refreshLatency: refreshKaraokeDeviceLatency,
             getLatencyMs: () => karaokeDeviceLatencyMs, getSavedId: savedKaraokeOutputDeviceId,
             getList: () => karaokeDeviceList.slice(), getContext: () => audioCtx
+        },
+        // Dec 9, 2026: the permissions surface (the device
+        // list unlock and the Settings panel).
+        permissions: {
+            collectStates: collectPermissionStates, paintPanel: paintPermissionsPanel,
+            ask: askPermission, unlock: requestMicForDeviceList,
+            beginUnlock: beginDeviceUnlock, cancelUnlock: cancelDeviceUnlock,
+            refreshMicState: refreshMicPermissionState,
+            getMicState: () => micPermissionState, getRows: () => permissionRowsCache,
+            deviceListLocked
         },
         // Tempo + key auto-detection (lib/analysis.js).
         analysis: { analyse: (buf) => AnalysisLib ? AnalysisLib.analyse(buf) : null, maybeAnalyseTrack, setManualBpm, setManualKey, setManualAudioEnd, clearManualAudioEnd, trackHasBpm, trackHasKey },
