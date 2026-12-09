@@ -21,6 +21,7 @@ const crypto = require('node:crypto');
 const { loadConfig } = require('./lib/env.js');
 const { JobStore } = require('./lib/jobs.js');
 const { KaraokeBridge } = require('./lib/bridge.js');
+const Tools = require('./lib/tools.js');
 
 const SERVICE_DIR = __dirname;
 const pkg = JSON.parse(fs.readFileSync(path.join(SERVICE_DIR, 'package.json'), 'utf8'));
@@ -35,6 +36,20 @@ function createCreatorServer(config) {
     });
     const sessions = new Map(); // token -> { username, expiresAt }
     const SESSION_MS = 12 * 60 * 60 * 1000;
+    const probes = Tools.makeProbes(config.pythonBin || 'python3');
+    const installRunner = new Tools.InstallRunner({ venvDir: config.venvDir, pythonBin: config.pythonBin || 'python3' });
+
+    function toolsReport() {
+        const info = Tools.systemInfo(config.dataDir);
+        const probed = Tools.probeTools({ venvDir: config.venvDir, probes });
+        return {
+            tools: probed.tools,
+            venv: probed.venv,
+            system: info,
+            requirements: Tools.checkRequirements(info),
+            plan: Tools.buildInstallPlan(probed)
+        };
+    }
 
     const passwordDigest = config.ownerConfigured
         ? crypto.createHash('sha256').update(String(config.ownerPassword)).digest()
@@ -125,6 +140,25 @@ function createCreatorServer(config) {
             }
             if (p === '/api/me') return sendJson(res, 200, { username: session.username, version: pkg.version });
             if (p === '/api/bridge/status') return sendJson(res, 200, await bridge.status());
+
+            if (p === '/api/tools' && req.method === 'GET') return sendJson(res, 200, toolsReport());
+            if (p === '/api/tools/install' && req.method === 'GET') return sendJson(res, 200, { install: installRunner.view() });
+            if (p === '/api/tools/install' && req.method === 'POST') {
+                const report = toolsReport();
+                if (!report.requirements.ok) {
+                    return sendJson(res, 400, { error: 'This machine is below the Creator minimum requirements: ' + report.requirements.unmet.join('; ') + '. Nothing was installed.' });
+                }
+                if (report.plan.blocked) {
+                    return sendJson(res, 200, { install: null, manual: report.plan.manual });
+                }
+                if (!report.plan.steps.length) {
+                    return sendJson(res, 200, { install: null, manual: report.plan.manual, note: 'Every Python tool is already installed.' });
+                }
+                if (!installRunner.start(report.plan)) {
+                    return sendJson(res, 409, { error: 'A tool install is already running.' });
+                }
+                return sendJson(res, 202, { install: installRunner.view() });
+            }
 
             if (p === '/api/jobs' && req.method === 'GET') return sendJson(res, 200, { jobs: store.list() });
             if (p === '/api/jobs' && req.method === 'POST') {
