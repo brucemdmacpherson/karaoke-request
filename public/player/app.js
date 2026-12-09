@@ -186,9 +186,38 @@ function askPlayerConfirm(message) {
 function setFolderStatus(text) { $('folderLine').textContent = text; }
 
 // --- audio ---------------------------------------------------------------
+const AudioDeviceLib = window.KaraokeAudioDevice || null;
+
+// The saved karaoke output device ('' = the system default).
+// A global setting: one machine's hardware, persisted with
+// the other machine-level settings (see DEFAULT_SETTINGS).
+function savedKaraokeOutputDeviceId() {
+    const v = state.settings && state.settings.karaokeOutputDeviceId;
+    return typeof v === 'string' ? v : '';
+}
+
+// The karaoke context, created FOR the saved output device
+// (Dec 8, 2026): when a device is chosen, the context is
+// constructed with that sink (the AudioContext sinkId
+// option), so the context's sample rate is the device's own
+// rate and decoded buffers are resampled once, by the
+// decoder, to that rate; nothing downstream re-resamples,
+// which is what colored the audio on the USB path. The plain
+// construction is the fallback when the browser does not know
+// the option or rejects it; applyKaraokeOutputDevice then
+// aligns the sink on the built context where it can.
+function createKaraokeAudioContext() {
+    const AC = window.AudioContext || window.webkitAudioContext;
+    const id = savedKaraokeOutputDeviceId();
+    if (id) {
+        try { return new AC({ sinkId: id }); } catch (e) { /* plain construction below */ }
+    }
+    return new AC();
+}
+
 function ensureAudio() {
     if (!audioCtx) {
-        audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+        audioCtx = createKaraokeAudioContext();
         gainNode = audioCtx.createGain();
         // The same guarded gain computation applyGain
         // maintains (see there for the guard's reason).
@@ -208,6 +237,181 @@ function ensureAudio() {
     }
     if (audioCtx.state === 'suspended') audioCtx.resume();
     return audioCtx;
+}
+
+// --- karaoke output device (Dec 8, 2026) --------------------------------
+// Bruce runs show audio through a USB device because the
+// machine's headphone jack risks line noise in a venue; all
+// earlier testing used the built-in output, so the USB path
+// was first exercised live on Dec 8, 2026, and it showed two
+// gaps: the device added output latency the fixed sync base
+// did not cover (he hand-set the system sync slider to
+// +500 ms against the +200 ms base), and a sample-rate fight
+// gave the audio subtle wrong inflections. The fix, per
+// Bruce: a default audio device dropdown in the player
+// settings, tied to the karaoke track only (the Spotify
+// filler and the local filler deck keep their own paths and
+// are never routed by it). The choice persists per machine;
+// the context is built on the device (createKaraokeAudio-
+// Context above); the device's reported latency folds into
+// the lyric sync automatically (effectiveSyncOffsetMs); a
+// device that disappears falls back to the default output
+// with a log line, never into a dead sink; and where the
+// browser cannot route audio at all, the control disables
+// with an in-page note. No native dialogs anywhere here.
+
+let karaokeDeviceList = []; // [{deviceId, label}] from the last enumeration
+// Whether any enumeration has succeeded yet. The fallback
+// for a vanished saved device may only fire on a KNOWN list:
+// before the first enumeration (or after one that failed),
+// an empty list means "unknown", not "the device is gone".
+let karaokeDeviceListKnown = false;
+// The chosen device's reported output latency, folded into
+// the lyric sync by effectiveSyncOffsetMs. Refreshed when
+// the context is built and whenever the device is applied.
+let karaokeDeviceLatencyMs = 0;
+
+function refreshKaraokeDeviceLatency() {
+    const ms = AudioDeviceLib ? AudioDeviceLib.deviceLatencyMs(audioCtx) : 0;
+    if (ms !== karaokeDeviceLatencyMs) {
+        karaokeDeviceLatencyMs = ms;
+        loadLog('output device latency', ms > 0
+            ? 'the karaoke output reports ' + ms + ' ms of latency; the lyric sync compensates for it automatically, underneath the base and the two sync sliders'
+            : 'the karaoke output reports no extra latency; the lyric sync device compensation is 0 ms');
+    }
+    return karaokeDeviceLatencyMs;
+}
+
+function karaokeOutputSupported() {
+    if (!AudioDeviceLib) return false;
+    if (!AudioDeviceLib.enumerationSupported(typeof navigator !== 'undefined' ? navigator : null)) return false;
+    // Probe the live context when one exists; before the
+    // first ensureAudio, the constructor's prototype carries
+    // the same setSinkId the instances get.
+    const probe = audioCtx || (window.AudioContext ? window.AudioContext.prototype : null);
+    return AudioDeviceLib.sinkSelectionSupported(probe);
+}
+
+async function refreshOutputDeviceList() {
+    if (!AudioDeviceLib || !AudioDeviceLib.enumerationSupported(typeof navigator !== 'undefined' ? navigator : null)) {
+        karaokeDeviceList = [];
+        paintOutputDeviceUI();
+        return;
+    }
+    let devices = null;
+    try { devices = await navigator.mediaDevices.enumerateDevices(); } catch (e) { devices = null; }
+    if (devices) {
+        karaokeDeviceList = AudioDeviceLib.outputDevices(devices);
+        karaokeDeviceListKnown = true;
+    }
+    paintOutputDeviceUI();
+}
+
+function paintOutputDeviceUI() {
+    const sel = $('karaokeOutputDeviceSel');
+    if (!sel) return;
+    const note = $('karaokeOutputDeviceNote');
+    const supported = karaokeOutputSupported();
+    const saved = savedKaraokeOutputDeviceId();
+    // Options: the system default first, then the enumerated
+    // outputs. A saved device the machine no longer has stays
+    // listed, marked as not connected, so the saved choice is
+    // visible instead of silently reading as the default; the
+    // audible fallback happens in applyKaraokeOutputDevice,
+    // with its log line.
+    sel.innerHTML = '';
+    const def = document.createElement('option');
+    def.value = '';
+    def.textContent = 'System default';
+    sel.appendChild(def);
+    let savedListed = !saved;
+    for (const d of karaokeDeviceList) {
+        const opt = document.createElement('option');
+        opt.value = d.deviceId;
+        opt.textContent = d.label;
+        sel.appendChild(opt);
+        if (d.deviceId === saved) savedListed = true;
+    }
+    if (saved && !savedListed) {
+        const opt = document.createElement('option');
+        opt.value = saved;
+        opt.textContent = 'Saved device (not connected)';
+        sel.appendChild(opt);
+    }
+    sel.value = saved;
+    sel.disabled = !supported;
+    if (note) {
+        note.textContent = supported
+            ? 'Karaoke tracks only; filler music keeps its own output. The device\'s latency is folded into the lyric sync automatically.'
+            : 'This browser cannot choose an output device, so karaoke tracks use the system default output.';
+    }
+}
+
+// Route the karaoke context to the saved device (or back to
+// the default), and refresh the latency the sync folds in.
+// On a clear stage the context is REBUILT on the chosen sink
+// when it is not already there, so its sample rate is the
+// device's own rate; with a track on stage the live context
+// is rerouted in place and the rate-matched rebuild waits
+// for the next clear stage. A saved device that is not
+// connected falls back to the default output with a log
+// line; the saved choice itself is kept, so replugging the
+// device restores it (see handleOutputDeviceChange).
+async function applyKaraokeOutputDevice(reason) {
+    if (!karaokeOutputSupported()) {
+        if (reason) loadLog('output device not applied', 'this browser cannot route the karaoke audio to a chosen device; the system default output is used');
+        return false;
+    }
+    const id = savedKaraokeOutputDeviceId();
+    let target = id;
+    if (id && karaokeDeviceListKnown && !karaokeDeviceList.some(d => d.deviceId === id)) {
+        target = '';
+        loadLog('output device fallback', 'the saved output device is not connected; the karaoke output fell back to the system default (the saved choice is kept and returns when the device does)');
+    }
+    if (!audioCtx) return true; // nothing built yet: createKaraokeAudioContext applies the choice at construction
+    const stageClear = !state.current && !state.playing && !state.loadingQueueId;
+    try {
+        if (stageClear && (audioCtx.sinkId || '') !== target) {
+            const old = audioCtx;
+            audioCtx = null; gainNode = null; analyserNode = null; analyserBuf = null;
+            try { await old.close(); } catch (e) {}
+            ensureAudio();
+            // The rebuilt context was constructed for the
+            // SAVED device; when the target is the fallback
+            // (a saved device that is gone), align it to the
+            // default explicitly.
+            if ((audioCtx.sinkId || '') !== target) await audioCtx.setSinkId(target);
+        } else if ((audioCtx.sinkId || '') !== target) {
+            await audioCtx.setSinkId(target);
+            loadLog('output device rerouted', 'the karaoke output moved to ' + (target ? 'the chosen device' : 'the system default') + ' on the live context; the sample-rate-matched rebuild happens at the next clear stage');
+        }
+    } catch (e) {
+        loadLog('output device fallback', 'routing the karaoke output failed (' + (e && e.message ? e.message : e) + '); the system default output is used');
+        try { if (audioCtx && typeof audioCtx.setSinkId === 'function') await audioCtx.setSinkId(''); } catch (e2) {}
+    }
+    refreshKaraokeDeviceLatency();
+    return true;
+}
+
+async function setKaraokeOutputDevice(deviceId) {
+    const id = typeof deviceId === 'string' ? deviceId : '';
+    await saveSetting('karaokeOutputDeviceId', id);
+    await applyKaraokeOutputDevice('settings change');
+    paintOutputDeviceUI();
+    const found = karaokeDeviceList.find(d => d.deviceId === id);
+    loadLog('output device set', 'karaoke tracks now play through ' +
+        (id === '' ? 'the system default' : (found ? found.label : 'the chosen device')) +
+        (audioCtx ? '; sampleRate=' + audioCtx.sampleRate + ' Hz' : ''));
+}
+
+// The machine's device set changed (a USB device plugged or
+// unplugged): re-list, then re-apply. A replugged saved
+// device takes the output back; a vanished one falls back
+// inside applyKaraokeOutputDevice, with its log line.
+async function handleOutputDeviceChange() {
+    await refreshOutputDeviceList();
+    await applyKaraokeOutputDevice('device change');
+    paintOutputDeviceUI();
 }
 
 // --- fades (v3.9.12) ---------------------------------------------------------
@@ -1220,7 +1424,9 @@ function currentPosition() {
 // measured global correction from Bruce's live test, Dec 5
 // 2026; the lyrics ran 200 ms ahead of the audio on every
 // track with both sliders at 0) + the loaded track's saved
-// syncOffsetMs + the player systemSyncOffsetMs setting. The
+// syncOffsetMs + the player systemSyncOffsetMs setting + the
+// chosen output device's reported latency (Dec 8, 2026; see
+// effectiveSyncOffsetMs). The
 // base is not a slider and never shows on one: the System sync
 // slider still starts at / displays 0 with the base underneath
 // it. Positive = graphics later, so the graphics position is
@@ -1243,8 +1449,18 @@ function effectiveSyncOffsetMs() {
     // The baked-in base rides underneath both sliders (see the
     // section header): with track and system at 0 the graphics
     // still shift by LYRICS_BASE_OFFSET_MS.
-    return SyncLib ? SyncLib.effectiveWithBaseMs(trackSyncOffsetMs(), systemSyncOffsetMs())
+    // Dec 8, 2026: the chosen output device's reported latency
+    // rides underneath too (karaokeDeviceLatencyMs, refreshed
+    // by the output device section): a USB device's extra
+    // output delay made the heard audio trail the graphics
+    // until the host hand-corrected the system slider (+500 ms
+    // that night against the +200 ms base). The compensation
+    // now follows the device, so the sliders stay fine trim on
+    // top and keep their ranges; switching devices re-aims the
+    // base instead of the host's slider.
+    const sliderPart = SyncLib ? SyncLib.effectiveWithBaseMs(trackSyncOffsetMs(), systemSyncOffsetMs())
         : LYRICS_BASE_OFFSET_MS + trackSyncOffsetMs() + systemSyncOffsetMs();
+    return sliderPart + karaokeDeviceLatencyMs;
 }
 function graphicsPositionSeconds(audioPos) {
     const eff = effectiveSyncOffsetMs();
@@ -1609,7 +1825,16 @@ const DEFAULT_SETTINGS = {
     // in milliseconds, -300..+300, added to the loaded track's
     // own syncOffsetMs to form the effective graphics offset
     // (lib/sync.js). Positive = graphics rendered later.
-    systemSyncOffsetMs: 0
+    systemSyncOffsetMs: 0,
+    // Karaoke output device (Dec 8, 2026): the deviceId of the
+    // audio output the KARAOKE track path is routed to, chosen
+    // in the player settings; '' is the system default. A
+    // global setting (one machine's hardware, like the volume
+    // levels), persisted per machine and applied on load
+    // before the first track plays (the context is built on
+    // it). The filler paths are never routed by it: the
+    // dropdown is tied to the karaoke track only (Bruce).
+    karaokeOutputDeviceId: ''
 };
 
 // Per-venue display settings (v3.9.8): the ticker, background
@@ -1624,7 +1849,7 @@ const DEFAULT_SETTINGS = {
 // filler volume, v3.9.28, and the overall karaoke volume),
 // because they are one machine's output levels, like the
 // folder, so the dashboard and the player always share them.
-const GLOBAL_SETTING_KEYS = { spotifyClientId: true, fillerFolderName: true, fillerVolume: true, volume: true, systemSyncOffsetMs: true };
+const GLOBAL_SETTING_KEYS = { spotifyClientId: true, fillerFolderName: true, fillerVolume: true, volume: true, systemSyncOffsetMs: true, karaokeOutputDeviceId: true };
 
 function venueSettingKey(name) {
     if (GLOBAL_SETTING_KEYS[name]) return 'settings:' + name;
@@ -1765,6 +1990,10 @@ function applySettingsToUI() {
     // v3.9.52: the percentage readouts next to the sliders.
     updateVolumeLabels();
     setChecked('autoMusicPlaybackChk', s.autoMusic);
+    // Dec 8, 2026: the output device dropdown paints from the
+    // saved choice and the last enumeration (refreshed at boot
+    // and on devicechange).
+    paintOutputDeviceUI();
     updateSyncUI();
     updateTrackVolumeUI();
     updateFillerToggleBtn();
@@ -11175,6 +11404,8 @@ function wireUI() {
     if (trackSyncSlider) trackSyncSlider.addEventListener('input', () => { setTrackSyncOffsetMs(Number(trackSyncSlider.value)); });
     const trackSyncResetBtn = $('trackSyncResetBtn');
     if (trackSyncResetBtn) trackSyncResetBtn.addEventListener('click', () => { setTrackSyncOffsetMs(0); });
+    const outputDeviceSel = $('karaokeOutputDeviceSel');
+    if (outputDeviceSel) outputDeviceSel.addEventListener('change', () => { setKaraokeOutputDevice(outputDeviceSel.value); });
     const systemSyncSlider = $('systemSyncSlider');
     if (systemSyncSlider) systemSyncSlider.addEventListener('input', () => { setSystemSyncOffsetMs(Number(systemSyncSlider.value)); });
     const systemSyncResetBtn = $('systemSyncResetBtn');
@@ -11680,6 +11911,12 @@ async function warmUpPlayer() {
         try {
             await stage(62, 'Starting the audio engine...', 'audio engine');
             await ensureAudio();
+            // Dec 8, 2026: the context now exists, so the
+            // saved output device can be verified against it
+            // (construction already aimed at it) and the
+            // device latency the lyric sync folds in can be
+            // read, before the first track plays.
+            await applyKaraokeOutputDevice();
             steps.push('audio');
             loadLog('warm-up stage end', 'audio engine');
             await stage(70, 'Priming the pitch engine...', 'pitch engine');
@@ -11740,6 +11977,17 @@ async function init() {
     updateSingerMirror();
     await migrateVenueSettings();
     await loadSettings();
+    // Dec 8, 2026: the output device dropdown paints from the
+    // saved choice at boot, and a device plugging or
+    // unplugging re-lists and re-applies (a vanished saved
+    // device falls back to the default output; a replugged
+    // one takes the output back). The saved device itself is
+    // applied when the context is built (warm-up) and at
+    // construction, before the first track can play.
+    refreshOutputDeviceList();
+    if (typeof navigator !== 'undefined' && navigator.mediaDevices && typeof navigator.mediaDevices.addEventListener === 'function') {
+        navigator.mediaDevices.addEventListener('devicechange', () => { handleOutputDeviceChange().catch(() => {}); });
+    }
     await loadOverlays();
     await migrateLogoOverlay();
     await initSpotify();
@@ -11899,6 +12147,14 @@ async function init() {
         resolveVenueId, migrateVenueSettings, updateSingerMirror,
         saveSetting, setFillerStatus, fadeOutFiller, autoMusicOn,
         sync: { clampSyncMs, trackSyncOffsetMs, systemSyncOffsetMs, effectiveSyncOffsetMs, graphicsPositionSeconds, updateSyncUI, setTrackSyncOffsetMs, setSystemSyncOffsetMs, sanitiseTrack, baseOffsetMs: LYRICS_BASE_OFFSET_MS },
+        // Dec 8, 2026: the karaoke output device surface.
+        outputDevice: {
+            supported: karaokeOutputSupported, setDevice: setKaraokeOutputDevice,
+            applyDevice: applyKaraokeOutputDevice, refreshList: refreshOutputDeviceList,
+            handleChange: handleOutputDeviceChange, refreshLatency: refreshKaraokeDeviceLatency,
+            getLatencyMs: () => karaokeDeviceLatencyMs, getSavedId: savedKaraokeOutputDeviceId,
+            getList: () => karaokeDeviceList.slice(), getContext: () => audioCtx
+        },
         // Tempo + key auto-detection (lib/analysis.js).
         analysis: { analyse: (buf) => AnalysisLib ? AnalysisLib.analyse(buf) : null, maybeAnalyseTrack, setManualBpm, setManualKey, setManualAudioEnd, clearManualAudioEnd, trackHasBpm, trackHasKey },
         isFillerCurrent, onTrackEnded, karaokeSongPlaying,

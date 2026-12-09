@@ -428,6 +428,20 @@
                 <label>Track volume <span class="centered-slider"><input type="range" id="trackVolumeSlider" min="0" max="100" value="50"><span class="center-tick" aria-hidden="true"></span></span> <span id="trackVolumeValue" class="value">50%</span></label>
                 <span class="hint">Saved on this track. The middle of the bar is the track's normal level; left of it is quieter, right of it louder (up to double).</span>
             </div>
+            <!-- Output device (Bruce, Dec 8, 2026): the karaoke
+                 track audio can be routed to a chosen output
+                 device (his USB box, preferred because the
+                 headphone jack risks line noise) instead of
+                 following the system output. Karaoke tracks
+                 only: the filler keeps its own paths. The
+                 chosen device's reported latency is folded
+                 into the lyric sync automatically, and the
+                 karaoke context is built on the device so its
+                 sample rate matches (see app.js). -->
+            <div class="output-device-controls">
+                <label>Output device <select id="karaokeOutputDeviceSel"></select></label>
+                <span class="hint" id="karaokeOutputDeviceNote">Karaoke tracks only; filler music keeps its own output.</span>
+            </div>
             <div class="sync-controls">
                 <label>Track sync <input type="range" id="trackSyncSlider" min="-3000" max="3000" step="10" value="0"> <span id="trackSyncValue" class="value">0 ms</span></label>
                 <button id="trackSyncResetBtn" type="button">Reset to 0</button>
@@ -742,6 +756,7 @@
 <script src="lib/cdg.js"></script>
 <script src="lib/sync.js"></script>
 <script src="lib/trackvolume.js"></script>
+<script src="lib/audiodevice.js"></script>
 <script src="lib/keyname.js"></script>
 <script src="lib/waveform.js"></script>
 <script src="lib/analysis.js"></script>
