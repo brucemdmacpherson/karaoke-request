@@ -123,6 +123,11 @@ async function loadJobs() {
         edit.textContent = 'Sync editor';
         edit.onclick = () => { location.href = 'editor.html?job=' + encodeURIComponent(job.id); };
         actions.appendChild(edit);
+        const card = document.createElement('button');
+        card.className = 'secondary';
+        card.textContent = 'Title card';
+        card.onclick = () => { location.href = 'titlecard.html?job=' + encodeURIComponent(job.id); };
+        actions.appendChild(card);
         const del = document.createElement('button');
         del.className = 'secondary';
         del.textContent = 'Delete';

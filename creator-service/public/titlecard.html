@@ -1,0 +1,84 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Title Card — Karaoke Creator</title>
+<style>
+    body { font-family: system-ui, sans-serif; margin: 0; background: #0f172a; color: #e2e8f0; }
+    main { max-width: 860px; margin: 0 auto; padding: 20px 16px 48px; }
+    h1 { font-size: 20px; margin: 8px 0 2px; }
+    .muted { color: #94a3b8; font-size: 13px; }
+    .card { background: #1e293b; border-radius: 10px; padding: 16px; margin: 14px 0; }
+    label { display: block; font-size: 13px; color: #94a3b8; margin: 10px 0 4px; }
+    input[type="text"] { width: 100%; box-sizing: border-box; padding: 8px; border-radius: 6px; border: 1px solid #334155; background: #0f172a; color: #e2e8f0; }
+    input[type="color"] { width: 64px; height: 34px; border: 1px solid #334155; border-radius: 6px; background: #0f172a; padding: 2px; }
+    input[type="range"] { width: 220px; vertical-align: middle; }
+    button { background: #2563eb; color: #fff; border: 0; border-radius: 6px; padding: 8px 14px; cursor: pointer; font-size: 14px; }
+    button.secondary { background: #334155; }
+    button:disabled { opacity: 0.5; cursor: default; }
+    .row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+    .warn { background: #451a03; border: 1px solid #9a3412; color: #fdba74; border-radius: 8px; padding: 10px 12px; font-size: 13px; margin: 10px 0; }
+    .ok { color: #4ade80; font-size: 13px; }
+    .err { color: #f87171; font-size: 13px; }
+    canvas { background: #000; border: 1px solid #334155; border-radius: 6px; max-width: 100%; touch-action: none; }
+    a { color: #93c5fd; }
+</style>
+</head>
+<body>
+<main>
+    <div class="row" style="justify-content: space-between;">
+        <h1>Title card &amp; package</h1>
+        <a href="./">&larr; All jobs</a>
+    </div>
+    <div class="muted" id="jobName"></div>
+
+    <div class="card">
+        <div class="row">
+            <div style="flex: 1 1 240px;">
+                <label for="tcArtist">Artist</label>
+                <input type="text" id="tcArtist">
+                <label for="tcTitle">Song title</label>
+                <input type="text" id="tcTitle">
+                <label for="tcExtra">Extra line (optional)</label>
+                <input type="text" id="tcExtra" placeholder="Karaoke">
+            </div>
+            <div>
+                <label for="tcBg">Background colour</label>
+                <input type="color" id="tcBg" value="#000000">
+                <label for="tcText">Text colour</label>
+                <input type="color" id="tcText" value="#ffffff">
+                <label for="tcLogoFile">Logo (shared asset)</label>
+                <input type="file" id="tcLogoFile" accept="image/*">
+                <label for="tcLogoWidth">Logo width <span class="muted" id="tcLogoWidthVal"></span></label>
+                <input type="range" id="tcLogoWidth" min="16" max="288" step="2" value="96">
+                <label><input type="checkbox" id="tcUseLogo" checked> Show the logo on the card</label>
+            </div>
+        </div>
+        <div class="warn hidden" id="introWarn" style="display:none;"></div>
+        <p class="muted">The preview below is the QUANTIZED card: the 288x192 canvas in the
+        16-colour CDG palette, exactly what the packaged .cdg will show. Drag the logo to place it.</p>
+        <canvas id="tcCanvas" width="576" height="384"></canvas>
+        <div class="row" style="margin-top: 12px;">
+            <button id="tcSave">Save card</button>
+            <button id="tcPreset" class="secondary">Save as house preset</button>
+            <span class="ok" id="tcSaved"></span>
+        </div>
+    </div>
+
+    <div class="card">
+        <h2 style="font-size: 16px; margin: 0 0 6px;">Package</h2>
+        <p class="muted">Renders the .cdg from the job's saved timings with this card baked in as the
+        opening screen, re-encodes the audio at 128 kbps, zips the pair as
+        <span id="pkgBase">Custom - Artist - Title</span>, and registers it into the karaoke install.</p>
+        <div class="row">
+            <button id="pkgBuild">Build package</button>
+            <a id="pkgDownload" href="#" style="display:none;">Download package.zip</a>
+            <span id="pkgStatus" class="muted"></span>
+        </div>
+    </div>
+</main>
+<script src="cdgrender-lib.js"></script>
+<script src="titlecard.js"></script>
+</body>
+</html>

@@ -1,0 +1,460 @@
+// CDG renderer for the standalone Creator (Creator rebuild
+// step 7). Adapted from the player's lib/cdgwrite.js encoder
+// (same packet machinery, same geometry, round-trips through
+// the player's lib/cdg.js decoder), extended for the rebuild:
+//   - the palette is BUILT per package: the title card's
+//     background colour at index 0, its text colour at index 3,
+//     the Sync Editor's duet singer pairs at their pinned
+//     indices (4/12, 5/13, 7/10), and up to eight quantized
+//     logo colours in the remaining slots;
+//   - the sweep follows WORD timings: each word's pixel span
+//     flips from unsung to sung across that word's own window
+//     (the continuous front of the old writer is the fallback
+//     for a line without word stamps);
+//   - the title card is a composed 288x192 index canvas (text
+//     bitmaps + the placed logo), sliced into per-colour XOR
+//     tile packets, so a tile may carry several colours;
+//   - count-in ("-") lines arrive as dash words with marker
+//     windows and light in sequence like any other span.
+// Text rasterization is INJECTED (rasterizeWord): the title
+// card page passes a canvas rasterizer with real lettering; the
+// built-in default draws one block per character, structurally
+// identical but not real lettering (the caveat this format has
+// always carried headless).
+(function (root, factory) {
+    if (typeof module !== 'undefined' && module.exports) module.exports = factory();
+    else root.CdgRender = factory();
+})(typeof self !== 'undefined' ? self : this, function () {
+    'use strict';
+
+    var PACKET_BYTES = 24, PACKETS_PER_SECOND = 300;
+    var TILE_W = 6, TILE_H = 12, COLS = 50, ROWS = 18;
+    var CANVAS_W = 288, CANVAS_H = 192, CANVAS_COL = 1, CANVAS_ROW = 1;
+    var LINES_PER_PAGE = 4, LINE_STRIDE_ROWS = 3, FIRST_LINE_ROW = 2, TEXT_COL = 1;
+    var MAX_TEXT_PX = 288, PAGE_LEAD_IN_S = 2.5, TITLE_AT_S = 0.3;
+    var TITLE_COLOUR = 3;
+    var LOGO_SLOTS = [1, 2, 6, 8, 9, 11, 14, 15];
+    // The Sync Editor's singer pairs (lib/editor.js
+    // SINGER_COLOUR_PAIRS), as hex; indices are pinned there.
+    var SINGER_HEX = {
+        both: { unswept: '#f8fafc', swept: '#facc15', paletteUnswept: 7, paletteSwept: 10 },
+        singer1: { unswept: '#bfdbfe', swept: '#3b82f6', paletteUnswept: 4, paletteSwept: 12 },
+        singer2: { unswept: '#fbcfe8', swept: '#ec4899', paletteUnswept: 5, paletteSwept: 13 }
+    };
+
+    function hexToCdg(hex) {
+        var m = /^#?([0-9a-f]{6})$/i.exec(String(hex || ''));
+        if (!m) return [0, 0, 0];
+        var n = parseInt(m[1], 16);
+        return [((n >> 16) & 0xFF) >> 4, ((n >> 8) & 0xFF) >> 4, (n & 0xFF) >> 4];
+    }
+
+    function rgbToCdg(r, g, b) {
+        return [(r & 0xFF) >> 4, (g & 0xFF) >> 4, (b & 0xFF) >> 4];
+    }
+
+    // Palette layout (16 entries of 4-bit [r,g,b]):
+    //   0 background (the card's bg colour), 3 title text,
+    //   singer pairs at their pinned indices, logo colours in
+    //   LOGO_SLOTS in the order given (at most 8).
+    function buildPalette(opts) {
+        opts = opts || {};
+        var pal = [];
+        for (var i = 0; i < 16; i++) pal.push([0, 0, 0]);
+        pal[0] = hexToCdg(opts.bgHex || '#000000');
+        pal[TITLE_COLOUR] = hexToCdg(opts.titleHex || '#ffffff');
+        Object.keys(SINGER_HEX).forEach(function (k) {
+            var p = SINGER_HEX[k];
+            pal[p.paletteUnswept] = hexToCdg(p.unswept);
+            pal[p.paletteSwept] = hexToCdg(p.swept);
+        });
+        (opts.logoColours || []).slice(0, LOGO_SLOTS.length).forEach(function (c, i) {
+            pal[LOGO_SLOTS[i]] = Array.isArray(c) ? rgbToCdg(c[0], c[1], c[2]) : hexToCdg(c);
+        });
+        return pal;
+    }
+
+    function encodeColor(r, g, b) {
+        r &= 0x0F; g &= 0x0F; b &= 0x0F;
+        return [((r << 2) | (g >> 2)) & 0x3F, (((g & 0x03) << 6) | (b << 2)) & 0x3F];
+    }
+
+    function packet(instruction, data16) {
+        var p = new Uint8Array(PACKET_BYTES);
+        p[0] = 0x09;
+        p[1] = instruction & 0x3F;
+        for (var i = 0; i < 16; i++) p[4 + i] = (data16 && data16[i]) || 0;
+        return p;
+    }
+
+    function clutPacket(palette, high) {
+        var data = [], base = high ? 8 : 0;
+        for (var i = 0; i < 8; i++) {
+            var enc = encodeColor(palette[base + i][0], palette[base + i][1], palette[base + i][2]);
+            data.push(enc[0], enc[1]);
+        }
+        return packet(high ? 31 : 30, data);
+    }
+
+    function memoryPresetPacket(color) { return packet(1, [color & 0x0F, 0]); }
+    function borderPresetPacket(color) { return packet(2, [color & 0x0F]); }
+
+    function tilePacket(xor, color0, color1, row, col, block) {
+        var data = [color0 & 0x0F, color1 & 0x0F, row & 0x1F, col & 0x3F];
+        for (var y = 0; y < TILE_H; y++) {
+            var bits = 0;
+            for (var x = 0; x < TILE_W; x++) if (block[y] && block[y][x]) bits |= (0x20 >> x);
+            data.push(bits);
+        }
+        return packet(xor ? 38 : 6, data);
+    }
+
+    // Fallback rasterizer: one solid block per character.
+    function defaultRasterizeWord(word) {
+        var s = String(word || '');
+        var cellW = 8, width = Math.min(MAX_TEXT_PX, s.length * cellW);
+        var rows = [];
+        for (var y = 0; y < 24; y++) {
+            var row = new Uint8Array(width);
+            if (y >= 6 && y <= 17) {
+                for (var cx = 0; cx < s.length; cx++) {
+                    if (s[cx] === ' ') continue;
+                    for (var x = cx * cellW + 1; x < Math.min(width, cx * cellW + 6); x++) row[x] = 1;
+                }
+            }
+            rows.push(row);
+        }
+        return { width: width, rows: rows };
+    }
+
+    // Lay a line's words out left to right. Returns the composed
+    // 24-row bitmap (rows of CANVAS_W) plus each word's pixel
+    // span, so the sweep can follow word timings.
+    function layoutLine(words, rasterizeWord, spacePx) {
+        var rasterize = rasterizeWord || defaultRasterizeWord;
+        var space = typeof spacePx === 'number' ? spacePx : 8;
+        var rows = [];
+        for (var y = 0; y < 24; y++) rows.push(new Uint8Array(CANVAS_W));
+        var spans = [], x = 0;
+        (words || []).forEach(function (w, wi) {
+            if (wi > 0) x += space;
+            var bmp = rasterize(w.text);
+            var wWidth = Math.min(bmp.width, CANVAS_W - x);
+            if (wWidth <= 0) { spans.push({ x0: x, x1: x }); return; }
+            for (var ry = 0; ry < 24; ry++) {
+                var src = bmp.rows[ry];
+                if (!src) continue;
+                for (var px = 0; px < wWidth; px++) if (src[px]) rows[ry][x + px] = 1;
+            }
+            spans.push({ x0: x, x1: x + wWidth });
+            x += bmp.width;
+        });
+        return { width: Math.min(x, CANVAS_W), rows: rows, spans: spans };
+    }
+
+    // Slice a composed line bitmap (24 rows x CANVAS_W of 0/1)
+    // into tile blocks at a screen position.
+    function lineTiles(rows, row, col) {
+        var out = [];
+        var tilesWide = Math.ceil(CANVAS_W / TILE_W);
+        for (var t = 0; t < 2; t++) {
+            for (var tc = 0; tc < tilesWide; tc++) {
+                var block = [], any = false;
+                for (var y = 0; y < TILE_H; y++) {
+                    var brow = [];
+                    for (var x = 0; x < TILE_W; x++) {
+                        var v = (rows[t * TILE_H + y] && rows[t * TILE_H + y][tc * TILE_W + x]) ? 1 : 0;
+                        brow.push(v);
+                        if (v) any = true;
+                    }
+                    block.push(brow);
+                }
+                if (any) out.push({ row: row + t, col: col + tc, block: block });
+            }
+        }
+        return out;
+    }
+
+    // --- Title card canvas ------------------------------------
+    function createCanvas() {
+        return { w: CANVAS_W, h: CANVAS_H, px: new Uint8Array(CANVAS_W * CANVAS_H) };
+    }
+
+    function drawBitmap(canvas, bitmap, x0, y0, colour) {
+        for (var y = 0; y < bitmap.rows.length; y++) {
+            var cy = y0 + y;
+            if (cy < 0 || cy >= canvas.h) continue;
+            var row = bitmap.rows[y];
+            for (var x = 0; x < bitmap.width; x++) {
+                var cx = x0 + x;
+                if (cx < 0 || cx >= canvas.w) continue;
+                if (row[x]) canvas.px[cy * canvas.w + cx] = colour;
+            }
+        }
+    }
+
+    // logo: { width, height, indices: Uint8Array of palette
+    // indices, 0 = transparent }.
+    function drawLogo(canvas, logo, x0, y0) {
+        if (!logo) return;
+        for (var y = 0; y < logo.height; y++) {
+            var cy = y0 + y;
+            if (cy < 0 || cy >= canvas.h) continue;
+            for (var x = 0; x < logo.width; x++) {
+                var cx = x0 + x;
+                if (cx < 0 || cx >= canvas.w) continue;
+                var v = logo.indices[y * logo.width + x];
+                if (v) canvas.px[cy * canvas.w + cx] = v;
+            }
+        }
+    }
+
+    // Slice the title canvas into per-colour XOR tile specs:
+    // [{ row, col, colour, block }]. The screen sits at the
+    // background colour when the card shows, so an XOR of the
+    // target colour paints exactly that colour's pixels.
+    function canvasToTiles(canvas) {
+        var out = [];
+        var tilesX = Math.ceil(canvas.w / TILE_W), tilesY = Math.ceil(canvas.h / TILE_H);
+        for (var ty = 0; ty < tilesY; ty++) {
+            for (var tx = 0; tx < tilesX; tx++) {
+                var byColour = {};
+                for (var y = 0; y < TILE_H; y++) {
+                    for (var x = 0; x < TILE_W; x++) {
+                        var px = (ty * TILE_H + y) * canvas.w + (tx * TILE_W + x);
+                        var v = canvas.px[px];
+                        if (!v) continue;
+                        if (!byColour[v]) {
+                            var empty = [];
+                            for (var yy = 0; yy < TILE_H; yy++) empty.push([0, 0, 0, 0, 0, 0]);
+                            byColour[v] = empty;
+                        }
+                        byColour[v][y][x] = 1;
+                    }
+                }
+                Object.keys(byColour).forEach(function (colour) {
+                    out.push({ row: CANVAS_ROW + ty, col: CANVAS_COL + tx, colour: Number(colour), block: byColour[colour] });
+                });
+            }
+        }
+        return out;
+    }
+
+    // Compose the title card: artist and title and the optional
+    // extra line centred as text (title colour), the logo at
+    // its placed position. Text vertical anchors suit a 24px
+    // rasterizer; a taller canvas font simply overlaps less
+    // neatly, never incorrectly.
+    function composeTitleTiles(opts) {
+        opts = opts || {};
+        var card = opts.card || {};
+        var rasterize = opts.rasterizeWord || defaultRasterizeWord;
+        var canvas = createCanvas();
+        function centredLine(text, y) {
+            var s = String(text || '').trim();
+            if (!s) return;
+            var words = s.split(/\s+/).map(function (w) { return { text: w }; });
+            var laid = layoutLine(words, rasterize, opts.spacePx);
+            // Rebuild a bitmap object from the laid-out rows.
+            drawBitmap(canvas, { width: laid.width, rows: laid.rows }, Math.max(0, Math.round((CANVAS_W - laid.width) / 2)), y, TITLE_COLOUR);
+        }
+        centredLine(card.artist, 30);
+        centredLine(card.title, 78);
+        centredLine(card.extraLine, 126);
+        if (opts.logo) {
+            drawLogo(canvas, opts.logo, Math.round(card.logoX || 0), Math.round(card.logoY || 0));
+        }
+        return canvasToTiles(canvas);
+    }
+
+    // --- Session -> render lines -------------------------------
+    function isCountInText(text) {
+        var s = String(text || '');
+        return s.indexOf('-') >= 0 && /^[\s-]*$/.test(s);
+    }
+
+    function singerPair(tag) {
+        var key = tag === 'singer1' || tag === 'singer2' ? tag : 'both';
+        var p = SINGER_HEX[key];
+        return { unsung: p.paletteUnswept, sung: p.paletteSwept };
+    }
+
+    // Convert an editor session ({ lines: [{ text, singer,
+    // words: [{ text, start, end }] }] }) into render lines.
+    // Count-in lines without stamps get the standard window:
+    // ending where the next sung line begins, each dash an
+    // equal share (the editor stamps the same default when it
+    // opens; this covers a session packaged without opening
+    // the editor first).
+    function sessionToRenderLines(session, durationSec) {
+        var src = (session && session.lines) || [];
+        var out = [];
+        src.forEach(function (line, li) {
+            var words = (line.words || []).filter(function (w) { return w && w.text !== undefined; });
+            var pair = singerPair(line.singer);
+            if (isCountInText(line.text)) {
+                var dashes = words.length ? words : String(line.text).replace(/\s+/g, ' ').trim().split(' ').filter(Boolean).map(function (t) { return { text: t, start: null, end: null }; });
+                var stamped = dashes.length && dashes.every(function (w) { return typeof w.start === 'number'; });
+                var start, end;
+                if (stamped) {
+                    start = dashes[0].start;
+                    end = dashes[dashes.length - 1].end || dashes[dashes.length - 1].start + 1;
+                } else {
+                    var next = null;
+                    for (var j = li + 1; j < src.length; j++) {
+                        var nw = (src[j].words || []).find(function (w) { return typeof w.start === 'number'; });
+                        if (nw) { next = nw.start; break; }
+                    }
+                    end = typeof next === 'number' ? next : (durationSec || 0);
+                    start = Math.max(0, end - Math.max(1, dashes.length));
+                    var share = (end - start) / Math.max(1, dashes.length);
+                    dashes = dashes.map(function (w, i) {
+                        return { text: w.text, start: start + i * share, end: start + (i + 1) * share };
+                    });
+                }
+                out.push({ text: line.text, start: start, end: end, unsung: pair.unsung, sung: pair.sung, words: dashes, countIn: true });
+                return;
+            }
+            var timed = words.filter(function (w) { return typeof w.start === 'number'; });
+            if (!timed.length) return; // an untimed line cannot render
+            var lstart = timed[0].start;
+            var lend = timed[timed.length - 1].end;
+            if (typeof lend !== 'number' || lend <= lstart) lend = lstart + 2.5;
+            out.push({
+                text: line.text, start: lstart, end: lend, unsung: pair.unsung, sung: pair.sung,
+                words: timed.map(function (w) {
+                    return { text: w.text, start: w.start, end: (typeof w.end === 'number' && w.end > w.start) ? w.end : w.start + 0.4 };
+                })
+            });
+        });
+        return out;
+    }
+
+    // Group render lines into pages of four (the old writer's
+    // paging, carrying the extra fields through).
+    function planPages(lines) {
+        var timed = (lines || []).filter(function (l) { return l && typeof l.start === 'number'; });
+        var pages = [];
+        for (var i = 0; i < timed.length; i += LINES_PER_PAGE) {
+            var group = timed.slice(i, i + LINES_PER_PAGE);
+            var prevEnd = pages.length ? pages[pages.length - 1].lines[pages[pages.length - 1].lines.length - 1].end : 0;
+            var showAt = Math.max(0, prevEnd + 0.05, group[0].start - PAGE_LEAD_IN_S);
+            if (pages.length && showAt < prevEnd) showAt = prevEnd;
+            pages.push({
+                showAt: Math.round(showAt * 100) / 100,
+                lines: group.map(function (line, li) {
+                    var copy = Object.assign({}, line);
+                    copy.row = FIRST_LINE_ROW + li * LINE_STRIDE_ROWS;
+                    return copy;
+                })
+            });
+        }
+        return pages;
+    }
+
+    // Build the full .cdg stream.
+    // input: { lines (render lines), durationSec, palette,
+    //          titleTiles, rasterizeWord, spacePx }
+    function buildCdg(input) {
+        input = input || {};
+        var palette = input.palette || buildPalette({});
+        var rasterize = input.rasterizeWord || defaultRasterizeWord;
+        var events = [];
+        function emit(t, pkt) { events.push({ t: Math.max(0, t), packet: pkt, seq: events.length }); }
+
+        emit(0, clutPacket(palette, false));
+        emit(0, clutPacket(palette, true));
+        emit(0, borderPresetPacket(0));
+        emit(0, memoryPresetPacket(0));
+
+        var pages = planPages(input.lines);
+
+        // The title card holds from the start until the first
+        // lyric page draws over it; it only earns its place
+        // when the intro leaves it readable room.
+        if (input.titleTiles && input.titleTiles.length && pages.length && pages[0].showAt > TITLE_AT_S + 0.5) {
+            input.titleTiles.forEach(function (tile) {
+                emit(TITLE_AT_S, tilePacket(true, 0, tile.colour, tile.row, tile.col, tile.block));
+            });
+        }
+
+        pages.forEach(function (page) {
+            emit(page.showAt, memoryPresetPacket(0));
+            page.lines.forEach(function (line) {
+                var laid = layoutLine(line.words && line.words.length ? line.words : [{ text: line.text }], rasterize, input.spacePx);
+                var tiles = lineTiles(laid.rows, line.row, TEXT_COL);
+                tiles.forEach(function (tile) {
+                    emit(page.showAt, tilePacket(false, 0, line.unsung, tile.row, tile.col, tile.block));
+                });
+                // Per-word sweep: within each word's own
+                // window, walk the front across its pixel span
+                // in 2px steps, XORing newly covered glyph
+                // pixels (unsung ^ sung flips them).
+                var xorColour = (line.unsung ^ line.sung) & 0x0F;
+                var spans = (line.words && line.words.length ? line.words : [{ start: line.start, end: line.end }]).map(function (w, wi) {
+                    var span = laid.spans[wi] || { x0: 0, x1: laid.width };
+                    return { x0: span.x0, x1: span.x1, start: w.start, end: w.end };
+                });
+                spans.forEach(function (span) {
+                    if (!(span.x1 > span.x0) || !(span.end > span.start)) return;
+                    for (var x = span.x0 + 2; x <= span.x1; x += 2) {
+                        var t = span.start + (span.end - span.start) * ((x - span.x0) / (span.x1 - span.x0));
+                        tiles.forEach(function (tile) {
+                            var tileX = (tile.col - TEXT_COL) * TILE_W;
+                            if (x <= tileX || x > tileX + TILE_W + 2) return;
+                            var block = tile.block.map(function (brow, by) {
+                                return brow.map(function (v, bx) {
+                                    var px = tileX + bx;
+                                    return v && px >= x - 2 && px < x ? 1 : 0;
+                                });
+                            });
+                            if (block.some(function (brow) { return brow.some(Boolean); })) {
+                                emit(t, tilePacket(true, 0, xorColour, tile.row, tile.col, block));
+                            }
+                        });
+                    }
+                });
+            });
+        });
+
+        events.sort(function (a, b) { return (a.t - b.t) || (a.seq - b.seq); });
+        var lastEnd = pages.length ? pages[pages.length - 1].lines[pages[pages.length - 1].lines.length - 1].end : 0;
+        var totalPackets = Math.ceil(Math.max(input.durationSec || 0, lastEnd + 0.5) * PACKETS_PER_SECOND);
+        var out = new Uint8Array(Math.max(totalPackets, events.length) * PACKET_BYTES);
+        var lastIdx = -1;
+        events.forEach(function (ev) {
+            var idx = Math.round(ev.t * PACKETS_PER_SECOND);
+            if (idx <= lastIdx) idx = lastIdx + 1;
+            lastIdx = idx;
+            if ((idx + 1) * PACKET_BYTES > out.length) {
+                var bigger = new Uint8Array((idx + 1) * PACKET_BYTES);
+                bigger.set(out);
+                out = bigger;
+            }
+            out.set(ev.packet, idx * PACKET_BYTES);
+        });
+        return out;
+    }
+
+    return {
+        buildCdg: buildCdg,
+        buildPalette: buildPalette,
+        composeTitleTiles: composeTitleTiles,
+        createCanvas: createCanvas,
+        drawBitmap: drawBitmap,
+        drawLogo: drawLogo,
+        canvasToTiles: canvasToTiles,
+        layoutLine: layoutLine,
+        planPages: planPages,
+        sessionToRenderLines: sessionToRenderLines,
+        defaultRasterizeWord: defaultRasterizeWord,
+        hexToCdg: hexToCdg,
+        isCountInText: isCountInText,
+        TITLE_COLOUR: TITLE_COLOUR,
+        LOGO_SLOTS: LOGO_SLOTS,
+        SINGER_HEX: SINGER_HEX,
+        CANVAS_W: CANVAS_W,
+        CANVAS_H: CANVAS_H,
+        PACKETS_PER_SECOND: PACKETS_PER_SECOND
+    };
+});

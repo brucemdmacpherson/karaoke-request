@@ -26,6 +26,7 @@ const { Pipeline } = require('./lib/pipeline.js');
 const { parseMultipart } = require('./lib/multipart.js');
 const Creator = require('./lib/creator.js');
 const Editor = require('./lib/editor.js');
+const { Packager } = require('./lib/package.js');
 const { spawn } = require('node:child_process');
 
 const SERVICE_DIR = __dirname;
@@ -63,6 +64,12 @@ function createCreatorServer(config) {
             demucs: binInVenv('demucs', 'demucs'),
             venvPython: binInVenv(process.platform === 'win32' ? 'python.exe' : 'python', 'python3')
         }
+    });
+    const packager = new Packager({
+        store,
+        dataDir: config.dataDir,
+        bridge,
+        ffmpegBin: config.ffmpegBin || 'ffmpeg'
     });
 
     function toolsReport() {
@@ -212,6 +219,21 @@ function createCreatorServer(config) {
                 res.writeHead(200, { 'Content-Type': 'text/javascript; charset=utf-8' });
                 return res.end(js);
             }
+            if (p === '/titlecard.html') {
+                const html = fs.readFileSync(path.join(SERVICE_DIR, 'public', 'titlecard.html'), 'utf8');
+                res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+                return res.end(html);
+            }
+            if (p === '/titlecard.js') {
+                const js = fs.readFileSync(path.join(SERVICE_DIR, 'public', 'titlecard.js'), 'utf8');
+                res.writeHead(200, { 'Content-Type': 'text/javascript; charset=utf-8' });
+                return res.end(js);
+            }
+            if (p === '/cdgrender-lib.js') {
+                const js = fs.readFileSync(path.join(SERVICE_DIR, 'lib', 'cdgrender.js'), 'utf8');
+                res.writeHead(200, { 'Content-Type': 'text/javascript; charset=utf-8' });
+                return res.end(js);
+            }
 
             if (p === '/api/login' && req.method === 'POST') {
                 const body = await readJson(req);
@@ -343,6 +365,78 @@ function createCreatorServer(config) {
                     } catch (e) {
                         return sendJson(res, 502, { error: 'Waveform unavailable: ' + e.message });
                     }
+                }
+            }
+
+            // Title card + packaging (step 7). The house
+            // preset and the shared logo asset live at service
+            // level; each job carries its own card. Packaging
+            // renders (or accepts the page's render of) the
+            // .cdg, re-encodes the audio at 128 kbps, zips the
+            // pair and registers through the bridge.
+            if (p === '/api/settings/title-card' && req.method === 'GET') {
+                return sendJson(res, 200, { preset: packager.getPreset(), logo: packager.getLogoMeta() });
+            }
+            if (p === '/api/settings/title-card/preset' && req.method === 'PUT') {
+                const body = await readJson(req);
+                return sendJson(res, 200, { preset: packager.savePreset(body.card || {}) });
+            }
+            if (p === '/api/settings/title-card/logo' && req.method === 'GET') {
+                const buf = packager.logoBuffer();
+                const meta = packager.getLogoMeta();
+                if (!buf) return sendJson(res, 404, { error: 'No logo asset has been uploaded yet.' });
+                res.writeHead(200, { 'Content-Type': (meta && meta.contentType) || 'application/octet-stream', 'Content-Length': buf.length });
+                return res.end(buf);
+            }
+            if (p === '/api/settings/title-card/logo' && req.method === 'POST') {
+                const text = await readBody(req, 12 * 1024 * 1024);
+                const body = JSON.parse(text || '{}');
+                if (!body.dataBase64) return sendJson(res, 400, { error: 'dataBase64 is required.' });
+                const buf = Buffer.from(String(body.dataBase64), 'base64');
+                if (!buf.length || buf.length > 8 * 1024 * 1024) return sendJson(res, 400, { error: 'The logo must be between 1 byte and 8 MB.' });
+                const meta = packager.saveLogo(buf, body.contentType, { width: body.width, height: body.height });
+                return sendJson(res, 200, { logo: meta });
+            }
+            const packageMatch = /^\/api\/jobs\/([A-Za-z0-9-]+)\/(titlecard|package|package\.zip)$/.exec(p);
+            if (packageMatch) {
+                const job = store.get(packageMatch[1]);
+                if (!job) return sendJson(res, 404, { error: 'No such job' });
+                const action = packageMatch[2];
+                if (action === 'titlecard' && req.method === 'GET') {
+                    return sendJson(res, 200, {
+                        card: packager.cardFor(job),
+                        preset: packager.getPreset(),
+                        logo: packager.getLogoMeta(),
+                        intro: packager.introInfo(job),
+                        package: job.package || null
+                    });
+                }
+                if (action === 'titlecard' && req.method === 'PUT') {
+                    const body = await readJson(req);
+                    const card = packager.saveCard(job, body.card || {});
+                    return sendJson(res, 200, { card, intro: packager.introInfo(job) });
+                }
+                if (action === 'package' && req.method === 'POST') {
+                    const text = await readBody(req, 16 * 1024 * 1024);
+                    const body = text ? JSON.parse(text) : {};
+                    try {
+                        const out = await packager.packageJob(job, {
+                            cdgBytes: body.cdgBase64 ? Buffer.from(String(body.cdgBase64), 'base64') : null
+                        });
+                        return sendJson(res, 200, { job: out, package: out.package });
+                    } catch (e) {
+                        return sendJson(res, 400, { error: e.message });
+                    }
+                }
+                if (action === 'package.zip' && req.method === 'GET') {
+                    const zipPath = path.join(store.dir(job.id), 'package.zip');
+                    if (!job.package || !fs.existsSync(zipPath)) return sendJson(res, 404, { error: 'That job has not been packaged yet.' });
+                    res.writeHead(200, {
+                        'Content-Type': 'application/zip',
+                        'Content-Disposition': 'attachment; filename="' + (job.package.base + '.zip').replace(/"/g, '') + '"',
+                        'Content-Length': fs.statSync(zipPath).size
+                    });
+                    return fs.createReadStream(zipPath).pipe(res);
                 }
             }
 
