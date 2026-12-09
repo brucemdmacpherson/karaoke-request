@@ -414,6 +414,20 @@
                 <button id="fillerToggleBtn" type="button" title="Start or stop filler music">&#9654; Start filler</button>
                 <label title="Auto start: when on, filler music starts automatically after a karaoke song ends, and over a silent ending (no audio in the last ~20 seconds). It never starts a karaoke track."><input type="checkbox" id="autoMusicPlaybackChk"> Auto start</label>
             </div>
+            <!-- Per-track volume trim (Bruce, Dec 8, 2026): a
+                 third volume bar, for the loaded track itself,
+                 saved on the track's record because not all
+                 tracks are gained the same. The bar looks like
+                 the other two (0..100, right end reads 100) but
+                 the mapping is doubled: the MIDDLE of the bar
+                 is the track's normal level (100% gain), the
+                 right end is 200%, the left end is silence.
+                 The tick under the middle marks the no-change
+                 spot. lib/trackvolume.js holds the mapping. -->
+            <div class="track-volume-controls">
+                <label>Track volume <span class="centered-slider"><input type="range" id="trackVolumeSlider" min="0" max="100" value="50"><span class="center-tick" aria-hidden="true"></span></span> <span id="trackVolumeValue" class="value">50%</span></label>
+                <span class="hint">Saved on this track. The middle of the bar is the track's normal level; left of it is quieter, right of it louder (up to double).</span>
+            </div>
             <div class="sync-controls">
                 <label>Track sync <input type="range" id="trackSyncSlider" min="-3000" max="3000" step="10" value="0"> <span id="trackSyncValue" class="value">0 ms</span></label>
                 <button id="trackSyncResetBtn" type="button">Reset to 0</button>
@@ -726,6 +740,7 @@
 <script src="vendor/jszip.min.js"></script>
 <script src="lib/cdg.js"></script>
 <script src="lib/sync.js"></script>
+<script src="lib/trackvolume.js"></script>
 <script src="lib/keyname.js"></script>
 <script src="lib/waveform.js"></script>
 <script src="lib/analysis.js"></script>

@@ -2308,8 +2308,8 @@ function savePlayerCatalog(venue, catalogVersion, catalog, source, songbookCount
 // row has read t.corrupted since v3.9.57, but the cleaner
 // dropped it, so a full backup upload silently erased the
 // mark from the server file), the detected/manual BPM, the
-// per-track sync offset, the analysis stamps, and the stored
-// audio end. The
+// per-track sync offset, the per-track volume trim, the
+// analysis stamps, and the stored audio end. The
 // per-track upsert endpoint (player-backup-track) cleans
 // through the same single-record function.
 function cleanLibraryBackupRecord(t) {
@@ -2453,6 +2453,18 @@ function cleanLibraryBackupRecord(t) {
     // player's lib/sync.js enforces (-3000..+3000 ms).
     const syncVal = Number(t.syncOffsetMs);
     out.syncOffsetMs = isFinite(syncVal) ? Math.max(-3000, Math.min(3000, Math.round(syncVal))) : 0;
+    // Per-track volume trim (the player's sanitiseTrack shape:
+    // a gain multiplier 0..2, two decimals, with unity carried
+    // as the field's absence). Without this the server file
+    // would drop the host's saved trim on every upsert and
+    // full upload, and a trimmed track would revert to its
+    // recorded level whenever the player restored from this
+    // file.
+    const trackVolVal = Number(t.trackVolume);
+    if (isFinite(trackVolVal)) {
+        const trackVolRounded = Math.round(Math.max(0, Math.min(2, trackVolVal)) * 100) / 100;
+        if (trackVolRounded !== 1) out.trackVolume = trackVolRounded;
+    }
     // Analysis stamps (lib/analysis.js): the pass has run, and
     // which detector version ran it.
     if (t.autoAnalysed) out.autoAnalysed = true;
