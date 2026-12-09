@@ -1,0 +1,538 @@
+// Sync Editor page (Creator rebuild step 5).
+//
+// Opens on a job's draft word timings (Mode 1's AI draft today,
+// Mode 2's extraction draft later; the page consumes the job's
+// stored draft generically) and corrects them: line list with
+// per-line tools and duet singer tags, a waveform timeline with
+// word/line blocks + minimap, shift-all, undo/redo, restore,
+// stem/speed playback, and the Start Sync hold-space pass. All
+// session logic lives in lib/editor.js (loaded as editor-lib.js)
+// and lib/creator.js (creator-lib.js): this file is DOM, audio
+// and canvas only.
+'use strict';
+
+const E = window.CreatorEditor;
+const C = window.KaraokeCreator;
+const $ = (id) => document.getElementById(id);
+
+const jobId = new URLSearchParams(location.search).get('job');
+let job = null;
+let draft = null;
+let session = null;
+let restoreLabel = 'Restore AI Sync';
+let colourPairs = E.SINGER_COLOUR_PAIRS;
+let hasStems = false;
+const history = new E.EditHistory(100);
+let sel = { line: -1, word: -1 };
+let peaks = null;
+let waveDuration = 0;
+let viewStart = 0;
+let pxPerSec = 40;
+let mode = 'words';
+let syncOn = false;
+let lastBackspaceAt = 0;
+
+const instAudio = $('instAudio');
+const vocAudio = $('vocAudio');
+let master = instAudio;
+
+async function api(method, path, body) {
+    const res = await fetch(path, {
+        method,
+        headers: body === undefined ? {} : { 'Content-Type': 'application/json' },
+        body: body === undefined ? undefined : JSON.stringify(body)
+    });
+    const json = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(json.error || ('HTTP ' + res.status));
+    return json;
+}
+
+function fmt(t) {
+    if (t === null || t === undefined || !isFinite(t)) return '--:--.-';
+    const m = Math.floor(t / 60);
+    const s = t - m * 60;
+    return m + ':' + (s < 10 ? '0' : '') + s.toFixed(1);
+}
+
+function duration() {
+    return waveDuration || master.duration || 0;
+}
+
+function currentLineAt(t) {
+    let current = -1;
+    session.lines.forEach((line, li) => {
+        const timing = E.lineTiming(session, li);
+        if (timing && timing.start <= t) current = li;
+    });
+    return current;
+}
+
+// --- Preview ---------------------------------------------------
+// The karaoke rendering of the current line: words take their
+// singer's colour pair, swept once playback passes them.
+// Count-in lines render as markers lighting in sequence across
+// the line's window.
+function renderPreview() {
+    const t = master.currentTime || 0;
+    const li = currentLineAt(t);
+    const box = $('preview');
+    box.innerHTML = '';
+    if (li < 0 || !session.lines[li]) {
+        box.innerHTML = '<span class="muted">Press play; the current line renders here.</span>';
+        return;
+    }
+    const line = session.lines[li];
+    const pair = colourPairs[E.singerTagOf(line)] || colourPairs.both;
+    if (E.isCountInLine(line.text)) {
+        const markers = E.countInMarkers(session, li, duration());
+        if (!markers.length) { box.textContent = line.text; return; }
+        for (const mk of markers) {
+            const span = document.createElement('span');
+            span.className = 'marker';
+            span.textContent = '●';
+            span.style.color = t >= mk.at ? pair.swept : pair.unswept;
+            box.appendChild(span);
+        }
+        return;
+    }
+    line.words.forEach((word, wi) => {
+        const span = document.createElement('span');
+        span.className = 'w';
+        span.textContent = word.text;
+        span.style.color = word.start !== null && t >= word.start ? pair.swept : pair.unswept;
+        if (sel.line === li && sel.word === wi) span.style.textDecoration = 'underline';
+        box.appendChild(span);
+        box.appendChild(document.createTextNode(' '));
+    });
+}
+
+// --- Line list ---------------------------------------------------
+function renderLineList() {
+    const list = $('lineList');
+    list.innerHTML = '';
+    const t = master.currentTime || 0;
+    const playing = currentLineAt(t);
+    session.lines.forEach((line, li) => {
+        const timing = E.lineTiming(session, li);
+        const row = document.createElement('div');
+        row.className = 'lineRow' + (sel.line === li ? ' selected' : '') + (playing === li ? ' playing' : '');
+        const head = document.createElement('div');
+        head.className = 'row';
+        head.style.flexWrap = 'nowrap';
+        const time = document.createElement('button');
+        time.className = 'ltime';
+        time.textContent = timing ? fmt(timing.start) : '--:--.-';
+        time.title = 'Seek to this line and select it';
+        time.onclick = () => { selectLine(li, -1); if (timing) seek(timing.start); };
+        const text = document.createElement('span');
+        text.className = 'ltext';
+        text.textContent = line.text || '(blank)';
+        if (E.isCountInLine(line.text)) text.title = 'Count-in line: markers light in sequence across its window';
+        text.onclick = () => selectLine(li, -1);
+        const tag = document.createElement('select');
+        tag.className = 'tagSel';
+        tag.title = 'Duet singer tag for this line';
+        for (const [value, label] of [['singer1', 'Singer 1'], ['singer2', 'Singer 2'], ['both', 'Both']]) {
+            const opt = document.createElement('option');
+            opt.value = value; opt.textContent = label;
+            tag.appendChild(opt);
+        }
+        tag.value = E.singerTagOf(line);
+        tag.onchange = () => { E.setSingerTag(session, li, tag.value); commitEdit(); };
+        head.appendChild(time);
+        head.appendChild(text);
+        head.appendChild(tag);
+        row.appendChild(head);
+
+        const tools = document.createElement('div');
+        tools.className = 'lineTools';
+        const mkBtn = (label, title, fn) => {
+            const b = document.createElement('button');
+            b.textContent = label; b.title = title;
+            b.onclick = () => fn();
+            tools.appendChild(b);
+            return b;
+        };
+        const startEdit = document.createElement('div');
+        startEdit.className = 'lineEdit';
+        const startInput = document.createElement('input');
+        startInput.type = 'number'; startInput.step = '0.01'; startInput.min = '0';
+        startInput.style.width = '90px';
+        startInput.value = timing ? timing.start : '';
+        const startGo = document.createElement('button');
+        startGo.textContent = 'Set';
+        startGo.onclick = () => { E.setLineStart(session, li, parseFloat(startInput.value)); commitEdit(); };
+        startEdit.appendChild(startInput); startEdit.appendChild(startGo);
+        mkBtn('Set start…', 'Set this line\'s exact start time (seconds)', () => startEdit.classList.toggle('open'));
+
+        const textEdit = document.createElement('div');
+        textEdit.className = 'lineEdit';
+        const textInput = document.createElement('input');
+        textInput.type = 'text'; textInput.value = line.text; textInput.style.flex = '1';
+        const textGo = document.createElement('button');
+        textGo.textContent = 'Save text';
+        textGo.onclick = () => { E.editLineText(session, li, textInput.value); commitEdit(); };
+        textEdit.appendChild(textInput); textEdit.appendChild(textGo);
+        mkBtn('Edit text…', 'Edit this line\'s text (timings keep their positions)', () => textEdit.classList.toggle('open'));
+
+        mkBtn('Split', 'Split this line at the selected word, or in the middle', () => {
+            const at = sel.line === li && sel.word > 0 ? sel.word : undefined;
+            if (E.splitLine(session, li, at) >= 0) commitEdit();
+        });
+        mkBtn('Reset line', 'Reset this line\'s timing to the draft', () => { E.restoreLineFromDraft(session, draft, li); commitEdit(); });
+        mkBtn('Delete', 'Delete this line', () => { E.deleteLine(session, li); sel = { line: -1, word: -1 }; commitEdit(); });
+        mkBtn('Add below', 'Add a new line below this one', () => { const ni = E.addLineBelow(session, li, ''); sel = { line: ni, word: -1 }; commitEdit(); });
+        row.appendChild(tools);
+        row.appendChild(startEdit);
+        row.appendChild(textEdit);
+        list.appendChild(row);
+    });
+}
+
+function selectLine(li, wi) {
+    sel = { line: li, word: wi === undefined ? -1 : wi };
+    const timing = E.lineTiming(session, li);
+    if (timing) ensureVisible(timing.start);
+    renderLineList();
+    renderPreview();
+    drawWave();
+}
+
+function ensureVisible(t) {
+    const visible = $('wave').clientWidth / pxPerSec;
+    if (t < viewStart || t > viewStart + visible) viewStart = Math.max(0, t - visible * 0.25);
+}
+
+// --- History / edits ---------------------------------------------
+function commitEdit() {
+    history.commit(session);
+    refreshEditButtons();
+    renderLineList();
+    renderPreview();
+    drawWave();
+}
+
+function refreshEditButtons() {
+    $('undoBtn').disabled = !history.canUndo();
+    $('redoBtn').disabled = !history.canRedo();
+}
+
+$('undoBtn').onclick = () => { const s = history.undo(); if (s) { session = s; refreshEditButtons(); renderLineList(); renderPreview(); drawWave(); } };
+$('redoBtn').onclick = () => { const s = history.redo(); if (s) { session = s; refreshEditButtons(); renderLineList(); renderPreview(); drawWave(); } };
+$('resetAllBtn').onclick = () => { E.clearTimings(session, 0); commitEdit(); };
+$('resetFromBtn').onclick = () => {
+    const from = sel.line >= 0 ? sel.line : Math.max(0, currentLineAt(master.currentTime || 0));
+    E.clearTimings(session, from);
+    commitEdit();
+};
+$('restoreBtn').onclick = () => { if (draft) { E.restoreFromDraft(session, draft, 0); commitEdit(); } };
+$('shiftDownBtn').onclick = () => { E.shiftAllTimings(session, -0.1); commitEdit(); };
+$('shiftUpBtn').onclick = () => { E.shiftAllTimings(session, 0.1); commitEdit(); };
+$('shiftApplyBtn').onclick = () => {
+    const ms = parseFloat($('shiftMs').value);
+    if (isFinite(ms) && ms !== 0) { E.shiftAllTimings(session, ms / 1000); commitEdit(); }
+};
+
+$('saveBtn').onclick = async () => {
+    $('saveNote').textContent = 'Saving…';
+    try {
+        const out = await api('PUT', 'api/jobs/' + encodeURIComponent(jobId) + '/timings', { session });
+        $('saveNote').textContent = 'Saved ' + new Date().toLocaleTimeString() +
+            (out.dropped ? ' (' + out.dropped + ' untimed line(s) left out of the LRC)' : '');
+    } catch (e) {
+        $('saveNote').textContent = e.message;
+    }
+};
+
+// --- Playback ------------------------------------------------------
+function seek(t) {
+    const target = Math.max(0, Math.min(t, duration() || t));
+    instAudio.currentTime = target;
+    if (hasStems) vocAudio.currentTime = target;
+}
+
+function setPlaying(play) {
+    if (play) {
+        if (hasStems) { vocAudio.currentTime = instAudio.currentTime; vocAudio.play().catch(() => {}); }
+        instAudio.play().catch(() => {});
+    } else {
+        instAudio.pause();
+        if (hasStems) vocAudio.pause();
+    }
+    $('playBtn').textContent = play ? '⏸ Pause' : '▶ Play';
+}
+
+$('playBtn').onclick = () => setPlaying(master.paused);
+
+function setRate(rate) {
+    instAudio.playbackRate = rate;
+    vocAudio.playbackRate = rate;
+    $('rateSel').value = String(rate);
+}
+$('rateSel').onchange = () => setRate(parseFloat($('rateSel').value));
+
+function applyStems() {
+    const modeSel = $('stemSel').value;
+    instAudio.volume = modeSel === 'vocals' ? 0 : 1;
+    vocAudio.volume = modeSel === 'instrumental' ? 0 : 1;
+}
+$('stemSel').onchange = applyStems;
+
+document.addEventListener('keydown', (ev) => {
+    const tagName = (ev.target && ev.target.tagName) || '';
+    if (/INPUT|TEXTAREA|SELECT/.test(tagName)) return;
+    if (ev.key === 'ArrowLeft') { seek(master.currentTime - (ev.shiftKey ? 1 : 5)); ev.preventDefault(); return; }
+    if (ev.key === 'ArrowRight') { seek(master.currentTime + (ev.shiftKey ? 1 : 5)); ev.preventDefault(); return; }
+    if (!syncOn) {
+        if (ev.code === 'Space') { setPlaying(master.paused); ev.preventDefault(); }
+        return;
+    }
+    // Start Sync pass: HOLD space per word, release between words.
+    if (ev.code === 'Space') {
+        ev.preventDefault();
+        if (!ev.repeat) {
+            const pos = C.wordTapDown(session, master.currentTime);
+            if (pos) { sel = { line: pos.line, word: pos.word }; renderPreview(); }
+        }
+        return;
+    }
+    if (ev.key === 'Backspace') {
+        ev.preventDefault();
+        const now = Date.now();
+        const pos = C.nextWordPos(session);
+        const current = pos ? pos.line : session.lines.length - 1;
+        E.clearLineTimings(session, current);
+        if (now - lastBackspaceAt < 900 && current > 0) E.clearLineTimings(session, current - 1);
+        lastBackspaceAt = now;
+        renderLineList(); renderPreview(); drawWave();
+        return;
+    }
+    if (ev.key === 's' || ev.key === 'S') {
+        setRate(master.playbackRate === 1 ? 0.5 : 1);
+    }
+});
+document.addEventListener('keyup', (ev) => {
+    if (!syncOn || ev.code !== 'Space') return;
+    ev.preventDefault();
+    C.wordTapUp(session, master.currentTime);
+    renderPreview();
+    drawWave();
+});
+
+$('startSyncBtn').onclick = () => {
+    syncOn = !syncOn;
+    $('startSyncBtn').textContent = syncOn ? 'Stop Sync' : 'Start Sync';
+    $('startSyncBtn').classList.toggle('on', syncOn);
+    $('syncHint').classList.toggle('hidden', !syncOn);
+    if (!syncOn) commitEdit();
+    else if (master.paused) setPlaying(true);
+};
+
+// --- Waveform + minimap ---------------------------------------------
+function visibleSec() { return $('wave').clientWidth / pxPerSec; }
+
+function setupCanvas(canvas) {
+    const dpr = window.devicePixelRatio || 1;
+    const w = canvas.clientWidth, h = canvas.clientHeight;
+    if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
+        canvas.width = Math.round(w * dpr);
+        canvas.height = Math.round(h * dpr);
+    }
+    const ctx = canvas.getContext('2d');
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    return { ctx, w, h };
+}
+
+function blockColour(block, t) {
+    if (sel.line === block.line && (mode === 'lines' || sel.word === block.word)) return '#38bdf8';
+    if (t >= block.start && t <= block.end) return '#facc15';
+    const pair = colourPairs[block.singer] || colourPairs.both;
+    return pair.unswept;
+}
+
+function drawWave() {
+    const canvas = $('wave');
+    if (!canvas.clientWidth) return;
+    const { ctx, w, h } = setupCanvas(canvas);
+    const dur = duration();
+    const t = master.currentTime || 0;
+    ctx.clearRect(0, 0, w, h);
+    const xFor = (sec) => (sec - viewStart) * pxPerSec;
+    if (peaks && peaks.length && dur > 0) {
+        ctx.fillStyle = '#475569';
+        const mid = h * 0.38, amp = h * 0.34;
+        for (let x = 0; x < w; x++) {
+            const sec = viewStart + x / pxPerSec;
+            const idx = Math.floor((sec / dur) * peaks.length);
+            const pk = peaks[Math.max(0, Math.min(peaks.length - 1, idx))];
+            if (!pk) continue;
+            ctx.fillRect(x, mid - pk.max * amp, 1, Math.max(1, (pk.max - pk.min) * amp));
+        }
+    }
+    const blocks = E.blocksForSession(session, mode);
+    const bandY = h * 0.78, bandH = h * 0.18;
+    for (const block of blocks) {
+        const x1 = xFor(block.start), x2 = Math.max(x1 + 3, xFor(Math.max(block.end, block.start + 0.05)));
+        if (x2 < 0 || x1 > w) continue;
+        ctx.fillStyle = blockColour(block, t);
+        ctx.globalAlpha = block.countIn ? 0.55 : 0.9;
+        ctx.fillRect(x1, bandY, x2 - x1, bandH);
+        ctx.globalAlpha = 1;
+        if (mode === 'words' && x2 - x1 > 24) {
+            ctx.fillStyle = '#030712';
+            ctx.font = '10px system-ui';
+            ctx.fillText(block.text, x1 + 3, bandY + bandH - 4, x2 - x1 - 4);
+        }
+    }
+    const px = xFor(t);
+    if (px >= 0 && px <= w) {
+        ctx.strokeStyle = '#f43f5e';
+        ctx.beginPath(); ctx.moveTo(px, 0); ctx.lineTo(px, h); ctx.stroke();
+    }
+    drawMinimap();
+}
+
+function drawMinimap() {
+    const canvas = $('minimap');
+    if (!canvas.clientWidth) return;
+    const { ctx, w, h } = setupCanvas(canvas);
+    const dur = duration();
+    ctx.clearRect(0, 0, w, h);
+    if (!dur) return;
+    const xFor = (sec) => (sec / dur) * w;
+    const t = master.currentTime || 0;
+    for (const block of E.blocksForSession(session, mode)) {
+        ctx.fillStyle = blockColour(block, t);
+        ctx.fillRect(xFor(block.start), h * 0.25, Math.max(2, xFor(block.end) - xFor(block.start)), h * 0.5);
+    }
+    ctx.strokeStyle = '#e5e7eb';
+    ctx.strokeRect(xFor(viewStart), 1, Math.max(6, xFor(viewStart + visibleSec()) - xFor(viewStart)), h - 2);
+    const px = xFor(t);
+    ctx.strokeStyle = '#f43f5e';
+    ctx.beginPath(); ctx.moveTo(px, 0); ctx.lineTo(px, h); ctx.stroke();
+}
+
+$('minimap').addEventListener('pointerdown', (ev) => {
+    const rect = $('minimap').getBoundingClientRect();
+    const frac = (ev.clientX - rect.left) / rect.width;
+    viewStart = Math.max(0, Math.min(duration() - visibleSec(), frac * duration() - visibleSec() / 2));
+    drawWave();
+});
+
+$('zoomSlider').addEventListener('input', () => {
+    const center = viewStart + visibleSec() / 2;
+    pxPerSec = parseFloat($('zoomSlider').value);
+    viewStart = Math.max(0, center - visibleSec() / 2);
+    drawWave();
+});
+$('modeSel').onchange = () => { mode = $('modeSel').value; drawWave(); };
+
+// Drag a block's edges to adjust that word's start/end; a plain
+// click seeks. In Lines mode the start edge moves the whole
+// line, the end edge moves the last word's end.
+let drag = null;
+function waveTime(ev) {
+    const rect = $('wave').getBoundingClientRect();
+    return viewStart + (ev.clientX - rect.left) / pxPerSec;
+}
+$('wave').addEventListener('pointerdown', (ev) => {
+    const t = waveTime(ev);
+    const edgeTol = 7 / pxPerSec;
+    const blocks = E.blocksForSession(session, mode);
+    let hit = null;
+    for (const block of blocks) {
+        if (Math.abs(t - block.start) <= edgeTol) { hit = { block, edge: 'start' }; break; }
+        if (Math.abs(t - block.end) <= edgeTol) { hit = { block, edge: 'end' }; break; }
+        if (t >= block.start && t <= block.end) hit = { block, edge: null };
+    }
+    if (hit) {
+        sel = { line: hit.block.line, word: hit.block.word };
+        if (hit.edge) {
+            drag = hit;
+            $('wave').setPointerCapture(ev.pointerId);
+            return;
+        }
+        renderLineList(); renderPreview(); drawWave();
+        seek(hit.block.start);
+        return;
+    }
+    seek(t);
+});
+$('wave').addEventListener('pointermove', (ev) => {
+    if (!drag) return;
+    const t = waveTime(ev);
+    const { block, edge } = drag;
+    if (mode === 'lines') {
+        if (edge === 'start') E.setLineStart(session, block.line, t);
+        else {
+            const line = session.lines[block.line];
+            for (let wi = line.words.length - 1; wi >= 0; wi--) {
+                if (line.words[wi].start !== null) { C.moveWordEdge(session, block.line, wi, 'end', t); break; }
+            }
+        }
+    } else {
+        C.moveWordEdge(session, block.line, block.word, edge, t);
+    }
+    renderPreview();
+    drawWave();
+});
+$('wave').addEventListener('pointerup', () => {
+    if (drag) { drag = null; commitEdit(); }
+});
+
+// --- Load --------------------------------------------------------------
+async function load() {
+    if (!jobId) { $('loadError').textContent = 'No job id in the URL.'; return; }
+    try {
+        const data = await api('GET', 'api/jobs/' + encodeURIComponent(jobId) + '/editor');
+        job = data.job;
+        draft = data.draft;
+        session = data.timings;
+        restoreLabel = data.restoreLabel;
+        colourPairs = data.singerColourPairs || colourPairs;
+        hasStems = data.hasStems;
+        $('restoreBtn').textContent = restoreLabel;
+        $('restoreBtn').disabled = !draft;
+        $('jobName').textContent = ([job.artist, job.title].filter(Boolean).join(' - ') || '(untitled)') +
+            ' · Mode ' + job.mode + ' · draft source: ' + data.draftSource;
+        $('downloadBtn').href = 'api/jobs/' + encodeURIComponent(jobId) + '/lyrics.lrc';
+        const files = job.files || {};
+        if (files.instrumental) instAudio.src = 'api/jobs/' + encodeURIComponent(jobId) + '/file/instrumental';
+        else if (files.source) instAudio.src = 'api/jobs/' + encodeURIComponent(jobId) + '/file/source';
+        if (hasStems) {
+            vocAudio.src = 'api/jobs/' + encodeURIComponent(jobId) + '/file/vocals';
+            $('stemWrap').classList.remove('hidden');
+            applyStems();
+        }
+        history.reset(session);
+        refreshEditButtons();
+        renderLineList();
+        try {
+            const wave = await api('GET', 'api/jobs/' + encodeURIComponent(jobId) + '/waveform');
+            peaks = wave.peaks;
+            waveDuration = wave.duration || 0;
+            if (waveDuration) {
+                pxPerSec = Math.max(4, $('wave').clientWidth / Math.min(waveDuration, 60));
+                $('zoomSlider').value = String(Math.round(pxPerSec));
+            }
+        } catch (e) { /* blocks still draw without a waveform */ }
+        drawWave();
+    } catch (e) {
+        $('loadError').textContent = e.message;
+    }
+}
+
+function tick() {
+    const t = master.currentTime || 0;
+    $('timeLabel').textContent = fmt(t) + ' / ' + fmt(duration());
+    if (hasStems && !master.paused && Math.abs(vocAudio.currentTime - t) > 0.2) vocAudio.currentTime = t;
+    if (t < viewStart || t > viewStart + visibleSec()) {
+        if (!master.paused) viewStart = Math.max(0, t - 1);
+    }
+    renderPreview();
+    drawWave();
+    requestAnimationFrame(tick);
+}
+
+window.addEventListener('resize', drawWave);
+load().then(() => requestAnimationFrame(tick));

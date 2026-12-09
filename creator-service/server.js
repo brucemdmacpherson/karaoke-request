@@ -24,6 +24,9 @@ const { KaraokeBridge } = require('./lib/bridge.js');
 const Tools = require('./lib/tools.js');
 const { Pipeline } = require('./lib/pipeline.js');
 const { parseMultipart } = require('./lib/multipart.js');
+const Creator = require('./lib/creator.js');
+const Editor = require('./lib/editor.js');
+const { spawn } = require('node:child_process');
 
 const SERVICE_DIR = __dirname;
 const pkg = JSON.parse(fs.readFileSync(path.join(SERVICE_DIR, 'package.json'), 'utf8'));
@@ -113,6 +116,60 @@ function createCreatorServer(config) {
         return JSON.parse(text);
     }
 
+    // Waveform peaks for the sync editor: decode the job's
+    // package audio (instrumental, else source) to mono PCM with
+    // ffmpeg and reduce it with the editor model's peak reducer.
+    // Cached per audio file (name + size + mtime) in the job dir.
+    function runCapture(bin, argv, maxBytes) {
+        return new Promise((resolve, reject) => {
+            const child = spawn(bin, argv, { windowsHide: true });
+            const chunks = [];
+            let size = 0;
+            child.stdout.on('data', (c) => {
+                size += c.length;
+                if (size <= (maxBytes || 64 * 1024 * 1024)) chunks.push(c);
+            });
+            child.stderr.on('data', () => {});
+            child.on('error', reject);
+            child.on('close', (code) => {
+                if (code === 0) resolve(Buffer.concat(chunks));
+                else reject(new Error(bin + ' exited with code ' + code));
+            });
+        });
+    }
+
+    async function waveformFor(job) {
+        const dir = store.dir(job.id);
+        const name = fs.existsSync(path.join(dir, 'instrumental.mp3')) ? 'instrumental.mp3'
+            : fs.existsSync(path.join(dir, 'source.mp3')) ? 'source.mp3' : null;
+        if (!name) return null;
+        const filePath = path.join(dir, name);
+        const stat = fs.statSync(filePath);
+        const cachePath = path.join(dir, 'waveform.json');
+        try {
+            const cached = JSON.parse(fs.readFileSync(cachePath, 'utf8'));
+            if (cached.file === name && cached.size === stat.size && cached.mtimeMs === stat.mtimeMs) return cached;
+        } catch (e) { /* no usable cache */ }
+        const ffmpeg = config.ffmpegBin || 'ffmpeg';
+        const ffprobe = config.ffprobeBin || 'ffprobe';
+        let duration = null;
+        try {
+            const out = await runCapture(ffprobe, ['-v', 'error', '-show_entries', 'format=duration', '-of', 'csv=p=0', filePath], 4096);
+            const parsed = parseFloat(String(out).trim());
+            if (isFinite(parsed) && parsed > 0) duration = parsed;
+        } catch (e) { /* duration falls back to the audio element's */ }
+        const pcm = await runCapture(ffmpeg, ['-v', 'error', '-i', filePath, '-ac', '1', '-ar', '8000', '-f', 'f32le', 'pipe:1']);
+        const samples = new Float32Array(pcm.buffer, pcm.byteOffset, Math.floor(pcm.length / 4));
+        if (!duration && samples.length) duration = samples.length / 8000;
+        const result = {
+            file: name, size: stat.size, mtimeMs: stat.mtimeMs,
+            duration, sampleRate: 8000,
+            peaks: Editor.peaksFromSamples(samples, 2000)
+        };
+        try { fs.writeFileSync(cachePath, JSON.stringify(result)); } catch (e) { /* cache is a nicety */ }
+        return result;
+    }
+
     const server = http.createServer(async (req, res) => {
         try {
             const url = new URL(req.url, 'http://localhost');
@@ -129,6 +186,28 @@ function createCreatorServer(config) {
             }
             if (p === '/app.js') {
                 const js = fs.readFileSync(path.join(SERVICE_DIR, 'public', 'app.js'), 'utf8');
+                res.writeHead(200, { 'Content-Type': 'text/javascript; charset=utf-8' });
+                return res.end(js);
+            }
+            if (p === '/editor.html') {
+                const html = fs.readFileSync(path.join(SERVICE_DIR, 'public', 'editor.html'), 'utf8');
+                res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+                return res.end(html);
+            }
+            if (p === '/editor.js') {
+                const js = fs.readFileSync(path.join(SERVICE_DIR, 'public', 'editor.js'), 'utf8');
+                res.writeHead(200, { 'Content-Type': 'text/javascript; charset=utf-8' });
+                return res.end(js);
+            }
+            // The editor page loads the same UMD model modules the
+            // service requires, so page and tests share one logic.
+            if (p === '/creator-lib.js') {
+                const js = fs.readFileSync(path.join(SERVICE_DIR, 'lib', 'creator.js'), 'utf8');
+                res.writeHead(200, { 'Content-Type': 'text/javascript; charset=utf-8' });
+                return res.end(js);
+            }
+            if (p === '/editor-lib.js') {
+                const js = fs.readFileSync(path.join(SERVICE_DIR, 'lib', 'editor.js'), 'utf8');
                 res.writeHead(200, { 'Content-Type': 'text/javascript; charset=utf-8' });
                 return res.end(js);
             }
@@ -197,6 +276,73 @@ function createCreatorServer(config) {
             if (jobMatch && req.method === 'DELETE') {
                 store.remove(jobMatch[1]);
                 return sendJson(res, 200, { success: true });
+            }
+
+            // Sync Editor (step 5). The editor opens on the job's
+            // stored draft, whichever step produced it: Mode 1's
+            // alignment draft today, Mode 2's extraction draft
+            // later (draftSource 'extraction' switches the restore
+            // button's label, nothing else). Saving writes the
+            // edited timings back to job.timings; job.draft is
+            // NEVER touched here, so Restore always has the
+            // original to return to.
+            const editorMatch = /^\/api\/jobs\/([A-Za-z0-9-]+)\/(editor|timings|lyrics\.lrc|waveform)$/.exec(p);
+            if (editorMatch) {
+                const job = store.get(editorMatch[1]);
+                if (!job) return sendJson(res, 404, { error: 'No such job' });
+                const action = editorMatch[2];
+                const draftSource = job.draftSource || (job.mode === 2 ? 'extraction' : 'ai');
+                if (action === 'editor' && req.method === 'GET') {
+                    const draft = job.draft ? Editor.normalizeSession(job.draft) : null;
+                    const timings = Editor.normalizeSession(job.timings || job.draft || { lines: [] });
+                    Editor.applyCountInDefaults(timings, job.sourceMeta && job.sourceMeta.durationSec || null);
+                    return sendJson(res, 200, {
+                        job: {
+                            id: job.id, mode: job.mode, artist: job.artist, title: job.title,
+                            status: job.status, files: job.files || {},
+                            separation: job.separation || null
+                        },
+                        draftSource,
+                        restoreLabel: draftSource === 'extraction' ? 'Restore Extracted Sync' : 'Restore AI Sync',
+                        draft,
+                        timings,
+                        hasStems: !!(job.files && job.files.instrumental && job.files.vocals),
+                        singerColourPairs: Editor.SINGER_COLOUR_PAIRS
+                    });
+                }
+                if (action === 'timings' && req.method === 'PUT') {
+                    const body = await readJson(req);
+                    if (!body.session || !Array.isArray(body.session.lines)) {
+                        return sendJson(res, 400, { error: 'A timings session with lines is required.' });
+                    }
+                    job.timings = Editor.normalizeSession(body.session);
+                    const built = Creator.buildEnhancedLrc(job.timings, { artist: job.artist, title: job.title });
+                    job.timingsLrc = built.lrc;
+                    job.timingsDropped = built.dropped;
+                    job.timingsSavedAt = new Date().toISOString();
+                    store.save(job);
+                    return sendJson(res, 200, { job, lrc: built.lrc, dropped: built.dropped });
+                }
+                if (action === 'lyrics.lrc' && req.method === 'GET') {
+                    const session = Editor.normalizeSession(job.timings || job.draft || { lines: [] });
+                    const built = Creator.buildEnhancedLrc(session, { artist: job.artist, title: job.title });
+                    const name = Creator.trackFileBase(job.artist, job.title) + '.lrc';
+                    res.writeHead(200, {
+                        'Content-Type': 'text/plain; charset=utf-8',
+                        'Content-Disposition': 'attachment; filename="' + name.replace(/"/g, '') + '"',
+                        'Content-Length': Buffer.byteLength(built.lrc)
+                    });
+                    return res.end(built.lrc);
+                }
+                if (action === 'waveform' && req.method === 'GET') {
+                    try {
+                        const wave = await waveformFor(job);
+                        if (!wave) return sendJson(res, 404, { error: 'That job has no audio yet.' });
+                        return sendJson(res, 200, wave);
+                    } catch (e) {
+                        return sendJson(res, 502, { error: 'Waveform unavailable: ' + e.message });
+                    }
+                }
             }
 
             // Mode 1 pipeline stages. Long stages run async: the

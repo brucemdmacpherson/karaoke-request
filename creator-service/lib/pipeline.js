@@ -271,6 +271,7 @@ class Pipeline {
             const session = Creator.createWordSession(lyrics);
             const result = Align.applyAlignment(session, words);
             job.draft = session;
+            job.draftSource = 'ai';
             job.timings = session;
             job.alignInfo = { engine: 'ctc-forced-aligner', stamped: result.stamped, approximate: result.approximate, alignedAgainst: path.basename(vocalPath), at: new Date().toISOString() };
             job.status = 'aligned';

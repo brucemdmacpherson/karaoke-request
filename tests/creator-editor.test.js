@@ -1,0 +1,296 @@
+// Sync Editor (Creator rebuild step 5): the editor model in
+// creator-service/lib/editor.js (shift all, undo/redo, restore,
+// singer tags + CDG colour pairs, count-in windows, line edits,
+// waveform peaks/blocks) and the service's editor endpoints
+// (open on draft, save timings without touching the draft,
+// enhanced-LRC download, waveform peaks via ffmpeg).
+'use strict';
+const test = require('node:test');
+const assert = require('node:assert');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+
+const Editor = require('../creator-service/lib/editor.js');
+const Creator = require('../creator-service/lib/creator.js');
+const { createCreatorServer } = require('../creator-service/server.js');
+
+function timedSession() {
+    const s = Creator.createWordSession('First line here\n- - -\nSecond line');
+    s.lines[0].words[0].start = 1.0; s.lines[0].words[0].end = 1.3;
+    s.lines[0].words[1].start = 1.35; s.lines[0].words[1].end = 1.6;
+    s.lines[0].words[2].start = 1.65; s.lines[0].words[2].end = 2.0;
+    s.lines[2].words[0].start = 5.0; s.lines[2].words[0].end = 5.4;
+    s.lines[2].words[1].start = 5.45; s.lines[2].words[1].end = 5.9;
+    return Editor.normalizeSession(s);
+}
+
+test('editor: shiftAllTimings moves every stamp by the delta and clamps at zero', () => {
+    const s = timedSession();
+    const moved = Editor.shiftAllTimings(s, 0.1);
+    assert.equal(moved, 10);
+    assert.equal(s.lines[0].words[0].start, 1.1);
+    assert.equal(s.lines[2].words[1].end, 6.0);
+    Editor.shiftAllTimings(s, -100);
+    assert.equal(s.lines[0].words[0].start, 0);
+    // The count-in line's words were never timed and stay untimed.
+    assert.equal(s.lines[1].words[0].start, null);
+});
+
+test('editor: EditHistory undoes and redoes commits, and a new commit clears redo', () => {
+    const h = new Editor.EditHistory(10);
+    const s = timedSession();
+    h.reset(s);
+    assert.equal(h.canUndo(), false);
+    Editor.shiftAllTimings(s, 1);
+    h.commit(s);
+    Editor.shiftAllTimings(s, 1);
+    h.commit(s);
+    assert.equal(s.lines[0].words[0].start, 3.0);
+    const back = h.undo();
+    assert.equal(back.lines[0].words[0].start, 2.0);
+    assert.equal(h.canRedo(), true);
+    const fwd = h.redo();
+    assert.equal(fwd.lines[0].words[0].start, 3.0);
+    h.undo();
+    Editor.shiftAllTimings(back, 5);
+    h.commit(back);
+    assert.equal(h.canRedo(), false);
+    // Snapshots are clones: mutating a returned session never rewrites history.
+    back.lines[0].words[0].start = 99;
+    assert.notEqual(h.undo().lines[0].words[0].start, 99);
+});
+
+test('editor: restoreFromDraft returns timings to the draft but keeps editor text and tags', () => {
+    const draft = timedSession();
+    const s = Editor.cloneSession(draft);
+    Editor.shiftAllTimings(s, 2);
+    Editor.setSingerTag(s, 0, 'singer1');
+    Editor.editLineText(s, 2, 'Second line fixed');
+    Editor.restoreFromDraft(s, draft, 0);
+    assert.equal(s.lines[0].words[0].start, 1.0);
+    assert.equal(s.lines[2].words[0].start, 5.0);
+    assert.equal(s.lines[0].singer, 'singer1');
+    assert.equal(s.lines[2].text, 'Second line fixed');
+    // From-line flavour: earlier lines keep their edits.
+    Editor.shiftAllTimings(s, 2);
+    Editor.restoreFromDraft(s, draft, 2);
+    assert.equal(s.lines[0].words[0].start, 3.0);
+    assert.equal(s.lines[2].words[0].start, 5.0);
+});
+
+test('editor: singer tags normalize, persist through a JSON round trip, and default to both', () => {
+    const s = timedSession();
+    assert.equal(Editor.singerTagOf(s.lines[0]), 'both');
+    Editor.setSingerTag(s, 0, 'singer2');
+    Editor.setSingerTag(s, 2, 'nonsense');
+    assert.equal(s.lines[2].singer, 'both');
+    const round = Editor.normalizeSession(JSON.parse(JSON.stringify(s)));
+    assert.equal(round.lines[0].singer, 'singer2');
+    assert.equal(round.lines[1].singer, 'both');
+    assert.equal(Editor.setSingerTag(s, 99, 'singer1'), null);
+});
+
+test('editor: each singer gets a distinct CDG colour pair inside the 16-colour palette', () => {
+    const pairs = ['both', 'singer1', 'singer2'].map((tag) => Editor.colourPairForTag(tag));
+    const keys = pairs.map((p) => p.paletteUnswept + '/' + p.paletteSwept);
+    assert.equal(new Set(keys).size, 3);
+    for (const p of pairs) {
+        assert.ok(p.paletteUnswept >= 0 && p.paletteUnswept <= 15);
+        assert.ok(p.paletteSwept >= 0 && p.paletteSwept <= 15);
+        assert.notEqual(p.unswept, p.swept);
+    }
+    // Untagged lines take the standard (both) pair.
+    assert.deepEqual(Editor.colourPairForLine({ text: 'x', words: [] }), Editor.colourPairForTag('both'));
+    assert.deepEqual(Editor.colourPairForLine({ text: 'x', singer: 'singer1', words: [] }), Editor.colourPairForTag('singer1'));
+});
+
+test('editor: count-in window defaults to ending where the next sung line begins, dashes in equal shares', () => {
+    const s = timedSession();
+    assert.equal(Editor.isCountInLine('- - -'), true);
+    assert.equal(Editor.isCountInLine('Second line'), false);
+    const win = Editor.countInWindow(s, 1);
+    assert.equal(win.end, 5.0);
+    assert.equal(win.start, 2.0); // previous line's end
+    const markers = Editor.countInMarkers(s, 1);
+    assert.deepEqual(markers.map((m) => m.at), [2.0, 3.0, 4.0]);
+    // A non-count-in line has no window.
+    assert.equal(Editor.countInWindow(s, 0), null);
+});
+
+test('editor: applyCountInDefaults stamps an untimed count-in line and leaves timed ones alone', () => {
+    const s = timedSession();
+    const changed = Editor.applyCountInDefaults(s);
+    assert.equal(changed, 1);
+    assert.deepEqual(s.lines[1].words.map((w) => [w.start, w.end]), [[2, 3], [3, 4], [4, 5]]);
+    assert.equal(Editor.applyCountInDefaults(s), 0);
+});
+
+test('editor: line edits split, set start, edit text, add and delete', () => {
+    const s = timedSession();
+    assert.equal(Editor.splitLine(s, 0, 2), 1);
+    assert.equal(s.lines[0].text, 'First line');
+    assert.equal(s.lines[1].text, 'here');
+    assert.equal(s.lines[1].words[0].start, 1.65);
+    Editor.setLineStart(s, 1, 3.5);
+    assert.equal(s.lines[1].words[0].start, 3.5);
+    Editor.editLineText(s, 0, 'First verse');
+    assert.equal(s.lines[0].words[0].start, 1.0); // timing kept positionally
+    assert.equal(s.lines[0].words[1].text, 'verse');
+    const added = Editor.addLineBelow(s, 0, 'Brand new');
+    assert.equal(s.lines[added].text, 'Brand new');
+    assert.equal(s.lines[added].words[0].start, null);
+    assert.equal(Editor.deleteLine(s, added), true);
+    assert.equal(s.lines[1].text, 'here');
+    Editor.clearTimings(s, 1);
+    assert.equal(s.lines[0].words[0].start, 1.0);
+    assert.equal(Editor.lineTiming(s, 1), null);
+});
+
+test('editor: peaksFromSamples reduces to per-bucket min/max', () => {
+    const samples = new Float32Array([0, 0.5, -0.5, 1, 0, -1, 0.25, -0.25]);
+    const peaks = Editor.peaksFromSamples(samples, 2);
+    assert.deepEqual(peaks, [{ min: -0.5, max: 1 }, { min: -1, max: 0.25 }]);
+    assert.deepEqual(Editor.peaksFromSamples([], 3), [{ min: 0, max: 0 }, { min: 0, max: 0 }, { min: 0, max: 0 }]);
+});
+
+test('editor: blocksForSession emits word blocks and line blocks, skipping untimed', () => {
+    const s = timedSession();
+    Editor.applyCountInDefaults(s);
+    const words = Editor.blocksForSession(s, 'words');
+    assert.equal(words.length, 8); // 3 + 3 count-in dashes + 2
+    assert.equal(words[0].text, 'First');
+    const lines = Editor.blocksForSession(s, 'lines');
+    assert.equal(lines.length, 3);
+    assert.deepEqual([lines[1].start, lines[1].end, lines[1].countIn], [2, 5, true]);
+});
+
+// --- Endpoints -------------------------------------------------------
+function listen(server) {
+    return new Promise((resolve) => server.listen(0, '127.0.0.1', () => resolve(server.address().port)));
+}
+
+async function startCreator(t, configOverrides) {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'creator-editor-'));
+    const config = Object.assign({
+        envFile: path.join(dir, '.env'),
+        port: 0,
+        bind: '127.0.0.1',
+        dataDir: path.join(dir, 'data'),
+        jobsDir: path.join(dir, 'data', 'jobs'),
+        assetsDir: path.join(dir, 'data', 'assets'),
+        ownerUsername: 'owner',
+        ownerPassword: 'creator-pw',
+        ownerConfigured: true,
+        karaokeBase: 'http://127.0.0.1:1',
+        karaokeUsername: '',
+        karaokePassword: '',
+        bridgeConfigured: false
+    }, configOverrides || {});
+    const svc = createCreatorServer(config);
+    const port = await listen(svc.server);
+    t.after(() => { svc.server.close(); fs.rmSync(dir, { recursive: true, force: true }); });
+    return { base: 'http://127.0.0.1:' + port, store: svc.store, dir };
+}
+
+async function call(base, method, p, body, cookie) {
+    const res = await fetch(base + p, {
+        method,
+        headers: Object.assign(body === undefined ? {} : { 'Content-Type': 'application/json' }, cookie ? { Cookie: cookie } : {}),
+        body: body === undefined ? undefined : JSON.stringify(body)
+    });
+    const text = await res.text();
+    let json = {};
+    try { json = JSON.parse(text); } catch (e) { /* downloads are text */ }
+    return { status: res.status, json, text, headers: res.headers, cookie: res.headers.get('set-cookie') };
+}
+
+async function login(base) {
+    const r = await call(base, 'POST', '/api/login', { username: 'owner', password: 'creator-pw' });
+    assert.equal(r.status, 200);
+    return r.cookie.split(';')[0];
+}
+
+function seedJob(store, extra) {
+    const job = store.create({ mode: 1, artist: 'A', title: 'T' });
+    job.draft = timedSession();
+    job.timings = Editor.cloneSession(job.draft);
+    job.draftSource = 'ai';
+    Object.assign(job, extra || {});
+    store.save(job);
+    return job;
+}
+
+test('editor endpoints: editor opens on the draft; extraction drafts get the extraction restore label', async (t) => {
+    const { base, store } = await startCreator(t);
+    const cookie = await login(base);
+    const job = seedJob(store);
+    const noAuth = await call(base, 'GET', '/api/jobs/' + job.id + '/editor');
+    assert.equal(noAuth.status, 401);
+    const out = await call(base, 'GET', '/api/jobs/' + job.id + '/editor', undefined, cookie);
+    assert.equal(out.status, 200);
+    assert.equal(out.json.restoreLabel, 'Restore AI Sync');
+    assert.equal(out.json.draftSource, 'ai');
+    assert.equal(out.json.timings.lines[0].words[0].start, 1.0);
+    assert.equal(out.json.hasStems, false);
+    // The count-in line arrives with its default window stamped.
+    assert.equal(out.json.timings.lines[1].words[0].start, 2.0);
+    const job2 = seedJob(store, { draftSource: 'extraction' });
+    const out2 = await call(base, 'GET', '/api/jobs/' + job2.id + '/editor', undefined, cookie);
+    assert.equal(out2.json.restoreLabel, 'Restore Extracted Sync');
+    const missing = await call(base, 'GET', '/api/jobs/cj-nope/editor', undefined, cookie);
+    assert.equal(missing.status, 404);
+});
+
+test('editor endpoints: saving timings persists tags and timings and never touches the draft', async (t) => {
+    const { base, store } = await startCreator(t);
+    const cookie = await login(base);
+    const job = seedJob(store);
+    const edited = Editor.cloneSession(job.timings);
+    Editor.shiftAllTimings(edited, 0.5);
+    Editor.setSingerTag(edited, 0, 'singer1');
+    const saved = await call(base, 'PUT', '/api/jobs/' + job.id + '/timings', { session: edited }, cookie);
+    assert.equal(saved.status, 200);
+    assert.match(saved.json.lrc, /<00:01\.50>First/);
+    const after = store.get(job.id);
+    assert.equal(after.timings.lines[0].words[0].start, 1.5);
+    assert.equal(after.timings.lines[0].singer, 'singer1');
+    assert.equal(after.draft.lines[0].words[0].start, 1.0); // draft untouched: Restore still has the original
+    const bad = await call(base, 'PUT', '/api/jobs/' + job.id + '/timings', { session: { nope: true } }, cookie);
+    assert.equal(bad.status, 400);
+    const lrc = await call(base, 'GET', '/api/jobs/' + job.id + '/lyrics.lrc', undefined, cookie);
+    assert.equal(lrc.status, 200);
+    assert.match(lrc.headers.get('content-disposition'), /attachment; filename="A - T\.lrc"/);
+    assert.match(lrc.text, /\[00:01\.50\]<00:01\.50>First/);
+});
+
+test('editor endpoints: waveform is 404 without audio and returns peaks with ffmpeg present', async (t) => {
+    const { base, store, dir } = await startCreator(t);
+    const cookie = await login(base);
+    const job = seedJob(store);
+    const none = await call(base, 'GET', '/api/jobs/' + job.id + '/waveform', undefined, cookie);
+    assert.equal(none.status, 404);
+
+    // Fake ffmpeg/ffprobe: ffprobe prints a duration, ffmpeg
+    // writes one second of f32le PCM (alternating +/-0.5).
+    const binDir = path.join(dir, 'fakebin');
+    fs.mkdirSync(binDir, { recursive: true });
+    const ffprobePath = path.join(binDir, 'ffprobe');
+    fs.writeFileSync(ffprobePath, '#!/bin/sh\necho 1.0\n');
+    const ffmpegPath = path.join(binDir, 'ffmpeg');
+    fs.writeFileSync(ffmpegPath, '#!/usr/bin/env node\nconst b = Buffer.alloc(8000 * 4); for (let i = 0; i < 8000; i++) b.writeFloatLE(i % 2 ? -0.5 : 0.5, i * 4); process.stdout.write(b);\n');
+    fs.chmodSync(ffprobePath, 0o755);
+    fs.chmodSync(ffmpegPath, 0o755);
+
+    const svc2 = await startCreator(t, { ffmpegBin: ffmpegPath, ffprobeBin: ffprobePath });
+    const cookie2 = await login(svc2.base);
+    const job2 = seedJob(svc2.store);
+    fs.writeFileSync(path.join(svc2.store.dir(job2.id), 'instrumental.mp3'), 'fake audio');
+    const wave = await call(svc2.base, 'GET', '/api/jobs/' + job2.id + '/waveform', undefined, cookie2);
+    assert.equal(wave.status, 200);
+    assert.equal(wave.json.duration, 1.0);
+    assert.equal(wave.json.peaks.length, 2000);
+    assert.deepEqual(wave.json.peaks[0], { min: -0.5, max: 0.5 });
+    // Second read is served from the cache file in the job dir.
+    assert.ok(fs.existsSync(path.join(svc2.store.dir(job2.id), 'waveform.json')));
+});
