@@ -264,6 +264,13 @@
 <header>
     <h1>Karaoke Browser Player</h1>
     <span class="status" id="statusLine">Loading...</span>
+    <!-- New-request alert, Bruce, Dec 8, 2026: flashes while
+         singer requests wait in the venue's New Requests pen,
+         driven by the pending list in every sync inbox (see
+         updateNewRequestIndicator in app.js). Starts hidden and
+         keeps its header space while hidden (visibility, in
+         style.css), so the bar never shifts mid-show. -->
+    <span class="new-request-alert" id="newRequestAlert" hidden>You have a new song request!</span>
     <span class="spacer"></span>
     <button id="singerBtn" type="button">Singer display</button>
     <!-- The three diagnostic pages (CDG Tester, Spotify Tester,

@@ -17,6 +17,30 @@ header {
 }
 header h1 { font-size: 20px; margin: 0; color: #ffd23f; }
 header .status { color: #999; font-size: 13px; }
+/* New-request alert, Bruce, Dec 8, 2026: sits in the header
+   row and flashes while requests wait in New Requests. While
+   hidden it keeps its space (visibility, not display), so the
+   header layout never shifts when it appears or clears
+   mid-show; the flash is a pure CSS animation, no JS timers. */
+header .new-request-alert {
+    display: inline-block;
+    color: #ff6b6b;
+    font-size: 15px;
+    font-weight: 700;
+    white-space: nowrap;
+    visibility: hidden;
+}
+header .new-request-alert:not([hidden]) {
+    visibility: visible;
+    animation: new-request-flash 1.1s ease-in-out infinite;
+}
+@keyframes new-request-flash {
+    0%, 100% { opacity: 1; }
+    50% { opacity: 0.15; }
+}
+@media (prefers-reduced-motion: reduce) {
+    header .new-request-alert:not([hidden]) { animation: none; }
+}
 header .spacer { flex: 1; }
 /* Diagnostics menu: the CDG Tester, Spotify Tester and Load
    Diagnostics links grouped under one header button. The list
