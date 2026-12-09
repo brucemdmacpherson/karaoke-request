@@ -2091,8 +2091,10 @@ function defaultPlayerState(venue) {
         // its sync body; the dashboard slider reads it back.
         // Restored in v3.9.31: lost in the v3.9.29 rebase, which
         // took the branch copy of server.js and dropped the
-        // main-side filler-volume lines.
-        fillerVolume: 0.9,
+        // main-side filler-volume lines. The seed matches the
+        // player's own default (0.5 since Dec 8, 2026); a live
+        // player's first sync overwrites it with its level.
+        fillerVolume: 0.5,
         fillerStatus: '',
         fillerFolderName: '',
         spotifyLinked: false,
@@ -4728,7 +4730,7 @@ app.get('/api/admin/venues/:id/player', requireAdmin, (req, res) => {
         playbackSinger: state.playbackSinger || '',
         fillerSource: state.fillerSource || 'local',
         autoMusic: state.autoMusic !== undefined ? !!state.autoMusic : true,
-        fillerVolume: state.fillerVolume !== undefined ? state.fillerVolume : 0.9,
+        fillerVolume: state.fillerVolume !== undefined ? state.fillerVolume : 0.5,
         fillerStatus: state.fillerStatus || '',
         fillerFolderName: state.fillerFolderName || '',
         spotifyLinked: !!state.spotifyLinked,
