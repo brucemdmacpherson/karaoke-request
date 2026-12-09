@@ -25,8 +25,26 @@
     </style>
 </head>
 <body class="bg-gray-200 min-h-screen text-gray-800 text-base antialiased">
-    
-    <div class="max-w-2xl mx-auto p-4 sm:p-6">
+
+    <!-- VENUE ENTRY (landing gate): shown when the URL names no
+         venue. The bare root is this entry screen, never a default
+         venue's singer page; QR links (?code=) and venue links
+         (?venue=) skip it entirely. Responsive: a centered card on
+         desktop widths, full-width inside the padding on phones. -->
+    <div id="venueEntry" class="hidden min-h-screen flex items-center justify-center p-4">
+        <div class="bg-white rounded-2xl shadow-2xl p-6 sm:p-8 w-full max-w-md text-center">
+            <div class="text-5xl mb-3">🎤</div>
+            <h1 class="text-2xl font-bold text-gray-800 mb-1">Enter Venue ID</h1>
+            <p class="text-sm text-gray-500 mb-5">Type the venue code the host announced at the show, or scan the QR code on the poster at the venue.</p>
+            <div class="flex gap-2 mb-3">
+                <input id="venueEntryInput" type="text" class="flex-1 min-w-0 px-4 py-3 border border-gray-300 rounded-lg text-center text-xl font-bold tracking-[0.3em] uppercase" placeholder="H45Q" maxlength="64" autocomplete="off" onkeypress="if(event.key === 'Enter') submitVenueEntry()">
+                <button onclick="submitVenueEntry()" class="px-5 py-3 bg-blue-600 hover:bg-blue-700 text-white rounded-lg font-semibold">Join</button>
+            </div>
+            <p id="venueEntryError" class="text-red-600 text-sm font-semibold hidden">That venue wasn't found. Check the code and try again.</p>
+        </div>
+    </div>
+
+    <div id="singerApp" class="max-w-2xl mx-auto p-4 sm:p-6">
         
         <!-- PROMINENT LOGO AT THE TOP -->
         <div id="venueLogoContainer" class="w-full sm:w-1/2 mx-auto p-[5px] mb-3 hidden">
@@ -244,8 +262,10 @@
         let selectedPollOptionId = null;
         // v3.0: venue-scoped singer page. ?venue=<id> picks the host's
         // venue; ?code=<CODE> resolves the short venue code to the
-        // venue first. Without either, the server falls back to the
-        // owner's active venue. Every venue-scoped call carries it.
+        // venue first. Without either, the page binds NOTHING and
+        // shows the venue entry screen instead (see the boot gate
+        // below): the bare root never lands on a default venue's
+        // singer page. Every venue-scoped call carries it.
         let venueParam = new URLSearchParams(location.search).get('venue') || '';
         const codeParam = new URLSearchParams(location.search).get('code') || '';
         let venueQuery = venueParam ? `?venueId=${encodeURIComponent(venueParam)}` : '';
@@ -285,6 +305,41 @@
                 location.href = `/?code=${encodeURIComponent(code)}`;
             } else {
                 document.getElementById('joinCodeError').classList.remove('hidden');
+            }
+        }
+
+        // --- VENUE ENTRY (landing gate) ---
+        // The bare root shows this screen and loads no venue data at
+        // all: no config, no settings, no songs, so no venue name or
+        // branding can leak before a code is entered. A code that
+        // arrives in the URL but does not resolve lands here too,
+        // with the error showing.
+        function showVenueEntry(withError) {
+            document.getElementById('singerApp').classList.add('hidden');
+            document.getElementById('venueEntry').classList.remove('hidden');
+            document.getElementById('venueEntryError').classList.toggle('hidden', !withError);
+            setTimeout(() => document.getElementById('venueEntryInput').focus(), 50);
+        }
+
+        async function submitVenueEntry() {
+            const input = document.getElementById('venueEntryInput').value.trim();
+            if (!input) return;
+            let data = { found: false };
+            try {
+                const res = await fetch(`/api/venue-by-code?code=${encodeURIComponent(input)}`);
+                data = await res.json().catch(() => ({ found: false }));
+            } catch (e) { /* lookup failed: fall through to the error */ }
+            if (data.found) {
+                // Land on the same URL the QR code produces for a
+                // code; a full venue ID lands on its venue URL.
+                // Either way the singer page binds from the URL.
+                if (data.matchedBy === 'id') {
+                    location.href = `/?venue=${encodeURIComponent(data.venueId)}`;
+                } else {
+                    location.href = `/?code=${encodeURIComponent(data.code || input.toUpperCase())}`;
+                }
+            } else {
+                document.getElementById('venueEntryError').classList.remove('hidden');
             }
         }
 
@@ -462,11 +517,14 @@
         const requestForm = document.getElementById('requestForm');
 
         document.addEventListener('DOMContentLoaded', async () => {
+            // Landing gate: the singer page binds ONLY from the URL.
+            // No venue and no code in the URL means the venue entry
+            // screen, with no venue data loaded at all. A code that
+            // does not resolve lands on the same screen with the
+            // error showing, instead of quietly binding a default.
+            if (!venueParam && !codeParam) { showVenueEntry(false); return; }
             const codeOk = await resolveVenueCode();
-            if (!codeOk) {
-                openJoinModal();
-                document.getElementById('joinCodeError').classList.remove('hidden');
-            }
+            if (!codeOk) { showVenueEntry(true); return; }
             loadThemeAndConfig();
             loadHostSettings();
             setInterval(loadThemeAndConfig, 3000);
