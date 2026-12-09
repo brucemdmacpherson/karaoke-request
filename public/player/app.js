@@ -7641,6 +7641,22 @@ async function applyServerRequests(requests) {
     return [];
 }
 
+// New-request indicator (Bruce, Dec 8, 2026): the header
+// flashes "You have a new song request!" while the venue's New
+// Requests pen is non-empty, and clears when the pen empties
+// (the host accepted or dismissed the last one on the
+// dashboard). The sync inbox already carries the pending list
+// on every poll, so the count here is the pen's size; nothing
+// is acked or consumed, the pen is only read. Before the first
+// inbox arrives the element keeps its initial hidden state.
+// The element keeps its header space while hidden (see
+// style.css), so the bar never shifts mid-show.
+function updateNewRequestIndicator(requests) {
+    const el = $('newRequestAlert');
+    if (!el) return;
+    el.hidden = !(Array.isArray(requests) && requests.length > 0);
+}
+
 // --- Attach-based singer history --------------------------------------
 // A queued song's history entry is written when a track is
 // ATTACHED to its queue item (an accepted request's picker pick,
@@ -9947,6 +9963,11 @@ async function initServerLink() {
             // offline) is in the local library in this round.
             const libraryUpsertIds = await adoptOrDeferLibraryUpserts(inbox.libraryUpserts || [], 'inbox');
             const commandIds = await applyServerCommands(inbox.commands || []);
+            // New-request indicator: refresh the flashing header
+            // alert from this poll's pending list before the
+            // (no-op) request pass, so it tracks the pen within
+            // one poll of a dashboard accept or dismiss.
+            updateNewRequestIndicator(inbox.requests || []);
             const requestIds = await applyServerRequests(inbox.requests || []);
             return { requestIds: requestIds, commandIds: commandIds, libraryUpsertIds: libraryUpsertIds };
         },
@@ -11482,7 +11503,7 @@ async function init() {
         // v3.9.52: warm-up state for tests.
         warmUpPlayer, getWarmupInfo: () => warmupInfo, getWarmCache: () => warmCache,
         resolver: function () { return resolver; },
-        initServerLink, applyServerCommands, applyServerRequests,
+        initServerLink, applyServerCommands, applyServerRequests, updateNewRequestIndicator,
         openChangeFileDialog, applyChangeFile, openEditSingerDialog, saveEditSinger,
         isUnattachedItem, holdUnattached, mergeDirectInsertRows, adoptDirectInsertRows, playQueueItem,
         syncBody, catalogForPush, backupForPush, updateServerSongbookSet,
