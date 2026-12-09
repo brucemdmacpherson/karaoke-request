@@ -118,6 +118,11 @@ async function loadJobs() {
         const open = document.createElement('button');
         open.textContent = 'Open';
         open.onclick = () => openJob(job.id);
+        const edit = document.createElement('button');
+        edit.className = 'secondary';
+        edit.textContent = 'Sync editor';
+        edit.onclick = () => { location.href = 'editor.html?job=' + encodeURIComponent(job.id); };
+        actions.appendChild(edit);
         const del = document.createElement('button');
         del.className = 'secondary';
         del.textContent = 'Delete';
@@ -183,8 +188,9 @@ async function refreshJob() {
         }
     }
     $('jobAlignNote').textContent = job.alignInfo
-        ? 'Draft ready: ' + job.alignInfo.stamped + ' words stamped (' + job.alignInfo.approximate + ' approximate), aligned against ' + job.alignInfo.alignedAgainst + '. The sync editor is the next step.'
+        ? 'Draft ready: ' + job.alignInfo.stamped + ' words stamped (' + job.alignInfo.approximate + ' approximate), aligned against ' + job.alignInfo.alignedAgainst + '. Correct it in the sync editor.'
         : '';
+    $('jobEditorBtn').onclick = () => { location.href = 'editor.html?job=' + encodeURIComponent(job.id); };
 }
 
 $('jobCloseBtn').onclick = closeJob;
