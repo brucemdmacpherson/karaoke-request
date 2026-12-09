@@ -57,6 +57,8 @@ function loadConfig(serviceDir) {
         dataDir,
         jobsDir: path.join(dataDir, 'jobs'),
         assetsDir: path.join(dataDir, 'assets'),
+        venvDir: get('CREATOR_VENV') || path.join(serviceDir, 'creator-venv'),
+        modelDir: path.join(dataDir, 'models'),
         ownerUsername: (get('CREATOR_OWNER_USERNAME') || 'owner').trim().toLowerCase(),
         ownerPassword: get('CREATOR_OWNER_PASSWORD') || '',
         ownerConfigured: isSet(get('CREATOR_OWNER_PASSWORD')),

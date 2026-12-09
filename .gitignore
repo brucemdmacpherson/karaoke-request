@@ -38,3 +38,6 @@ Thumbs.db
 
 # Docker runtime data (bind-mounted to /app in the container)
 data/
+
+# Runtime status file written by server.js at boot
+/update-status.json

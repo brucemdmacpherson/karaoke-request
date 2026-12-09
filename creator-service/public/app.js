@@ -26,7 +26,76 @@ function showApp() {
     $('appCard').classList.remove('hidden');
     loadJobs();
     loadBridge();
+    loadTools();
 }
+
+let toolsPoll = null;
+async function loadTools() {
+    const report = await api('GET', 'api/tools');
+    const list = $('toolsList');
+    list.innerHTML = '';
+    for (const tool of report.tools) {
+        const row = document.createElement('div');
+        row.className = 'job';
+        const left = document.createElement('div');
+        left.textContent = tool.label;
+        const right = document.createElement('div');
+        right.className = 'muted';
+        right.textContent = tool.available ? '✓ available' : '✗ missing';
+        row.appendChild(left);
+        row.appendChild(right);
+        list.appendChild(row);
+    }
+    $('toolsReqs').textContent = report.requirements.ok
+        ? '· machine meets the minimums (' + report.system.ramGb.toFixed(1) + ' GB RAM, ' + report.system.cores + ' cores, ' + report.system.diskFreeGb.toFixed(0) + ' GB free)'
+        : '· BELOW the minimum requirements: ' + report.requirements.unmet.join('; ');
+    const manual = (report.plan.manual || []).concat(report.plan.blocked ? [] : []);
+    $('toolsManual').innerHTML = '';
+    for (const note of manual) {
+        const div = document.createElement('div');
+        div.textContent = note;
+        $('toolsManual').appendChild(div);
+    }
+    const btn = $('toolsInstallBtn');
+    if (report.plan.steps.length && report.requirements.ok && !report.plan.blocked) {
+        btn.classList.remove('hidden');
+        btn.textContent = 'Install missing tools (' + report.plan.steps.length + ' steps)';
+    } else {
+        btn.classList.add('hidden');
+    }
+}
+
+async function pollInstall() {
+    const { install } = await api('GET', 'api/tools/install');
+    if (!install) { clearInterval(toolsPoll); toolsPoll = null; return; }
+    const log = $('toolsLog');
+    log.classList.remove('hidden');
+    log.textContent = (install.log || []).join('\n') + (install.running ? '\n… running' : install.ok ? '\n✓ install finished' : '\n✗ ' + (install.error || 'install failed'));
+    if (!install.running) {
+        clearInterval(toolsPoll);
+        toolsPoll = null;
+        loadTools();
+    }
+}
+
+$('toolsInstallBtn').onclick = async () => {
+    try {
+        const out = await api('POST', 'api/tools/install');
+        if (out.manual && (!out.install)) {
+            $('toolsManual').innerHTML = '';
+            for (const note of out.manual) {
+                const div = document.createElement('div');
+                div.textContent = note;
+                $('toolsManual').appendChild(div);
+            }
+            return;
+        }
+        if (!toolsPoll) toolsPoll = setInterval(pollInstall, 1500);
+        pollInstall();
+    } catch (e) {
+        $('toolsManual').textContent = e.message;
+    }
+};
 
 async function loadJobs() {
     const { jobs } = await api('GET', 'api/jobs');
