@@ -7273,19 +7273,63 @@ function karaokeSongPlaying() {
     return !!(state.current && state.playing && !isFillerCurrent());
 }
 
+// The catalog version a stage hold is currently keeping back
+// (0 = nothing held). The version pair (catalogVersion ahead of
+// catalogSyncedVersion) is the source of truth and is persisted
+// in the library DB meta, so a hold survives a link cycle or a
+// tab reload: this marker only drives the diagnostics lines and
+// the prompt flush below, never the decision about what is owed.
+let catalogPushHeldVersion = 0;
+
 function catalogForPush() {
     // v3.9.17 held the push while a songbook catalog was set on
     // the server. Dec 7, 2026: the songbook lives in the shared
     // songs.json store now, so this push (the venue's library
     // mirror) can never overwrite it and always flows when the
     // version is unsynced.
-    if (state.catalogVersion <= state.catalogSyncedVersion) return null;
+    if (state.catalogVersion <= state.catalogSyncedVersion) {
+        catalogPushHeldVersion = 0;
+        return null;
+    }
     // v3.9.52: defer the rebuild while a karaoke song plays (see
     // karaokeSongPlaying). The version stays unsynced, so the
     // first poll after the song ends pushes it.
-    if (karaokeSongPlaying()) return null;
-    if (!catalogForcePush && Date.now() - lastCatalogAttemptAt < 60000) return null;
+    // Dec 8, 2026 (v3.9.92): the hold is explicit and logged,
+    // mirroring the library-upsert deferral. The v3.9.52 gate was
+    // silent, so when a push that had started in a stage-clear
+    // window ran its ~36 MB build + chunked upload into the next
+    // song (the Dec 8 show: the server's catalog file landed
+    // 8:53:04 PM, half a minute into the following track, after
+    // the previous track's end saved the next track's analysis),
+    // the diagnostics log showed the upsert holds but nothing
+    // about the catalog. The hold tests karaokeBusy() (the
+    // v3.9.57 on-stage predicate: loading, cued, playing, or
+    // paused) rather than the sounding instant alone, because a
+    // push that starts into a load window spends its whole life
+    // inside the song that load is putting on stage. Changes
+    // that arrive while held coalesce: the version advancing
+    // under the hold just moves the held version, and the one
+    // flush after the stage clears carries the latest catalog.
+    if (karaokeBusy()) {
+        if (catalogPushHeldVersion !== state.catalogVersion) {
+            catalogPushHeldVersion = state.catalogVersion;
+            loadLog('catalog push deferred',
+                'catalog version ' + state.catalogVersion + ' held until the song ends (' +
+                (state.catalogVersion - state.catalogSyncedVersion) + ' unsynced change(s))');
+        }
+        return null;
+    }
+    // A held release is not throttled: the 60 s pace below exists
+    // to space repeat attempts, and making a catalog that waited
+    // out a whole song wait out the throttle too would break the
+    // flush-when-clear promise.
+    if (!catalogForcePush && !catalogPushHeldVersion && Date.now() - lastCatalogAttemptAt < 60000) return null;
     catalogForcePush = false;
+    if (catalogPushHeldVersion) {
+        loadLog('catalog push flush',
+            'held catalog version ' + state.catalogVersion + ' released now the stage is clear');
+        catalogPushHeldVersion = 0;
+    }
     if (!catalogCache || catalogCacheVersion !== state.catalogVersion) {
         // v3.9.12: audio-only files are not karaoke tracks, so
         // they are left out of the singer catalog/songbook and
