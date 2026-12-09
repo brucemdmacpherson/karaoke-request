@@ -1,5 +1,11 @@
 ## Unreleased
 
+# Karaoke Request System v3.9.90 - Changes (2026-12-09)
+
+Change record: `2026-12-09 | Release | GitHub Actions | workflow | v3.9.90: The player header now flashes "You have a new song request!" while requests wait in New Requests.`
+
+## NEW in v3.9.90
+
 - **The player header now flashes "You have a new song request!" while requests wait in New Requests.** Bruce, Dec 8, 2026 (during the Village Idiot show): somewhere in the player header bar, those words should appear and flash until the New Requests are all accepted. The header bar gains an alert element beside the status line that flashes by CSS animation whenever the venue's pending list is non-empty and clears the moment it empties, whether the last one was accepted or dismissed on the dashboard. No server change: the player's sync inbox already carries the pending list on every poll, so the indicator just reads the count each poll (the pending-request pass itself is unchanged, the player still acks nothing; accepts keep arriving as direct inserts, as before). Before the first inbox arrives the alert stays hidden, and it keeps its header space while hidden, so the bar never shifts mid-show. Tests: new tests/new-request-indicator.test.js pins the element and its exact words in the served page and the flash rules in the CSS, runs the real show/hide logic against inbox payloads of 0, 1, and several pending requests (including the clear-after-accept step and malformed lists), pins the per-poll wiring, and confirms the request pass still acks nothing.
 
 # Karaoke Request System v3.9.89 - Changes (2026-12-09)
