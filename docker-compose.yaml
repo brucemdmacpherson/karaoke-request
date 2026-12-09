@@ -15,41 +15,11 @@ services:
       # exposure to the outside is controlled by the port mapping below.
       BIND_HOST: 0.0.0.0
       KARAOKE_PORT: "12345"
-      # Creator tools live in the optional creator-tools
-      # container below; the app talks to it over HTTP only
-      # and never holds Docker daemon access. When the
-      # container is not running, the Creator reports the
-      # tools service as unreachable and nothing installs
-      # itself anywhere.
-      KARAOKE_CREATOR_TOOLS_URL: "http://creator-tools:8077"
     ports:
       # Localhost only by default. Use "12345:12345" to expose on the LAN.
       - "${HOST_BIND:-127.0.0.1}:${HOST_PORT:-12345}:12345"
     volumes:
       # All app data (accounts, hosts, players, uploads, backups) lives here.
-      - type: bind
-        source: ./data
-        target: /app
-        bind:
-          create_host_path: false
-
-  # Optional Creator toolchain (yt-dlp, ffmpeg, tesseract,
-  # audio-separator/MDX, demucs; ~2 GB image). The app image
-  # NEVER carries these and never installs them. Start once:
-  #   docker compose --profile creator-tools up -d
-  # It mounts the same data folder at /app, so Creator job
-  # paths resolve identically inside it. No ports are
-  # published: only the app container talks to it.
-  creator-tools:
-    profiles: ["creator-tools"]
-    build:
-      context: ./tools
-    image: karaoke-creator-tools:local
-    container_name: karaoke-creator-tools
-    restart: unless-stopped
-    init: true
-    user: "${HOST_UID:-1000}:${HOST_GID:-1000}"
-    volumes:
       - type: bind
         source: ./data
         target: /app

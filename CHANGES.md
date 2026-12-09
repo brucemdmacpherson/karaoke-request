@@ -1,5 +1,7 @@
 ## Unreleased
 
+- **The Karaoke Creator leaves the dashboard completely (Creator rebuild step 2, extraction).** Bruce, Dec 9, 2026: the Creator comes out of the karaoke app entirely and is rebuilt as a standalone service on PlexServer behind nginx (spec: ~/workspace/proactivity/creator-rebuild-spec.md, "Where it lives"). Removed here: the dashboard nav button, the whole Creator studio modal and its script, the Owner Portal placement section (the below-minimum demotion), the server-side Creator machinery (jobs, extraction, separation runs, auto-sync, tool probes/installs, lyrics fetch, Genius), the shared lib/creator.js, and the optional creator-tools Docker container (compose profile, tools/ service, KARAOKE_CREATOR_TOOLS_URL). The player, queue, songbook and library endpoints the studio published through are untouched. The Creator's own tests left with it; the standalone service lands in the following change with its own suite. Live-unverified until Bruce confirms the dashboard is Creator-free on a real install.
+
 # Karaoke Request System v3.9.98 - Changes (2026-12-09)
 
 Change record: `2026-12-09 | Release | GitHub Actions | workflow | v3.9.98: Creator extraction: the kept-video pick verifies the file actually has a video stream; Creator tool installs: a failed venv/pip probe is re-probed, so the named apt fix works without a server restart; Creator extraction: yt-dlp gets this app's own Node as its JavaScript runtime.`
