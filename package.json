@@ -16,5 +16,5 @@
     "test": "node --test tests/*.test.js"
   },
   "type": "commonjs",
-  "version": "3.9.97"
+  "version": "3.9.98"
 }
