@@ -173,6 +173,46 @@
         };
     }
 
+    // --- ticker speed (the speed slider in the player settings) --
+    // The scroll pace is a percentage of the base pace singer.js
+    // has always used: the strip's duration is its character
+    // length over CHARS_PER_SECOND, with a MIN_SECONDS floor so a
+    // very short strip still takes a readable while to cross.
+    // The duration scales INVERSELY with the percentage: 70%
+    // stretches the base duration by 1/0.7 (slower), 150%
+    // compresses it to 1/1.5 (faster). Bruce, Dec 8, 2026: the
+    // base pace is too fast, so the default is 70, deliberately
+    // slower than the pace the singer display has today; a venue
+    // with nothing saved runs at 70, not at the old 100. The
+    // slider range is 50..150 in the player settings.
+    var SPEED_MIN = 50;
+    var SPEED_MAX = 150;
+    var SPEED_DEFAULT = 70;
+    var CHARS_PER_SECOND = 40;
+    var MIN_SECONDS = 15;
+
+    // The stored slider value, cleaned, with the same guards as
+    // clampSize: null and '' fall back to the default rather than
+    // clamping Number(null) = 0 up to the minimum.
+    function clampSpeed(value) {
+        if (value === null || value === undefined || value === '') return SPEED_DEFAULT;
+        var n = Number(value);
+        if (!isFinite(n)) return SPEED_DEFAULT;
+        return Math.max(SPEED_MIN, Math.min(SPEED_MAX, Math.round(n)));
+    }
+
+    // The scroll duration in seconds for a strip of textLength
+    // characters at a speed percentage: the base duration (length
+    // over CHARS_PER_SECOND, floored at MIN_SECONDS) divided by
+    // the speed multiplier, so a lower percentage is a longer,
+    // slower scroll. Pure math so it is unit-tested; singer.js
+    // feeds it the built strip's length and the venue's setting.
+    function scrollSeconds(textLength, speedValue) {
+        var len = Number(textLength) || 0;
+        var base = Math.max(MIN_SECONDS, Math.round(len / CHARS_PER_SECOND));
+        return base / (clampSpeed(speedValue) / 100);
+    }
+
     // --- ticker repeat count (PR F rider 1) -----------------------
     // The seamless loop moves the span -50%, so the span must hold
     // an EVEN number of copies and span at least twice the bar
@@ -197,6 +237,9 @@
         SIZE_MIN: SIZE_MIN, SIZE_MAX: SIZE_MAX, SIZE_DEFAULT: SIZE_DEFAULT,
         LINE_HEIGHT: LINE_HEIGHT, BAR_PAD_PX: BAR_PAD_PX,
         clampSize: clampSize, sizeVars: sizeVars,
+        SPEED_MIN: SPEED_MIN, SPEED_MAX: SPEED_MAX, SPEED_DEFAULT: SPEED_DEFAULT,
+        CHARS_PER_SECOND: CHARS_PER_SECOND, MIN_SECONDS: MIN_SECONDS,
+        clampSpeed: clampSpeed, scrollSeconds: scrollSeconds,
         COPIES_MAX: COPIES_MAX, copiesForWidth: copiesForWidth
     };
 });

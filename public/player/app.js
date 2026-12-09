@@ -416,6 +416,24 @@ function updateTickerSizeLabel() {
     if (el) el.textContent = tickerSizeLevel() + '%';
 }
 
+// The ticker speed setting as a clean percentage (lib/ticker.js
+// owns the range and the default: 50..150, 70 = the deliberately
+// slower default pace, because Bruce found the base pace too
+// fast). Read through here so the slider, its readout, and
+// applySettingsToUI all agree on the value even when storage
+// held something out of range, exactly like tickerSizeLevel.
+function tickerSpeedLevel() {
+    const s = state.settings ? state.settings.tickerSpeed : undefined;
+    return (window.Ticker && Ticker.clampSpeed) ? Ticker.clampSpeed(s) : 70;
+}
+
+// The percentage readout next to the ticker speed slider, kept
+// in step wherever the slider is (re)applied.
+function updateTickerSpeedLabel() {
+    const el = $('tickerSpeedValue');
+    if (el) el.textContent = tickerSpeedLevel() + '%';
+}
+
 function applySpotifyVolume() {
     // v3.9.28: Spotify is filler-only, but the filler volume
     // multiplies in only while a Spotify filler track is playing,
@@ -1505,6 +1523,17 @@ const DEFAULT_SETTINGS = {
     // the line hold at every size. Per venue like the other
     // ticker settings.
     tickerSize: 100,
+    // Ticker speed (Bruce, Dec 8, 2026): a percentage of the
+    // ticker's base scroll pace (about 40 characters per second
+    // at 100%), driven by the speed slider in the Ticker
+    // settings. Bruce found the base pace too fast, so the
+    // default is 70, deliberately slower than the pace the
+    // singer display has today; a venue with nothing saved runs
+    // at 70, not at the old 100. lib/ticker.js clamps to
+    // 50..150 and owns the duration math (the duration scales
+    // inversely with the percentage). Per venue like the other
+    // ticker settings.
+    tickerSpeed: 70,
     tickerFormat: 'name-song',
     // Singer-display media file names (v3.9.3). The blobs live in
     // IndexedDB ('media' store); only the names travel in settings
@@ -1695,6 +1724,8 @@ function applySettingsToUI() {
     set('tickerCountInput', s.tickerCount);
     set('tickerSizeSlider', tickerSizeLevel());
     updateTickerSizeLabel();
+    set('tickerSpeedSlider', tickerSpeedLevel());
+    updateTickerSpeedLabel();
     set('tickerFormatSel', s.tickerFormat);
     const setName = (id, v) => { const el = $(id); if (el) el.textContent = v ? v : 'none'; };
     setName('bgImageName', s.backgroundImageName);
@@ -7724,6 +7755,7 @@ async function applyServerCommand(cmd) {
             if (cmd.includeNext !== undefined) await saveSetting('tickerIncludeNext', !!cmd.includeNext);
             if (cmd.count !== undefined) await saveSetting('tickerCount', cmd.count);
             if (cmd.size !== undefined) await saveSetting('tickerSize', cmd.size);
+            if (cmd.speed !== undefined) await saveSetting('tickerSpeed', cmd.speed);
             if (cmd.format !== undefined) await saveSetting('tickerFormat', cmd.format);
             applySettingsToUI();
         } else if (cmd.type === 'filler') {
@@ -11002,6 +11034,18 @@ function wireUI() {
     const tickerSizeSlider = $('tickerSizeSlider');
     if (tickerSizeSlider) tickerSizeSlider.addEventListener('input', () => {
         saveSetting('tickerSize', Number(tickerSizeSlider.value));
+        applySettingsToUI();
+    });
+    // Ticker speed slider (Settings, Ticker): a percentage of
+    // the ticker's base scroll pace, saved per venue like the
+    // other ticker settings. saveSetting broadcasts the
+    // settings, so the singer window (and the preview, which is
+    // the same page) re-paces its ticker live while the slider
+    // moves; the re-apply keeps the slider and its percentage
+    // readout in step with the stored value.
+    const tickerSpeedSlider = $('tickerSpeedSlider');
+    if (tickerSpeedSlider) tickerSpeedSlider.addEventListener('input', () => {
+        saveSetting('tickerSpeed', Number(tickerSpeedSlider.value));
         applySettingsToUI();
     });
     // v3.9.36: filler volume slider in the playback controls,
