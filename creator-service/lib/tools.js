@@ -38,26 +38,44 @@ const REQUIREMENTS = { ramGb: 4, cores: 2, diskGb: 5 };
 // the exact filename for each stem at run time).
 const MODELS = {
     fullInstrumental: 'UVR-MDX-NET-Inst_HQ_3',
-    karaokeMdx: 'UVR_MDXNET_KARA_2',
-    karaokeRoformer: 'mel_band_roformer_karaoke_becruily'
+    karaokeMdx: 'UVR_MDXNET_KARA_2'
+    // No Roformer stem: the Mel Band Roformer Karaoke challenger
+    // died at 18% after ~19 min on the current PlexServer
+    // hardware (Dec 9, 2026), so Karaoke mode is KARA_2 only for
+    // v1; Roformer is parked until the server upgrade.
 };
 const MDX_QUALITY = { segmentSize: 512, overlap: 0.5 };
 
 const SYSTEM_TOOLS = [
     { key: 'ffmpeg', bin: 'ffmpeg', label: 'ffmpeg (audio extraction, package encode, frame sampling)', apt: 'ffmpeg' },
     { key: 'ffprobe', bin: 'ffprobe', label: 'ffprobe (video stream checks)', apt: 'ffmpeg' },
-    { key: 'tesseract', bin: 'tesseract', label: 'tesseract (Mode 2 on-screen lyric OCR)', apt: 'tesseract-ocr' },
-    { key: 'espeak', bin: 'espeak-ng', label: 'espeak-ng (aeneas alignment synthesizer)', apt: 'espeak-ng' }
+    { key: 'tesseract', bin: 'tesseract', label: 'tesseract (Mode 2 on-screen lyric OCR)', apt: 'tesseract-ocr' }
 ];
 const VENV_TOOLS = [
     { key: 'ytdlp', bin: 'yt-dlp', label: 'yt-dlp (YouTube downloads)', pip: 'yt-dlp' },
-    { key: 'audioseparator', bin: 'audio-separator', label: 'audio-separator (MDX + Roformer separation)', pip: 'audio-separator[cpu]' },
+    { key: 'audioseparator', bin: 'audio-separator', label: 'audio-separator (MDX separation)', pip: 'audio-separator[cpu]' },
     { key: 'demucs', bin: 'demucs', label: 'Demucs (alternative separation engine)', pip: 'demucs' },
-    { key: 'aeneas', bin: 'aeneas', label: 'aeneas (known-lyrics alignment)', pip: 'aeneas' }
+    // The aligner is a library, not a binary: probed by its
+    // site-packages module. It is ctc-forced-aligner, NOT the
+    // spec's first choice aeneas: aeneas cannot build on Python
+    // 3.14 (proven Dec 9, 2026; see lib/align.js).
+    { key: 'aligner', module: 'ctc_forced_aligner', label: 'ctc-forced-aligner (known-lyrics alignment)', pip: 'ctc-forced-aligner' }
 ];
 
 function venvBinDir(venvDir) {
     return path.join(venvDir, process.platform === 'win32' ? 'Scripts' : 'bin');
+}
+
+// A library-style venv tool is present when its module sits in
+// the venv's site-packages (any python version dir).
+function probeModule(venvDir, moduleName) {
+    try {
+        const libDir = path.join(venvDir, 'lib');
+        for (const entry of fs.readdirSync(libDir)) {
+            if (fs.existsSync(path.join(libDir, entry, 'site-packages', moduleName))) return true;
+        }
+    } catch (e) { /* no lib dir: not installed */ }
+    return false;
 }
 
 function probeBin(file) {
@@ -123,7 +141,8 @@ function probeTools({ venvDir, probes }) {
         tools.push({ key: def.key, label: def.label, where: 'system', available: probeBin(def.bin) });
     }
     for (const def of VENV_TOOLS) {
-        tools.push({ key: def.key, label: def.label, where: 'venv', available: probeBin(path.join(binDir, def.bin)) });
+        const available = def.module ? probeModule(venvDir, def.module) : probeBin(path.join(binDir, def.bin));
+        tools.push({ key: def.key, label: def.label, where: 'venv', available });
     }
     return {
         tools,
@@ -163,6 +182,11 @@ function buildInstallPlan(report) {
             if (def && !pkgs.includes(def.pip)) pkgs.push(def.pip);
         }
         if (missingVenv.some(t => t.key === 'audioseparator')) pkgs.push('audioread');
+        // Same undeclared-dependency pattern: ctc-forced-aligner
+        // imports unidecode without declaring it (proven live on
+        // PlexServer Dec 9, 2026: the first alignment run died on
+        // ModuleNotFoundError until unidecode was installed).
+        if (missingVenv.some(t => t.key === 'aligner')) pkgs.push('unidecode');
         pkgs.push('beartype>=0.23');
         for (const p of pkgs) steps.push({ kind: 'pip', label: 'pip install ' + p, pkg: p });
     }
