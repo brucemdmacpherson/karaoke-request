@@ -241,6 +241,69 @@ process.exit(0);
     assert.match(log, /apt-get install -y tesseract-ocr/);
 });
 
+test('venv probe: a failed probe is re-probed, so the apt fix works without a restart', async (t) => {
+    // Dec 9, 2026, live on PlexServer: python3-venv was
+    // installed via apt and Install pressed again, but the
+    // first probe's false had been cached for the life of the
+    // process, so the plan stayed the manual note until the
+    // service was restarted. The fake python3 fails the
+    // ensurepip probe while a marker file exists (the machine
+    // before the apt install) and passes once the test removes
+    // it (the machine after), inside ONE server process.
+    const toolDir = fs.mkdtempSync(path.join(os.tmpdir(), 'creator-probe-bin-'));
+    const marker = path.join(toolDir, 'venv-missing');
+    fs.writeFileSync(marker, 'x');
+    const fakePython3 = `#!/usr/bin/env node
+const fs = require('fs');
+const path = require('path');
+const args = process.argv.slice(2);
+if (args[0] === '-c' && /ensurepip/.test(args[1] || '')) {
+    process.exit(fs.existsSync(${JSON.stringify(marker)}) ? 1 : 0);
+}
+if (args[0] === '-m' && args[1] === 'venv' && args[2]) {
+    const binDir = path.join(args[2], 'bin');
+    fs.mkdirSync(binDir, { recursive: true });
+    fs.writeFileSync(path.join(binDir, 'python'), '#!/usr/bin/env node\\nprocess.exit(0);\\n', { mode: 0o755 });
+}
+process.exit(0);
+`;
+    fs.writeFileSync(path.join(toolDir, 'python3'), fakePython3, { mode: 0o755 });
+    fs.writeFileSync(path.join(toolDir, 'apt-get'), '#!/usr/bin/env node\nprocess.exit(0);\n', { mode: 0o755 });
+    const pathEnv = toolDir + ':' + path.dirname(process.execPath);
+    const srv = await startServer({ env: Object.assign({}, PASSING_MACHINE, NO_TOOLS, { PATH: pathEnv }) });
+    t.after(async () => { await srv.stop(); fs.rmSync(toolDir, { recursive: true, force: true }); });
+    const owner = await srv.login();
+    const venueId = await makeVenue(srv, owner);
+    const runInstall = async () => {
+        const r = await srv.request('POST', vp(venueId, 'creator/tools/install'), {}, { token: owner });
+        assert.equal(r.status, 200, 'install starts: ' + JSON.stringify(r.json));
+        let inst = null;
+        for (let i = 0; i < 40; i++) {
+            const g = await srv.request('GET', vp(venueId, 'creator/tools/install'), undefined, { token: owner });
+            inst = g.json.install;
+            if (inst && !inst.running) break;
+            await sleep(150);
+        }
+        assert.ok(inst && !inst.running, 'the install finished');
+        return inst;
+    };
+    // Before the apt fix: the plan degrades to the manual step.
+    const first = await runInstall();
+    const firstLog = (first.log || []).join('\n');
+    assert.match(firstLog, /manual step/, 'with no venv machinery the plan is the manual note: ' + firstLog);
+    assert.match(firstLog, /python3-venv/, 'the manual step names the package');
+    assert.ok(!firstLog.includes('python3 -m venv'), 'no venv create is attempted');
+    assert.ok((first.manual || []).length > 0, 'the run reports manual steps outstanding');
+    // The apt fix lands (marker removed); the SAME process must
+    // now plan the real venv install, no restart.
+    fs.rmSync(marker);
+    const second = await runInstall();
+    const secondLog = (second.log || []).join('\n');
+    assert.match(secondLog, /python3 -m venv /, 'after the fix the re-probe plans the venv create: ' + secondLog);
+    assert.match(secondLog, /bin\/python -m pip install yt-dlp/, 'pip tools install with the venv python');
+    assert.equal(second.ok, true, 'the second run completes clean: ' + JSON.stringify(second));
+});
+
 // --- The tools service --------------------------------------
 
 function freePort() {
