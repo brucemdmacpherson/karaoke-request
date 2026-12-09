@@ -1,5 +1,11 @@
 ## Unreleased
 
+# Karaoke Request System v3.9.87 - Changes (2026-12-09)
+
+Change record: `2026-12-09 | Release | GitHub Actions | workflow | v3.9.87: Show name and Announcement settings removed from the player.`
+
+## NEW in v3.9.87
+
 - **Show name and Announcement settings removed from the player.** Bruce, Dec 8, 2026: the ticker already carries the show name and any announcement, so the two text fields in the player Settings (Singer display section) are gone, along with the message bar they fed on the singer display. The settings plumbing for the two keys (defaults, panel load/save wiring) is removed too; values a browser already stored under the old keys are simply ignored, no migration. Background image, background video, the overlays editor, and every ticker setting are untouched. Tests: new tests/no-show-name-announcement.test.js scans the player files so the fields and the message bar cannot quietly return, and confirms the rest of the Singer display section is still present.
 
 # Karaoke Request System v3.9.86 - Changes (2026-12-08)
