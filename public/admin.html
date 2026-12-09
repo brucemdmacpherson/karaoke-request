@@ -900,7 +900,11 @@
                     </div>
                     <div>
                         <label class="block text-sm font-semibold text-gray-600 mb-1">Pitch</label>
-                        <input id="editQueuePitch" type="text" class="w-full px-3 py-2 border border-gray-300 rounded-lg" placeholder="0, +2, -1...">
+                        <select id="editQueuePitch" class="w-full px-3 py-2 border border-gray-300 rounded-lg bg-white">
+                            <option value="-5">-5</option><option value="-4">-4</option><option value="-3">-3</option><option value="-2">-2</option><option value="-1">-1</option>
+                            <option value="0" selected>0 (Original)</option>
+                            <option value="+1">+1</option><option value="+2">+2</option><option value="+3">+3</option><option value="+4">+4</option><option value="+5">+5</option>
+                        </select>
                     </div>
                 </div>
             </div>
@@ -5636,6 +5640,21 @@
         }
         // --- EDIT QUEUE ENTRY (v2.4) ---
         let editQueueData = null;
+        // Dec 9, 2026: the Edit Queue Entry pitch is the same
+        // -5..+5 dropdown as the singer request form and the
+        // manual add (Bruce's report: it was a free text box).
+        // A queue item's stored pitch is not always in the
+        // dropdown's spelling (it can arrive as a number, or
+        // without the plus sign), and a <select> set to a value
+        // it does not carry selects nothing, so the stored
+        // value is normalized to the matching option value on
+        // open; anything out of range or unreadable falls back
+        // to 0 (Original), the range the pitch spec allows.
+        function pitchOptionValue(pitch) {
+            const n = parseInt(String(pitch == null ? '' : pitch).trim(), 10);
+            if (!Number.isFinite(n) || n < -5 || n > 5) return '0';
+            return n > 0 ? '+' + n : String(n);
+        }
         async function openEditQueueModal(id) {
             const item = (currentQueueItems || []).find(q => String(q.id) === String(id));
             if (!item) return showAdminNotice('Queue entry not found.', true);
@@ -5646,7 +5665,7 @@
             document.getElementById('editQueueArtist').value = item.artist;
             document.getElementById('editQueueTitle').value = item.title;
             document.getElementById('editQueueSingers').value = item.singers || 1;
-            document.getElementById('editQueuePitch').value = item.pitch || '0';
+            document.getElementById('editQueuePitch').value = pitchOptionValue(item.pitch);
             document.getElementById('editQueueModal').classList.remove('hidden');
         }
         function closeEditQueueModal() { document.getElementById('editQueueModal').classList.add('hidden'); }
