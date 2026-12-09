@@ -29,6 +29,8 @@ test('install plan: audio-separator[cpu], then audioread, beartype>=0.23 last', 
     const pkgs = plan.steps.filter(s => s.kind === 'pip').map(s => s.pkg);
     assert.ok(pkgs.includes('audio-separator[cpu]'), 'the [cpu] extra rides along: ' + pkgs.join(','));
     assert.ok(pkgs.includes('audioread'), 'audioread is installed explicitly');
+    assert.ok(pkgs.includes('ctc-forced-aligner'), 'the aligner is in the plan (aeneas cannot build on Python 3.14)');
+    assert.ok(pkgs.includes('unidecode'), 'unidecode rides along: the aligner imports it without declaring it');
     assert.equal(pkgs[pkgs.length - 1], 'beartype>=0.23', 'beartype upgrade is the final step so it wins the pin fight');
     assert.equal(plan.blocked, false);
     assert.deepEqual(plan.manual, []);
@@ -39,7 +41,7 @@ test('install plan: missing system tools become manual apt notes, never steps', 
     assert.equal(plan.steps.length, 0);
     assert.equal(plan.manual.length, Tools.SYSTEM_TOOLS.length);
     assert.ok(plan.manual.every(m => m.includes('sudo apt-get install -y')));
-    assert.ok(plan.manual.some(m => m.includes('espeak-ng')));
+    assert.ok(plan.manual.some(m => m.includes('tesseract-ocr')));
 });
 
 test('install plan: no venv and no python3-venv blocks with the apt note (and no steps)', () => {
@@ -60,7 +62,7 @@ test('model resolution: the registry spelling wins over the hardcoded one', () =
         'Mel Band Roformer': { Karaoke: { filename: 'mel_band_roformer_karaoke_becruily.ckpt' } }
     };
     assert.equal(Tools.resolveModelFilename(registry, 'UVR-MDX-NET-Inst_HQ_3'), 'UVR-MDX-NET-Inst_HQ_3.onnx');
-    assert.equal(Tools.resolveModelFilename(registry, Tools.MODELS.karaokeRoformer), 'mel_band_roformer_karaoke_becruily.ckpt');
+    assert.equal(Tools.resolveModelFilename(registry, 'mel_band_roformer_karaoke_becruily'), 'mel_band_roformer_karaoke_becruily.ckpt');
     assert.equal(Tools.resolveModelFilename(registry, 'no-such-model'), null);
 });
 

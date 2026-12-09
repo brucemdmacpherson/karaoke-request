@@ -113,14 +113,123 @@ async function loadJobs() {
         row.firstElementChild.firstElementChild.textContent = name;
         row.firstElementChild.lastElementChild.textContent =
             'Mode ' + job.mode + ' · ' + job.status + ' · ' + new Date(job.createdAt).toLocaleString();
+        const actions = document.createElement('div');
+        actions.className = 'row';
+        const open = document.createElement('button');
+        open.textContent = 'Open';
+        open.onclick = () => openJob(job.id);
         const del = document.createElement('button');
         del.className = 'secondary';
         del.textContent = 'Delete';
-        del.onclick = async () => { await api('DELETE', 'api/jobs/' + encodeURIComponent(job.id)); loadJobs(); };
-        row.appendChild(del);
+        del.onclick = async () => { await api('DELETE', 'api/jobs/' + encodeURIComponent(job.id)); if (currentJobId === job.id) closeJob(); loadJobs(); };
+        actions.appendChild(open);
+        actions.appendChild(del);
+        row.appendChild(actions);
         list.appendChild(row);
     }
 }
+
+// --- Job detail (Mode 1 flow) --------------------------------
+let currentJobId = null;
+let jobPoll = null;
+
+function closeJob() {
+    currentJobId = null;
+    if (jobPoll) { clearInterval(jobPoll); jobPoll = null; }
+    $('jobCard').classList.add('hidden');
+}
+
+async function openJob(id) {
+    currentJobId = id;
+    $('jobCard').classList.remove('hidden');
+    await refreshJob();
+    if (jobPoll) clearInterval(jobPoll);
+    jobPoll = setInterval(refreshJob, 2000);
+}
+
+async function refreshJob() {
+    if (!currentJobId) return;
+    const { job } = await api('GET', 'api/jobs/' + encodeURIComponent(currentJobId));
+    $('jobHeading').textContent = 'Job · Mode ' + job.mode + ' · ' + job.status;
+    if (document.activeElement !== $('jobArtist')) $('jobArtist').value = job.artist || '';
+    if (document.activeElement !== $('jobTitle')) $('jobTitle').value = job.title || '';
+    if (document.activeElement !== $('jobLyrics')) $('jobLyrics').value = job.lyrics || '';
+    const stage = job.stage || {};
+    $('jobStage').textContent = stage.name
+        ? 'Stage: ' + stage.name + (stage.running ? ' — running…' : stage.error ? ' — failed: ' + stage.error : ' — done')
+        : '';
+    const log = $('jobLog');
+    if (stage.log && stage.log.length) {
+        log.classList.remove('hidden');
+        log.textContent = stage.log.join('\n');
+    } else {
+        log.classList.add('hidden');
+    }
+    const audio = $('jobAudio');
+    audio.innerHTML = '';
+    for (const kind of ['source', 'instrumental', 'vocals']) {
+        if (job.files && job.files[kind]) {
+            const wrap = document.createElement('div');
+            const label = document.createElement('div');
+            label.className = 'muted';
+            label.textContent = kind;
+            const el = document.createElement('audio');
+            el.controls = true;
+            el.preload = 'none';
+            el.src = 'api/jobs/' + encodeURIComponent(job.id) + '/file/' + kind;
+            wrap.appendChild(label);
+            wrap.appendChild(el);
+            audio.appendChild(wrap);
+        }
+    }
+    $('jobAlignNote').textContent = job.alignInfo
+        ? 'Draft ready: ' + job.alignInfo.stamped + ' words stamped (' + job.alignInfo.approximate + ' approximate), aligned against ' + job.alignInfo.alignedAgainst + '. The sync editor is the next step.'
+        : '';
+}
+
+$('jobCloseBtn').onclick = closeJob;
+$('jobDownloadBtn').onclick = async () => {
+    await api('POST', 'api/jobs/' + encodeURIComponent(currentJobId) + '/source-url', { url: $('jobUrl').value });
+    refreshJob();
+};
+$('jobUploadBtn').onclick = async () => {
+    const file = $('jobFile').files[0];
+    if (!file) return;
+    const form = new FormData();
+    form.append('file', file);
+    const res = await fetch('api/jobs/' + encodeURIComponent(currentJobId) + '/upload', { method: 'POST', body: form });
+    if (!res.ok) { const j = await res.json().catch(() => ({})); alert(j.error || ('HTTP ' + res.status)); return; }
+    refreshJob();
+};
+$('jobSaveLyricsBtn').onclick = async () => {
+    await api('PUT', 'api/jobs/' + encodeURIComponent(currentJobId) + '/lyrics', {
+        artist: $('jobArtist').value, title: $('jobTitle').value, lyrics: $('jobLyrics').value
+    });
+    $('jobLyricsNote').textContent = 'Saved.';
+    loadJobs();
+};
+$('jobFetchLyricsBtn').onclick = async () => {
+    $('jobLyricsNote').textContent = 'Looking up…';
+    try {
+        const out = await api('POST', 'api/jobs/' + encodeURIComponent(currentJobId) + '/lyrics/fetch', {
+            artist: $('jobArtist').value, title: $('jobTitle').value
+        });
+        $('jobLyrics').value = out.lyrics;
+        $('jobLyricsNote').textContent = 'Filled from ' + out.source + ' — check it over, it is never trusted as final.';
+    } catch (e) {
+        $('jobLyricsNote').textContent = e.message;
+    }
+};
+$('jobSeparateBtn').onclick = async () => {
+    await api('POST', 'api/jobs/' + encodeURIComponent(currentJobId) + '/separate', {
+        mode: $('jobSepMode').value, engine: $('jobSepEngine').value
+    });
+    refreshJob();
+};
+$('jobAlignBtn').onclick = async () => {
+    await api('POST', 'api/jobs/' + encodeURIComponent(currentJobId) + '/align', {});
+    refreshJob();
+};
 
 async function loadBridge() {
     try {

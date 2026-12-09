@@ -51,6 +51,54 @@
             </div>
             <div id="jobList" style="margin-top:8px"></div>
         </div>
+        <div id="jobCard" class="card hidden">
+            <div class="row" style="justify-content:space-between">
+                <b id="jobHeading">Job</b>
+                <button id="jobCloseBtn" class="secondary">Close</button>
+            </div>
+            <div class="row" style="margin-top:10px">
+                <div style="flex:1;min-width:180px"><label>Artist</label><input id="jobArtist" type="text"></div>
+                <div style="flex:1;min-width:180px"><label>Title</label><input id="jobTitle" type="text"></div>
+            </div>
+            <label>Source: YouTube link</label>
+            <div class="row">
+                <input id="jobUrl" type="text" placeholder="https://www.youtube.com/watch?v=..." style="flex:1;min-width:220px">
+                <button id="jobDownloadBtn">Download</button>
+            </div>
+            <label>…or upload a file (MP3, WAV, FLAC, AAC, MP4)</label>
+            <div class="row">
+                <input id="jobFile" type="file" style="flex:1;min-width:220px">
+                <button id="jobUploadBtn">Upload</button>
+            </div>
+            <div id="jobStage" class="muted" style="margin-top:10px"></div>
+            <pre id="jobLog" class="hidden" style="white-space:pre-wrap;background:#111827;border:1px solid #374151;border-radius:8px;padding:10px;font-size:12px;max-height:200px;overflow:auto"></pre>
+            <div id="jobAudio" class="row" style="margin-top:6px"></div>
+            <label>Lyrics (paste or type; a line of dashes “- - -” is a count-in line)</label>
+            <textarea id="jobLyrics" rows="9" style="width:100%;box-sizing:border-box;padding:9px 10px;border-radius:8px;border:1px solid #4b5563;background:#111827;color:#e5e7eb;font-size:14px"></textarea>
+            <div class="row" style="margin-top:8px">
+                <button id="jobSaveLyricsBtn">Save artist / title / lyrics</button>
+                <button id="jobFetchLyricsBtn" class="secondary">Look up lyrics</button>
+                <span id="jobLyricsNote" class="muted"></span>
+            </div>
+            <label>Separation</label>
+            <div class="row">
+                <select id="jobSepMode" style="width:auto">
+                    <option value="full">Full instrumental (all vocals out)</option>
+                    <option value="karaoke">Karaoke (lead out, backing kept)</option>
+                    <option value="skip">Skip (source is already karaoke)</option>
+                </select>
+                <select id="jobSepEngine" style="width:auto">
+                    <option value="mdx">MDX</option>
+                    <option value="demucs">Demucs</option>
+                </select>
+                <button id="jobSeparateBtn">Run separation</button>
+            </div>
+            <label>AI sync (align the lyrics above against the vocal stem)</label>
+            <div class="row">
+                <button id="jobAlignBtn">Align lyrics</button>
+                <span id="jobAlignNote" class="muted"></span>
+            </div>
+        </div>
         <div class="card">
             <div class="row" style="justify-content:space-between">
                 <div><b>🛠️ Tool Dependencies</b> <span id="toolsReqs" class="muted"></span></div>

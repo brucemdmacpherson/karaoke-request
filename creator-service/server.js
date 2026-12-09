@@ -22,6 +22,8 @@ const { loadConfig } = require('./lib/env.js');
 const { JobStore } = require('./lib/jobs.js');
 const { KaraokeBridge } = require('./lib/bridge.js');
 const Tools = require('./lib/tools.js');
+const { Pipeline } = require('./lib/pipeline.js');
+const { parseMultipart } = require('./lib/multipart.js');
 
 const SERVICE_DIR = __dirname;
 const pkg = JSON.parse(fs.readFileSync(path.join(SERVICE_DIR, 'package.json'), 'utf8'));
@@ -37,11 +39,31 @@ function createCreatorServer(config) {
     const sessions = new Map(); // token -> { username, expiresAt }
     const SESSION_MS = 12 * 60 * 60 * 1000;
     const probes = Tools.makeProbes(config.pythonBin || 'python3');
-    const installRunner = new Tools.InstallRunner({ venvDir: config.venvDir, pythonBin: config.pythonBin || 'python3' });
+    const venvDir = config.venvDir || path.join(SERVICE_DIR, 'creator-venv');
+    const installRunner = new Tools.InstallRunner({ venvDir, pythonBin: config.pythonBin || 'python3' });
+    const venvBin = Tools.venvBinDir(venvDir);
+    const binInVenv = (name, fallback) => {
+        const p = path.join(venvBin, name);
+        return fs.existsSync(p) ? p : fallback;
+    };
+    const pipeline = new Pipeline({
+        store,
+        venvDir,
+        modelDir: config.modelDir || path.join(SERVICE_DIR, 'models'),
+        alignRunnerPath: config.alignRunnerPath || undefined,
+        bins: {
+            ytdlp: binInVenv('yt-dlp', 'yt-dlp'),
+            ffmpeg: config.ffmpegBin || 'ffmpeg',
+            ffprobe: config.ffprobeBin || 'ffprobe',
+            audioSeparator: binInVenv('audio-separator', 'audio-separator'),
+            demucs: binInVenv('demucs', 'demucs'),
+            venvPython: binInVenv(process.platform === 'win32' ? 'python.exe' : 'python', 'python3')
+        }
+    });
 
     function toolsReport() {
         const info = Tools.systemInfo(config.dataDir);
-        const probed = Tools.probeTools({ venvDir: config.venvDir, probes });
+        const probed = Tools.probeTools({ venvDir, probes });
         return {
             tools: probed.tools,
             venv: probed.venv,
@@ -175,6 +197,60 @@ function createCreatorServer(config) {
             if (jobMatch && req.method === 'DELETE') {
                 store.remove(jobMatch[1]);
                 return sendJson(res, 200, { success: true });
+            }
+
+            // Mode 1 pipeline stages. Long stages run async: the
+            // route answers 202 and the job's stage field carries
+            // progress + the log tail for the page to poll.
+            const stageMatch = /^\/api\/jobs\/([A-Za-z0-9-]+)\/(source-url|upload|lyrics|lyrics\/fetch|separate|align|file\/[a-z]+)$/.exec(p);
+            if (stageMatch) {
+                const job = store.get(stageMatch[1]);
+                if (!job) return sendJson(res, 404, { error: 'No such job' });
+                const action = stageMatch[2];
+                const runAsync = (fn) => {
+                    fn().catch(() => { /* the error lives on the job's stage */ });
+                    return sendJson(res, 202, { job: store.get(job.id) });
+                };
+                if (action === 'source-url' && req.method === 'POST') {
+                    const body = await readJson(req);
+                    if (!body.url) return sendJson(res, 400, { error: 'A url is required.' });
+                    return runAsync(() => pipeline.download(job, String(body.url)));
+                }
+                if (action === 'upload' && req.method === 'POST') {
+                    const { file } = await parseMultipart(req, store.dir(job.id));
+                    if (!file) return sendJson(res, 400, { error: 'No file was uploaded.' });
+                    return runAsync(() => pipeline.acceptUpload(job, file));
+                }
+                if (action === 'lyrics' && req.method === 'PUT') {
+                    const body = await readJson(req);
+                    if (body.artist !== undefined) job.artist = String(body.artist);
+                    if (body.title !== undefined) job.title = String(body.title);
+                    if (body.lyrics !== undefined) job.lyrics = String(body.lyrics);
+                    store.save(job);
+                    return sendJson(res, 200, { job });
+                }
+                if (action === 'lyrics/fetch' && req.method === 'POST') {
+                    const body = await readJson(req);
+                    const out = await pipeline.fetchLyrics(String(body.artist || job.artist || ''), String(body.title || job.title || ''));
+                    if (!out.lyrics) return sendJson(res, 502, { error: 'No lyrics found from the lookup sources. Paste them in instead.', tried: out.tried });
+                    return sendJson(res, 200, out);
+                }
+                if (action === 'separate' && req.method === 'POST') {
+                    const body = await readJson(req);
+                    return runAsync(() => pipeline.separate(job, { mode: body.mode || 'full', engine: body.engine || 'mdx' }));
+                }
+                if (action === 'align' && req.method === 'POST') {
+                    return runAsync(() => pipeline.align(job));
+                }
+                if (action.startsWith('file/') && req.method === 'GET') {
+                    const kind = action.slice(5);
+                    const names = { source: 'source.mp3', instrumental: 'instrumental.mp3', vocals: 'vocals.mp3' };
+                    if (!names[kind]) return sendJson(res, 404, { error: 'Unknown file kind' });
+                    const filePath = path.join(store.dir(job.id), names[kind]);
+                    if (!fs.existsSync(filePath)) return sendJson(res, 404, { error: 'That file does not exist yet for this job.' });
+                    res.writeHead(200, { 'Content-Type': 'audio/mpeg', 'Content-Length': fs.statSync(filePath).size });
+                    return fs.createReadStream(filePath).pipe(res);
+                }
             }
 
             return sendJson(res, 404, { error: 'Not found' });
