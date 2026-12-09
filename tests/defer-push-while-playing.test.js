@@ -78,6 +78,11 @@ class FakeAudioContext {
     resume() { return Promise.resolve(); }
     createGain() { return { gain: { value: 1 }, connect: () => {}, disconnect: () => {} }; }
     createAnalyser() { return { fftSize: 2048, connect: () => {}, disconnect: () => {}, getByteTimeDomainData: () => {} }; }
+    createBufferSource() {
+        // Buffered playback (Dec 9, 2026): the karaoke path
+        // plays through a plain buffer source.
+        return { buffer: null, onended: null, connect: () => {}, disconnect: () => {}, start: () => {}, stop: () => {} };
+    }
     async decodeAudioData() { return { duration: 180, sampleRate: 44100, numberOfChannels: 2 }; }
 }
 

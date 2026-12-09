@@ -1,8 +1,12 @@
 // Tests for the playback stall watch (Dec 6, 2026): the pure
 // drift math in lib/stallwatch.js, and the player wiring that
-// samples the SoundTouch pipeline's consumed position against
-// the wall clock and writes a "playback stall" line to the
-// load diagnostics log when the main thread freezes mid-song.
+// samples the playback position against the wall clock and
+// writes a "playback stall" line to the load diagnostics log.
+// The wiring was built for the ScriptProcessor pitch pipe
+// (a main-thread freeze starved it); since buffered playback
+// (Dec 9, 2026) the sampled position is the audio context
+// clock, so the wiring test now freezes THAT: the failure it
+// guards is the audio clock itself stalling.
 //
 // The lib tests feed synthetic (wallMs, posMs) sample streams:
 // healthy playback (including the ScriptProcessor's ~93 ms
@@ -11,8 +15,10 @@
 // exactly once with the right size; seeks must never fire.
 //
 // The wiring test loads the real player in a vm like
-// tests/defer-push-while-playing.test.js, with a SimpleFilter
-// double whose sourcePosition the test advances by hand.
+// tests/defer-push-while-playing.test.js; since buffered
+// playback (Dec 9, 2026) the position the watch samples comes
+// from the audio context clock, so the test advances (or
+// freezes) the fake context's currentTime by hand.
 // Run with: npm test
 'use strict';
 const test = require('node:test');
@@ -269,6 +275,11 @@ class FakeAudioContext {
     resume() { return Promise.resolve(); }
     createGain() { return { gain: { value: 1 }, connect: () => {}, disconnect: () => {} }; }
     createAnalyser() { return { fftSize: 2048, connect: () => {}, disconnect: () => {}, getByteTimeDomainData: () => {} }; }
+    createBufferSource() {
+        // Buffered playback (Dec 9, 2026): the karaoke path
+        // plays through a plain buffer source.
+        return { buffer: null, onended: null, connect: () => {}, disconnect: () => {}, start: () => {}, stop: () => {} };
+    }
     async decodeAudioData() { return { duration: 180, sampleRate: 44100, numberOfChannels: 2, length: 180 * 44100 }; }
 }
 
@@ -410,15 +421,20 @@ function stallEntries() {
     return LoadLog.entries().filter(e => e.event === 'playback stall');
 }
 
-test('player wiring: a frozen pipeline logs one playback stall line', async () => {
+test('player wiring: a frozen audio clock logs one playback stall line', async () => {
     LoadLog.clear();
     const { engine, sandbox } = await loadPlayer();
     try {
         await seedPlayingSong(engine);
-        const filters = sandbox.window.__filters || [];
-        assert.ok(filters.length >= 1, 'a pipeline filter exists');
-        const filter = filters[filters.length - 1];
-        const sr = engine.state.current.audioBuffer.sampleRate;
+        // Buffered playback (Dec 9, 2026): the sampled position
+        // is the audio context clock. Advancing the fake
+        // context's currentTime is healthy playback; freezing
+        // it is the audio clock itself stalling (a hung output
+        // device, an interrupted context), the failure the
+        // watch now guards.
+        const ctx = engine.outputDevice.getContext();
+        assert.ok(ctx, 'the karaoke context exists');
+        assert.ok(engine.playback.getPlayNode(), 'a plain source node is playing');
 
         // The load itself announces the decoded buffer's
         // memory residency in the log.
@@ -429,12 +445,12 @@ test('player wiring: a frozen pipeline logs one playback stall line', async () =
         // Baseline sample, then healthy playback: the position
         // advances in lockstep with the wall clock.
         engine.samplePlaybackStall();
-        filter.sourcePosition += Math.floor(sr * 0.25);
+        ctx.currentTime += 0.25;
         await sleep(250);
         engine.samplePlaybackStall();
         assert.strictEqual(stallEntries().length, 0, 'healthy playback logs no stall');
 
-        // Freeze the pipeline (the position stops advancing)
+        // Freeze the audio clock (the position stops advancing)
         // for over half a second of wall time, with a long
         // task in the window to corroborate it (the retuned
         // watch never logs drift alone): one stall line.
@@ -462,13 +478,15 @@ test('player wiring: a frozen pipeline logs one playback stall line', async () =
     }
 });
 
-test('player wiring: a frozen pipeline with NO corroboration logs nothing (the flood shape)', async () => {
+test('player wiring: a frozen audio clock with NO corroboration logs nothing (the flood shape)', async () => {
     // The v3.9.78 live shape replayed through the real
     // player: the position stops advancing across repeated
     // samples (the old watch logged every one), but there is
     // no long task and no analyser in this harness (no
     // digital-zero gap evidence either), so the retuned
     // watch stays silent no matter how long the drift runs.
+    // (The fake context's clock is never advanced here, so
+    // the sampled position sits at 0 throughout.)
     LoadLog.clear();
     const { engine } = await loadPlayer();
     try {
