@@ -2488,6 +2488,10 @@ function attachFolder(handle, name) {
     clearHandleCaches();
     folderAttached = true;
     updateFolderUI();
+    // Dec 9, 2026: an attached drive gets the keep-alive
+    // touch, so its idle spin-down timer never accumulates
+    // during the show (see driveKeepAliveTick below).
+    startDriveKeepAlive();
 }
 
 async function restoreFolder() {
@@ -2563,6 +2567,7 @@ async function pickFolder() {
 }
 
 async function forgetFolder() {
+    stopDriveKeepAlive();
     rootHandle = null;
     rootName = '';
     resolver = null;
@@ -2571,6 +2576,76 @@ async function forgetFolder() {
     try { await DB.clearHandle(); } catch (e) {}
     updateFolderUI();
     setFolderStatus('Folder forgotten. Pick a folder to begin again.');
+}
+
+// Dec 9, 2026: drive resilience around the karaoke folder
+// (Bruce's TOSHIBA EXT USB drive). Two small reads, both
+// through the same bounded race as every other drive read:
+// - a boot check (checkDriveAtBoot, called from init once
+//   the folder is restored), so a drive that is not
+//   answering is known at setup instead of at the first
+//   song;
+// - a keep-alive touch every few minutes while a folder is
+//   attached, so the drive's own idle spin-down timer never
+//   accumulates the idle minutes it needs during a show.
+//   The Dec 9 test session's first load timed out after the
+//   drive sat untouched for ~19 minutes; the touch is one
+//   directory-entry resolution, cheap and yielded, and it
+//   never blocks or delays a load or playback.
+// The probe both share is one directory-entry resolution,
+// the cheapest read the handle offers. A probe failure is a
+// warning, never a state change: nothing is marked
+// corrupted and the folder stays attached.
+const DRIVE_KEEPALIVE_MS = 180000;
+let driveKeepAliveTimer = null;
+let driveProbeBusy = false;
+
+async function probeDrive() {
+    if (!rootHandle) return false;
+    try {
+        await raceReadTimeout((async () => {
+            await rootHandle.values().next();
+            return true;
+        })(), 'a test read of the karaoke drive');
+        return true;
+    } catch (e) {
+        return false;
+    }
+}
+
+async function checkDriveAtBoot() {
+    if (!rootHandle) return false;
+    const ok = await probeDrive();
+    if (ok) {
+        loadLog('drive check', 'the karaoke drive (' + (rootName || 'folder') + ') answered a test read at startup');
+    } else {
+        loadLog('drive check', 'the karaoke drive (' + (rootName || 'folder') + ') did NOT answer a test read at startup; check it is connected and awake before the first song');
+    }
+    return ok;
+}
+
+async function driveKeepAliveTick() {
+    if (!rootHandle || driveProbeBusy) return;
+    driveProbeBusy = true;
+    try {
+        const ok = await probeDrive();
+        if (!ok) loadLog('drive keep-alive failed', 'the keep-alive test read did not answer; the drive may be going away');
+    } catch (e) {
+        // probeDrive already swallows read errors; this guard
+        // exists so a tick can never throw into the interval.
+    } finally {
+        driveProbeBusy = false;
+    }
+}
+
+function startDriveKeepAlive() {
+    stopDriveKeepAlive();
+    if (!rootHandle) return;
+    driveKeepAliveTimer = setInterval(() => { driveKeepAliveTick().catch(() => {}); }, DRIVE_KEEPALIVE_MS);
+}
+
+function stopDriveKeepAlive() {
+    if (driveKeepAliveTimer) { clearInterval(driveKeepAliveTimer); driveKeepAliveTimer = null; }
 }
 
 // --- filler music folder (v3.9.12) -------------------------------------------
@@ -5065,6 +5140,114 @@ function clearStageAfterFailedLoad(item, gen) {
     return true;
 }
 
+// Dec 9, 2026: bounded drive retry for a foreground load
+// (Bruce's Dec 9 test session). The first song of the test
+// timed out at the 15 s read bound while the drive sat
+// untouched for ~19 minutes, and the SAME load succeeded on
+// a manual retry moments later: a transient stall, not a
+// dead drive. Bruce asked for a retry every 5 seconds; the
+// bounded shape is what he approved: retry a load whose
+// failure was a drive read timeout, 5 s between attempts,
+// for about a 90 s window, then let the load fail through
+// the normal path (whose failure handling frees the stage
+// so the filler can cover, the Dec 8 fix). An unbounded
+// retry would wedge a truly gone drive (Dec 8: it never
+// came back) behind a load that never fails and a stage
+// that never frees, so the window and the Cancel control
+// are part of the design, not extras. Only foreground loads
+// come through here: the prefetch paths build the warm
+// cache directly and never call this wrapper, and a
+// prefetch timeout already just skips. A timeout is never
+// a corruption mark (the v3.9.82 rule), retried or not.
+// The filler keeps playing through a load (the commit-point
+// stop), so it covers the retry window too.
+const DRIVE_RETRY_DELAY_MS = 5000;
+const DRIVE_RETRY_WINDOW_MS = 90000;
+// The failure loadTrackLoad's catch last recorded, so this
+// wrapper can tell a drive read timeout (retryable) from
+// every other failure (not): { gen, error } or null.
+let lastLoadFailure = null;
+// The retry episode in progress, if any: { gen, cancelled }.
+// The header's Cancel button (cancelDriveRetry) acts on it.
+let driveRetryEpisode = null;
+// A pending retry wait, if any: { gen, fire }; fire resolves
+// the wait at once (the Cancel button).
+let driveRetryWait = null;
+
+function showDriveRetryCancel(show) {
+    const btn = $('driveRetryCancelBtn');
+    if (btn) btn.style.display = show ? '' : 'none';
+}
+
+function cancelDriveRetry() {
+    const episode = driveRetryEpisode;
+    if (!episode) return;
+    episode.cancelled = true;
+    // Orphan the in-flight attempt the same way a newer Play
+    // does: its result drops at the generation guard instead
+    // of taking the stage after the host has bailed out.
+    if (episode.gen === loadGeneration) loadGeneration++;
+    loadLog('drive read retry', 'the host cancelled the load while the drive was not answering');
+    const wait = driveRetryWait;
+    if (wait) wait.fire();
+}
+
+function waitForDriveRetry(gen) {
+    return new Promise((resolve) => {
+        const timer = setTimeout(() => {
+            if (driveRetryWait && driveRetryWait.gen === gen) driveRetryWait = null;
+            resolve(false);
+        }, DRIVE_RETRY_DELAY_MS);
+        driveRetryWait = {
+            gen,
+            fire: () => { clearTimeout(timer); driveRetryWait = null; resolve(true); }
+        };
+    });
+}
+
+async function loadWithDriveRetry(item, autoplay, depth, fadeInMs, fadeOutMs, gen) {
+    const startedAt = Date.now();
+    let attempt = 0;
+    try {
+        for (;;) {
+            attempt += 1;
+            lastLoadFailure = null;
+            const ok = await loadTrackLoad(item, autoplay, depth, fadeInMs, fadeOutMs, gen);
+            if (ok) return true;
+            const failure = lastLoadFailure;
+            if (!failure || failure.gen !== gen || !failure.error || !failure.error.driveReadTimeout) return false;
+            if (gen !== loadGeneration) return false;
+            if (!driveRetryEpisode || driveRetryEpisode.gen !== gen) {
+                driveRetryEpisode = { gen, cancelled: false };
+            }
+            if (driveRetryEpisode.cancelled) return false;
+            const elapsed = Date.now() - startedAt;
+            if (elapsed + DRIVE_RETRY_DELAY_MS >= DRIVE_RETRY_WINDOW_MS) {
+                loadLog('drive read retry', 'the drive still has not answered after ' + attempt +
+                    ' attempt(s) over ' + Math.round(elapsed / 1000) +
+                    ' s; giving up, and the load fails so the filler can cover');
+                return false;
+            }
+            loadLog('drive read retry', 'attempt ' + attempt +
+                ' ended on a drive read timeout; retrying the load in ' +
+                Math.round(DRIVE_RETRY_DELAY_MS / 1000) + ' s');
+            setStatus('The drive is not answering. Retrying the load in ' +
+                Math.round(DRIVE_RETRY_DELAY_MS / 1000) + ' s (attempt ' + (attempt + 1) + ')...');
+            showDriveRetryCancel(true);
+            await waitForDriveRetry(gen);
+            showDriveRetryCancel(false);
+            if (driveRetryEpisode && driveRetryEpisode.gen === gen && driveRetryEpisode.cancelled) {
+                setStatus('Load cancelled. The drive was not answering.');
+                return false;
+            }
+            if (gen !== loadGeneration) return false;
+        }
+    } finally {
+        if (driveRetryEpisode && driveRetryEpisode.gen === gen) driveRetryEpisode = null;
+        showDriveRetryCancel(false);
+    }
+}
+
 async function loadTrack(item, autoplay, depth, fadeInMs, fadeOutMs) {
     // PR 3: an unattached row is not loadable. Every load path
     // (row Play, Next, auto-advance, loadNowPlaying) funnels
@@ -5103,7 +5286,7 @@ async function loadTrack(item, autoplay, depth, fadeInMs, fadeOutMs) {
     }
     const gen = ++loadGeneration;
     if (key && String(item.queueId).indexOf('filler-') !== 0) ownLoadingQueue(gen, item.queueId);
-    const p = loadTrackLoad(item, autoplay, depth, fadeInMs, fadeOutMs, gen);
+    const p = loadWithDriveRetry(item, autoplay, depth, fadeInMs, fadeOutMs, gen);
     if (key) inflightLoads.set(key, { promise: p, gen });
     try { return await p; }
     finally {
@@ -5523,6 +5706,12 @@ async function loadTrackLoad(item, autoplay, depth, fadeInMs, fadeOutMs, gen) {
             }
         }
     } catch (e) {
+        // Dec 9, 2026: record the failure so the load's retry
+        // wrapper (loadWithDriveRetry) can tell a drive read
+        // timeout (retryable) from every other failure. The
+        // typeof guard keeps the harnesses that extract this
+        // function without the declaration from breaking.
+        if (typeof lastLoadFailure !== 'undefined') lastLoadFailure = { gen, error: e };
         releaseLoadingQueue(gen, item.queueId);
         releaseTrackBlobUrls(current);
         loadLog('load failed', e && e.message ? e.message : String(e));
@@ -11565,6 +11754,9 @@ function wireUI() {
         }
     });
     $('forgetFolderBtn').addEventListener('click', forgetFolder);
+    // Dec 9, 2026: the header's Cancel load button abandons a
+    // load sitting in its drive-retry window.
+    $('driveRetryCancelBtn').addEventListener('click', cancelDriveRetry);
     $('importXmlBtn').addEventListener('click', importXml);
     // v3.9.52: Add to Karaoke Track DB (files or a whole folder),
     // its review dialog, and the audio-only dialog.
@@ -12543,6 +12735,10 @@ async function init() {
         if (count && !backedUp) noteBackupFullDue();
     } catch (e) {}
     const attached = await restoreFolder();
+    // Dec 9, 2026: one test read at boot, so a drive that is
+    // not answering is known at setup, not at the first song
+    // (see checkDriveAtBoot).
+    if (attached) await checkDriveAtBoot();
     // Filler folder (v3.9.12): re-attach it the same way, so the
     // local filler is ready without re-picking after a reload.
     await restoreFillerFolder();
@@ -12634,6 +12830,11 @@ async function init() {
         // Dec 8, 2026: the failed-load stage clear, so a test
         // can drive the guards directly.
         clearStageAfterFailedLoad,
+        // Dec 9, 2026: the drive resilience surface: the load
+        // retry's cancel, and the probe / boot check /
+        // keep-alive the folder attach runs.
+        cancelDriveRetry, probeDrive, checkDriveAtBoot, driveKeepAliveTick,
+        getDriveKeepAliveOn: () => !!driveKeepAliveTimer, forgetFolder,
         // Corrupt-mark recheck: a fresh full read that clears
         // or refreshes a mark (see recheckCorruptedTrack).
         recheckCorruptedTrack, recheckAllCorruptedTracks, recheckPickerRowTrack, zipErrorKind,
