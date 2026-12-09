@@ -4538,6 +4538,11 @@ async function loadTrackLoad(item, autoplay, depth, fadeInMs, fadeOutMs, gen) {
     loadLog('load requested', (item.singer ? item.singer + ' - ' : '') +
         (track.artist ? track.artist + ' - ' : '') + track.title +
         ' [' + track.kind + (track.source ? '/' + track.source : '') + ']');
+    // Dec 8, 2026: the warm entry this load consumes, if any.
+    // The decode skips below hand it here instead of dropping
+    // it, and the commit point moves it to stagedCache (the
+    // staged track's retained copy; see there).
+    let consumedWarmCache = null;
     // v3.9.54: the warm-up prefetch of THIS track may still be
     // in flight when Play is pressed (the overlay blocks local
     // clicks, but a dashboard Play command is not a click). The
@@ -4584,6 +4589,21 @@ async function loadTrackLoad(item, autoplay, depth, fadeInMs, fadeOutMs, gen) {
         // Consumed as a target: the payload lives on in
         // warmCache until the decode step below takes it.
         nextPrefetch = null;
+    }
+    // Dec 8, 2026: a re-cue of the track ON stage re-enters
+    // through its retained copy (stagedCache), so it plays
+    // from memory and the drive is not read at all. That is
+    // the Flowers case exactly: stopped, re-cued, drive dead.
+    // Whatever the prefetch slot currently holds is for a
+    // different track and is superseded by this load anyway
+    // (a manual load abandons the next-track prefetch; see the
+    // invalidation at the top of this function).
+    if (stagedCache && stagedCache.trackId === track.id &&
+        stagedCache.queueId === item.queueId) {
+        warmCache = stagedCache;
+        loadLog('staged warm cache hit', (item.singer ? item.singer + ' - ' : '') +
+            (track.artist ? track.artist + ' - ' : '') + track.title +
+            ' is the track on stage; its retained decoded copy is reused and the drive is not read');
     }
     try {
         if (track.kind === 'cdg') {
@@ -4782,6 +4802,7 @@ async function loadTrackLoad(item, autoplay, depth, fadeInMs, fadeOutMs, gen) {
                     current.audioStartSec = warmCache.audioStartSec;
                     current.audioHeadSec = warmCache.audioHeadSec;
                 }
+                consumedWarmCache = warmCache;
                 warmCache = null;
                 loadLog('decode skipped', 'warm cache holds the decoded audio');
             } else {
@@ -4809,6 +4830,7 @@ async function loadTrackLoad(item, autoplay, depth, fadeInMs, fadeOutMs, gen) {
                     current.audioStartSec = warmCache.audioStartSec;
                     current.audioHeadSec = warmCache.audioHeadSec;
                 }
+                consumedWarmCache = warmCache;
                 warmCache = null;
                 loadLog('decode skipped', 'warm cache holds the decoded audio');
             } else {
@@ -4910,6 +4932,13 @@ async function loadTrackLoad(item, autoplay, depth, fadeInMs, fadeOutMs, gen) {
     // paused load stays at full level for the host to start.
     const crossfadeIn = autoplay && fadeInMs && current.audioBuffer;
     if (crossfadeIn) { fadeLevel = 0; applyGain(); }
+    // Dec 8, 2026: the warm entry this load consumed becomes
+    // the staged track's retained copy (stagedCache), so a
+    // re-cue of this queue item plays from memory. A cold load
+    // stages no copy and drops the previous track's, because
+    // the stage now belongs to a different track.
+    stagedCache = consumedWarmCache || null;
+    if (stagedCache) stagedCache.queueId = item.queueId;
     const ok = finishLoad(current, autoplay);
     if (ok && crossfadeIn) await fadeLocalTo(1, fadeInMs);
     return ok;
@@ -5052,6 +5081,10 @@ async function loadManualFiles(fileList) {
         await fadeOutFiller(PLAY_FADE_MS);
     }
     cancelFade();
+    // Dec 8, 2026: a manual file takes the stage, so the
+    // previous track's retained warm copy (stagedCache) no
+    // longer belongs to the track on stage and drops.
+    stagedCache = null;
     return finishLoad(current, true);
 }
 
@@ -11303,6 +11336,24 @@ async function fetchServerVersion() {
 // (no folder, empty queue) and the overlay still lifts, and a
 // hard timeout guarantees the overlay can never trap the page.
 let warmCache = null; // {trackId, audioBuf, cdgBuf, audioBuffer, audioEntry, cdgEntry, queueId}
+// Dec 8, 2026 (the Flowers re-cue): the staged track's
+// retained warm copy. A load that consumes the warm cache used
+// to drop the entry outright (warmCache = null at the decode
+// skip), so the decoded copy of the track that had JUST taken
+// the stage existed only as the playing buffer, and a re-cue
+// of that same track (host stops it, presses Play again) had
+// to go back to the drive. That is the whole Flowers failure:
+// the copy was gone before the next-track prefetch for "Crazy"
+// even finished (its own drive read timed out), and the re-cue
+// died on the dead drive. The consumed entry now moves here at
+// the load's commit point, keyed to the staged queue item, and
+// a re-cue of that item re-enters through it with no drive
+// read. The prefetch slot (warmCache) stays single and cycles
+// exactly as before, so the next track's instant start is
+// untouched; this is the spec's second slot, used because the
+// skip-only shape cannot help: consumption, not eviction, is
+// what dropped the copy.
+let stagedCache = null; // same shape as warmCache, for the track on stage
 let warmupInfo = { done: false, steps: [] };
 // v3.9.54: the in-flight warm-up prefetch, so a Play that
 // arrives while it is still running waits for it instead of
@@ -11815,6 +11866,8 @@ async function init() {
         openZipArchive,
         // v3.9.52: warm-up state for tests.
         warmUpPlayer, getWarmupInfo: () => warmupInfo, getWarmCache: () => warmCache,
+        // Dec 8, 2026: the staged track's retained warm copy.
+        getStagedCache: () => stagedCache,
         resolver: function () { return resolver; },
         initServerLink, applyServerCommands, applyServerRequests, updateNewRequestIndicator,
         openChangeFileDialog, applyChangeFile, openEditSingerDialog, saveEditSinger,
