@@ -6117,10 +6117,21 @@ app.post('/api/admin/venues/:id/player-change-file-clear', requireAdmin, (req, r
 // Look up a venue by its short code (for the singer join screen and
 // for singer pages opened with ?code=XXXX). Returns found:false
 // instead of falling back, so the join screen can say "not found".
+// The landing entry box also accepts a full venue ID: when the
+// value matches no code, it is tried as a venue ID, and the
+// response says which one matched (matchedBy) so the page can
+// land on the canonical URL for that venue.
 app.get('/api/venue-by-code', publicLimiter, (req, res) => {
     const found = findVenueByCode(req.query.code);
-    if (!found) return res.json({ found: false });
-    res.json({ found: true, venueId: found.venue.id, name: found.venue.name, color: found.venue.color, code: found.venue.code });
+    if (found) return res.json({ found: true, matchedBy: 'code', venueId: found.venue.id, name: found.venue.name, color: found.venue.color, code: found.venue.code });
+    const rawId = String(req.query.code || '').trim();
+    const accountId = rawId ? venueOwner.get(rawId) : undefined;
+    if (accountId) {
+        const host = loadHost(accountId);
+        const venue = host.state.venues.find(v => String(v.id) === rawId && !v.deleted);
+        if (venue) return res.json({ found: true, matchedBy: 'id', venueId: venue.id, name: venue.name, color: venue.color, code: venue.code });
+    }
+    return res.json({ found: false });
 });
 
 // Change a venue's code (admin, own venues only). Codes are 3-10
