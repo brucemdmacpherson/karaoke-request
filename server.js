@@ -3871,11 +3871,19 @@ function runCreatorTool(job, label, bin, args, timeoutMs) {
 // samples frames from the same download later, and a
 // karaoke source's audio may be used as-is. The JSON line
 // yt-dlp prints carries the video title and uploader the
-// studio prefills from.
+// studio prefills from. --js-runtimes points yt-dlp at
+// this process's own Node binary (Dec 9, 2026): current
+// yt-dlp needs a JavaScript runtime for YouTube extraction
+// and enables only deno by default, which neither install
+// has; Node is guaranteed present because the app itself
+// runs on it, and process.execPath sidesteps PATH
+// differences between the service, the container, and a
+// shell.
 async function runCreatorExtraction(job) {
     const dir = creatorJobDir(job.venueId, job.id);
     const out = await runCreatorTool(job, 'yt-dlp', CREATOR_YTDLP, [
         '-x', '--audio-format', 'mp3', '--keep-video', '--no-playlist',
+        '--js-runtimes', 'node:' + process.execPath,
         '--print-json', '-o', path.join(dir, 'source.%(ext)s'), job.url
     ]);
     // yt-dlp can print more than one JSON object (one per
