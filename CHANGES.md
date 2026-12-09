@@ -1,5 +1,7 @@
 ## Unreleased
 
+- **Creator extraction: yt-dlp gets this app's own Node as its JavaScript runtime.** Bruce, Dec 9, 2026 (live Creator session on PlexServer): extraction died with "No supported JavaScript runtime could be found. Only deno is enabled by default" and the download failed. Current yt-dlp needs a JS runtime for YouTube extraction and enables only deno by default; neither install has deno, and the extraction call passed no runtime flag at all. The call now passes `--js-runtimes node:<process.execPath>`: Node is guaranteed present because the app itself runs on it, and execPath sidesteps PATH differences between the systemd service, the Docker container, and a shell. Nothing new to install and no new Tool Dependencies item. Tests: tests/creator-server.test.js (the fake yt-dlp records its argv; the pipeline test asserts the extraction argv carries `--js-runtimes` with a `node:` value). Live-unverified until Bruce's next real Creator download on PlexServer.
+
 # Karaoke Request System v3.9.97 - Changes (2026-12-09)
 
 Change record: `2026-12-09 | Release | GitHub Actions | workflow | v3.9.97: Buffered playback: the karaoke track plays from a rendered buffer, never through a real-time pitch pipeline.`

@@ -24,7 +24,9 @@ function writeFakeTools(dir) {
     // metadata line the real tool prints.
     const ytdlp = `#!/usr/bin/env node
 const fs = require('fs');
+const path = require('path');
 const args = process.argv.slice(2);
+fs.writeFileSync(path.join(path.dirname(process.argv[1]), 'yt-dlp-argv.json'), JSON.stringify(args));
 const oi = args.indexOf('-o');
 const tpl = args[oi + 1];
 const mp3 = tpl.replace('%(ext)s', 'mp3');
@@ -120,6 +122,14 @@ test('creator pipeline: extract, remove vocals, genius, songbook append', async 
     const jobId = r.json.job.id;
     let job = await waitForJob(srv, owner, venueId, jobId, 'ready');
     assert.equal(job.status, 'ready');
+    // The extraction argv hands yt-dlp this app's own Node
+    // as its JavaScript runtime (Dec 9, 2026): current
+    // yt-dlp cannot extract from YouTube without one and
+    // enables only deno by default.
+    const ytdlpArgv = JSON.parse(fs.readFileSync(path.join(toolDir, 'yt-dlp-argv.json'), 'utf8'));
+    const jsIdx = ytdlpArgv.indexOf('--js-runtimes');
+    assert.ok(jsIdx !== -1, 'extraction passes --js-runtimes: ' + JSON.stringify(ytdlpArgv));
+    assert.match(ytdlpArgv[jsIdx + 1], /^node:/, 'the runtime is node:<path to the app Node binary>');
     assert.equal(job.artist, 'Test Artist');
     assert.equal(job.title, 'Test Song');
     assert.equal(job.hasSource, true);
