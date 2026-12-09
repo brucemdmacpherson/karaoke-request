@@ -4371,6 +4371,47 @@ function warmZipCacheFor(track) {
     return warmCache;
 }
 
+// Dec 8, 2026 (the Flowers wedge): a failed load frees the
+// stage. Stop leaves the track loaded ("Play restarts the same
+// singer's song"), so when the host re-cued a stopped track and
+// the load failed (that night the karaoke drive had stopped
+// answering), the stopped track stayed on stage forever:
+// karaokeBusy() kept reading true, so even a manual filler
+// start was skipped with "karaoke track loaded" and the room
+// had neither the song nor the filler. A load failure for the
+// track that is ON stage (the same queue row, or the same
+// library track cued again) now clears the stage, so the
+// filler can start and cover while the drive is sorted. The
+// guards keep every other case exactly as it was: a track that
+// is PLAYING is never cleared by another load's failure, a
+// different track's failure leaves the staged track alone, and
+// a load a newer Play superseded (its generation moved on)
+// clears nothing.
+function clearStageAfterFailedLoad(item, gen) {
+    if (gen !== loadGeneration) return false;
+    const cur = state.current;
+    if (!cur || !item || state.playing) return false;
+    const sameRow = !!(cur.item && cur.item.queueId && item.queueId &&
+        cur.item.queueId === item.queueId);
+    const sameTrack = !!(cur.trackId && item.trackId && cur.trackId === item.trackId);
+    if (!sameRow && !sameTrack) return false;
+    stopNode();
+    releaseTrackBlobUrls(cur);
+    state.current = null;
+    stageStopped = false;
+    silenceCurrentTrack = null;
+    state.position = 0;
+    $('nowLine').textContent = 'Nothing playing';
+    setNowSubLine('');
+    loadLog('stage cleared after failed load',
+        'the load that failed was for the track on stage (' +
+        (cur.artist ? cur.artist + ' - ' : '') + cur.title +
+        '); the stage is clear, so the filler can start and cover');
+    broadcastState();
+    broadcastQueue();
+    return true;
+}
+
 async function loadTrack(item, autoplay, depth, fadeInMs, fadeOutMs) {
     // PR 3: an unattached row is not loadable. Every load path
     // (row Play, Next, auto-advance, loadNowPlaying) funnels
@@ -4810,6 +4851,10 @@ async function loadTrackLoad(item, autoplay, depth, fadeInMs, fadeOutMs, gen) {
         releaseLoadingQueue(gen, item.queueId);
         releaseTrackBlobUrls(current);
         loadLog('load failed', e && e.message ? e.message : String(e));
+        // Dec 8, 2026: when the failed load was for the track
+        // sitting on stage (the Flowers re-cue), free the stage
+        // so the filler can cover; see clearStageAfterFailedLoad.
+        clearStageAfterFailedLoad(item, gen);
         setStatus('Could not load track: ' + e.message);
         return false;
     }
@@ -11760,6 +11805,9 @@ async function init() {
             return true;
         },
         loadLibraryFromDb, searchLibrary, loadTrack, loadManualFiles,
+        // Dec 8, 2026: the failed-load stage clear, so a test
+        // can drive the guards directly.
+        clearStageAfterFailedLoad,
         // Corrupt-mark recheck: a fresh full read that clears
         // or refreshes a mark (see recheckCorruptedTrack).
         recheckCorruptedTrack, recheckAllCorruptedTracks, recheckPickerRowTrack, zipErrorKind,
