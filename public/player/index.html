@@ -264,6 +264,13 @@
 <header>
     <h1>Karaoke Browser Player</h1>
     <span class="status" id="statusLine">Loading...</span>
+    <!-- Drive retry cancel, Dec 9, 2026: shown only while a
+         load is in its drive-retry window (the drive timed
+         out and the player is retrying every few seconds);
+         app.js shows and hides it and wires the click to
+         cancelDriveRetry. In-page, like every player control:
+         no native dialogs. -->
+    <button id="driveRetryCancelBtn" type="button" style="display:none">Cancel load</button>
     <!-- New-request alert, Bruce, Dec 8, 2026: flashes while
          singer requests wait in the venue's New Requests pen,
          driven by the pending list in every sync inbox (see
