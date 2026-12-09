@@ -579,16 +579,33 @@ function silenceRemainingSeconds(c) {
 // v3.9.56: the filler mode no longer gates this either; the
 // cutover ends the track through onTrackEnded, which arms the
 // mode when Auto start is on and a source is configured.
-function fillerLooksStartable() {
-    if (!autoMusicOn()) return false;
-    // v3.9.57: not while another load is in flight (the host
-    // already cued the next track), and not while a manual Stop
-    // filler latch holds for this gap.
-    if (state.loadingQueueId || state.fillerStopLatch) return false;
+// Dec 8, 2026: WHY the filler does not look startable, named
+// as the one specific condition that failed, instead of the
+// bundled list the log lines used to print ("auto music off,
+// the configured source is not ready, or a load is in flight").
+// On Dec 8 the filler refused at 9:38 and 9:43 PM and the log
+// could not say which of the three it was, so the failure was
+// undiagnosable from the log alone. Returns '' when the filler
+// looks startable. The atTrackEnd variant skips the stop
+// latch, exactly like fillerStartableAtTrackEnd below: the
+// onset replaces the track end, where the latch clears. The
+// two boolean checks are this function read as a yes/no, so
+// the gates and the log lines can never disagree about why.
+function fillerStartBlocker(atTrackEnd) {
+    if (!autoMusicOn()) return 'auto music is off';
+    if (state.loadingQueueId) return 'a load is in flight';
+    if (!atTrackEnd && state.fillerStopLatch) return 'the host stopped the filler in this gap (stop latch)';
     if ((state.settings && state.settings.fillerSource) === 'spotify') {
-        return !!state.spotifyTokens && spotifyPremiumOk();
+        if (!state.spotifyTokens) return 'Spotify is not linked';
+        if (!spotifyPremiumOk()) return 'Spotify Premium is not confirmed for the linked account';
+        return '';
     }
-    return !!(fillerFolderAttached && fillerHandle);
+    if (!(fillerFolderAttached && fillerHandle)) return 'no filler folder is attached';
+    return '';
+}
+
+function fillerLooksStartable() {
+    return fillerStartBlocker(false) === '';
 }
 
 // The track-end variant of the startable check, used by the
@@ -603,12 +620,7 @@ function fillerLooksStartable() {
 // Every other gate is unchanged: Auto start on, the
 // configured source ready, no load in flight.
 function fillerStartableAtTrackEnd() {
-    if (!autoMusicOn()) return false;
-    if (state.loadingQueueId) return false;
-    if ((state.settings && state.settings.fillerSource) === 'spotify') {
-        return !!state.spotifyTokens && spotifyPremiumOk();
-    }
-    return !!(fillerFolderAttached && fillerHandle);
+    return fillerStartBlocker(true) === '';
 }
 
 // One silence sample. Called from tick() (visible tab) and from
@@ -675,7 +687,7 @@ function onSilenceCutover(endWindow) {
     const remaining = silenceRemainingSeconds(c);
     if (remaining === null || remaining > SILENCE_MIN_REMAINING_S) return;
     if (!fillerLooksStartable()) {
-        fillerLog('start skipped', 'reason=silence cutover gate: filler does not look startable (auto music off, or the configured source is not ready); source=auto-start (silence cutover); filler=' + fillerKindForLog());
+        fillerLog('start skipped', 'reason=silence cutover gate: filler does not look startable: ' + fillerStartBlocker(false) + '; source=auto-start (silence cutover); filler=' + fillerKindForLog());
         return;
     }
     setStatus('Silent ending: starting filler music over the quiet tail.');
@@ -994,7 +1006,7 @@ function checkAudioEndOnset() {
         if (!c.audioEndSkipLogged) {
             c.audioEndSkipLogged = true;
             loadLog('silence onset skipped',
-                'reason=filler does not look startable at the track end (auto music off, the configured source is not ready, or a load is in flight); audioEnd=' +
+                'reason=filler does not look startable at the track end: ' + fillerStartBlocker(true) + '; audioEnd=' +
                 c.audioEndSec.toFixed(2) + 's; tail=' + c.audioTailSec.toFixed(2) + 's');
         }
         return;
@@ -11899,6 +11911,9 @@ async function init() {
         releaseTrackBlobUrls,
         // v3.9.29: silence / dead-air cutover.
         checkSilenceCutover, onSilenceCutover, fillerLooksStartable,
+        // Dec 8, 2026: the named startable blocker, and the
+        // track-end variant of the check, for the reason tests.
+        fillerStartBlocker, fillerStartableAtTrackEnd,
         // Trailing-silence onset transition (lib/audioend.js).
         checkAudioEndOnset, noteAudioEnd,
         noteAudioStart, checkAudioStartLyrics, takeLongTaskRollup,
