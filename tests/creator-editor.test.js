@@ -147,6 +147,50 @@ test('editor: line edits split, set start, edit text, add and delete', () => {
     assert.equal(Editor.lineTiming(s, 1), null);
 });
 
+test('editor: setLineStart on an untimed line births a span ending at the next line', () => {
+    const s = timedSession();
+    // Line 1 is the untimed count-in line; line 2 starts at 5.0.
+    Editor.setLineStart(s, 1, 3.0);
+    const t = Editor.lineTiming(s, 1);
+    assert.equal(t.start, 3.0);
+    assert.equal(t.end, 5.0, 'the fresh line ends where the next timed line begins, not on its own start');
+});
+
+test('editor: setLineStart on the last untimed line births the minimum span', () => {
+    const s = Creator.createWordSession('Only line\nTrailing line');
+    const norm = Editor.normalizeSession(s);
+    Editor.setLineStart(norm, 1, 10.0);
+    const t = Editor.lineTiming(norm, 1);
+    assert.equal(t.start, 10.0);
+    assert.equal(t.end, 12.0, 'nothing follows, so the line gets the 2 s minimum span');
+});
+
+test('editor: setLineStart never stomps a line that already has a real end', () => {
+    const s = timedSession();
+    Editor.setLineStart(s, 0, 2.0); // shift by +1: words keep their span
+    const t = Editor.lineTiming(s, 0);
+    assert.equal(t.start, 2.0);
+    assert.equal(t.end, 3.0, 'the original 1.0 s span is preserved');
+    // A deliberately short but real line (0.3 s) also keeps its end.
+    const s2 = Creator.createWordSession('Short one\nNext line');
+    const n2 = Editor.normalizeSession(s2);
+    n2.lines[0].words[0].start = 1.0; n2.lines[0].words[0].end = 1.3;
+    n2.lines[1].words[0].start = 4.0; n2.lines[1].words[0].end = 4.5;
+    Editor.setLineStart(n2, 0, 1.5);
+    assert.equal(Editor.lineTiming(n2, 0).end, 1.8, 'short-but-real end shifts with the line, not extended');
+});
+
+test('editor: setLineStart rescues a timed sliver (end on its start)', () => {
+    const s = Creator.createWordSession('Sliver line\nNext line');
+    const n = Editor.normalizeSession(s);
+    n.lines[0].words[0].start = 2.0; n.lines[0].words[0].end = 2.0;
+    n.lines[1].words[0].start = 6.0; n.lines[1].words[0].end = 6.5;
+    Editor.setLineStart(n, 0, 2.5);
+    const t = Editor.lineTiming(n, 0);
+    assert.equal(t.start, 2.5);
+    assert.equal(t.end, 6.0, 'the sliver is extended to the next line start');
+});
+
 test('editor: peaksFromSamples reduces to per-bucket min/max', () => {
     const samples = new Float32Array([0, 0.5, -0.5, 1, 0, -1, 0.25, -0.25]);
     const peaks = Editor.peaksFromSamples(samples, 2);

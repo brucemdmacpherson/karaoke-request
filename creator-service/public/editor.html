@@ -33,7 +33,7 @@
     .muted { color: #a1a1aa; font-size: 13px; }
     .error { color: #fca5a5; font-size: 14px; }
     .hidden { display: none; }
-    #preview { min-height: 64px; display: flex; align-items: center; justify-content: center; text-align: center;
+    #preview { min-height: 64px; display: flex; flex-wrap: wrap; align-items: center; justify-content: center; text-align: center;
         font-size: 30px; font-weight: 700; line-height: 1.35; background: #000; border-radius: 10px; padding: 14px; }
     #preview .w { transition: color .05s linear; }
     #preview .marker { font-size: 34px; padding: 0 6px; }
@@ -132,7 +132,7 @@
     <div class="card">
         <div class="row">
             <span class="muted">Zoom</span>
-            <input id="zoomSlider" type="range" min="4" max="300" value="40" style="flex:1">
+            <input id="zoomSlider" type="range" min="4" max="3000" value="40" style="flex:1">
         </div>
         <canvas id="wave" style="margin-top:8px"></canvas>
         <canvas id="minimap"></canvas>
