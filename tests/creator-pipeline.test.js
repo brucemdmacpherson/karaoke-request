@@ -243,3 +243,116 @@ test('multipart parser streams the file part and collects fields', async () => {
     assert.equal(result.size, 5000);
     assert.equal(result.saved, 5000);
 });
+
+// A fake yt-dlp with the REAL tool's skip behaviour: asked
+// to download onto an existing file without
+// --force-overwrites, it reports "has already been
+// downloaded" and writes nothing — the exact behaviour
+// that silently kept Bruce's old song on Dec 10, 2026.
+// The bytes it "downloads" come from ytdlp-content.txt
+// beside the binary, so a test can change the video
+// between runs; every argv is logged to ytdlp-argv.log.
+function fakeYtdlp(root, bins) {
+    const binDir = path.dirname(bins.ytdlp);
+    fs.writeFileSync(path.join(binDir, 'ytdlp-content.txt'), 'OLD AUDIO');
+    writeBin(binDir, 'yt-dlp', [
+        'dir=$(dirname "$0")',
+        'printf "%s\\n" "$@" >> "$dir/ytdlp-argv.log"',
+        'dump=""; out=""; prev=""; force=""',
+        'for a in "$@"; do',
+        '  if [ "$prev" = "-o" ]; then out="$a"; fi',
+        '  case "$a" in --dump-json) dump=1 ;; --force-overwrites) force=1 ;; esac',
+        '  prev="$a"',
+        'done',
+        'if [ -n "$dump" ]; then echo \'{"id":"vid1","duration":200,"uploader":"Some Uploader","title":"Some Artist - Some Title"}\'; exit 0; fi',
+        'target=$(printf "%s" "$out" | sed \'s/%(ext)s/mp4/\')',
+        'if [ -f "$target" ] && [ -z "$force" ]; then echo "[download] $target has already been downloaded"; exit 0; fi',
+        'cat "$dir/ytdlp-content.txt" > "$target"',
+        'exit 0'
+    ].join('\n'));
+    return {
+        setContent: (text) => fs.writeFileSync(path.join(binDir, 'ytdlp-content.txt'), text),
+        argvLog: () => fs.readFileSync(path.join(binDir, 'ytdlp-argv.log'), 'utf8')
+    };
+}
+
+test('re-download replaces the source and invalidates derived artifacts, keeping lyrics/timings/card', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'creator-pipe-redl-'));
+    const store = new JobStore(path.join(root, 'jobs'));
+    const job = store.create({ mode: 1, artist: 'Test Artist', title: 'Test Song' });
+    const bins = fakeBins(root);
+    const yt = fakeYtdlp(root, bins);
+    const pipeline = new Pipeline({
+        store, bins, venvDir: path.join(root, 'venv'),
+        modelDir: path.join(root, 'models'), alignRunnerPath: fakeAlignRunner(root)
+    });
+    const dir = store.dir(job.id);
+
+    await pipeline.download(store.get(job.id), 'https://www.youtube.com/watch?v=first111111');
+    assert.equal(fs.readFileSync(path.join(dir, 'source.mp4'), 'utf8'), 'OLD AUDIO');
+    assert.equal(fs.readFileSync(path.join(dir, 'source.mp3'), 'utf8'), 'OLD AUDIO', 'the mp3 is extracted from the first raw');
+
+    // Creative work lands, and derived artifacts pile up.
+    const fresh0 = store.get(job.id);
+    fresh0.lyrics = 'Hello brave world\nSecond line here';
+    fresh0.timings = { lines: [{ text: 'Hello brave world', singer: 'both', words: [{ text: 'Hello', start: 1, end: 1.4 }] }] };
+    fresh0.draft = fresh0.timings;
+    fresh0.titleCard = { title: 'Test Song', artist: 'Test Artist', extraLine: '', bgColour: '#000000', textColour: '#ffffff', logoX: 0, logoY: 0, logoWidth: 72, useLogo: false };
+    fresh0.separation = { mode: 'full', engine: 'mdx', model: 'X.onnx' };
+    fresh0.files = Object.assign({}, fresh0.files, { instrumental: true, vocals: true });
+    store.save(fresh0);
+    for (const name of ['waveform.json', 'align.wav', 'align.txt', 'aligned.json', 'instrumental.mp3', 'vocals.mp3']) {
+        fs.writeFileSync(path.join(dir, name), 'stale ' + name);
+    }
+    const timingsBefore = JSON.parse(JSON.stringify(fresh0.timings));
+    const cardBefore = JSON.parse(JSON.stringify(fresh0.titleCard));
+
+    yt.setContent('NEW AUDIO');
+    await pipeline.download(store.get(job.id), 'https://www.youtube.com/watch?v=second22222');
+    const fresh = store.get(job.id);
+    assert.equal(fs.readFileSync(path.join(dir, 'source.mp4'), 'utf8'), 'NEW AUDIO', 'the raw source was replaced, not skipped');
+    assert.equal(fs.readFileSync(path.join(dir, 'source.mp3'), 'utf8'), 'NEW AUDIO', 'the editor audio is the new song');
+    assert.ok(fresh.stage.log.some(l => l.includes('replaced previous source')),
+        'the stage log says the source was replaced: ' + fresh.stage.log.join(' | '));
+    for (const name of ['waveform.json', 'align.wav', 'align.txt', 'aligned.json', 'instrumental.mp3', 'vocals.mp3']) {
+        assert.equal(fs.existsSync(path.join(dir, name)), false, name + ' was invalidated');
+    }
+    assert.equal(fresh.files.instrumental, false, 'the stem flag went with the deleted stem');
+    assert.equal(fresh.files.vocals, false);
+    assert.equal(fresh.separation, null, 'the separation record described the old audio');
+    assert.equal(fresh.lyrics, 'Hello brave world\nSecond line here', 'lyrics survive the swap');
+    assert.deepEqual(fresh.timings, timingsBefore, 'timings survive the swap');
+    assert.deepEqual(fresh.draft, timingsBefore, 'the draft survives the swap');
+    assert.deepEqual(fresh.titleCard, cardBefore, 'the title card survives the swap');
+    assert.ok(yt.argvLog().includes('--force-overwrites'), 'yt-dlp is told to force overwrites');
+    assert.equal(fresh.videoFile, 'source.mp4');
+    assert.equal(fresh.status, 'sourced');
+});
+
+test('mode 2 audio re-download replaces the slot source and the editor copy', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'creator-pipe-redl2-'));
+    const store = new JobStore(path.join(root, 'jobs'));
+    const job = store.create({ mode: 2 });
+    const bins = fakeBins(root);
+    const yt = fakeYtdlp(root, bins);
+    const pipeline = new Pipeline({
+        store, bins, venvDir: path.join(root, 'venv'),
+        modelDir: path.join(root, 'models'), alignRunnerPath: fakeAlignRunner(root)
+    });
+    const dir = store.dir(job.id);
+
+    await pipeline.downloadSource(store.get(job.id), 'audio', 'https://www.youtube.com/watch?v=first111111');
+    assert.equal(fs.readFileSync(path.join(dir, 'audiosrc.mp4'), 'utf8'), 'OLD AUDIO');
+    assert.equal(fs.readFileSync(path.join(dir, 'source.mp3'), 'utf8'), 'OLD AUDIO', 'the editor copy is the first audio');
+    fs.writeFileSync(path.join(dir, 'waveform.json'), 'stale waveform');
+
+    yt.setContent('NEW AUDIO');
+    await pipeline.downloadSource(store.get(job.id), 'audio', 'https://www.youtube.com/watch?v=second22222');
+    const fresh = store.get(job.id);
+    assert.equal(fs.readFileSync(path.join(dir, 'audiosrc.mp4'), 'utf8'), 'NEW AUDIO', 'the slot raw was replaced');
+    assert.equal(fs.readFileSync(path.join(dir, 'audiosrc.mp3'), 'utf8'), 'NEW AUDIO');
+    assert.equal(fs.readFileSync(path.join(dir, 'source.mp3'), 'utf8'), 'NEW AUDIO', 'the editor serves the new audio');
+    assert.equal(fs.existsSync(path.join(dir, 'waveform.json')), false, 'the waveform cache was invalidated');
+    assert.ok(fresh.stage.log.some(l => l.includes('replaced previous audiosrc source')),
+        'the stage log names the replaced slot source: ' + fresh.stage.log.join(' | '));
+});

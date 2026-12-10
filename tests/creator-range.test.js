@@ -180,6 +180,42 @@ test('creator range: every file kind rides the same range path', async (t) => {
     }
 });
 
+test('creator file cache: validators make a replaced file revalidate to the new bytes', async (t) => {
+    const { base, config } = await startCreator(t);
+    const cookie = await login(base);
+    const { id } = await jobWithFiles(t, base, config, cookie);
+    const fileUrl = base + '/api/jobs/' + id + '/file/source';
+    const filePath = path.join(config.jobsDir, id, 'source.mp3');
+
+    const first = await fetch(fileUrl, { headers: { Cookie: cookie } });
+    assert.equal(first.status, 200);
+    assert.equal(first.headers.get('cache-control'), 'no-cache', 'reuse must revalidate');
+    const etag = first.headers.get('etag');
+    const lastModified = first.headers.get('last-modified');
+    assert.ok(etag, 'an ETag is served');
+    assert.ok(lastModified, 'a Last-Modified is served');
+    await first.arrayBuffer();
+
+    const byEtag = await fetch(fileUrl, { headers: { Cookie: cookie, 'If-None-Match': etag } });
+    assert.equal(byEtag.status, 304, 'an unchanged file revalidates to a 304');
+    assert.equal((await byEtag.arrayBuffer()).byteLength, 0);
+    const byDate = await fetch(fileUrl, { headers: { Cookie: cookie, 'If-Modified-Since': lastModified } });
+    assert.equal(byDate.status, 304, 'If-Modified-Since also revalidates');
+    await byDate.arrayBuffer();
+
+    // Re-source the job: same file name, new bytes (and a
+    // distinct mtime, set explicitly so the test does not
+    // ride on filesystem timestamp resolution).
+    const replacement = Buffer.alloc(1200, 7);
+    fs.writeFileSync(filePath, replacement);
+    const later = new Date(Date.now() + 60000);
+    fs.utimesSync(filePath, later, later);
+    const after = await fetch(fileUrl, { headers: { Cookie: cookie, 'If-None-Match': etag } });
+    assert.equal(after.status, 200, 'the stale validator no longer matches after a replacement');
+    assert.notEqual(after.headers.get('etag'), etag, 'the replacement carries a new ETag');
+    assert.deepEqual(Buffer.from(await after.arrayBuffer()), replacement, 'the new bytes are served');
+});
+
 test('creator range: a missing file is still a 404, range or not', async (t) => {
     const { base } = await startCreator(t);
     const cookie = await login(base);

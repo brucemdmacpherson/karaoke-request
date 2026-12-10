@@ -124,8 +124,32 @@ function createCreatorServer(config) {
     // header is ignored and the whole file streams as 200,
     // exactly as before this change.
     function serveJobFile(req, res, filePath) {
-        const size = fs.statSync(filePath).size;
-        const base = { 'Content-Type': 'audio/mpeg', 'Accept-Ranges': 'bytes' };
+        const stat = fs.statSync(filePath);
+        const size = stat.size;
+        // Cache validation: re-sourcing a job replaces these
+        // files in place (same name, new bytes), so a browser
+        // must never replay the old audio from its cache.
+        // no-cache forces a revalidation before every reuse;
+        // the ETag (size + mtime) makes that revalidation a
+        // cheap 304 while the file is unchanged — and a
+        // replacement always changes it, so the editor gets
+        // the new song on its next open.
+        const etag = '"' + size + '-' + Math.round(stat.mtimeMs) + '"';
+        const cacheHeaders = { 'Cache-Control': 'no-cache', ETag: etag, 'Last-Modified': stat.mtime.toUTCString() };
+        const ifNoneMatch = req.headers['if-none-match'];
+        if (typeof ifNoneMatch === 'string' && (ifNoneMatch.trim() === etag || ifNoneMatch.trim() === '*')) {
+            res.writeHead(304, cacheHeaders);
+            return res.end();
+        }
+        const ifModifiedSince = req.headers['if-modified-since'];
+        if (typeof ifModifiedSince === 'string') {
+            const since = Date.parse(ifModifiedSince);
+            if (isFinite(since) && Math.floor(stat.mtimeMs / 1000) <= Math.floor(since / 1000)) {
+                res.writeHead(304, cacheHeaders);
+                return res.end();
+            }
+        }
+        const base = Object.assign({ 'Content-Type': 'audio/mpeg', 'Accept-Ranges': 'bytes' }, cacheHeaders);
         const header = req.headers.range;
         if (typeof header === 'string') {
             const m = /^bytes=(\d*)-(\d*)$/.exec(header.trim());
@@ -143,7 +167,7 @@ function createCreatorServer(config) {
                     if (start >= size || end < start) unsatisfiable = true;
                 }
                 if (unsatisfiable) {
-                    res.writeHead(416, { 'Accept-Ranges': 'bytes', 'Content-Range': 'bytes */' + size, 'Content-Length': 0 });
+                    res.writeHead(416, Object.assign({ 'Accept-Ranges': 'bytes', 'Content-Range': 'bytes */' + size, 'Content-Length': 0 }, cacheHeaders));
                     return res.end();
                 }
                 res.writeHead(206, Object.assign({}, base, {
