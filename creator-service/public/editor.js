@@ -30,7 +30,18 @@ let viewStart = 0;
 let pxPerSec = 40;
 // The zoom slider speaks percent of the opening fit zoom:
 // basePxPerSec is that fit pxPerSec, captured at load, and
-// 100% on the slider is exactly it (800% is eight times it).
+// 100% on the slider is exactly it. The slider's right end
+// is the Max zoom setting (the field beside the slider):
+// 800% by default, Bruce's to change between 200% and
+// 2000%, persisted per machine in localStorage — four
+// releases in one night (200/300/500/800) just to move
+// this number was enough (Dec 10, 2026).
+const ZOOM_MAX_STORAGE_KEY = 'creatorEditorZoomMaxPercent';
+let zoomMaxPercent = E.ZOOM_MAX_PERCENT;
+try {
+    const storedZoomMax = parseFloat(localStorage.getItem(ZOOM_MAX_STORAGE_KEY));
+    if (isFinite(storedZoomMax)) zoomMaxPercent = E.clampZoomMaxPercent(storedZoomMax);
+} catch (e) { /* storage unavailable: the 800% default stands */ }
 let basePxPerSec = 40;
 let mode = 'words';
 let syncOn = false;
@@ -529,9 +540,25 @@ $('zoomSlider').addEventListener('input', () => {
     const anchorPx = (anchor - viewStart) * pxPerSec;
     if (anchorPx < 0 || anchorPx > w) anchor = viewStart + visibleSec() / 2;
     const keepPx = Math.min(w, Math.max(0, (anchor - viewStart) * pxPerSec));
-    pxPerSec = E.zoomPxPerSec(basePxPerSec, parseFloat($('zoomSlider').value));
+    pxPerSec = E.zoomPxPerSec(basePxPerSec, parseFloat($('zoomSlider').value), zoomMaxPercent);
     viewStart = Math.max(0, anchor - keepPx / pxPerSec);
     drawWave();
+});
+// The Max zoom field rescales the slider in place, in this
+// session: the slider's max becomes the new value, a zoom
+// sitting past the new max clamps down to it, and the
+// setting persists on this machine.
+$('zoomSlider').max = String(zoomMaxPercent);
+$('zoomMaxInput').value = String(zoomMaxPercent);
+$('zoomMaxInput').addEventListener('change', () => {
+    zoomMaxPercent = E.clampZoomMaxPercent(parseFloat($('zoomMaxInput').value));
+    $('zoomMaxInput').value = String(zoomMaxPercent);
+    try { localStorage.setItem(ZOOM_MAX_STORAGE_KEY, String(zoomMaxPercent)); } catch (e) { /* the session keeps the new max even if storage refuses */ }
+    $('zoomSlider').max = String(zoomMaxPercent);
+    if (parseFloat($('zoomSlider').value) > zoomMaxPercent) {
+        $('zoomSlider').value = String(zoomMaxPercent);
+        $('zoomSlider').dispatchEvent(new Event('input'));
+    }
 });
 $('modeSel').onchange = () => { mode = $('modeSel').value; drawWave(); };
 
