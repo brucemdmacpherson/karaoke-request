@@ -263,9 +263,42 @@
         return session;
     }
 
+    // A line whose end is missing or sits on top of its start
+    // is a sliver no editor can grab (Bruce, Dec 9, 2026: a
+    // manually timed line "is just a little chunk"). When a
+    // start is set on such a line, give it a birth span: it
+    // ends where the next timed line begins, or this many
+    // seconds later when nothing follows. A line that already
+    // has a real end keeps it — deliberate short lines are
+    // never stomped.
+    var SLIVER_SEC = 0.05;
+    var MIN_LINE_SPAN_SEC = 2;
+    function ensureLineSpan(session, lineIdx) {
+        var line = session && session.lines[lineIdx];
+        if (!line) return;
+        var timing = lineTiming(session, lineIdx);
+        if (!timing) return;
+        if (timing.end !== null && timing.end - timing.start > SLIVER_SEC) return;
+        var end = null;
+        for (var i = lineIdx + 1; i < session.lines.length; i++) {
+            var nt = lineTiming(session, i);
+            if (nt && nt.start > timing.start) { end = nt.start; break; }
+        }
+        if (end === null) end = timing.start + MIN_LINE_SPAN_SEC;
+        var last = null;
+        line.words.forEach(function (word) {
+            if (word.start !== null && word.start !== undefined) last = word;
+        });
+        if (!last) return;
+        if (end <= last.start) end = last.start + MIN_LINE_SPAN_SEC;
+        last.end = roundCentis(end);
+    }
+
     // Move a whole line so its first timed word starts at tSec:
     // every word on the line shifts by the same delta. An
-    // untimed line gets its first word stamped at tSec.
+    // untimed line gets its first word stamped at tSec. Either
+    // way the line is left with a grabbable span (see
+    // ensureLineSpan).
     function setLineStart(session, lineIdx, tSec) {
         var line = session && session.lines[lineIdx];
         if (!line || !line.words.length) return null;
@@ -273,6 +306,7 @@
         var timing = lineTiming(session, lineIdx);
         if (!timing) {
             line.words[0].start = t;
+            ensureLineSpan(session, lineIdx);
             return t;
         }
         var delta = t - timing.start;
@@ -280,6 +314,7 @@
             if (word.start !== null) word.start = roundCentis(Math.max(0, word.start + delta));
             if (word.end !== null) word.end = roundCentis(Math.max(0, word.end + delta));
         });
+        ensureLineSpan(session, lineIdx);
         return t;
     }
 

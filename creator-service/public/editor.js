@@ -107,11 +107,14 @@ function renderPreview() {
     line.words.forEach((word, wi) => {
         const span = document.createElement('span');
         span.className = 'w';
-        span.textContent = word.text;
+        // The space rides INSIDE the span: #preview is a flex
+        // row, and flex layout drops whitespace-only text
+        // nodes between items, which used to glue the words
+        // together ("I'velearnedtoslamonthebrake").
+        span.textContent = word.text + (wi < line.words.length - 1 ? ' ' : '');
         span.style.color = wi < currentWord ? '#22c55e' : wi === currentWord ? '#facc15' : pair.unswept;
         if (sel.line === li && sel.word === wi) span.style.textDecoration = 'underline';
         box.appendChild(span);
-        box.appendChild(document.createTextNode(' '));
     });
 }
 
@@ -373,7 +376,7 @@ function drawWave() {
     const blocks = E.blocksForSession(session, mode);
     const bandY = 6, bandH = h - 12;
     for (const block of blocks) {
-        const x1 = xFor(block.start), x2 = Math.max(x1 + 3, xFor(Math.max(block.end, block.start + 0.05)));
+        const x1 = xFor(block.start), x2 = Math.max(x1 + 6, xFor(Math.max(block.end, block.start + 0.05)));
         if (x2 < 0 || x1 > w) continue;
         ctx.fillStyle = blockColour(block, t);
         ctx.globalAlpha = block.countIn ? 0.4 : 0.75;
@@ -403,7 +406,7 @@ function drawWave() {
     ctx.fillStyle = '#f8fafc';
     ctx.font = '11px system-ui';
     for (const block of blocks) {
-        const x1 = xFor(block.start), x2 = Math.max(x1 + 3, xFor(Math.max(block.end, block.start + 0.05)));
+        const x1 = xFor(block.start), x2 = Math.max(x1 + 6, xFor(Math.max(block.end, block.start + 0.05)));
         if (x2 < 0 || x1 > w || x2 - x1 <= 30) continue;
         ctx.fillText(block.text, x1 + 4, bandY + bandH / 2 + 4, x2 - x1 - 6);
     }
@@ -449,9 +452,20 @@ $('minimap').addEventListener('pointerdown', (ev) => {
 });
 
 $('zoomSlider').addEventListener('input', () => {
-    const center = viewStart + visibleSec() / 2;
+    // Zoom around the selected line's start when there is a
+    // selection, else the playhead, else the view centre —
+    // the anchor keeps its on-screen pixel so the thing being
+    // worked on never slides away while zooming.
+    const w = $('wave').clientWidth || 1;
+    let anchor = viewStart + visibleSec() / 2;
+    const selTiming = sel.line >= 0 ? E.lineTiming(session, sel.line) : null;
+    if (selTiming) anchor = selTiming.start;
+    else if (master.currentTime > 0) anchor = master.currentTime;
+    const anchorPx = (anchor - viewStart) * pxPerSec;
+    if (anchorPx < 0 || anchorPx > w) anchor = viewStart + visibleSec() / 2;
+    const keepPx = Math.min(w, Math.max(0, (anchor - viewStart) * pxPerSec));
     pxPerSec = parseFloat($('zoomSlider').value);
-    viewStart = Math.max(0, center - visibleSec() / 2);
+    viewStart = Math.max(0, anchor - keepPx / pxPerSec);
     drawWave();
 });
 $('modeSel').onchange = () => { mode = $('modeSel').value; drawWave(); };
@@ -466,14 +480,26 @@ function waveTime(ev) {
 }
 $('wave').addEventListener('pointerdown', (ev) => {
     const t = waveTime(ev);
-    const edgeTol = 7 / pxPerSec;
+    // Hit-test in PIXEL space with a minimum grab width: an
+    // edge handle is always at least GRAB_PX wide on screen,
+    // however far out the zoom sits, and the nearest edge
+    // wins — so even a sliver block (both handles overlapping)
+    // can be grabbed by its closer edge and extended.
+    const GRAB_PX = 8;
+    const rect = $('wave').getBoundingClientRect();
+    const clickX = ev.clientX - rect.left;
     const blocks = E.blocksForSession(session, mode);
-    let hit = null;
+    let hit = null, hitDist = Infinity, insideHit = null;
     for (const block of blocks) {
-        if (Math.abs(t - block.start) <= edgeTol) { hit = { block, edge: 'start' }; break; }
-        if (Math.abs(t - block.end) <= edgeTol) { hit = { block, edge: 'end' }; break; }
-        if (t >= block.start && t <= block.end) hit = { block, edge: null };
+        const x1 = (block.start - viewStart) * pxPerSec;
+        const x2 = Math.max(x1 + 6, (Math.max(block.end, block.start + 0.05) - viewStart) * pxPerSec);
+        if (x2 < -GRAB_PX || x1 > rect.width + GRAB_PX) continue;
+        const dStart = Math.abs(clickX - x1), dEnd = Math.abs(clickX - x2);
+        if (dStart <= GRAB_PX && dStart < hitDist) { hit = { block, edge: 'start' }; hitDist = dStart; }
+        if (dEnd <= GRAB_PX && dEnd < hitDist) { hit = { block, edge: 'end' }; hitDist = dEnd; }
+        if (clickX >= x1 && clickX <= x2) insideHit = { block, edge: null };
     }
+    if (!hit) hit = insideHit;
     if (hit) {
         sel = { line: hit.block.line, word: hit.block.word };
         if (hit.edge) {
