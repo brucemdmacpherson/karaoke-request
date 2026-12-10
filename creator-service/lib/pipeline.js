@@ -69,7 +69,7 @@ class Pipeline {
 
     async runStage(job, name, fn) {
         if (job.stage && job.stage.running) throw new Error('A stage is already running on this job (' + job.stage.name + ').');
-        this.setStage(job, { name, running: true, error: null, log: [], startedAt: new Date().toISOString() });
+        this.setStage(job, { name, running: true, error: null, log: [], progress: null, startedAt: new Date().toISOString() });
         try {
             const out = await fn();
             this.setStage(job, { running: false, finishedAt: new Date().toISOString() });
@@ -430,7 +430,17 @@ class Pipeline {
             if (this.probeHasVideo(timingVideo) === false) {
                 throw new Error('The timing source has no video stream to read on-screen lyrics from (it probed as audio-only).');
             }
-            const observations = await this.getOcrBoundary().sampleObservations(timingVideo, { workDir: dir });
+            const observations = await this.getOcrBoundary().sampleObservations(timingVideo, {
+                workDir: dir,
+                // Extraction OCR runs to hundreds of frames;
+                // the stage progress rides along for the UI's
+                // progress bar. Persist at most every 5 frames
+                // (plus the first and the last) so the job
+                // file is not rewritten per frame.
+                onProgress: (done, total) => {
+                    if (done === 0 || done === total || done % 5 === 0) this.setStage(job, { progress: { done, total } });
+                }
+            });
             log('sampled ' + observations.length + ' frames from the timing source');
             const { session, report } = Extract.buildExtractionDraft(lyrics, observations);
             log('matched ' + report.matched.length + ' lines (' + report.sweptLines.length + ' with per-word sweep, ' + report.degradedLines.length + ' degraded to appearance timing)');

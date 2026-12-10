@@ -188,6 +188,13 @@ async function refreshJob() {
     $('jobStage').textContent = stage.name
         ? 'Stage: ' + stage.name + (stage.running ? ' — running…' : stage.error ? ' — failed: ' + stage.error : ' — done')
         : '';
+    const prog = (stage.name === 'extract' && stage.running && stage.progress && stage.progress.total) ? stage.progress : null;
+    $('jobProgress').classList.toggle('hidden', !prog);
+    if (prog) {
+        const pct = Math.min(100, Math.round(100 * prog.done / prog.total));
+        $('jobProgressFill').style.width = pct + '%';
+        $('jobProgressText').textContent = 'Extracting: frame ' + prog.done + ' of ' + prog.total + ' (' + pct + '%)';
+    }
     const log = $('jobLog');
     if (stage.log && stage.log.length) {
         log.classList.remove('hidden');
