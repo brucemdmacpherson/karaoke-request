@@ -32,6 +32,17 @@
     var CANVAS_W = 288, CANVAS_H = 192, CANVAS_COL = 1, CANVAS_ROW = 1;
     var LINES_PER_PAGE = 4, LINE_STRIDE_ROWS = 3, FIRST_LINE_ROW = 2, TEXT_COL = 1;
     var MAX_TEXT_PX = 288, PAGE_LEAD_IN_S = 2.5, TITLE_AT_S = 0.3;
+    // A set title card ALWAYS opens the package: it emits at
+    // TITLE_AT_S and holds TITLE_HOLD_S seconds before the
+    // first lyric page may draw over it.
+    var TITLE_HOLD_S = 2;
+    // Lyric pages are fitted to this width: the 288px canvas
+    // minus one tile (6px) of margin on each side, matching
+    // the one-tile inset TEXT_COL gives the text on the left.
+    // A page whose widest line exceeds it is squeezed by one
+    // uniform factor (never below MIN_PAGE_SCALE, the
+    // legibility floor) so no line runs off the canvas.
+    var SAFE_TEXT_PX = CANVAS_W - 2 * TILE_W, MIN_PAGE_SCALE = 0.5;
     var TITLE_COLOUR = 3;
     var LOGO_SLOTS = [1, 2, 6, 8, 9, 11, 14, 15];
     // The Sync Editor's singer pairs (lib/editor.js
@@ -128,28 +139,53 @@
     }
 
     // Lay a line's words out left to right. Returns the composed
-    // 24-row bitmap (rows of CANVAS_W) plus each word's pixel
-    // span, so the sweep can follow word timings.
+    // 24-row bitmap plus each word's pixel span, so the sweep
+    // can follow word timings. The composition is at NATURAL
+    // width (rows run past CANVAS_W when the line does): the
+    // caller decides what to clip or squeeze (buildCdg fits
+    // each page to SAFE_TEXT_PX; the title card's draw clips
+    // at the canvas edge, as it always has).
     function layoutLine(words, rasterizeWord, spacePx) {
         var rasterize = rasterizeWord || defaultRasterizeWord;
         var space = typeof spacePx === 'number' ? spacePx : 8;
+        var bmps = (words || []).map(function (w) { return rasterize(w.text); });
+        var natural = 0;
+        bmps.forEach(function (bmp, wi) { if (wi > 0) natural += space; natural += bmp.width; });
+        var rowW = Math.max(CANVAS_W, natural);
         var rows = [];
-        for (var y = 0; y < 24; y++) rows.push(new Uint8Array(CANVAS_W));
+        for (var y = 0; y < 24; y++) rows.push(new Uint8Array(rowW));
         var spans = [], x = 0;
-        (words || []).forEach(function (w, wi) {
+        bmps.forEach(function (bmp, wi) {
             if (wi > 0) x += space;
-            var bmp = rasterize(w.text);
-            var wWidth = Math.min(bmp.width, CANVAS_W - x);
-            if (wWidth <= 0) { spans.push({ x0: x, x1: x }); return; }
             for (var ry = 0; ry < 24; ry++) {
                 var src = bmp.rows[ry];
                 if (!src) continue;
-                for (var px = 0; px < wWidth; px++) if (src[px]) rows[ry][x + px] = 1;
+                for (var px = 0; px < bmp.width; px++) if (src[px]) rows[ry][x + px] = 1;
             }
-            spans.push({ x0: x, x1: x + wWidth });
+            spans.push({ x0: x, x1: x + bmp.width });
             x += bmp.width;
         });
-        return { width: Math.min(x, CANVAS_W), rows: rows, spans: spans };
+        return { width: natural, rows: rows, spans: spans };
+    }
+
+    // Squeeze a laid-out line horizontally by `scale` (< 1):
+    // nearest-source sampling of the composed bitmap, spans
+    // scaled with it so the sweep still tracks the words.
+    // Output rows are CANVAS_W wide again.
+    function scaleLaidLine(laid, scale) {
+        var outW = Math.max(1, Math.min(SAFE_TEXT_PX, Math.round(laid.width * scale)));
+        var rows = laid.rows.map(function (row) {
+            var out = new Uint8Array(CANVAS_W);
+            for (var x = 0; x < outW; x++) {
+                var sx = Math.min(laid.width - 1, Math.floor(x / scale));
+                if (sx >= 0 && row[sx]) out[x] = 1;
+            }
+            return out;
+        });
+        var spans = laid.spans.map(function (span) {
+            return { x0: Math.round(span.x0 * scale), x1: Math.round(span.x1 * scale) };
+        });
+        return { width: outW, rows: rows, spans: spans };
     }
 
     // Slice a composed line bitmap (24 rows x CANVAS_W of 0/1)
@@ -369,19 +405,47 @@
 
         var pages = planPages(input.lines);
 
-        // The title card holds from the start until the first
-        // lyric page draws over it; it only earns its place
-        // when the intro leaves it readable room.
-        if (input.titleTiles && input.titleTiles.length && pages.length && pages[0].showAt > TITLE_AT_S + 0.5) {
+        // A set title card ALWAYS opens the package: it emits
+        // at TITLE_AT_S and holds for TITLE_HOLD_S seconds,
+        // and the first lyric page clamps to no earlier than
+        // the card's end (a page that sings during the card
+        // simply appears right after it, the standard CDG
+        // behaviour for instant-start songs). No first-page
+        // timing may silently drop a card that was set.
+        var hasCard = !!(input.titleTiles && input.titleTiles.length);
+        if (hasCard) {
             input.titleTiles.forEach(function (tile) {
                 emit(TITLE_AT_S, tilePacket(true, 0, tile.colour, tile.row, tile.col, tile.block));
             });
+            if (pages.length) {
+                pages[0].showAt = Math.max(pages[0].showAt, TITLE_AT_S + TITLE_HOLD_S);
+            }
+        }
+        if (input.report) {
+            input.report.titleCardIncluded = hasCard;
+            input.report.pageScales = [];
         }
 
         pages.forEach(function (page) {
             emit(page.showAt, memoryPresetPacket(0));
-            page.lines.forEach(function (line) {
-                var laid = layoutLine(line.words && line.words.length ? line.words : [{ text: line.text }], rasterize, input.spacePx);
+            // Fit the page before drawing any of it: lay every
+            // line out at natural width, let the widest line
+            // set ONE scale for the whole page (uniform size
+            // within a page, the CDG authoring convention), and
+            // squeeze only when it overflows SAFE_TEXT_PX.
+            var entries = page.lines.map(function (line) {
+                return {
+                    line: line,
+                    laid: layoutLine(line.words && line.words.length ? line.words : [{ text: line.text }], rasterize, input.spacePx)
+                };
+            });
+            var widest = 0;
+            entries.forEach(function (e) { if (e.laid.width > widest) widest = e.laid.width; });
+            var scale = widest > SAFE_TEXT_PX ? Math.max(MIN_PAGE_SCALE, SAFE_TEXT_PX / widest) : 1;
+            if (input.report) input.report.pageScales.push(scale);
+            entries.forEach(function (entry) {
+                var line = entry.line;
+                var laid = scale < 1 ? scaleLaidLine(entry.laid, scale) : entry.laid;
                 var tiles = lineTiles(laid.rows, line.row, TEXT_COL);
                 tiles.forEach(function (tile) {
                     emit(page.showAt, tilePacket(false, 0, line.unsung, tile.row, tile.col, tile.block));
@@ -399,6 +463,14 @@
                     if (!(span.x1 > span.x0) || !(span.end > span.start)) return;
                     for (var x = span.x0 + 2; x <= span.x1; x += 2) {
                         var t = span.start + (span.end - span.start) * ((x - span.x0) / (span.x1 - span.x0));
+                        // A sweep packet may never precede its
+                        // own page's draw (the title card can
+                        // hold page 1 past a word's window): it
+                        // would XOR ghost pixels over whatever
+                        // is on screen instead. Clamped to the
+                        // page draw, the word simply lands
+                        // already sung.
+                        if (t < page.showAt) t = page.showAt;
                         tiles.forEach(function (tile) {
                             var tileX = (tile.col - TEXT_COL) * TILE_W;
                             if (x <= tileX || x > tileX + TILE_W + 2) return;
@@ -451,6 +523,10 @@
         hexToCdg: hexToCdg,
         isCountInText: isCountInText,
         TITLE_COLOUR: TITLE_COLOUR,
+        TITLE_AT_S: TITLE_AT_S,
+        TITLE_HOLD_S: TITLE_HOLD_S,
+        SAFE_TEXT_PX: SAFE_TEXT_PX,
+        MIN_PAGE_SCALE: MIN_PAGE_SCALE,
         LOGO_SLOTS: LOGO_SLOTS,
         SINGER_HEX: SINGER_HEX,
         CANVAS_W: CANVAS_W,

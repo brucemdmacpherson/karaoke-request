@@ -185,7 +185,7 @@ class Packager {
         const mp3Path = path.join(dir, 'package.mp3');
         await this.encodePackageMp3(dir, path.join(dir, audioName), mp3Path);
 
-        let cdg, renderedBy;
+        let cdg, renderedBy, renderReport = null;
         if (opts.cdgBytes && opts.cdgBytes.length) {
             if (opts.cdgBytes.length % 24 !== 0) throw new Error('The posted .cdg is not a whole number of CDG packets.');
             cdg = Buffer.from(opts.cdgBytes);
@@ -193,8 +193,9 @@ class Packager {
         } else {
             const palette = CdgRender.buildPalette({ bgHex: card.bgColour, titleHex: card.textColour, logoColours: [] });
             const titleTiles = CdgRender.composeTitleTiles({ card });
+            renderReport = {};
             cdg = Buffer.from(CdgRender.buildCdg({
-                lines: renderLines, durationSec, palette, titleTiles
+                lines: renderLines, durationSec, palette, titleTiles, report: renderReport
             }));
             renderedBy = 'server';
         }
@@ -212,6 +213,7 @@ class Packager {
             cdgBytes: cdg.length,
             zipBytes: zip.length,
             renderedBy,
+            render: renderReport,
             card,
             createdAt: new Date().toISOString(),
             registration: null
