@@ -5,38 +5,52 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Sync Editor · Karaoke Creator</title>
 <style>
-    body { font-family: system-ui, -apple-system, sans-serif; margin: 0; background: #111827; color: #e5e7eb; }
+    /* Studio theme matched to the MyKaraoke Video reference
+       editor (Dec 9, 2026): near-black background, dark panels,
+       a toolbar of colour-coded actions (Start Sync purple,
+       Reset From Current orange, Reset All red, Save green,
+       Shift All blue), green time badges in the line list, and
+       the timeline as green lyric blocks over a purple
+       waveform. Same palette as the landing and title card
+       pages. */
+    body { font-family: system-ui, -apple-system, sans-serif; margin: 0; background: #0a0a0f; color: #f4f4f5; }
     main { max-width: 1180px; margin: 0 auto; padding: 18px 14px 48px; }
     h1 { font-size: 20px; margin: 0; }
-    a { color: #93c5fd; }
-    .card { background: #1f2937; border: 1px solid #374151; border-radius: 12px; padding: 12px; margin-bottom: 12px; }
-    button { background: #e11d48; color: #fff; border: 0; border-radius: 8px; padding: 7px 12px; font-weight: 600; font-size: 13px; cursor: pointer; }
-    button.secondary { background: #374151; }
+    a { color: #a78bfa; }
+    .card { background: #17171f; border: 1px solid #2a2a35; border-radius: 12px; padding: 12px; margin-bottom: 12px; }
+    button { background: #26262e; color: #f4f4f5; border: 1px solid #3f3f46; border-radius: 8px; padding: 7px 12px; font-weight: 600; font-size: 13px; cursor: pointer; }
+    button.secondary { background: #26262e; }
+    button.purple { background: #7c3aed; border-color: #7c3aed; color: #fff; }
+    button.orange { background: #d97706; border-color: #d97706; color: #fff; }
+    button.red { background: #dc2626; border-color: #dc2626; color: #fff; }
+    button.green { background: #16a34a; border-color: #16a34a; color: #fff; }
+    button.blue { background: #2563eb; border-color: #2563eb; color: #fff; }
     button:disabled { opacity: .45; cursor: default; }
-    button.on { background: #b91c1c; outline: 2px solid #fca5a5; }
-    input, select { box-sizing: border-box; padding: 6px 8px; border-radius: 8px; border: 1px solid #4b5563; background: #111827; color: #e5e7eb; font-size: 13px; }
+    button.on { outline: 2px solid #facc15; outline-offset: 1px; }
+    input, select { box-sizing: border-box; padding: 6px 8px; border-radius: 8px; border: 1px solid #2e2e3a; background: #101016; color: #f4f4f5; font-size: 13px; }
+    input[type="range"] { accent-color: #7c3aed; }
     .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
-    .muted { color: #9ca3af; font-size: 13px; }
+    .muted { color: #a1a1aa; font-size: 13px; }
     .error { color: #fca5a5; font-size: 14px; }
     .hidden { display: none; }
     #preview { min-height: 64px; display: flex; align-items: center; justify-content: center; text-align: center;
-        font-size: 30px; font-weight: 700; line-height: 1.35; background: #030712; border-radius: 10px; padding: 14px; }
+        font-size: 30px; font-weight: 700; line-height: 1.35; background: #000; border-radius: 10px; padding: 14px; }
     #preview .w { transition: color .05s linear; }
     #preview .marker { font-size: 34px; padding: 0 6px; }
     .layout { display: flex; gap: 12px; align-items: flex-start; }
     #lineList { width: 400px; max-width: 44vw; max-height: 560px; overflow-y: auto; }
-    .lineRow { padding: 7px 8px; border-bottom: 1px solid #374151; border-radius: 6px; }
-    .lineRow.selected { background: #1e3a5f; }
+    .lineRow { padding: 7px 8px; border-bottom: 1px solid #2a2a35; border-radius: 6px; }
+    .lineRow.selected { background: #23232e; }
     .lineRow.playing { outline: 1px solid #facc15; }
-    .lineRow .ltime { font-variant-numeric: tabular-nums; color: #93c5fd; cursor: pointer; background: none; padding: 2px 4px; font-weight: 600; }
+    .lineRow .ltime { font-variant-numeric: tabular-nums; color: #fff; cursor: pointer; background: #16a34a; border: 0; border-radius: 6px; padding: 2px 7px; font-weight: 700; }
     .lineRow .ltext { cursor: pointer; }
     .lineTools { display: none; gap: 6px; margin-top: 6px; flex-wrap: wrap; }
     .lineRow:hover .lineTools, .lineRow.selected .lineTools { display: flex; }
-    .lineTools button { background: #374151; padding: 4px 8px; font-size: 12px; }
+    .lineTools button { background: #26262e; padding: 4px 8px; font-size: 12px; }
     .lineEdit { display: none; gap: 6px; margin-top: 6px; }
     .lineEdit.open { display: flex; }
     .tagSel { width: auto; padding: 3px 6px; font-size: 12px; }
-    canvas { display: block; width: 100%; background: #030712; border-radius: 8px; }
+    canvas { display: block; width: 100%; background: #050508; border-radius: 8px; }
     #wave { height: 150px; cursor: crosshair; }
     #minimap { height: 38px; cursor: pointer; margin-top: 6px; }
     .grow { flex: 1; min-width: 320px; }
@@ -52,25 +66,21 @@
     <div id="loadError" class="error"></div>
 
     <div class="card">
-        <div id="preview"><span class="muted">Press play; the current line renders here.</span></div>
-    </div>
-
-    <div class="card">
         <div class="row">
-            <button id="startSyncBtn">Start Sync</button>
-            <button id="resetFromBtn" class="secondary">Reset From Current</button>
-            <button id="resetAllBtn" class="secondary">Reset All</button>
+            <button id="startSyncBtn" class="purple">Start Sync</button>
+            <button id="resetFromBtn" class="orange">Reset From Current</button>
+            <button id="resetAllBtn" class="red">Reset All</button>
             <button id="undoBtn" class="secondary">Undo</button>
             <button id="redoBtn" class="secondary">Redo</button>
             <button id="restoreBtn" class="secondary">Restore AI Sync</button>
-            <span style="border-left:1px solid #4b5563;height:22px"></span>
+            <span style="border-left:1px solid #3f3f46;height:22px"></span>
             <span class="muted">Shift All</span>
-            <button id="shiftDownBtn" class="secondary">−100 ms</button>
-            <button id="shiftUpBtn" class="secondary">+100 ms</button>
+            <button id="shiftDownBtn" class="blue">−100 ms</button>
+            <button id="shiftUpBtn" class="blue">+100 ms</button>
             <input id="shiftMs" type="number" step="10" value="100" style="width:84px" title="Shift amount in milliseconds">
             <button id="shiftApplyBtn" class="secondary">Apply shift</button>
-            <span style="border-left:1px solid #4b5563;height:22px"></span>
-            <button id="saveBtn">Save</button>
+            <span style="border-left:1px solid #3f3f46;height:22px"></span>
+            <button id="saveBtn" class="green">Save</button>
             <a id="downloadBtn" href="#"><button class="secondary" type="button">Download Lyrics</button></a>
             <span id="saveNote" class="muted"></span>
         </div>
@@ -85,6 +95,9 @@
             <div id="lineList"></div>
         </div>
         <div class="grow">
+            <div class="card">
+                <div id="preview"><span class="muted">Press play; the current line renders here.</span></div>
+            </div>
             <div class="card">
                 <div class="row">
                     <button id="playBtn">▶ Play</button>
@@ -112,15 +125,18 @@
                         <option value="lines">Lines</option>
                     </select>
                 </div>
-                <div class="row" style="margin-top:10px">
-                    <span class="muted">Zoom</span>
-                    <input id="zoomSlider" type="range" min="4" max="300" value="40" style="flex:1">
-                </div>
-                <canvas id="wave" style="margin-top:8px"></canvas>
-                <canvas id="minimap"></canvas>
-                <div class="muted" style="margin-top:6px">Click the waveform to seek; drag a block's edges to adjust its timing. Click the minimap to jump the window. Arrow keys seek (Shift = 1 s, otherwise 5 s).</div>
             </div>
         </div>
+    </div>
+
+    <div class="card">
+        <div class="row">
+            <span class="muted">Zoom</span>
+            <input id="zoomSlider" type="range" min="4" max="300" value="40" style="flex:1">
+        </div>
+        <canvas id="wave" style="margin-top:8px"></canvas>
+        <canvas id="minimap"></canvas>
+        <div class="muted" style="margin-top:6px">Click the waveform to seek; drag a block's edges to adjust its timing. Click the minimap to jump the window. Arrow keys seek (Shift = 1 s, otherwise 5 s).</div>
     </div>
 
     <audio id="instAudio" preload="auto"></audio>
