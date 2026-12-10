@@ -356,3 +356,49 @@ test('mode 2 audio re-download replaces the slot source and the editor copy', as
     assert.ok(fresh.stage.log.some(l => l.includes('replaced previous audiosrc source')),
         'the stage log names the replaced slot source: ' + fresh.stage.log.join(' | '));
 });
+
+test('mp3 upload does not collide in-place and re-upload invalidates derived artifacts', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'creator-pipe-reup-'));
+    const store = new JobStore(path.join(root, 'jobs'));
+    const job = store.create({ mode: 1, artist: 'A', title: 'B' });
+    const bins = fakeBins(root);
+    // Guard ffmpeg against reading and writing the same path (which truncates the input in real ffmpeg).
+    bins.ffmpeg = writeBin(path.join(root, 'fakebin'), 'ffmpeg',
+        'for last; do :; done; prev=""; for a in "$@"; do if [ "$prev" = "-i" ]; then [ "$a" != "$last" ] || { echo "in-place collision: $a" >&2; exit 2; }; cp "$a" "$last"; fi; prev="$a"; done; exit 0');
+    const pipeline = new Pipeline({
+        store, bins, venvDir: path.join(root, 'venv'),
+        modelDir: path.join(root, 'models'), alignRunnerPath: fakeAlignRunner(root)
+    });
+    const dir = store.dir(job.id);
+
+    const first = path.join(root, 'first.mp4');
+    fs.writeFileSync(first, 'OLD MP4');
+    await pipeline.acceptUpload(store.get(job.id), { filename: 'first.mp4', path: first });
+    let fresh = store.get(job.id);
+    assert.ok(fs.existsSync(path.join(dir, 'source.mp4')));
+
+    for (const name of ['waveform.json', 'align.wav', 'instrumental.mp3', 'vocals.mp3']) {
+        fs.writeFileSync(path.join(dir, name), 'stale ' + name);
+    }
+    fresh.files.instrumental = true;
+    fresh.files.vocals = true;
+    fresh.separation = { mode: 'full', engine: 'mdx', model: 'x' };
+    fresh.lyrics = 'Keep these lyrics';
+    store.save(fresh);
+
+    const second = path.join(root, 'second.mp3');
+    fs.writeFileSync(second, 'NEW MP3');
+    await pipeline.acceptUpload(store.get(job.id), { filename: 'second.mp3', path: second });
+    fresh = store.get(job.id);
+
+    assert.equal(fs.readFileSync(path.join(dir, 'source.mp3'), 'utf8'), 'NEW MP3');
+    assert.equal(fs.existsSync(path.join(dir, 'source.mp4')), false, 'previous raw source removed');
+    assert.equal(fs.existsSync(path.join(dir, 'source.upload.mp3')), false, 'staging temp removed');
+    for (const name of ['waveform.json', 'align.wav', 'instrumental.mp3', 'vocals.mp3']) {
+        assert.equal(fs.existsSync(path.join(dir, name)), false, name + ' was invalidated');
+    }
+    assert.equal(fresh.files.instrumental, false);
+    assert.equal(fresh.files.vocals, false);
+    assert.equal(fresh.separation, null);
+    assert.equal(fresh.lyrics, 'Keep these lyrics');
+});
