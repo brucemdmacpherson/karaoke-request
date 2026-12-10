@@ -158,13 +158,28 @@ function applyTimeMap(session, { a, b }) {
 }
 
 // The one boundary: decode an audio file to mono PCM with
-// ffmpeg (same decode the editor waveform uses).
-function decodeMonoPcm(ffmpegBin, filePath, { sampleRate = 8000, timeoutMs = 10 * 60 * 1000 } = {}) {
+// ffmpeg (same decode the editor waveform uses). The decode
+// is capped (v0.8.12, review 4.2): maxSeconds of audio at
+// the decode rate (default 30 minutes, far past any song)
+// bounds the buffered PCM; past it the decode stops with a
+// named error instead of growing without limit.
+function decodeMonoPcm(ffmpegBin, filePath, { sampleRate = 8000, timeoutMs = 10 * 60 * 1000, maxSeconds = 1800 } = {}) {
+    const maxBytes = sampleRate * 4 * maxSeconds;
     return new Promise((resolve, reject) => {
         const child = spawn(ffmpegBin, ['-v', 'error', '-i', filePath, '-ac', '1', '-ar', String(sampleRate), '-f', 'f32le', 'pipe:1'], { windowsHide: true });
         const chunks = [];
+        let bytes = 0;
         const timer = setTimeout(() => { child.kill('SIGKILL'); reject(new Error('ffmpeg timed out decoding ' + filePath)); }, timeoutMs);
-        child.stdout.on('data', d => chunks.push(d));
+        child.stdout.on('data', d => {
+            bytes += d.length;
+            if (bytes > maxBytes) {
+                clearTimeout(timer);
+                child.kill('SIGKILL');
+                reject(new Error('ffmpeg decode of ' + filePath + ' exceeded ' + maxSeconds + 's of audio; refusing to buffer more'));
+                return;
+            }
+            chunks.push(d);
+        });
         child.stderr.on('data', () => {});
         child.on('error', (e) => { clearTimeout(timer); reject(e); });
         child.on('close', (code) => {

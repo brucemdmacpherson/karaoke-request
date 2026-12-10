@@ -644,12 +644,27 @@ function spawnText(bin, argv, timeoutMs = 120000) {
     });
 }
 
-function spawnBinary(bin, argv, timeoutMs = 20 * 60 * 1000) {
+function spawnBinary(bin, argv, timeoutMs = 20 * 60 * 1000, maxBytes = 0) {
     return new Promise((resolve, reject) => {
         const child = spawn(bin, argv, { windowsHide: true });
         const chunks = [];
+        let bytes = 0;
         const timer = setTimeout(() => { child.kill('SIGKILL'); reject(new Error(bin + ' timed out')); }, timeoutMs);
-        child.stdout.on('data', d => chunks.push(d));
+        child.stdout.on('data', d => {
+            bytes += d.length;
+            // Bounded capture (v0.8.12, review 4.2): a raw
+            // video stream grows with the video's length;
+            // past the caller's cap the run is stopped with
+            // a named error instead of buffering without
+            // limit.
+            if (maxBytes > 0 && bytes > maxBytes) {
+                clearTimeout(timer);
+                child.kill('SIGKILL');
+                reject(new Error(bin + ' produced more than ' + maxBytes + ' bytes of output; refusing to buffer it all'));
+                return;
+            }
+            chunks.push(d);
+        });
         child.stderr.on('data', () => {});
         child.on('error', (e) => { clearTimeout(timer); reject(e); });
         child.on('close', (code) => {
@@ -689,7 +704,7 @@ function ocrFrameGeometry(size) {
 
 function createOcrBoundary({ ffmpeg = 'ffmpeg', ffprobe = 'ffprobe', tesseract = 'tesseract', runText, runBinary, probeSize } = {}) {
     const text = runText || ((bin, argv, ms) => spawnText(bin, argv, ms));
-    const binary = runBinary || ((bin, argv, ms) => spawnBinary(bin, argv, ms));
+    const binary = runBinary || ((bin, argv, ms, maxBytes) => spawnBinary(bin, argv, ms, maxBytes));
 
     async function videoSize(videoPath) {
         if (probeSize) return probeSize(videoPath);
@@ -708,74 +723,93 @@ function createOcrBoundary({ ffmpeg = 'ffmpeg', ffprobe = 'ffprobe', tesseract =
         const framesDir = path.join(workDir, 'extract-frames');
         fs.rmSync(framesDir, { recursive: true, force: true });
         fs.mkdirSync(framesDir, { recursive: true });
-        const crop = 'crop=iw:ih*0.6:0:ih*0.4';
-        await text(ffmpeg, ['-y', '-v', 'error', '-i', videoPath, '-vf', 'fps=' + fps + ',' + crop + ',' + OCR_PREP_FILTER, path.join(framesDir, 'frame-%05d.png')], 20 * 60 * 1000);
-        const frameFiles = fs.readdirSync(framesDir).filter(f => /^frame-\d+\.png$/i.test(f)).sort();
-        if (!frameFiles.length) throw new Error('ffmpeg sampled no frames from the timing video.');
+        try {
+            const crop = 'crop=iw:ih*0.6:0:ih*0.4';
+            await text(ffmpeg, ['-y', '-v', 'error', '-i', videoPath, '-vf', 'fps=' + fps + ',' + crop + ',' + OCR_PREP_FILTER, path.join(framesDir, 'frame-%05d.png')], 20 * 60 * 1000);
+            const frameFiles = fs.readdirSync(framesDir).filter(f => /^frame-\d+\.png$/i.test(f)).sort();
+            if (!frameFiles.length) throw new Error('ffmpeg sampled no frames from the timing video.');
 
-        const size = await videoSize(videoPath);
-        const geo = ocrFrameGeometry(size);
-        const rawW = geo.rawW, rawH = geo.rawH;
-        const raw = await binary(ffmpeg, ['-y', '-v', 'error', '-i', videoPath, '-vf', 'fps=' + fps + ',' + crop + ',scale=' + rawW + ':' + rawH, '-f', 'rawvideo', '-pix_fmt', 'rgb24', 'pipe:1']);
-        const frameBytes = rawW * rawH * 3;
-        const rawFrames = Math.floor(raw.length / frameBytes);
+            const size = await videoSize(videoPath);
+            const geo = ocrFrameGeometry(size);
+            const rawW = geo.rawW, rawH = geo.rawH;
+            const frameBytes = rawW * rawH * 3;
+            // The raw pass samples the same fps and crop as the
+            // PNG pass above, so its frame count cannot
+            // legitimately exceed the PNG count; cap the buffer
+            // there (plus slack) instead of buffering a raw
+            // stream of unbounded length (review 4.2).
+            const raw = await binary(ffmpeg, ['-y', '-v', 'error', '-i', videoPath, '-vf', 'fps=' + fps + ',' + crop + ',scale=' + rawW + ':' + rawH, '-f', 'rawvideo', '-pix_fmt', 'rgb24', 'pipe:1'], 20 * 60 * 1000, frameBytes * (frameFiles.length + 2));
+            const rawFrames = Math.floor(raw.length / frameBytes);
 
-        // Pass 1: OCR + per-word colours, frame by frame.
-        const perFrame = [];
-        const colourSamples = [];
-        const groups = new Map(); // folded line + word index -> [{mean}...] in time order
-        const count = Math.min(frameFiles.length, rawFrames || frameFiles.length);
-        if (onProgress) onProgress(0, count);
-        for (let i = 0; i < count; i++) {
-            const tsv = await text(tesseract, [path.join(framesDir, frameFiles[i]), 'stdout', '--psm', '6', 'tsv'], 60000);
-            const lines = parseTsvWords(tsv);
-            const frame = rawFrames > i
-                ? { data: raw.subarray(i * frameBytes, (i + 1) * frameBytes), width: rawW, height: rawH }
-                : null;
-            const scaleX = frame ? geo.scaleX : 1;
-            const scaleY = frame ? geo.scaleY : 1;
-            const obsLines = lines.map(line => {
-                const words = line.words.map(w => {
-                    let colour = null;
-                    if (frame) {
-                        colour = wordColourInFrame(frame, {
-                            x: w.box.x * scaleX, y: w.box.y * scaleY,
-                            w: w.box.w * scaleX, h: w.box.h * scaleY
-                        });
-                    }
-                    if (colour) {
-                        colourSamples.push(colour);
-                        const gk = Creator.foldOcrText(line.text) + '#' + line.words.indexOf(w);
-                        if (!groups.has(gk)) groups.set(gk, []);
-                        groups.get(gk).push(colour);
-                    }
-                    return { text: w.text, colour };
+            // Pass 1: OCR + per-word colours, frame by frame.
+            const perFrame = [];
+            const colourSamples = [];
+            const groups = new Map(); // folded line + word index -> [{mean}...] in time order
+            const count = Math.min(frameFiles.length, rawFrames || frameFiles.length);
+            if (onProgress) onProgress(0, count);
+            for (let i = 0; i < count; i++) {
+                const tsv = await text(tesseract, [path.join(framesDir, frameFiles[i]), 'stdout', '--psm', '6', 'tsv'], 60000);
+                const lines = parseTsvWords(tsv);
+                const frame = rawFrames > i
+                    ? { data: raw.subarray(i * frameBytes, (i + 1) * frameBytes), width: rawW, height: rawH }
+                    : null;
+                const scaleX = frame ? geo.scaleX : 1;
+                const scaleY = frame ? geo.scaleY : 1;
+                const obsLines = lines.map(line => {
+                    const words = line.words.map(w => {
+                        let colour = null;
+                        if (frame) {
+                            colour = wordColourInFrame(frame, {
+                                x: w.box.x * scaleX, y: w.box.y * scaleY,
+                                w: w.box.w * scaleX, h: w.box.h * scaleY
+                            });
+                        }
+                        if (colour) {
+                            colourSamples.push(colour);
+                            const gk = Creator.foldOcrText(line.text) + '#' + line.words.indexOf(w);
+                            if (!groups.has(gk)) groups.set(gk, []);
+                            groups.get(gk).push(colour);
+                        }
+                        return { text: w.text, colour };
+                    });
+                    return { text: line.text, words };
                 });
-                return { text: line.text, words };
-            });
-            perFrame.push({ t: roundCentis(i / fps), lines: obsLines });
-            if (onProgress) onProgress(i + 1, count);
-        }
-
-        // Pass 2: cluster the colours, decide which is the
-        // sweep, and mark each word's swept verdict.
-        const centroids = clusterWordColours(colourSamples);
-        const sweptIdx = centroids ? pickSweptCluster(Array.from(groups.values()), centroids) : -1;
-        const sweptColour = sweptIdx >= 0 ? centroids[sweptIdx] : null;
-        const unsweptColour = sweptIdx >= 0 ? centroids[1 - sweptIdx] : null;
-        for (const obs of perFrame) {
-            for (const line of obs.lines) {
-                line.words = line.words.map(w => {
-                    let swept = false;
-                    if (sweptColour && w.colour) {
-                        swept = blendFraction(w.colour.mean, unsweptColour, sweptColour) > 0.5;
-                    }
-                    return { text: w.text, swept, colour: swept ? sweptColour : undefined };
-                });
-                line.highlighted = line.words.some(w => w.swept);
+                perFrame.push({ t: roundCentis(i / fps), lines: obsLines });
+                if (onProgress) onProgress(i + 1, count);
             }
+
+            // Pass 2: cluster the colours, decide which is the
+            // sweep, and mark each word's swept verdict.
+            const centroids = clusterWordColours(colourSamples);
+            const sweptIdx = centroids ? pickSweptCluster(Array.from(groups.values()), centroids) : -1;
+            const sweptColour = sweptIdx >= 0 ? centroids[sweptIdx] : null;
+            const unsweptColour = sweptIdx >= 0 ? centroids[1 - sweptIdx] : null;
+            for (const obs of perFrame) {
+                for (const line of obs.lines) {
+                    line.words = line.words.map(w => {
+                        let swept = false;
+                        if (sweptColour && w.colour) {
+                            swept = blendFraction(w.colour.mean, unsweptColour, sweptColour) > 0.5;
+                        }
+                        // The word's OWN sampled colour, not the
+                        // global swept centroid (v0.8.12, review
+                        // 4.4): downstream votes per-line colour
+                        // hints from these, and one global
+                        // centroid erases the second singer's
+                        // colour in duet videos.
+                        return { text: w.text, swept, colour: swept ? w.colour.mean : undefined };
+                    });
+                    line.highlighted = line.words.some(w => w.swept);
+                }
+            }
+            return perFrame.map(o => ({ t: o.t, lines: o.lines.map(l => ({ text: l.text, highlighted: l.highlighted, words: l.words })) }));
+        } finally {
+            // The sampled frames are a temp artifact
+            // (review 2.6): hundreds of upscaled PNGs,
+            // removed once the observations are built,
+            // on success and failure alike.
+            fs.rmSync(framesDir, { recursive: true, force: true });
         }
-        return perFrame.map(o => ({ t: o.t, lines: o.lines.map(l => ({ text: l.text, highlighted: l.highlighted, words: l.words })) }));
     }
 
     return { sampleObservations, videoSize };

@@ -50,29 +50,70 @@ class Pipeline {
         this.decodePcm = decodePcm || null;
         this.registryCache = null;
         this.separationChain = Promise.resolve();
+        // Per-job snapshot of the stored record as the stage
+        // machinery last saw it (set by runStage, keyed by job
+        // id). commitJob diffs against it so a running stage
+        // only ever writes the fields IT changed.
+        this.stageBase = new Map();
     }
 
     dir(job) { return this.store.dir(job.id); }
 
+    // Save a job a stage is working on WITHOUT clobbering
+    // concurrent edits (v0.8.12, review 2.4). Stage bodies and
+    // stage logging used to store.save the snapshot captured
+    // when the stage started, so lyrics, timings or title-card
+    // edits saved through the API while a stage ran were
+    // silently overwritten by the next log line. commitJob
+    // reloads the stored record and applies only the top-level
+    // fields that differ from the stage's base snapshot (the
+    // fields this stage actually changed), then syncs the
+    // caller's object with the merged record. Outside a stage
+    // (no base snapshot) it is a plain save.
+    commitJob(job) {
+        const base = this.stageBase.get(job.id);
+        const fresh = this.store.get(job.id);
+        if (!base || !fresh) { this.store.save(job); return job; }
+        const keys = new Set([...Object.keys(base), ...Object.keys(job)]);
+        for (const k of keys) {
+            if (k === 'updatedAt') continue;
+            if (JSON.stringify(job[k]) !== JSON.stringify(base[k])) {
+                if (k in job) fresh[k] = job[k]; else delete fresh[k];
+            }
+        }
+        this.store.save(fresh);
+        for (const k of Object.keys(job)) delete job[k];
+        Object.assign(job, fresh);
+        this.stageBase.set(job.id, JSON.parse(JSON.stringify(fresh)));
+        return job;
+    }
+
     setStage(job, patch) {
         job.stage = Object.assign({}, job.stage || {}, patch);
-        this.store.save(job);
+        this.commitJob(job);
     }
 
     stageLog(job) {
         return (line) => {
             job.stage = job.stage || { log: [] };
             job.stage.log = (job.stage.log || []).concat(line).slice(-60);
-            this.store.save(job);
+            this.commitJob(job);
         };
     }
 
-    async runStage(job, name, fn) {
-        if (job.stage && job.stage.running) throw new Error('A stage is already running on this job (' + job.stage.name + ').');
-        this.setStage(job, { name, running: true, error: null, log: [], progress: null, startedAt: new Date().toISOString() });
+    async runStage(job, name, fn, opts = {}) {
+        if (!opts.claimed && job.stage && job.stage.running) throw new Error('A stage is already running on this job (' + job.stage.name + ').');
+        // Start from the stored record, not the caller's
+        // possibly stale copy, and snapshot it as the base
+        // commitJob diffs against for this run.
+        const fresh = this.store.get(job.id);
+        if (fresh) { for (const k of Object.keys(job)) delete job[k]; Object.assign(job, fresh); }
+        this.stageBase.set(job.id, JSON.parse(JSON.stringify(job)));
+        this.setStage(job, { name, running: true, queued: false, error: null, log: [], progress: null, startedAt: new Date().toISOString() });
         try {
             const out = await fn();
             this.setStage(job, { running: false, finishedAt: new Date().toISOString() });
+            this.stageBase.delete(job.id);
             return out;
         } catch (e) {
             // The failure reason belongs in the stage log as
@@ -84,6 +125,7 @@ class Pipeline {
             // jobs.js covers that case.)
             const log = ((job.stage && job.stage.log) || []).concat('stage failed: ' + e.message).slice(-60);
             this.setStage(job, { running: false, error: e.message, log, finishedAt: new Date().toISOString() });
+            this.stageBase.delete(job.id);
             throw e;
         }
     }
@@ -181,7 +223,7 @@ class Pipeline {
             job.videoFile = videoFile;
             job.files = Object.assign({}, job.files, { source: true });
             job.status = 'sourced';
-            this.store.save(job);
+            this.commitJob(job);
             return job;
         });
     }
@@ -269,7 +311,7 @@ class Pipeline {
             } catch (e) { /* tags are a nicety, never a blocker */ }
             job.files = Object.assign({}, job.files, { source: true });
             job.status = 'sourced';
-            this.store.save(job);
+            this.commitJob(job);
             return job;
         });
     }
@@ -282,6 +324,19 @@ class Pipeline {
     }
 
     async separate(job, { mode = 'full', engine = 'mdx' } = {}) {
+        if (job.stage && job.stage.running) throw new Error('A stage is already running on this job (' + job.stage.name + ').');
+        // Claim the stage lock NOW, before queueing
+        // (v0.8.12, review 2.4): separations serialise on a
+        // chain across jobs, so runStage may not start until
+        // another job's separation finishes. Without the
+        // claim, the route's 202 response showed
+        // stage.running === false and a second stage (align,
+        // download) could start on this job and run
+        // concurrently with the queued separation.
+        const fresh = this.store.get(job.id);
+        if (fresh) { for (const k of Object.keys(job)) delete job[k]; Object.assign(job, fresh); }
+        this.stageBase.set(job.id, JSON.parse(JSON.stringify(job)));
+        this.setStage(job, { name: 'separate', running: true, queued: true, error: null, log: [], progress: null, startedAt: new Date().toISOString() });
         // Serialized: one separation at a time across all jobs.
         const run = this.separationChain.then(() => this.separateNow(job, { mode, engine }));
         this.separationChain = run.catch(() => {});
@@ -289,6 +344,8 @@ class Pipeline {
     }
 
     async separateNow(job, { mode, engine }) {
+        // claimed: separate() already holds this job's stage
+        // lock (queued on the separation chain).
         return this.runStage(job, 'separate', async () => {
             const dir = this.dir(job);
             const log = this.stageLog(job);
@@ -298,48 +355,56 @@ class Pipeline {
                 job.separation = { mode: 'skip', engine: null, model: null };
                 job.files = Object.assign({}, job.files, { instrumental: true, vocals: false });
                 job.status = 'separated';
-                this.store.save(job);
+                this.commitJob(job);
                 return job;
             }
             const outDir = path.join(dir, 'separation');
             fs.rmSync(outDir, { recursive: true, force: true });
             fs.mkdirSync(outDir, { recursive: true });
-            if (engine === 'demucs') {
-                const cmd = Tools.buildDemucsCommand({ bin: this.bins.demucs, input: path.join(dir, 'source.mp3'), outDir });
-                await spawnCapture(cmd.bin, cmd.argv, { env: cmd.env, timeoutMs: 45 * 60 * 1000, onLine: log });
-                const base = path.join(outDir, 'htdemucs_ft', 'source');
-                if (!fs.existsSync(path.join(base, 'no_vocals.mp3')) && !fs.existsSync(path.join(base, 'no_vocals.wav'))) {
-                    throw new Error('Demucs finished but its stems were not found.');
+            try {
+                if (engine === 'demucs') {
+                    const cmd = Tools.buildDemucsCommand({ bin: this.bins.demucs, input: path.join(dir, 'source.mp3'), outDir });
+                    await spawnCapture(cmd.bin, cmd.argv, { env: cmd.env, timeoutMs: 45 * 60 * 1000, onLine: log });
+                    const base = path.join(outDir, 'htdemucs_ft', 'source');
+                    if (!fs.existsSync(path.join(base, 'no_vocals.mp3')) && !fs.existsSync(path.join(base, 'no_vocals.wav'))) {
+                        throw new Error('Demucs finished but its stems were not found.');
+                    }
+                    const pick = (name) => ['mp3', 'wav'].map(e => path.join(base, name + '.' + e)).find(p => fs.existsSync(p));
+                    await this.toMp3(pick('no_vocals'), path.join(dir, 'instrumental.mp3'));
+                    await this.toMp3(pick('vocals'), path.join(dir, 'vocals.mp3'));
+                    job.files = Object.assign({}, job.files, { instrumental: true, vocals: true });
+                    job.separation = { mode, engine: 'demucs', model: 'htdemucs_ft' };
+                } else {
+                    const stem = mode === 'karaoke' ? Tools.MODELS.karaokeMdx : Tools.MODELS.fullInstrumental;
+                    const modelFilename = Tools.resolveModelFilename(this.modelRegistry(), stem);
+                    if (!modelFilename) throw new Error('The installed audio-separator registry has no model named ' + stem + '.');
+                    const bin = path.join(Tools.venvBinDir(this.venvDir), 'audio-separator');
+                    const cmd = Tools.buildSeparationCommand({
+                        bin, modelFilename,
+                        input: path.join(dir, 'source.mp3'),
+                        outDir, modelDir: this.modelDir
+                    });
+                    await spawnCapture(cmd.bin, cmd.argv, { env: cmd.env, timeoutMs: 45 * 60 * 1000, onLine: log });
+                    const files = fs.readdirSync(outDir);
+                    const inst = files.find(f => /\(Instrumental\)/i.test(f));
+                    const voc = files.find(f => /\(Vocals\)/i.test(f));
+                    if (!inst) throw new Error('audio-separator finished but no instrumental stem was found.');
+                    fs.copyFileSync(path.join(outDir, inst), path.join(dir, 'instrumental.mp3'));
+                    if (voc) fs.copyFileSync(path.join(outDir, voc), path.join(dir, 'vocals.mp3'));
+                    job.files = Object.assign({}, job.files, { instrumental: true, vocals: !!voc });
+                    job.separation = { mode, engine: 'mdx', model: modelFilename };
                 }
-                const pick = (name) => ['mp3', 'wav'].map(e => path.join(base, name + '.' + e)).find(p => fs.existsSync(p));
-                await this.toMp3(pick('no_vocals'), path.join(dir, 'instrumental.mp3'));
-                await this.toMp3(pick('vocals'), path.join(dir, 'vocals.mp3'));
-                job.files = Object.assign({}, job.files, { instrumental: true, vocals: true });
-                job.separation = { mode, engine: 'demucs', model: 'htdemucs_ft' };
-            } else {
-                const stem = mode === 'karaoke' ? Tools.MODELS.karaokeMdx : Tools.MODELS.fullInstrumental;
-                const modelFilename = Tools.resolveModelFilename(this.modelRegistry(), stem);
-                if (!modelFilename) throw new Error('The installed audio-separator registry has no model named ' + stem + '.');
-                const bin = path.join(Tools.venvBinDir(this.venvDir), 'audio-separator');
-                const cmd = Tools.buildSeparationCommand({
-                    bin, modelFilename,
-                    input: path.join(dir, 'source.mp3'),
-                    outDir, modelDir: this.modelDir
-                });
-                await spawnCapture(cmd.bin, cmd.argv, { env: cmd.env, timeoutMs: 45 * 60 * 1000, onLine: log });
-                const files = fs.readdirSync(outDir);
-                const inst = files.find(f => /\(Instrumental\)/i.test(f));
-                const voc = files.find(f => /\(Vocals\)/i.test(f));
-                if (!inst) throw new Error('audio-separator finished but no instrumental stem was found.');
-                fs.copyFileSync(path.join(outDir, inst), path.join(dir, 'instrumental.mp3'));
-                if (voc) fs.copyFileSync(path.join(outDir, voc), path.join(dir, 'vocals.mp3'));
-                job.files = Object.assign({}, job.files, { instrumental: true, vocals: !!voc });
-                job.separation = { mode, engine: 'mdx', model: modelFilename };
+                job.status = 'separated';
+                this.commitJob(job);
+                return job;
+            } finally {
+                // The stems are copied out above; the raw
+                // separation tree (large .wav stems
+                // included) is a temp artifact, removed on
+                // success and failure alike (review 2.6).
+                fs.rmSync(outDir, { recursive: true, force: true });
             }
-            job.status = 'separated';
-            this.store.save(job);
-            return job;
-        });
+        }, { claimed: true });
     }
 
     async toMp3(input, output) {
@@ -380,9 +445,17 @@ class Pipeline {
                 audioWav: wav, textFile, outJson,
                 modelFile: path.join(this.modelDir, 'aligner.onnx')
             });
-            const { words } = await Align.runAlign(cmd, {
-                onProgress: (done, total) => this.setStage(job, { progress: { done, total } })
-            });
+            let words;
+            try {
+                ({ words } = await Align.runAlign(cmd, {
+                    onProgress: (done, total) => this.setStage(job, { progress: { done, total } })
+                }));
+            } finally {
+                // The 16 kHz mono WAV is a temp input for
+                // the aligner (review 2.6); the words JSON
+                // is the artifact that matters.
+                fs.rmSync(wav, { force: true });
+            }
             log('aligner placed ' + words.length + ' words');
             log('align: placing the words');
             const session = Creator.createWordSession(lyrics);
@@ -392,7 +465,7 @@ class Pipeline {
             job.timings = session;
             job.alignInfo = { engine: 'ctc-forced-aligner', stamped: result.stamped, approximate: result.approximate, alignedAgainst: path.basename(vocalPath), at: new Date().toISOString() };
             job.status = 'aligned';
-            this.store.save(job);
+            this.commitJob(job);
             return job;
         });
     }
@@ -421,8 +494,13 @@ class Pipeline {
             job.files = Object.assign({}, job.files, { source: true });
             job.videoFile = desc.videoFile;
             job.status = 'sourced';
+            // Re-sourcing the audio under sameSource must
+            // refresh the linked timing descriptor too
+            // (v0.8.12, review 2.5): it pointed at the old
+            // audio's files and metadata.
+            if (job.mode2.sameSource) this.linkSameSource(job);
         }
-        this.store.save(job);
+        this.commitJob(job);
     }
 
     async downloadSource(job, slot, url) {
@@ -465,7 +543,7 @@ class Pipeline {
         job.mode2.sameSource = true;
         job.mode2.timing = Object.assign({}, audio, { linkedFromAudio: true });
         job.files = Object.assign({}, job.files, { timingSource: true });
-        this.store.save(job);
+        this.commitJob(job);
         return job;
     }
 
@@ -474,7 +552,11 @@ class Pipeline {
         job.mode2.sameSource = !!same;
         if (same) return this.linkSameSource(job);
         job.mode2.timing = null;
-        this.store.save(job);
+        // The files flag must follow the descriptor
+        // (v0.8.12, review 2.5): unlinking left
+        // files.timingSource true with no timing source.
+        job.files = Object.assign({}, job.files, { timingSource: false });
+        this.commitJob(job);
         return job;
     }
 
@@ -540,11 +622,15 @@ class Pipeline {
                 try {
                     const decode = this.pcmDecoder();
                     const hopSec = 0.05;
-                    const timingPcm = await decode(path.join(dir, timing.mp3));
-                    const audioPcm = await decode(path.join(dir, audio.mp3));
+                    // Envelope each decode before starting
+                    // the next (review 4.2): the envelope is
+                    // tiny next to the PCM, so only one
+                    // song-length PCM buffer is ever held.
+                    const timingEnv = Offset.envelopeFromSamples(await decode(path.join(dir, timing.mp3)), 8000, hopSec);
+                    const audioEnv = Offset.envelopeFromSamples(await decode(path.join(dir, audio.mp3)), 8000, hopSec);
                     const measured = Offset.measureOffset({
-                        timingEnv: Offset.envelopeFromSamples(timingPcm, 8000, hopSec),
-                        audioEnv: Offset.envelopeFromSamples(audioPcm, 8000, hopSec),
+                        timingEnv,
+                        audioEnv,
                         hopSec,
                         firstLineT: report.matched[0].t,
                         lastLineT: report.matched[report.matched.length - 1].t
@@ -576,7 +662,7 @@ class Pipeline {
                 offset: offsetInfo
             };
             job.status = 'extracted';
-            this.store.save(job);
+            this.commitJob(job);
             return job;
         });
     }
