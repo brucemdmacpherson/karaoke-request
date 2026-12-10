@@ -459,18 +459,19 @@
     // variable. The left should be 100%, and the right of
     // the bar should be maybe 200%"; raised to 300% later
     // the same day once he had used it, then to 500% the
-    // next night after he had worked at 300%). 100% is the
-    // pxPerSec the editor opens with for the loaded job —
-    // the track fitted to about a 60 s window — and 500%
-    // is exactly five times that, the deepest the bar
-    // goes. The old slider was the raw pxPerSec on a
-    // linear 4..3000 scale, so the whole useful editing
+    // next night after he had worked at 300%, and to 800%
+    // later that night when he asked for a bit more zoom).
+    // 100% is the pxPerSec the editor opens with for the
+    // loaded job — the track fitted to about a 60 s window
+    // — and 800% is exactly eight times that, the deepest
+    // the bar goes. The old slider was the raw pxPerSec on
+    // a linear 4..3000 scale, so the whole useful editing
     // band sat crushed in its first sliver and the rest of
     // the travel was magnification nobody needs. A percent
-    // outside [100, 500] clamps to the nearer end; an
+    // outside [100, 800] clamps to the nearer end; an
     // unusable base yields 0 rather than a NaN zoom.
     var ZOOM_MIN_PERCENT = 100;
-    var ZOOM_MAX_PERCENT = 500;
+    var ZOOM_MAX_PERCENT = 800;
     function zoomPxPerSec(basePxPerSec, percent) {
         var base = Number(basePxPerSec);
         if (!isFinite(base) || base <= 0) return 0;

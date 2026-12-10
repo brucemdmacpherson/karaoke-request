@@ -257,17 +257,18 @@ test('editor: scaleLineEnd leaves untimed words untimed and refuses an untimed l
 
 test('editor: zoomPxPerSec maps the slider percent onto the opening fit zoom', () => {
     // Bruce, Dec 10, 2026: the zoom bar's left is 100% (the
-    // pxPerSec the editor opens with) and its right is 500%
-    // (exactly five times that; raised from 200% to 300%
-    // and then to 500% as he used the bar) — not the old
-    // linear 4..3000 px/s.
+    // pxPerSec the editor opens with) and its right is 800%
+    // (exactly eight times that; raised from 200% to 300%,
+    // then to 500%, and then to 800% as he used the bar) —
+    // not the old linear 4..3000 px/s.
     assert.equal(Editor.ZOOM_MIN_PERCENT, 100);
-    assert.equal(Editor.ZOOM_MAX_PERCENT, 500);
+    assert.equal(Editor.ZOOM_MAX_PERCENT, 800);
     assert.equal(Editor.zoomPxPerSec(40, 100), 40, '100% is the fit zoom itself');
     assert.equal(Editor.zoomPxPerSec(40, 200), 80, '200% is exactly twice the fit zoom');
     assert.equal(Editor.zoomPxPerSec(40, 300), 120, '300% is exactly three times the fit zoom');
     assert.equal(Editor.zoomPxPerSec(40, 500), 200, '500% is exactly five times the fit zoom');
-    assert.equal(Editor.zoomPxPerSec(40, 600), 200, 'a percent past the right end clamps at 500%');
+    assert.equal(Editor.zoomPxPerSec(40, 800), 320, '800% is exactly eight times the fit zoom');
+    assert.equal(Editor.zoomPxPerSec(40, 900), 320, 'a percent past the right end clamps at 800%');
     assert.equal(Editor.zoomPxPerSec(40, 20), 40, 'a percent below the left end clamps at 100%');
     assert.equal(Editor.zoomPxPerSec(0, 150), 0, 'an unusable base yields 0, not NaN');
     assert.equal(Editor.zoomPxPerSec(40, NaN), 40, 'an unusable percent falls back to 100%');
