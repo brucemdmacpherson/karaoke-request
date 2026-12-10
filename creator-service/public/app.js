@@ -209,9 +209,12 @@ async function refreshJob() {
         log.classList.add('hidden');
     }
     const audio = $('jobAudio');
-    audio.innerHTML = '';
-    for (const kind of ['source', 'instrumental', 'vocals']) {
-        if (job.files && job.files[kind]) {
+    const kinds = ['source', 'instrumental', 'vocals'].filter(k => job.files && job.files[k]);
+    const audioSig = job.id + ':' + kinds.join(',');
+    if (audio.dataset.sig !== audioSig) {
+        audio.dataset.sig = audioSig;
+        audio.innerHTML = '';
+        for (const kind of kinds) {
             const wrap = document.createElement('div');
             const label = document.createElement('div');
             label.className = 'muted';
@@ -299,7 +302,7 @@ async function mode2Upload(slot, fileInput) {
     form.append('slot', slot);
     form.append('file', file);
     const res = await fetch('api/jobs/' + encodeURIComponent(currentJobId) + '/mode2/upload', { method: 'POST', body: form });
-    if (!res.ok) { const j = await res.json().catch(() => ({})); alert(j.error || ('HTTP ' + res.status)); return; }
+    if (!res.ok) { const j = await res.json().catch(() => ({})); $('jobStage').textContent = 'Upload failed: ' + (j.error || ('HTTP ' + res.status)); return; }
     refreshJob();
 }
 
@@ -317,7 +320,8 @@ $('m2SameSource').onchange = async () => {
     try {
         await api('POST', 'api/jobs/' + encodeURIComponent(currentJobId) + '/mode2/same-source', { same: $('m2SameSource').checked });
     } catch (e) {
-        alert(e.message);
+        $('jobStage').textContent = 'Error: ' + e.message;
+        return;
     }
     refreshJob();
 };
@@ -337,7 +341,7 @@ $('jobUploadBtn').onclick = async () => {
     const form = new FormData();
     form.append('file', file);
     const res = await fetch('api/jobs/' + encodeURIComponent(currentJobId) + '/upload', { method: 'POST', body: form });
-    if (!res.ok) { const j = await res.json().catch(() => ({})); alert(j.error || ('HTTP ' + res.status)); return; }
+    if (!res.ok) { const j = await res.json().catch(() => ({})); $('jobStage').textContent = 'Upload failed: ' + (j.error || ('HTTP ' + res.status)); return; }
     refreshJob();
 };
 $('jobSaveLyricsBtn').onclick = async () => {
