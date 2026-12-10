@@ -413,3 +413,50 @@ test('editor endpoints: waveform is 404 without audio and returns peaks with ffm
     // Second read is served from the cache file in the job dir.
     assert.ok(fs.existsSync(path.join(svc2.store.dir(job2.id), 'waveform.json')));
 });
+
+test('editor: moveWordBlock shifts a whole word with its duration preserved', () => {
+    const s = Creator.createWordSession('One two three');
+    s.lines[0].words[0].start = 1.0; s.lines[0].words[0].end = 1.3;
+    s.lines[0].words[1].start = 1.35; s.lines[0].words[1].end = 1.6;
+    const applied = Creator.moveWordBlock(s, 0, 1, 0.5, 10);
+    assert.equal(applied, 0.5);
+    assert.equal(s.lines[0].words[1].start, 1.85);
+    assert.equal(s.lines[0].words[1].end, 2.1, 'the word keeps its 0.25s duration');
+    assert.equal(s.lines[0].words[0].start, 1.0, 'neighbour words do not move');
+    // Back past zero: the shift clamps so the word starts at 0.
+    const clamped = Creator.moveWordBlock(s, 0, 1, -3, 10);
+    assert.equal(clamped, -1.85);
+    assert.equal(s.lines[0].words[1].start, 0);
+    assert.equal(s.lines[0].words[1].end, 0.25);
+    // Forward past the end: the shift clamps at the duration.
+    const clampedEnd = Creator.moveWordBlock(s, 0, 1, 99, 10);
+    assert.equal(s.lines[0].words[1].end, 10);
+    assert.equal(s.lines[0].words[1].start, 9.75);
+    // Untimed words refuse, like moveWordEdge.
+    assert.equal(Creator.moveWordBlock(s, 0, 2, 0.5, 10), null);
+    assert.equal(s.lines[0].words[2].start, null);
+});
+
+test('editor: moveLineBy shifts every timed word of a line by the same delta', () => {
+    const s = Creator.createWordSession('First line here\nSecond line');
+    s.lines[0].words[0].start = 2.0; s.lines[0].words[0].end = 2.3;
+    s.lines[0].words[1].start = 2.35; s.lines[0].words[1].end = 2.6;
+    // words[2] stays untimed on purpose.
+    s.lines[1].words[0].start = 6.0; s.lines[1].words[0].end = 6.4;
+    const applied = Creator.moveLineBy(s, 0, 1.5, 10);
+    assert.equal(applied, 1.5);
+    assert.equal(s.lines[0].words[0].start, 3.5);
+    assert.equal(s.lines[0].words[1].start, 3.85, 'internal spacing is preserved');
+    assert.equal(s.lines[0].words[1].end, 4.1);
+    assert.equal(s.lines[0].words[2].start, null, 'untimed words stay untimed');
+    assert.equal(s.lines[1].words[0].start, 6.0, 'other lines do not move');
+    // The whole span clamps at the track end and at zero.
+    const toEnd = Creator.moveLineBy(s, 0, 99, 10);
+    assert.equal(s.lines[0].words[1].end, 10);
+    const toStart = Creator.moveLineBy(s, 0, -99, 10);
+    assert.equal(s.lines[0].words[0].start, 0);
+    assert.equal(toStart, -9.4);
+    // A line with no timed words has nothing to move.
+    const s2 = Creator.createWordSession('Nothing timed');
+    assert.equal(Creator.moveLineBy(s2, 0, 1, 10), null);
+});

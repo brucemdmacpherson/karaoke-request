@@ -48,9 +48,11 @@ test('the extraction progress bar is wired to the stage progress', () => {
     assert.ok(html.includes('id="jobProgress"'), 'progress container exists in the page');
     assert.ok(html.includes('id="jobProgressFill"'), 'progress fill exists in the page');
     assert.ok(html.includes('id="jobProgressText"'), 'progress label exists in the page');
-    assert.ok(APP.includes("stage.name === 'extract' && stage.running && stage.progress"), 'the bar shows only for a running extraction with progress');
+    assert.ok(APP.includes("stage.running && stage.progress && stage.progress.total && (stage.name === 'extract' || stage.name === 'align')"), 'the bar shows for a running stage with progress (extract or align)');
     assert.ok(APP.includes("$('jobProgressFill').style.width = pct + '%'"), 'the fill width is set from the percent');
     assert.ok(APP.includes("$('jobProgressText').textContent"), 'the label is set from done/total');
+    assert.ok(APP.includes("'Extracting: frame ' + prog.done + ' of ' + prog.total"), 'the extraction label keeps its frame wording');
+    assert.ok(APP.includes("'Aligning: chunk ' + prog.done + ' of ' + prog.total"), 'the alignment label names its chunk unit');
 });
 
 test('save and fetch keep the dirty flags honest', () => {
