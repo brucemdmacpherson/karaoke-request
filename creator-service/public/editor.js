@@ -523,7 +523,8 @@ $('modeSel').onchange = () => { mode = $('modeSel').value; drawWave(); };
 // the front edge, then the back edge). A press inside a block
 // that never travels is still a plain click: select + seek.
 // In Lines mode the start edge moves the whole line, the end
-// edge moves the last word's end.
+// edge scales the whole line (every word proportionally,
+// down to a per-word floor).
 let drag = null;
 let pendingMove = null;
 const MOVE_THRESHOLD_PX = 4;
@@ -630,12 +631,7 @@ $('wave').addEventListener('pointermove', (ev) => {
     const { block, edge } = drag;
     if (mode === 'lines') {
         if (edge === 'start') E.setLineStart(session, block.line, t);
-        else {
-            const line = session.lines[block.line];
-            for (let wi = line.words.length - 1; wi >= 0; wi--) {
-                if (line.words[wi].start !== null) { C.moveWordEdge(session, block.line, wi, 'end', t); break; }
-            }
-        }
+        else E.scaleLineEnd(session, block.line, t);
     } else {
         C.moveWordEdge(session, block.line, block.word, edge, t);
     }

@@ -120,3 +120,18 @@ test('a block body press becomes a whole-block move once the pointer travels', (
     assert.ok(EDITOR_JS.includes("'grabbing'"), 'the cursor shows the move while it runs');
     assert.ok(EDITOR_JS.includes("hit.edge ? 'ew-resize' : 'grab'"), 'hover cursor separates edge trims from body moves');
 });
+
+test('the lines-mode end edge scales the whole line, not just the last word', () => {
+    // Bruce, Dec 10, 2026: "when shrinking or stretching whole
+    // lines in the editor, it only manipulates the last word
+    // chunk, so you can only shrink it so far." The model half
+    // (proportional remap, per-word floor) is covered in
+    // tests/creator-editor.test.js; this pins the page half:
+    // the end drag drives the scaler, and the old loop that
+    // hunted down the last timed word is gone.
+    assert.ok(LIB.includes('function scaleLineEnd(session, lineIdx, newEndSec)'), 'the scaling helper exists in the model');
+    assert.ok(LIB.includes('MIN_WORD_SCALE_SEC = 0.15'), 'the per-word shrink floor is 0.15 s of real time, not screen space');
+    assert.ok(EDITOR_JS.includes('else E.scaleLineEnd(session, block.line, t);'), 'the lines-mode end drag calls the scaler');
+    assert.ok(!EDITOR_JS.includes("C.moveWordEdge(session, block.line, wi, 'end', t)"), 'the last-word-only end drag is gone');
+    assert.ok(EDITOR_JS.includes("if (edge === 'start') E.setLineStart(session, block.line, t);"), 'the start edge keeps its rigid whole-line shift');
+});

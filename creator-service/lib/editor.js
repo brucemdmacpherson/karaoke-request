@@ -395,6 +395,65 @@
         return t;
     }
 
+    // The shrink floor for line scaling, in seconds PER WORD:
+    // a line may not scale down past the point where its
+    // shortest timed word would end up shorter than this, so
+    // every word stays a grabbable chunk when Bruce switches
+    // to Words mode. (The timeline's own floors — blocks draw
+    // at >= 6 px with a 0.05 s span — are screen-space and
+    // shrink away as the zoom comes out; this floor is in
+    // seconds, so it holds at any zoom.)
+    var MIN_WORD_SCALE_SEC = 0.15;
+
+    // Lines mode end-edge drag (Bruce, Dec 10, 2026): "when
+    // shrinking or stretching whole lines in the editor, it
+    // only manipulates the last word chunk, so you can only
+    // shrink it so far." Scale the WHOLE line instead: the
+    // line's start anchors, and every timed word's start/end
+    // is remapped proportionally within the span, so positions
+    // and durations all scale by the one factor — down to the
+    // per-word floor above, where the drag clamps instead of
+    // crushing words below grabbable size. Words with no
+    // timing at all stay untimed. (The start edge keeps its
+    // rigid whole-line shift via setLineStart; only the span
+    // change needed the proportional treatment.) Returns the
+    // applied line end, or null when the line has no timing.
+    function scaleLineEnd(session, lineIdx, newEndSec) {
+        var line = session && session.lines[lineIdx];
+        if (!line) return null;
+        var timing = lineTiming(session, lineIdx);
+        if (!timing) return null;
+        var target = Number(newEndSec);
+        if (!isFinite(target)) return null;
+        var start = timing.start, end = timing.end;
+        var span = end - start;
+        if (span <= 0) return end; // a point line has nothing to scale
+        var timed = line.words.filter(function (w) { return w.start !== null && w.start !== undefined; });
+        var minDur = Infinity;
+        timed.forEach(function (w) {
+            var d = (w.end !== null && w.end !== undefined ? w.end : w.start) - w.start;
+            if (d > 0 && d < minDur) minDur = d;
+        });
+        // The tightest factor the floor allows comes from the
+        // shortest real duration; a line of bare start points
+        // (no durations at all) instead keeps enough total
+        // span for every point to stay a chunk of its own.
+        var minSpan = isFinite(minDur)
+            ? span * (MIN_WORD_SCALE_SEC / minDur)
+            : timed.length * MIN_WORD_SCALE_SEC;
+        var newEnd = Math.max(target, start + minSpan);
+        var factor = (newEnd - start) / span;
+        line.words.forEach(function (word) {
+            if (word.start === null || word.start === undefined) return;
+            word.start = roundCentis(start + (word.start - start) * factor);
+            if (word.end !== null && word.end !== undefined) {
+                word.end = roundCentis(start + (word.end - start) * factor);
+            }
+        });
+        var applied = lineTiming(session, lineIdx);
+        return applied ? applied.end : roundCentis(newEnd);
+    }
+
     // Split a line at word index atWord (the second half starts
     // at that word): two lines, timings and the singer tag carry
     // over. Returns the new line's index, or -1 when the split
@@ -758,6 +817,8 @@
         restoreLineFromDraft: restoreLineFromDraft,
         restoreFromDraft: restoreFromDraft,
         setLineStart: setLineStart,
+        scaleLineEnd: scaleLineEnd,
+        MIN_WORD_SCALE_SEC: MIN_WORD_SCALE_SEC,
         splitLine: splitLine,
         editLineText: editLineText,
         deleteLine: deleteLine,
