@@ -5,24 +5,28 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Title Card — Karaoke Creator</title>
 <style>
-    body { font-family: system-ui, sans-serif; margin: 0; background: #0f172a; color: #e2e8f0; }
+    /* Studio theme matched to the MyKaraoke Video reference
+       (Dec 9, 2026): the same palette as the landing page and
+       the Sync Editor. The card canvas itself is the job's own
+       CDG colours and is not themed. */
+    body { font-family: system-ui, sans-serif; margin: 0; background: #0a0a0f; color: #f4f4f5; }
     main { max-width: 860px; margin: 0 auto; padding: 20px 16px 48px; }
     h1 { font-size: 20px; margin: 8px 0 2px; }
-    .muted { color: #94a3b8; font-size: 13px; }
-    .card { background: #1e293b; border-radius: 10px; padding: 16px; margin: 14px 0; }
-    label { display: block; font-size: 13px; color: #94a3b8; margin: 10px 0 4px; }
-    input[type="text"] { width: 100%; box-sizing: border-box; padding: 8px; border-radius: 6px; border: 1px solid #334155; background: #0f172a; color: #e2e8f0; }
-    input[type="color"] { width: 64px; height: 34px; border: 1px solid #334155; border-radius: 6px; background: #0f172a; padding: 2px; }
-    input[type="range"] { width: 220px; vertical-align: middle; }
-    button { background: #2563eb; color: #fff; border: 0; border-radius: 6px; padding: 8px 14px; cursor: pointer; font-size: 14px; }
-    button.secondary { background: #334155; }
+    .muted { color: #a1a1aa; font-size: 13px; }
+    .card { background: #17171f; border: 1px solid #2a2a35; border-radius: 10px; padding: 16px; margin: 14px 0; }
+    label { display: block; font-size: 13px; color: #a1a1aa; margin: 10px 0 4px; }
+    input[type="text"] { width: 100%; box-sizing: border-box; padding: 8px; border-radius: 6px; border: 1px solid #2e2e3a; background: #101016; color: #f4f4f5; }
+    input[type="color"] { width: 64px; height: 34px; border: 1px solid #2e2e3a; border-radius: 6px; background: #101016; padding: 2px; }
+    input[type="range"] { width: 220px; vertical-align: middle; accent-color: #7c3aed; }
+    button { background: #7c3aed; color: #fff; border: 0; border-radius: 6px; padding: 8px 14px; cursor: pointer; font-size: 14px; font-weight: 600; }
+    button.secondary { background: #26262e; border: 1px solid #3f3f46; }
     button:disabled { opacity: 0.5; cursor: default; }
     .row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
     .warn { background: #451a03; border: 1px solid #9a3412; color: #fdba74; border-radius: 8px; padding: 10px 12px; font-size: 13px; margin: 10px 0; }
     .ok { color: #4ade80; font-size: 13px; }
     .err { color: #f87171; font-size: 13px; }
-    canvas { background: #000; border: 1px solid #334155; border-radius: 6px; max-width: 100%; touch-action: none; }
-    a { color: #93c5fd; }
+    canvas { background: #000; border: 1px solid #2a2a35; border-radius: 6px; max-width: 100%; touch-action: none; }
+    a { color: #a78bfa; }
 </style>
 </head>
 <body>

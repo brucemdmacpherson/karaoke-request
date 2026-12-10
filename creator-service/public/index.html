@@ -5,20 +5,24 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Karaoke Creator</title>
 <style>
-    body { font-family: system-ui, -apple-system, sans-serif; margin: 0; background: #111827; color: #e5e7eb; }
+    /* Studio theme matched to the MyKaraoke Video reference
+       (Dec 9, 2026): near-black background, dark panels,
+       purple primary actions, green/amber/red accents. The
+       same palette is shared by editor.html and titlecard.html. */
+    body { font-family: system-ui, -apple-system, sans-serif; margin: 0; background: #0a0a0f; color: #f4f4f5; }
     main { max-width: 880px; margin: 0 auto; padding: 24px 16px 48px; }
     h1 { font-size: 22px; margin: 0 0 4px; }
-    .sub { color: #9ca3af; font-size: 14px; margin-bottom: 20px; }
-    .card { background: #1f2937; border: 1px solid #374151; border-radius: 12px; padding: 16px; margin-bottom: 16px; }
-    label { display: block; font-size: 13px; color: #9ca3af; margin: 10px 0 4px; }
-    input, select { width: 100%; box-sizing: border-box; padding: 9px 10px; border-radius: 8px; border: 1px solid #4b5563; background: #111827; color: #e5e7eb; font-size: 14px; }
-    button { background: #e11d48; color: #fff; border: 0; border-radius: 8px; padding: 9px 16px; font-weight: 600; font-size: 14px; cursor: pointer; }
-    button.secondary { background: #374151; }
+    .sub { color: #a1a1aa; font-size: 14px; margin-bottom: 20px; }
+    .card { background: #17171f; border: 1px solid #2a2a35; border-radius: 12px; padding: 16px; margin-bottom: 16px; }
+    label { display: block; font-size: 13px; color: #a1a1aa; margin: 10px 0 4px; }
+    input, select, textarea { width: 100%; box-sizing: border-box; padding: 9px 10px; border-radius: 8px; border: 1px solid #2e2e3a; background: #101016; color: #f4f4f5; font-size: 14px; }
+    button { background: #7c3aed; color: #fff; border: 0; border-radius: 8px; padding: 9px 16px; font-weight: 600; font-size: 14px; cursor: pointer; }
+    button.secondary { background: #26262e; border: 1px solid #3f3f46; }
     button:disabled { opacity: .45; cursor: default; }
     .row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
-    .job { display: flex; justify-content: space-between; gap: 10px; padding: 10px 0; border-bottom: 1px solid #374151; }
+    .job { display: flex; justify-content: space-between; gap: 10px; padding: 10px 0; border-bottom: 1px solid #2a2a35; }
     .job:last-child { border-bottom: 0; }
-    .muted { color: #9ca3af; font-size: 13px; }
+    .muted { color: #a1a1aa; font-size: 13px; }
     .error { color: #fca5a5; font-size: 14px; min-height: 18px; }
     .hidden { display: none; }
 </style>
@@ -115,15 +119,15 @@
             </div>
             <div id="jobStage" class="muted" style="margin-top:10px"></div>
             <div id="jobProgress" class="hidden" style="margin-top:8px">
-                <div style="background:#111827;border:1px solid #374151;border-radius:8px;height:14px;overflow:hidden">
-                    <div id="jobProgressFill" style="background:#e11d48;height:100%;width:0%"></div>
+                <div style="background:#101016;border:1px solid #2a2a35;border-radius:8px;height:14px;overflow:hidden">
+                    <div id="jobProgressFill" style="background:#22c55e;height:100%;width:0%"></div>
                 </div>
                 <div id="jobProgressText" class="muted" style="margin-top:4px"></div>
             </div>
-            <pre id="jobLog" class="hidden" style="white-space:pre-wrap;background:#111827;border:1px solid #374151;border-radius:8px;padding:10px;font-size:12px;max-height:200px;overflow:auto"></pre>
+            <pre id="jobLog" class="hidden" style="white-space:pre-wrap;background:#0d0d13;border:1px solid #2a2a35;border-radius:8px;padding:10px;font-size:12px;max-height:200px;overflow:auto"></pre>
             <div id="jobAudio" class="row" style="margin-top:6px"></div>
             <label>Lyrics (paste or type; a line of dashes “- - -” is a count-in line)</label>
-            <textarea id="jobLyrics" rows="9" style="width:100%;box-sizing:border-box;padding:9px 10px;border-radius:8px;border:1px solid #4b5563;background:#111827;color:#e5e7eb;font-size:14px"></textarea>
+            <textarea id="jobLyrics" rows="9" style="width:100%;box-sizing:border-box;padding:9px 10px;border-radius:8px;border:1px solid #2e2e3a;background:#101016;color:#f4f4f5;font-size:14px"></textarea>
             <div class="row" style="margin-top:8px">
                 <button id="jobSaveLyricsBtn">Save artist / title / lyrics</button>
                 <button id="jobFetchLyricsBtn" class="secondary">Look up lyrics</button>
@@ -158,7 +162,7 @@
             </div>
             <div id="toolsList" style="margin-top:8px"></div>
             <div id="toolsManual" class="muted" style="margin-top:8px"></div>
-            <pre id="toolsLog" class="hidden" style="white-space:pre-wrap;background:#111827;border:1px solid #374151;border-radius:8px;padding:10px;font-size:12px;max-height:260px;overflow:auto"></pre>
+            <pre id="toolsLog" class="hidden" style="white-space:pre-wrap;background:#0d0d13;border:1px solid #2a2a35;border-radius:8px;padding:10px;font-size:12px;max-height:260px;overflow:auto"></pre>
         </div>
         <div class="card muted">
             The full creation flow (download or upload, separation, AI sync,

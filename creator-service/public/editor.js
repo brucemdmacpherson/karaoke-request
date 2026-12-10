@@ -68,10 +68,11 @@ function currentLineAt(t) {
 }
 
 // --- Preview ---------------------------------------------------
-// The karaoke rendering of the current line: words take their
-// singer's colour pair, swept once playback passes them.
-// Count-in lines render as markers lighting in sequence across
-// the line's window.
+// The karaoke rendering of the current line, painted in the
+// reference editor's scheme (sung green, current word yellow,
+// upcoming in the singer's unswept colour). Count-in lines
+// render as markers lighting in sequence across the line's
+// window, in the singer's colour pair.
 function renderPreview() {
     const t = master.currentTime || 0;
     const li = currentLineAt(t);
@@ -95,11 +96,19 @@ function renderPreview() {
         }
         return;
     }
+    // Reference preview scheme (MyKaraoke Video editor): sung
+    // words green, the word sounding now yellow, the rest in
+    // the singer's unswept colour. The CDG singer pairs are
+    // untouched — this is only how the preview pane paints.
+    let currentWord = -1;
+    line.words.forEach((word, wi) => {
+        if (word.start !== null && t >= word.start) currentWord = wi;
+    });
     line.words.forEach((word, wi) => {
         const span = document.createElement('span');
         span.className = 'w';
         span.textContent = word.text;
-        span.style.color = word.start !== null && t >= word.start ? pair.swept : pair.unswept;
+        span.style.color = wi < currentWord ? '#22c55e' : wi === currentWord ? '#facc15' : pair.unswept;
         if (sel.line === li && sel.word === wi) span.style.textDecoration = 'underline';
         box.appendChild(span);
         box.appendChild(document.createTextNode(' '));
@@ -343,11 +352,14 @@ function setupCanvas(canvas) {
     return { ctx, w, h };
 }
 
+// Timeline colours follow the reference editor: lyric blocks
+// are green (brighter while sounding, brightest when
+// selected), the waveform is purple, the playhead white, and
+// the selected block takes an amber outline.
 function blockColour(block, t) {
-    if (sel.line === block.line && (mode === 'lines' || sel.word === block.word)) return '#38bdf8';
-    if (t >= block.start && t <= block.end) return '#facc15';
-    const pair = colourPairs[block.singer] || colourPairs.both;
-    return pair.unswept;
+    if (sel.line === block.line && (mode === 'lines' || sel.word === block.word)) return '#22c55e';
+    if (t >= block.start && t <= block.end) return '#4ade80';
+    return '#16a34a';
 }
 
 function drawWave() {
@@ -358,9 +370,27 @@ function drawWave() {
     const t = master.currentTime || 0;
     ctx.clearRect(0, 0, w, h);
     const xFor = (sec) => (sec - viewStart) * pxPerSec;
+    const blocks = E.blocksForSession(session, mode);
+    const bandY = 6, bandH = h - 12;
+    for (const block of blocks) {
+        const x1 = xFor(block.start), x2 = Math.max(x1 + 3, xFor(Math.max(block.end, block.start + 0.05)));
+        if (x2 < 0 || x1 > w) continue;
+        ctx.fillStyle = blockColour(block, t);
+        ctx.globalAlpha = block.countIn ? 0.4 : 0.75;
+        ctx.fillRect(x1, bandY, x2 - x1, bandH);
+        ctx.globalAlpha = 1;
+        const selected = sel.line === block.line && (mode === 'lines' || sel.word === block.word);
+        const playing = t >= block.start && t <= block.end;
+        if (selected || playing) {
+            ctx.strokeStyle = selected ? '#f59e0b' : '#facc15';
+            ctx.lineWidth = 2;
+            ctx.strokeRect(x1 + 1, bandY + 1, x2 - x1 - 2, bandH - 2);
+            ctx.lineWidth = 1;
+        }
+    }
     if (peaks && peaks.length && dur > 0) {
-        ctx.fillStyle = '#475569';
-        const mid = h * 0.38, amp = h * 0.34;
+        ctx.fillStyle = 'rgba(167,139,250,0.85)';
+        const mid = h * 0.5, amp = h * 0.44;
         for (let x = 0; x < w; x++) {
             const sec = viewStart + x / pxPerSec;
             const idx = Math.floor((sec / dur) * peaks.length);
@@ -369,25 +399,20 @@ function drawWave() {
             ctx.fillRect(x, mid - pk.max * amp, 1, Math.max(1, (pk.max - pk.min) * amp));
         }
     }
-    const blocks = E.blocksForSession(session, mode);
-    const bandY = h * 0.78, bandH = h * 0.18;
+    // Block labels last, so the waveform never paints over them.
+    ctx.fillStyle = '#f8fafc';
+    ctx.font = '11px system-ui';
     for (const block of blocks) {
         const x1 = xFor(block.start), x2 = Math.max(x1 + 3, xFor(Math.max(block.end, block.start + 0.05)));
-        if (x2 < 0 || x1 > w) continue;
-        ctx.fillStyle = blockColour(block, t);
-        ctx.globalAlpha = block.countIn ? 0.55 : 0.9;
-        ctx.fillRect(x1, bandY, x2 - x1, bandH);
-        ctx.globalAlpha = 1;
-        if (mode === 'words' && x2 - x1 > 24) {
-            ctx.fillStyle = '#030712';
-            ctx.font = '10px system-ui';
-            ctx.fillText(block.text, x1 + 3, bandY + bandH - 4, x2 - x1 - 4);
-        }
+        if (x2 < 0 || x1 > w || x2 - x1 <= 30) continue;
+        ctx.fillText(block.text, x1 + 4, bandY + bandH / 2 + 4, x2 - x1 - 6);
     }
     const px = xFor(t);
     if (px >= 0 && px <= w) {
-        ctx.strokeStyle = '#f43f5e';
+        ctx.strokeStyle = '#f8fafc';
+        ctx.lineWidth = 2;
         ctx.beginPath(); ctx.moveTo(px, 0); ctx.lineTo(px, h); ctx.stroke();
+        ctx.lineWidth = 1;
     }
     drawMinimap();
 }
@@ -401,6 +426,10 @@ function drawMinimap() {
     if (!dur) return;
     const xFor = (sec) => (sec / dur) * w;
     const t = master.currentTime || 0;
+    // The reference minimap is a purple strip: purple bed,
+    // green blocks over it, white window outline and playhead.
+    ctx.fillStyle = 'rgba(124,58,237,0.35)';
+    ctx.fillRect(0, 0, w, h);
     for (const block of E.blocksForSession(session, mode)) {
         ctx.fillStyle = blockColour(block, t);
         ctx.fillRect(xFor(block.start), h * 0.25, Math.max(2, xFor(block.end) - xFor(block.start)), h * 0.5);
@@ -408,7 +437,7 @@ function drawMinimap() {
     ctx.strokeStyle = '#e5e7eb';
     ctx.strokeRect(xFor(viewStart), 1, Math.max(6, xFor(viewStart + visibleSec()) - xFor(viewStart)), h - 2);
     const px = xFor(t);
-    ctx.strokeStyle = '#f43f5e';
+    ctx.strokeStyle = '#f8fafc';
     ctx.beginPath(); ctx.moveTo(px, 0); ctx.lineTo(px, h); ctx.stroke();
 }
 
