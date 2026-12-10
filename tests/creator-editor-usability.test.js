@@ -24,9 +24,19 @@ const EDITOR_HTML = fs.readFileSync(path.join(PUB, 'editor.html'), 'utf8');
 const EDITOR_JS = fs.readFileSync(path.join(PUB, 'editor.js'), 'utf8');
 const LIB = fs.readFileSync(path.join(__dirname, '..', 'creator-service', 'lib', 'editor.js'), 'utf8');
 
-test('the zoom goes an order of magnitude deeper than before', () => {
-    assert.ok(EDITOR_HTML.includes('id="zoomSlider" type="range" min="4" max="3000"'), 'zoom slider max is 3000 px/s');
-    assert.ok(!EDITOR_HTML.includes('max="300"'), 'the old 300 px/s ceiling is gone');
+test('the zoom slider is a percentage of the opening fit zoom, 100% to 200%', () => {
+    // Bruce, Dec 10, 2026: the old slider was the raw
+    // pxPerSec on a linear 4..3000 scale — "the zoom bar is
+    // WAY too variable. The left should be 100%, and the
+    // right of the bar should be maybe 200%." The model half
+    // (the percent -> pxPerSec mapping) is covered in
+    // tests/creator-editor.test.js; this pins the page half.
+    assert.ok(EDITOR_HTML.includes('id="zoomSlider" type="range" min="100" max="200" value="100"'), 'the slider runs 100% to 200% and starts at 100%');
+    assert.ok(!EDITOR_HTML.includes('max="3000"'), 'the 3000 px/s ceiling is gone');
+    assert.ok(!EDITOR_JS.includes('pxPerSec = parseFloat($(\'zoomSlider\').value)'), 'the slider value is no longer used as a raw pxPerSec');
+    assert.ok(EDITOR_JS.includes('pxPerSec = E.zoomPxPerSec(basePxPerSec, parseFloat($(\'zoomSlider\').value))'), 'the slider percent maps through the model helper');
+    assert.ok(EDITOR_JS.includes('basePxPerSec = Math.max(4, $(\'wave\').clientWidth / Math.min(waveDuration, 60))'), 'load captures the fit zoom as the 100% base');
+    assert.ok(EDITOR_JS.includes("$('zoomSlider').value = '100';"), 'load sets the slider to 100%');
     assert.ok(EDITOR_JS.includes('selTiming.start'), 'zoom anchors on the selected line');
     assert.ok(EDITOR_JS.includes('anchor - keepPx / pxPerSec'), 'the anchor keeps its on-screen pixel while zooming');
 });
@@ -119,4 +129,19 @@ test('a block body press becomes a whole-block move once the pointer travels', (
     assert.ok(EDITOR_JS.includes("if (pm.block.placeholder && pm.block.word >= 0)"), 'a placeholder body stamps real before moving, like an edge grab');
     assert.ok(EDITOR_JS.includes("'grabbing'"), 'the cursor shows the move while it runs');
     assert.ok(EDITOR_JS.includes("hit.edge ? 'ew-resize' : 'grab'"), 'hover cursor separates edge trims from body moves');
+});
+
+test('the lines-mode end edge scales the whole line, not just the last word', () => {
+    // Bruce, Dec 10, 2026: "when shrinking or stretching whole
+    // lines in the editor, it only manipulates the last word
+    // chunk, so you can only shrink it so far." The model half
+    // (proportional remap, per-word floor) is covered in
+    // tests/creator-editor.test.js; this pins the page half:
+    // the end drag drives the scaler, and the old loop that
+    // hunted down the last timed word is gone.
+    assert.ok(LIB.includes('function scaleLineEnd(session, lineIdx, newEndSec)'), 'the scaling helper exists in the model');
+    assert.ok(LIB.includes('MIN_WORD_SCALE_SEC = 0.15'), 'the per-word shrink floor is 0.15 s of real time, not screen space');
+    assert.ok(EDITOR_JS.includes('else E.scaleLineEnd(session, block.line, t);'), 'the lines-mode end drag calls the scaler');
+    assert.ok(!EDITOR_JS.includes("C.moveWordEdge(session, block.line, wi, 'end', t)"), 'the last-word-only end drag is gone');
+    assert.ok(EDITOR_JS.includes("if (edge === 'start') E.setLineStart(session, block.line, t);"), 'the start edge keeps its rigid whole-line shift');
 });

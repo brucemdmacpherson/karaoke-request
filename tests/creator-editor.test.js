@@ -197,6 +197,79 @@ test('editor: setLineStart rescues a timed sliver (end on its start)', () => {
     assert.equal(t.end, 6.0, 'the sliver is extended to the next line start');
 });
 
+function evenLineSession() {
+    // Three 0.4 s words back to back, span 2.0..3.2 — clean
+    // numbers for proportional assertions.
+    const s = Creator.createWordSession('One two three');
+    const n = Editor.normalizeSession(s);
+    n.lines[0].words[0].start = 2.0; n.lines[0].words[0].end = 2.4;
+    n.lines[0].words[1].start = 2.4; n.lines[0].words[1].end = 2.8;
+    n.lines[0].words[2].start = 2.8; n.lines[0].words[2].end = 3.2;
+    return n;
+}
+
+test('editor: scaleLineEnd stretches every word of the line proportionally', () => {
+    const s = timedSession();
+    // Line 0 spans 1.0..2.0: words [1.0,1.3] [1.35,1.6] [1.65,2.0].
+    const applied = Editor.scaleLineEnd(s, 0, 3.0); // factor 2
+    assert.equal(applied, 3.0);
+    assert.deepEqual(s.lines[0].words.map((w) => [w.start, w.end]),
+        [[1.0, 1.6], [1.7, 2.2], [2.3, 3.0]],
+        'positions and durations all double around the anchored start');
+    assert.equal(s.lines[2].words[0].start, 5.0, 'other lines are untouched');
+});
+
+test('editor: scaleLineEnd shrinks every word proportionally, not just the last', () => {
+    const s = evenLineSession();
+    const applied = Editor.scaleLineEnd(s, 0, 2.6); // factor 0.5
+    assert.equal(applied, 2.6);
+    assert.deepEqual(s.lines[0].words.map((w) => [w.start, w.end]),
+        [[2.0, 2.2], [2.2, 2.4], [2.4, 2.6]],
+        'the first words shrink too — the old wiring only moved the last word\'s end');
+});
+
+test('editor: scaleLineEnd clamps the shrink at the per-word floor', () => {
+    const s = evenLineSession();
+    // Each word is 0.4 s; the floor keeps each at >= 0.15 s,
+    // so the tightest factor is 0.375 and the 1.2 s span can
+    // go no lower than 0.45 s, however far the drag travels.
+    const applied = Editor.scaleLineEnd(s, 0, 2.1);
+    assert.equal(applied, 2.45);
+    assert.deepEqual(s.lines[0].words.map((w) => [w.start, w.end]),
+        [[2.0, 2.15], [2.15, 2.3], [2.3, 2.45]],
+        'every word keeps a grabbable 0.15 s at the floor');
+});
+
+test('editor: scaleLineEnd leaves untimed words untimed and refuses an untimed line', () => {
+    const s = Creator.createWordSession('One two three');
+    const n = Editor.normalizeSession(s);
+    n.lines[0].words[0].start = 2.0; n.lines[0].words[0].end = 2.4;
+    n.lines[0].words[2].start = 2.8; n.lines[0].words[2].end = 3.2;
+    const applied = Editor.scaleLineEnd(n, 0, 4.4); // factor 2 over span 2.0..3.2
+    assert.equal(applied, 4.4);
+    assert.deepEqual(n.lines[0].words.map((w) => [w.start, w.end]),
+        [[2.0, 2.8], [null, null], [3.6, 4.4]],
+        'the timed words scale around the gap; the untimed word stays untimed');
+    const s2 = timedSession();
+    assert.equal(Editor.scaleLineEnd(s2, 1, 9.0), null, 'the untimed count-in line has nothing to scale');
+    assert.equal(s2.lines[1].words[0].start, null);
+});
+
+test('editor: zoomPxPerSec maps the slider percent onto the opening fit zoom', () => {
+    // Bruce, Dec 10, 2026: the zoom bar's left is 100% (the
+    // pxPerSec the editor opens with) and its right is 200%
+    // (exactly twice that) — not the old linear 4..3000 px/s.
+    assert.equal(Editor.ZOOM_MIN_PERCENT, 100);
+    assert.equal(Editor.ZOOM_MAX_PERCENT, 200);
+    assert.equal(Editor.zoomPxPerSec(40, 100), 40, '100% is the fit zoom itself');
+    assert.equal(Editor.zoomPxPerSec(40, 150), 60, 'the midpoint is 1.5x the fit zoom');
+    assert.equal(Editor.zoomPxPerSec(40, 200), 80, '200% is exactly twice the fit zoom');
+    assert.equal(Editor.zoomPxPerSec(40, 400), 80, 'a percent past the right end clamps at 200%');
+    assert.equal(Editor.zoomPxPerSec(40, 20), 40, 'a percent below the left end clamps at 100%');
+    assert.equal(Editor.zoomPxPerSec(0, 150), 0, 'an unusable base yields 0, not NaN');
+    assert.equal(Editor.zoomPxPerSec(40, NaN), 40, 'an unusable percent falls back to 100%');
+});
+
 test('editor: peaksFromSamples reduces to per-bucket min/max', () => {
     const samples = new Float32Array([0, 0.5, -0.5, 1, 0, -1, 0.25, -0.25]);
     const peaks = Editor.peaksFromSamples(samples, 2);

@@ -28,6 +28,10 @@ let peaks = null;
 let waveDuration = 0;
 let viewStart = 0;
 let pxPerSec = 40;
+// The zoom slider speaks percent of the opening fit zoom:
+// basePxPerSec is that fit pxPerSec, captured at load, and
+// 100% on the slider is exactly it (200% is twice it).
+let basePxPerSec = 40;
 let mode = 'words';
 let syncOn = false;
 let lastBackspaceAt = 0;
@@ -511,7 +515,7 @@ $('zoomSlider').addEventListener('input', () => {
     const anchorPx = (anchor - viewStart) * pxPerSec;
     if (anchorPx < 0 || anchorPx > w) anchor = viewStart + visibleSec() / 2;
     const keepPx = Math.min(w, Math.max(0, (anchor - viewStart) * pxPerSec));
-    pxPerSec = parseFloat($('zoomSlider').value);
+    pxPerSec = E.zoomPxPerSec(basePxPerSec, parseFloat($('zoomSlider').value));
     viewStart = Math.max(0, anchor - keepPx / pxPerSec);
     drawWave();
 });
@@ -523,7 +527,8 @@ $('modeSel').onchange = () => { mode = $('modeSel').value; drawWave(); };
 // the front edge, then the back edge). A press inside a block
 // that never travels is still a plain click: select + seek.
 // In Lines mode the start edge moves the whole line, the end
-// edge moves the last word's end.
+// edge scales the whole line (every word proportionally,
+// down to a per-word floor).
 let drag = null;
 let pendingMove = null;
 const MOVE_THRESHOLD_PX = 4;
@@ -630,12 +635,7 @@ $('wave').addEventListener('pointermove', (ev) => {
     const { block, edge } = drag;
     if (mode === 'lines') {
         if (edge === 'start') E.setLineStart(session, block.line, t);
-        else {
-            const line = session.lines[block.line];
-            for (let wi = line.words.length - 1; wi >= 0; wi--) {
-                if (line.words[wi].start !== null) { C.moveWordEdge(session, block.line, wi, 'end', t); break; }
-            }
-        }
+        else E.scaleLineEnd(session, block.line, t);
     } else {
         C.moveWordEdge(session, block.line, block.word, edge, t);
     }
@@ -688,8 +688,9 @@ async function load() {
             peaks = wave.peaks;
             waveDuration = wave.duration || 0;
             if (waveDuration) {
-                pxPerSec = Math.max(4, $('wave').clientWidth / Math.min(waveDuration, 60));
-                $('zoomSlider').value = String(Math.round(pxPerSec));
+                basePxPerSec = Math.max(4, $('wave').clientWidth / Math.min(waveDuration, 60));
+                pxPerSec = basePxPerSec;
+                $('zoomSlider').value = '100';
             }
         } catch (e) { /* blocks still draw without a waveform */ }
         drawWave();
