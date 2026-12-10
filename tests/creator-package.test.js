@@ -156,23 +156,40 @@ function wideRaster(word) {
     return { width, rows };
 }
 
-// Rightmost inked bitmap pixel (tiles start at screen col 1
-// = x 6) within a screen-row band, as a rendered width.
-function lyricExtent(dec, colours, y0, y1) {
-    let max = -1;
+// Ink bounds within a screen-row band, in decoder pixels
+// (the canvas sits at offset x=6, so a rendered width is
+// right - left + 1 and the canvas centre is x=150).
+function bandInk(dec, colours, y0, y1) {
+    let left = -1, right = -1;
     for (let y = y0; y <= y1; y++) {
         for (let x = 0; x < 300; x++) {
-            if (colours.indexOf(dec.pixels[y * 300 + x]) >= 0 && x > max) max = x;
+            if (colours.indexOf(dec.pixels[y * 300 + x]) >= 0) {
+                if (left < 0 || x < left) left = x;
+                if (x > right) right = x;
+            }
         }
     }
-    return max < 0 ? 0 : max - 6 + 1;
+    return left < 0 ? { left: -1, right: -1, width: 0 } : { left, right, width: right - left + 1 };
 }
+function countColourBand(dec, colour, y0, y1) {
+    let n = 0;
+    for (let y = y0; y <= y1; y++) {
+        for (let x = 0; x < 300; x++) if (dec.pixels[y * 300 + x] === colour) n++;
+    }
+    return n;
+}
+// Screen-row band (decoder y range) for display row k:
+// screen tile row FIRST_LINE_ROW + k * LINE_STRIDE_ROWS.
+function rowBand(k) { const y = (2 + 3 * k) * 12; return [y, y + 23]; }
 
-test('package cdg: an over-wide page is squeezed to the safe width, uniformly', () => {
+test('package cdg: an over-wide line wraps at a word boundary, every row centred, nothing squeezed', () => {
     const palette = R.buildPalette({ bgHex: '#000000', titleHex: '#ffffff', logoColours: [] });
     // Line A natural width: 23 chars x 12 + 5 spaces x 10 =
-    // 326. Line B: 9 x 12 + 10 = 118. One page, so ONE scale
-    // (276/326) governs both.
+    // 326 — over the safe width. Wrapping breaks it after
+    // THE (cumulative 256 <= 276; WORST would reach 326), so
+    // row 1 is 256 wide and row 2 is WORST alone (60). Line B
+    // (118) joins the same page as its third row. No page
+    // scale may engage: wrapping, not shrinking, does the fit.
     const lineA = { text: 'BEFORE I LEAD WITH THE WORST', start: 5, end: 7.6, unsung: 7, sung: 10, words: [
         { text: 'BEFORE', start: 5, end: 5.4 }, { text: 'I', start: 5.5, end: 5.7 },
         { text: 'LEAD', start: 5.8, end: 6.2 }, { text: 'WITH', start: 6.3, end: 6.7 },
@@ -181,33 +198,121 @@ test('package cdg: an over-wide page is squeezed to the safe width, uniformly', 
         { text: 'SHORT', start: 8, end: 8.4 }, { text: 'LINE', start: 8.5, end: 8.9 }] };
     const report = {};
     const cdg = R.buildCdg({ lines: [lineA, lineB], durationSec: 12, palette, rasterizeWord: wideRaster, spacePx: 10, report });
-    assert.ok(Math.abs(report.pageScales[0] - R.SAFE_TEXT_PX / 326) < 1e-9, 'the page scale is safe/widest');
+    assert.deepEqual(report.pageScales, [1], 'wrapping fits the page: no squeeze anywhere');
+    assert.deepEqual(report.pageRows, [3], 'the page holds A row 1, A row 2, then B');
     const dec = decodeAt(cdg, 10);
-    const extentA = lyricExtent(dec, [7, 10], 24, 47);
-    assert.ok(extentA <= R.SAFE_TEXT_PX, 'the widest line lands within the safe width, got ' + extentA);
-    assert.ok(extentA >= R.SAFE_TEXT_PX - 6, 'and it fills the safe width rather than vanishing, got ' + extentA);
-    const extentB = lyricExtent(dec, [4, 12], 60, 83);
-    assert.ok(Math.abs(extentB - Math.round(118 * R.SAFE_TEXT_PX / 326)) <= 3,
-        'the shorter line takes the same page scale (uniform size), got ' + extentB);
+    const [a1y0, a1y1] = rowBand(0);
+    const row1 = bandInk(dec, [7, 10], a1y0, a1y1);
+    assert.equal(row1.width, 256, 'row 1 ends at the word boundary before WORST');
+    assert.ok(Math.abs((row1.left + row1.right) / 2 - 150) <= 6, 'row 1 is centred on the canvas');
+    const [a2y0, a2y1] = rowBand(1);
+    const row2 = bandInk(dec, [7, 10], a2y0, a2y1);
+    assert.equal(row2.width, 60, 'row 2 is WORST alone at natural size');
+    assert.ok(Math.abs((row2.left + row2.right) / 2 - 150) <= 6, 'row 2 is centred');
+    const [by0, by1] = rowBand(2);
+    const rowB = bandInk(dec, [4, 12], by0, by1);
+    assert.equal(rowB.width, 118, 'the short line renders at its exact natural width (no page-wide shrink)');
+    assert.ok(Math.abs((rowB.left + rowB.right) / 2 - 150) <= 6, 'the short line is centred too');
 });
 
-test('package cdg: a normal-width page renders unscaled', () => {
+test('package cdg: a normal-width page renders unscaled, centred, on its timing', () => {
     const palette = R.buildPalette({ bgHex: '#000000', titleHex: '#ffffff', logoColours: [] });
     // Natural width: 15 chars x 12 + 2 spaces x 10 = 200,
-    // inside the safe width, so no squeeze may touch it.
+    // inside the safe width: no wrap, no squeeze — only the
+    // centring moves it.
     const line = { text: 'FIFTEEN LETTER GO', start: 3, end: 4.4, unsung: 7, sung: 10, words: [
         { text: 'FIFTEEN', start: 3, end: 3.5 }, { text: 'LETTER', start: 3.6, end: 4.0 },
         { text: 'GO', start: 4.1, end: 4.4 }] };
     const report = {};
     const cdg = R.buildCdg({ lines: [line], durationSec: 8, palette, rasterizeWord: wideRaster, spacePx: 10, report });
     assert.deepEqual(report.pageScales, [1], 'no page is scaled');
+    assert.deepEqual(report.pageRows, [1], 'one line, one row');
+    const [y0, y1] = rowBand(0);
+    const early = decodeAt(cdg, 0.4);
+    assert.equal(bandInk(early, [7, 10], y0, y1).width, 0, 'nothing draws before the page lead-in (timing unchanged)');
     const dec = decodeAt(cdg, 6);
-    assert.equal(lyricExtent(dec, [7, 10], 24, 47), 200, 'the line renders at its exact natural width');
+    const ink = bandInk(dec, [7, 10], y0, y1);
+    assert.equal(ink.width, 200, 'the line renders at its exact natural width');
+    assert.ok(Math.abs((ink.left + ink.right) / 2 - 150) <= 6, 'and it is centred on the canvas');
 });
 
-test('package cdg: an over-wide count-in line is fitted too', () => {
+test('package cdg: pages are packed by rows — a line never splits across pages', () => {
     const palette = R.buildPalette({ bgHex: '#000000', titleHex: '#ffffff', logoColours: [] });
-    // 16 dashes: 16 x 12 + 15 spaces x 10 = 342 natural.
+    // Three lines, each 7 words of 3 chars (36px, gap 10):
+    // six words fit a row (266), the seventh wraps — 2 rows
+    // per line. Two lines fill page 1's 4-row budget; the
+    // third line starts page 2, whole.
+    const mk = (singer, start, tag) => {
+        const words = [];
+        for (let i = 0; i < 7; i++) words.push({ text: tag + i, start: start + i * 0.28, end: start + i * 0.28 + 0.22 });
+        return { text: words.map((w) => w.text).join(' '), start, end: start + 2, unsung: singer[0], sung: singer[1], words };
+    };
+    const l1 = mk([4, 12], 5, 'AA');
+    const l2 = mk([7, 10], 8, 'BB');
+    const l3 = mk([5, 13], 20, 'CC');
+    const report = {};
+    const cdg = R.buildCdg({ lines: [l1, l2, l3], durationSec: 26, palette, rasterizeWord: wideRaster, spacePx: 10, report });
+    assert.deepEqual(report.pageRows, [4, 2], 'page 1 holds two wrapped lines; the third line opens page 2');
+    assert.deepEqual(report.pageScales, [1, 1], 'no page needed the shrink backstop');
+    const mid = decodeAt(cdg, 12);
+    assert.equal(countColour(mid, 5) + countColour(mid, 13), 0, 'the third line is not on page 1');
+    const [r3y0, r3y1] = rowBand(3);
+    assert.ok(bandInk(mid, [7, 10], r3y0, r3y1).width > 0, 'page 1 row 4 is the second line\'s wrapped row (the line was not split)');
+    const late = decodeAt(cdg, 18);
+    assert.ok(countColour(late, 5) > 0, 'the third line appears on page 2 at its lead-in');
+});
+
+test('package cdg: the sweep follows words across wrapped rows', () => {
+    const palette = R.buildPalette({ bgHex: '#000000', titleHex: '#ffffff', logoColours: [] });
+    // One line, 7 words of 3 chars: words 1-6 on row 1,
+    // word 7 alone on row 2. Each word must flip on its own
+    // row, in its own window.
+    const starts = [5.0, 5.4, 5.8, 6.2, 6.6, 7.0, 7.4];
+    const words = starts.map((s, i) => ({ text: 'W' + i + 'X', start: s, end: s + (i === 6 ? 0.4 : 0.3) }));
+    const line = { text: words.map((w) => w.text).join(' '), start: 5, end: 7.8, unsung: 7, sung: 10, words };
+    const report = {};
+    const cdg = R.buildCdg({ lines: [line], durationSec: 10, palette, rasterizeWord: wideRaster, spacePx: 10, report });
+    assert.deepEqual(report.pageRows, [2], 'the line wrapped to two rows on one page');
+    const [r1y0, r1y1] = rowBand(0);
+    const [r2y0, r2y1] = rowBand(1);
+    const before7 = decodeAt(cdg, 7.35);
+    assert.ok(countColourBand(before7, 10, r1y0, r1y1) > 0, 'row 1 words have swept by their windows');
+    assert.equal(countColourBand(before7, 10, r2y0, r2y1), 0, 'the row 2 word has not swept before its window');
+    const after7 = decodeAt(cdg, 7.9);
+    assert.ok(countColourBand(after7, 10, r2y0, r2y1) > 0, 'the row 2 word sweeps in its own window, on its own row');
+});
+
+test('package cdg: the shrink backstop still covers what wrapping cannot fit', () => {
+    const palette = R.buildPalette({ bgHex: '#000000', titleHex: '#ffffff', logoColours: [] });
+    // (a) A single word wider than the safe width (30 chars
+    // x 12 = 360) cannot wrap; it sits alone on its row and
+    // the page scale squeezes the page to fit it.
+    const wide = { text: 'WIDE GO', start: 5, end: 6.4, unsung: 7, sung: 10, words: [
+        { text: 'X'.repeat(30), start: 5, end: 6 }, { text: 'GO', start: 6.1, end: 6.4 }] };
+    const reportA = {};
+    const cdgA = R.buildCdg({ lines: [wide], durationSec: 10, palette, rasterizeWord: wideRaster, spacePx: 10, report: reportA });
+    assert.ok(Math.abs(reportA.pageScales[0] - R.SAFE_TEXT_PX / 360) < 1e-9, 'the wide word sets the backstop scale');
+    const [wy0, wy1] = rowBand(0);
+    const decA = decodeAt(cdgA, 8);
+    const inkA = bandInk(decA, [7, 10], wy0, wy1);
+    assert.ok(inkA.width <= R.SAFE_TEXT_PX && inkA.width >= R.SAFE_TEXT_PX - 6, 'the squeezed row fits the safe width, got ' + inkA.width);
+    // (b) A line that would wrap past the 4-row budget (33
+    // short words: 8 per row = 5 rows) is kept whole on one
+    // row and scaled to the legibility floor.
+    const words = [];
+    for (let i = 0; i < 33; i++) words.push({ text: 'AB', start: 3 + i * 0.2, end: 3 + i * 0.2 + 0.15 });
+    const longLine = { text: words.map((w) => w.text).join(' '), start: 3, end: 9.6, unsung: 7, sung: 10, words };
+    const reportB = {};
+    R.buildCdg({ lines: [longLine], durationSec: 12, palette, rasterizeWord: wideRaster, spacePx: 10, report: reportB });
+    assert.deepEqual(reportB.pageRows, [1], 'the over-budget line stays whole on one row');
+    assert.deepEqual(reportB.pageScales, [R.MIN_PAGE_SCALE], 'and the backstop scale is the floor');
+});
+
+test('package cdg: an over-wide count-in line wraps too', () => {
+    const palette = R.buildPalette({ bgHex: '#000000', titleHex: '#ffffff', logoColours: [] });
+    // 16 dashes: 13 fit a row (13 x 12 + 12 x 10 = 276), the
+    // remaining 3 wrap to a second row; the sung line takes
+    // the page's third row. No scaling anywhere.
     const session = { lines: [
         { text: '- - - - - - - - - - - - - - - -', singer: 'both', words: [] },
         { text: 'Hello world', singer: 'both', words: [
@@ -216,11 +321,34 @@ test('package cdg: an over-wide count-in line is fitted too', () => {
     const lines = R.sessionToRenderLines(session, 12);
     const report = {};
     const cdg = R.buildCdg({ lines, durationSec: 12, palette, rasterizeWord: wideRaster, spacePx: 10, report });
-    assert.ok(Math.abs(report.pageScales[0] - R.SAFE_TEXT_PX / 342) < 1e-9, 'the count-in sets the page scale');
+    assert.deepEqual(report.pageScales, [1], 'the count-in wrapped: no squeeze');
+    assert.deepEqual(report.pageRows, [3], 'two count-in rows plus the sung line');
     const dec = decodeAt(cdg, 3);
-    const extent = lyricExtent(dec, [7, 10], 24, 47);
-    assert.ok(extent <= R.SAFE_TEXT_PX && extent >= R.SAFE_TEXT_PX - 6,
-        'the count-in lands within the safe width, got ' + extent);
+    const [c1y0, c1y1] = rowBand(0);
+    const first = bandInk(dec, [7, 10], c1y0, c1y1);
+    assert.equal(first.width, R.SAFE_TEXT_PX, 'the first count-in row fills the safe width exactly');
+    const [c2y0, c2y1] = rowBand(1);
+    assert.equal(bandInk(dec, [7, 10], c2y0, c2y1).width, 56, 'the remaining dashes wrapped to the second row');
+});
+
+test('renderer metrics: the editor line guide derives from the safe width and the measured character width', () => {
+    // Piece 2's derivation, pinned at its home in the
+    // renderer: the default lyric rasterizer measures 8px
+    // per character, the layout's word gap costs one more
+    // cell, so a line of N characters (words joined by
+    // single spaces) renders N x 8 px wide and
+    // floor(276 / 8) = 34 characters fit the CDG at 100%.
+    assert.equal(R.measureAvgCharPx(R.defaultRasterizeWord), 8, 'the default rasterizer measures 8px per character');
+    assert.equal(R.AVG_CHAR_PX, 8, 'the module-level measurement matches');
+    assert.equal(R.LINE_CHAR_LIMIT, Math.floor(R.SAFE_TEXT_PX / R.AVG_CHAR_PX), 'the limit is safe width / character width');
+    assert.equal(R.LINE_CHAR_LIMIT, 34, 'the guide is 34 characters');
+    const atLimit = R.layoutLine([{ text: 'A'.repeat(R.LINE_CHAR_LIMIT) }], R.defaultRasterizeWord, 8);
+    assert.ok(atLimit.width <= R.SAFE_TEXT_PX, 'a line at the limit fits at natural size');
+    const overLimit = R.layoutLine([{ text: 'A'.repeat(R.LINE_CHAR_LIMIT + 1) }], R.defaultRasterizeWord, 8);
+    assert.ok(overLimit.width > R.SAFE_TEXT_PX, 'limit + 1 character overflows');
+    const spaced = R.layoutLine(['AAAA', 'BBBB', 'CCCC', 'DDDD', 'EEEE', 'FFFF', 'GGGG'].map((text) => ({ text })), R.defaultRasterizeWord, 8);
+    assert.equal(spaced.width, 34 * 8, 'a 34-character line with spaces costs one cell per space, as derived');
+    assert.ok(spaced.width <= R.SAFE_TEXT_PX, 'and fits');
 });
 
 test('package card validation: colours checked, placement clamped', () => {
@@ -262,6 +390,7 @@ test('package build: zip holds the pair, record is honest, registration runs', a
     assert.equal(out.package.renderedBy, 'server', 'no posted bytes: the headless render path');
     assert.equal(out.package.render.titleCardIncluded, true, 'the render report records the included card');
     assert.ok(Array.isArray(out.package.render.pageScales), 'the render report records the page scales');
+    assert.deepEqual(out.package.render.pageRows, [3], 'the render report records the per-page row counts (count-in + two lines, one page)');
     assert.deepEqual(out.package.registration, { ok: true, venueId: 'v1' });
     assert.equal(calls.length, 1, 'the bridge registered exactly once');
     assert.equal(calls[0].track.fileName, 'Custom - Dean Summerwind - Parked By The Lake.zip');

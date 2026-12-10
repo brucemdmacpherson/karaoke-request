@@ -59,6 +59,12 @@
     .lineRow.selected { background: #23232e; }
     .lineRow.playing { outline: 1px solid #facc15; }
     .lineRow .ltime { font-variant-numeric: tabular-nums; color: #fff; cursor: pointer; background: #16a34a; border: 0; border-radius: 6px; padding: 2px 7px; font-weight: 700; }
+    /* Over-limit flag (v0.8.8): only lines past the CDG
+       character guide carry it, stating the overage. A guide,
+       never a block — the compiled CDG wraps the line
+       regardless; the flag exists so Bruce can split the
+       line himself and choose the break. */
+    .lineRow .lchars { font-variant-numeric: tabular-nums; color: #fff; background: #dc2626; border-radius: 6px; padding: 2px 7px; font-weight: 700; font-size: 12px; white-space: nowrap; }
     .lineRow .ltext { cursor: pointer; }
     .lineTools { display: none; gap: 6px; margin-top: 6px; flex-wrap: wrap; }
     .lineRow:hover .lineTools, .lineRow.selected .lineTools { display: flex; }
@@ -158,6 +164,7 @@
 </main>
 <script src="creator-lib.js"></script>
 <script src="editor-lib.js"></script>
+<script src="cdgrender-lib.js"></script>
 <script src="editor.js"></script>
 </body>
 </html>
