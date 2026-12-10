@@ -400,6 +400,13 @@
                 if (stamped) {
                     start = dashes[0].start;
                     end = dashes[dashes.length - 1].end || dashes[dashes.length - 1].start + 1;
+                    // Per-dash end fallback, same as sung words
+                    // below (v0.8.12, review 1.4): a stamped dash
+                    // with a missing or degenerate end was
+                    // silently skipped by the sweep loop.
+                    dashes = dashes.map(function (w) {
+                        return { text: w.text, start: w.start, end: (typeof w.end === 'number' && w.end > w.start) ? w.end : w.start + 0.4 };
+                    });
                 } else {
                     var next = null;
                     for (var j = li + 1; j < src.length; j++) {
@@ -649,7 +656,14 @@
                             prev.line.start - g.drawSeconds - DRAW_AHEAD_MARGIN_S);
                     }
                 }
-                g.drawAt = Math.round(drawAt * 100) / 100;
+                // Quantize UP to an exact packet slot
+                // (v0.8.12, review 1.3): rounding to 10 ms
+                // could round DOWN by up to 5 ms (~1.5
+                // packets), into the previous group's burst,
+                // silently breaking the serialisation floor
+                // above. Slot-exact arithmetic keeps the
+                // schedule the packer actually emits.
+                g.drawAt = Math.ceil(drawAt * PACKETS_PER_SECOND) / PACKETS_PER_SECOND;
             });
             page.showAt = groups[0].drawAt;
 
@@ -717,14 +731,22 @@
         events.sort(function (a, b) { return (a.t - b.t) || (a.seq - b.seq); });
         var lastEnd = pages.length ? pages[pages.length - 1].lines[pages[pages.length - 1].lines.length - 1].end : 0;
         var totalPackets = Math.ceil(Math.max(input.durationSec || 0, lastEnd + 0.5) * PACKETS_PER_SECOND);
-        var out = new Uint8Array(Math.max(totalPackets, events.length) * PACKET_BYTES);
+        // Pre-size for serialisation overflow too (v0.8.12,
+        // review 1.5): bursts pushed past their timestamps can
+        // carry the final index beyond the duration estimate,
+        // and the buffer used to grow one packet (one full copy)
+        // at a time from there. Size for the last event's slot
+        // plus every event serialising behind it, and grow
+        // geometrically as a backstop.
+        var lastEventSlot = events.length ? Math.round(events[events.length - 1].t * PACKETS_PER_SECOND) : 0;
+        var out = new Uint8Array(Math.max(totalPackets, events.length, lastEventSlot + events.length) * PACKET_BYTES);
         var lastIdx = -1;
         events.forEach(function (ev) {
             var idx = Math.round(ev.t * PACKETS_PER_SECOND);
             if (idx <= lastIdx) idx = lastIdx + 1;
             lastIdx = idx;
             if ((idx + 1) * PACKET_BYTES > out.length) {
-                var bigger = new Uint8Array((idx + 1) * PACKET_BYTES);
+                var bigger = new Uint8Array(Math.max((idx + 1) * 2, out.length * 2 / PACKET_BYTES) * PACKET_BYTES);
                 bigger.set(out);
                 out = bigger;
             }

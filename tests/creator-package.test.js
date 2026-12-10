@@ -866,3 +866,30 @@ test('package cdg: odd-width word sweeps every pixel column including the last',
     assert.equal(countColour(dec, 7), 0, 'no unsung pixel column left behind on an odd-width word');
     assert.ok(countColour(dec, 10) > 0, 'word swept to sung colour');
 });
+
+test('package cdg: group draw times quantize UP to exact packet slots (review 1.3)', () => {
+    const palette = R.buildPalette({ bgHex: '#000000', titleHex: '#ffffff', logoColours: [] });
+    // Line start 10.001 -> raw drawAt = 10.001 - 2.5 = 7.501,
+    // which is NOT a packet slot (7.501 * 300 = 2250.3). The
+    // old 10 ms rounding put the preset at slot 2250 (7.5s),
+    // up to 5 ms before the scheduled time and potentially
+    // inside a previous burst; slot-exact ceiling puts it at
+    // slot 2251.
+    const lines = [{ text: 'HI', start: 10.001, end: 11, unsung: 7, sung: 10, words: [{ text: 'HI', start: 10.001, end: 11 }] }];
+    const cdg = R.buildCdg({ lines, durationSec: 12, palette });
+    const slots = packetSlots(cdg);
+    const presets = presetSlots(slots);
+    assert.equal(presets[1], 2251, 'page preset lands on the ceiling packet slot, not rounded down');
+});
+
+test('package session: stamped count-in dash with a missing end gets the standard fallback (review 1.4)', () => {
+    const session = { lines: [
+        { text: '- - -', singer: 'both', words: [
+            { text: '-', start: 2, end: 2.5 }, { text: '-', start: 2.5, end: null }, { text: '-', start: 3, end: 3.5 }] },
+        { text: 'Hello', singer: 'both', words: [{ text: 'Hello', start: 5, end: 6 }] }
+    ] };
+    const lines = R.sessionToRenderLines(session, 8);
+    assert.equal(lines[0].countIn, true);
+    assert.equal(lines[0].words[1].end, 2.9, 'missing dash end falls back to start + 0.4 instead of being skipped by the sweep');
+    assert.equal(lines[0].words[0].end, 2.5, 'a well-formed dash end is untouched');
+});
