@@ -13,11 +13,20 @@
        the timeline as green lyric blocks over a purple
        waveform. Same palette as the landing and title card
        pages. */
+    html, body { height: 100%; }
     body { font-family: system-ui, -apple-system, sans-serif; margin: 0; background: #0a0a0f; color: #f4f4f5; }
-    main { max-width: 1180px; margin: 0 auto; padding: 18px 14px 48px; }
+    /* One-window layout (v0.8.1, the reference arrangement
+       Bruce approved): the page is a full-viewport flex column
+       and never scrolls — toolbar across the top, a middle band
+       with the line list nested left and the preview right, and
+       a full-width bottom strip with the transport row directly
+       above the waveform timeline and minimap. The middle band
+       takes whatever height is left; the line list is the only
+       region that scrolls, inside its own panel. */
+    main { height: 100vh; height: 100dvh; box-sizing: border-box; display: flex; flex-direction: column; gap: 12px; padding: 10px 12px; }
     h1 { font-size: 20px; margin: 0; }
     a { color: #a78bfa; }
-    .card { background: #17171f; border: 1px solid #2a2a35; border-radius: 12px; padding: 12px; margin-bottom: 12px; }
+    .card { background: #17171f; border: 1px solid #2a2a35; border-radius: 12px; padding: 12px; }
     button { background: #26262e; color: #f4f4f5; border: 1px solid #3f3f46; border-radius: 8px; padding: 7px 12px; font-weight: 600; font-size: 13px; cursor: pointer; }
     button.secondary { background: #26262e; }
     button.purple { background: #7c3aed; border-color: #7c3aed; color: #fff; }
@@ -39,12 +48,13 @@
        scheme can separate the word spans. A gap is layout
        space, not text, and survives. 0.3em at the 30px preview
        size is about the width of a space. */
-    #preview { min-height: 64px; display: flex; flex-wrap: wrap; column-gap: 0.3em; align-items: center; justify-content: center; text-align: center;
+    #preview { flex: 1; min-height: 64px; display: flex; flex-wrap: wrap; column-gap: 0.3em; align-items: center; justify-content: center; text-align: center;
         font-size: 30px; font-weight: 700; line-height: 1.35; background: #000; border-radius: 10px; padding: 14px; }
     #preview .w { transition: color .05s linear; }
     #preview .marker { font-size: 34px; padding: 0 6px; }
-    .layout { display: flex; gap: 12px; align-items: flex-start; }
-    #lineList { width: 400px; max-width: 44vw; max-height: 560px; overflow-y: auto; }
+    .layout { display: flex; gap: 12px; flex: 1; min-height: 0; }
+    .col { display: flex; flex-direction: column; }
+    #lineList { width: 400px; max-width: 44vw; flex: 1; min-height: 0; overflow-y: auto; }
     .lineRow { padding: 7px 8px; border-bottom: 1px solid #2a2a35; border-radius: 6px; }
     .lineRow.selected { background: #23232e; }
     .lineRow.playing { outline: 1px solid #facc15; }
@@ -65,10 +75,12 @@
 <body>
 <main>
     <div class="row" style="justify-content:space-between">
-        <h1>🎤 Sync Editor</h1>
+        <div class="row">
+            <h1>🎤 Sync Editor</h1>
+            <div id="jobName" class="muted"></div>
+        </div>
         <a href="./">← Back to jobs</a>
     </div>
-    <div id="jobName" class="muted" style="margin:4px 0 12px"></div>
     <div id="loadError" class="error"></div>
 
     <div class="card">
@@ -79,12 +91,6 @@
             <button id="undoBtn" class="secondary">Undo</button>
             <button id="redoBtn" class="secondary">Redo</button>
             <button id="restoreBtn" class="secondary">Restore AI Sync</button>
-            <span style="border-left:1px solid #3f3f46;height:22px"></span>
-            <span class="muted">Shift All</span>
-            <button id="shiftDownBtn" class="blue">−100 ms</button>
-            <button id="shiftUpBtn" class="blue">+100 ms</button>
-            <input id="shiftMs" type="number" step="10" value="100" style="width:84px" title="Shift amount in milliseconds">
-            <button id="shiftApplyBtn" class="secondary">Apply shift</button>
             <span style="border-left:1px solid #3f3f46;height:22px"></span>
             <button id="saveBtn" class="green">Save</button>
             <a id="downloadBtn" href="#"><button class="secondary" type="button">Download Lyrics</button></a>
@@ -97,49 +103,50 @@
     </div>
 
     <div class="layout">
-        <div class="card" style="padding:6px">
+        <div class="card col" style="padding:6px">
             <div id="lineList"></div>
         </div>
-        <div class="grow">
-            <div class="card">
-                <div id="preview"><span class="muted">Press play; the current line renders here.</span></div>
-            </div>
-            <div class="card">
-                <div class="row">
-                    <button id="playBtn">▶ Play</button>
-                    <span id="timeLabel" class="muted" style="font-variant-numeric:tabular-nums">0:00.0 / 0:00.0</span>
-                    <input id="scrubBar" type="range" min="0" max="1000" value="0" step="1" style="flex:1;min-width:140px" title="Scrub playback: click or drag to move through the song">
-                    <span class="muted">Speed</span>
-                    <select id="rateSel">
-                        <option value="1">1×</option>
-                        <option value="0.9">0.9×</option>
-                        <option value="0.8">0.8×</option>
-                        <option value="0.7">0.7×</option>
-                        <option value="0.6">0.6×</option>
-                        <option value="0.5">0.5×</option>
-                    </select>
-                    <span id="stemWrap" class="row hidden">
-                        <span class="muted">Stems</span>
-                        <select id="stemSel">
-                            <option value="instrumental">Instrumental only</option>
-                            <option value="vocals">Vocals only</option>
-                            <option value="both">Both</option>
-                        </select>
-                    </span>
-                    <span class="muted">Timeline</span>
-                    <select id="modeSel">
-                        <option value="words">Words</option>
-                        <option value="lines">Lines</option>
-                    </select>
-                </div>
-            </div>
+        <div class="card col grow">
+            <div id="preview"><span class="muted">Press play; the current line renders here.</span></div>
         </div>
     </div>
 
     <div class="card">
         <div class="row">
+            <button id="playBtn">▶ Play</button>
+            <span id="timeLabel" class="muted" style="font-variant-numeric:tabular-nums">0:00.0 / 0:00.0</span>
+            <input id="scrubBar" type="range" min="0" max="1000" value="0" step="1" style="flex:1;min-width:140px" title="Scrub playback: click or drag to move through the song">
+            <span class="muted">Speed</span>
+            <select id="rateSel">
+                <option value="1">1×</option>
+                <option value="0.9">0.9×</option>
+                <option value="0.8">0.8×</option>
+                <option value="0.7">0.7×</option>
+                <option value="0.6">0.6×</option>
+                <option value="0.5">0.5×</option>
+            </select>
+            <span id="stemWrap" class="row hidden">
+                <span class="muted">Stems</span>
+                <select id="stemSel">
+                    <option value="instrumental">Instrumental only</option>
+                    <option value="vocals">Vocals only</option>
+                    <option value="both">Both</option>
+                </select>
+            </span>
+            <span class="muted">Timeline</span>
+            <select id="modeSel">
+                <option value="words">Words</option>
+                <option value="lines">Lines</option>
+            </select>
+            <span style="border-left:1px solid #3f3f46;height:22px"></span>
+            <span class="muted">Shift All</span>
+            <button id="shiftDownBtn" class="blue">−100 ms</button>
+            <button id="shiftUpBtn" class="blue">+100 ms</button>
+            <input id="shiftMs" type="number" step="10" value="100" style="width:84px" title="Shift amount in milliseconds">
+            <button id="shiftApplyBtn" class="secondary">Apply shift</button>
+            <span style="border-left:1px solid #3f3f46;height:22px"></span>
             <span class="muted">Zoom</span>
-            <input id="zoomSlider" type="range" min="4" max="3000" value="40" style="flex:1">
+            <input id="zoomSlider" type="range" min="4" max="3000" value="40" style="flex:0 1 220px;min-width:110px">
         </div>
         <canvas id="wave" style="margin-top:8px"></canvas>
         <canvas id="minimap"></canvas>

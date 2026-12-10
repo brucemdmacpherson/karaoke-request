@@ -16,6 +16,12 @@ const Creator = require('../creator-service/lib/creator.js');
 const { createCreatorServer } = require('../creator-service/server.js');
 
 function timedSession() {
+    // The fixture passes through normalizeSession, so since
+    // v0.8.1 its lyric text is ALL CAPS (the caps convention);
+    // text assertions below expect the capped form. In-memory
+    // edit operations (editLineText, addLineBelow) do not
+    // re-normalize — caps are applied at session builds and
+    // saves — so text typed through them keeps its case here.
     const s = Creator.createWordSession('First line here\n- - -\nSecond line');
     s.lines[0].words[0].start = 1.0; s.lines[0].words[0].end = 1.3;
     s.lines[0].words[1].start = 1.35; s.lines[0].words[1].end = 1.6;
@@ -129,8 +135,8 @@ test('editor: applyCountInDefaults stamps an untimed count-in line and leaves ti
 test('editor: line edits split, set start, edit text, add and delete', () => {
     const s = timedSession();
     assert.equal(Editor.splitLine(s, 0, 2), 1);
-    assert.equal(s.lines[0].text, 'First line');
-    assert.equal(s.lines[1].text, 'here');
+    assert.equal(s.lines[0].text, 'FIRST LINE');
+    assert.equal(s.lines[1].text, 'HERE');
     assert.equal(s.lines[1].words[0].start, 1.65);
     Editor.setLineStart(s, 1, 3.5);
     assert.equal(s.lines[1].words[0].start, 3.5);
@@ -141,7 +147,7 @@ test('editor: line edits split, set start, edit text, add and delete', () => {
     assert.equal(s.lines[added].text, 'Brand new');
     assert.equal(s.lines[added].words[0].start, null);
     assert.equal(Editor.deleteLine(s, added), true);
-    assert.equal(s.lines[1].text, 'here');
+    assert.equal(s.lines[1].text, 'HERE');
     Editor.clearTimings(s, 1);
     assert.equal(s.lines[0].words[0].start, 1.0);
     assert.equal(Editor.lineTiming(s, 1), null);
@@ -203,7 +209,7 @@ test('editor: blocksForSession emits word blocks and line blocks, skipping untim
     Editor.applyCountInDefaults(s);
     const words = Editor.blocksForSession(s, 'words');
     assert.equal(words.length, 8); // 3 + 3 count-in dashes + 2
-    assert.equal(words[0].text, 'First');
+    assert.equal(words[0].text, 'FIRST');
     const lines = Editor.blocksForSession(s, 'lines');
     assert.equal(lines.length, 3);
     assert.deepEqual([lines[1].start, lines[1].end, lines[1].countIn], [2, 5, true]);
@@ -364,7 +370,7 @@ test('editor endpoints: saving timings persists tags and timings and never touch
     Editor.setSingerTag(edited, 0, 'singer1');
     const saved = await call(base, 'PUT', '/api/jobs/' + job.id + '/timings', { session: edited }, cookie);
     assert.equal(saved.status, 200);
-    assert.match(saved.json.lrc, /<00:01\.50>First/);
+    assert.match(saved.json.lrc, /<00:01\.50>FIRST/);
     const after = store.get(job.id);
     assert.equal(after.timings.lines[0].words[0].start, 1.5);
     assert.equal(after.timings.lines[0].singer, 'singer1');
@@ -374,7 +380,7 @@ test('editor endpoints: saving timings persists tags and timings and never touch
     const lrc = await call(base, 'GET', '/api/jobs/' + job.id + '/lyrics.lrc', undefined, cookie);
     assert.equal(lrc.status, 200);
     assert.match(lrc.headers.get('content-disposition'), /attachment; filename="A - T\.lrc"/);
-    assert.match(lrc.text, /\[00:01\.50\]<00:01\.50>First/);
+    assert.match(lrc.text, /\[00:01\.50\]<00:01\.50>FIRST/);
 });
 
 test('editor endpoints: waveform is 404 without audio and returns peaks with ffmpeg present', async (t) => {

@@ -60,6 +60,34 @@ test('the editor canvas and preview use the reference colour scheme', () => {
     assert.ok(!EDITOR_JS.includes('#475569'), 'the old slate waveform colour is gone');
 });
 
+test('the Sync Editor is one window (v0.8.1): full-viewport column, list scrolls internally, transport strip above the timeline', () => {
+    // Bruce, Dec 9, 2026: "it's a lot of scrolling up and down
+    // with the player... notice the layout here....no scrolling
+    // needed, everything fits on the window." Pin the
+    // arrangement in the shipped source: main is a 100dvh flex
+    // column (the page itself never scrolls), the middle band
+    // flexes to the leftover height, the line list is the only
+    // internally scrolling region, and the transport row (Play,
+    // scrub, speed, Timeline toggle, Shift All, zoom) sits in
+    // the bottom strip directly above the waveform.
+    const mainRule = EDITOR_HTML.match(/main\s*\{([^}]*)\}/);
+    assert.ok(mainRule, 'the main rule exists');
+    assert.ok(/height:\s*100dvh/.test(mainRule[1]), 'main fills the viewport height');
+    assert.ok(/display:\s*flex/.test(mainRule[1]) && /flex-direction:\s*column/.test(mainRule[1]), 'main is a flex column');
+    assert.ok(!EDITOR_HTML.includes('max-width: 1180px'), 'the old centred, page-scrolling column is gone');
+    const layoutRule = EDITOR_HTML.match(/\.layout\s*\{([^}]*)\}/);
+    assert.ok(layoutRule && /flex:\s*1/.test(layoutRule[1]) && /min-height:\s*0/.test(layoutRule[1]), 'the middle band takes the leftover height');
+    const listRule = EDITOR_HTML.match(/#lineList\s*\{([^}]*)\}/);
+    assert.ok(listRule && /overflow-y:\s*auto/.test(listRule[1]), 'the line list scrolls inside its own panel');
+    assert.ok(!EDITOR_HTML.includes('max-height: 560px'), 'the fixed list height cap is gone');
+    const preview = EDITOR_HTML.indexOf('id="preview"');
+    for (const id of ['playBtn', 'scrubBar', 'rateSel', 'modeSel', 'shiftDownBtn', 'shiftUpBtn', 'zoomSlider']) {
+        const at = EDITOR_HTML.indexOf('id="' + id + '"');
+        assert.ok(at > preview, id + ' sits in the bottom strip under the preview band');
+        assert.ok(at < EDITOR_HTML.indexOf('id="wave"'), id + ' sits above the waveform timeline');
+    }
+});
+
 test('the extraction progress bar survived the restyle, in studio green', () => {
     assert.ok(INDEX.includes('id="jobProgressFill"'), 'progress fill still exists');
     assert.ok(INDEX.includes('background:#22c55e'), 'progress fill is green now');

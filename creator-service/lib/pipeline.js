@@ -500,8 +500,8 @@ class Pipeline {
             const q = new URLSearchParams({ artist_name: artist || '', track_name: title || '' });
             const res = await fetch('https://lrclib.net/api/search?' + q.toString(), { headers: ua });
             if (res.ok) {
-                const out = Creator.parseLrclibLyrics(await res.json());
-                if (out && out.lyrics) return { lyrics: out.lyrics, source: 'lrclib' };
+                const text = Creator.parseLrclibLyrics(await res.json());
+                if (text) return { lyrics: Creator.uppercaseLyrics(text), source: 'lrclib' };
             }
         } catch (e) { /* fall through */ }
         try {
@@ -509,7 +509,7 @@ class Pipeline {
             const res = await fetch('https://api.lyrics.ovh/v1/' + encodeURIComponent(artist) + '/' + encodeURIComponent(title), { headers: ua });
             if (res.ok) {
                 const data = await res.json();
-                if (data && data.lyrics && Creator.lyricsUsable(data.lyrics)) return { lyrics: String(data.lyrics).trim(), source: 'lyrics.ovh' };
+                if (data && data.lyrics && Creator.lyricsUsable(data.lyrics)) return { lyrics: Creator.uppercaseLyrics(String(data.lyrics).trim()), source: 'lyrics.ovh' };
             }
         } catch (e) { /* fall through */ }
         return { lyrics: null, source: null, tried };
