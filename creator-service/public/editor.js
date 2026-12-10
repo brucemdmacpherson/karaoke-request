@@ -107,11 +107,16 @@ function renderPreview() {
     line.words.forEach((word, wi) => {
         const span = document.createElement('span');
         span.className = 'w';
-        // The space rides INSIDE the span: #preview is a flex
-        // row, and flex layout drops whitespace-only text
-        // nodes between items, which used to glue the words
-        // together ("I'velearnedtoslamonthebrake").
-        span.textContent = word.text + (wi < line.words.length - 1 ? ' ' : '');
+        // The space between words is NOT text at all: #preview
+        // is a flex row, and flex layout eats whitespace both
+        // between items (whitespace-only text nodes are
+        // dropped) and inside them (a trailing space inside a
+        // flex item is trimmed — the v0.7.1 in-span space
+        // failed live for exactly that reason). The separation
+        // is the flex container's column-gap (editor.html),
+        // which is layout space, not text, so there is no
+        // whitespace for flex to collapse.
+        span.textContent = word.text;
         span.style.color = wi < currentWord ? '#22c55e' : wi === currentWord ? '#facc15' : pair.unswept;
         if (sel.line === li && sel.word === wi) span.style.textDecoration = 'underline';
         box.appendChild(span);
@@ -276,6 +281,21 @@ function setPlaying(play) {
 
 $('playBtn').onclick = () => setPlaying(master.paused);
 
+// The transport scrub bar (Bruce, Dec 9, 2026): a dedicated
+// playback scrubber up by Play, independent of the timeline
+// and minimap mover bars. It shows whole-song progress;
+// clicking or dragging it seeks the audio (and the playhead
+// follows in the tick loop). While the user is dragging it,
+// the tick loop must not fight the thumb, so a scrubbing
+// flag gates the per-frame value write.
+let scrubbing = false;
+$('scrubBar').addEventListener('pointerdown', () => { scrubbing = true; });
+window.addEventListener('pointerup', () => { scrubbing = false; });
+$('scrubBar').addEventListener('input', () => {
+    const dur = duration();
+    if (dur > 0) seek((parseFloat($('scrubBar').value) / 1000) * dur);
+});
+
 function setRate(rate) {
     instAudio.playbackRate = rate;
     vocAudio.playbackRate = rate;
@@ -373,13 +393,16 @@ function drawWave() {
     const t = master.currentTime || 0;
     ctx.clearRect(0, 0, w, h);
     const xFor = (sec) => (sec - viewStart) * pxPerSec;
-    const blocks = E.blocksForSession(session, mode);
+    const blocks = E.displayBlocksForSession(session, mode, dur);
     const bandY = 6, bandH = h - 12;
     for (const block of blocks) {
         const x1 = xFor(block.start), x2 = Math.max(x1 + 6, xFor(Math.max(block.end, block.start + 0.05)));
         if (x2 < 0 || x1 > w) continue;
         ctx.fillStyle = blockColour(block, t);
-        ctx.globalAlpha = block.countIn ? 0.4 : 0.75;
+        // Placeholder blocks (untimed words spread across
+        // their line's estimated window) draw faintest: they
+        // are estimates to correct, not timings.
+        ctx.globalAlpha = block.placeholder ? 0.3 : block.countIn ? 0.4 : 0.75;
         ctx.fillRect(x1, bandY, x2 - x1, bandH);
         ctx.globalAlpha = 1;
         const selected = sel.line === block.line && (mode === 'lines' || sel.word === block.word);
@@ -433,7 +456,7 @@ function drawMinimap() {
     // green blocks over it, white window outline and playhead.
     ctx.fillStyle = 'rgba(124,58,237,0.35)';
     ctx.fillRect(0, 0, w, h);
-    for (const block of E.blocksForSession(session, mode)) {
+    for (const block of E.displayBlocksForSession(session, mode, dur)) {
         ctx.fillStyle = blockColour(block, t);
         ctx.fillRect(xFor(block.start), h * 0.25, Math.max(2, xFor(block.end) - xFor(block.start)), h * 0.5);
     }
@@ -444,12 +467,32 @@ function drawMinimap() {
     ctx.beginPath(); ctx.moveTo(px, 0); ctx.lineTo(px, h); ctx.stroke();
 }
 
-$('minimap').addEventListener('pointerdown', (ev) => {
+// The minimap click seeks the AUDIO to the clicked song
+// position and centres the window on it; dragging scrubs.
+// It used to move only the view window: the audio never
+// moved, and the tick loop then snapped the window back to
+// the playhead, so every click into the bar appeared to
+// restart the song from wherever the audio sat — usually
+// the top (Bruce, Dec 9, 2026: "every time I click into
+// the word/line mover bar, the song restarts").
+let minimapScrub = false;
+function minimapSeek(ev) {
     const rect = $('minimap').getBoundingClientRect();
-    const frac = (ev.clientX - rect.left) / rect.width;
-    viewStart = Math.max(0, Math.min(duration() - visibleSec(), frac * duration() - visibleSec() / 2));
+    const frac = Math.max(0, Math.min(1, (ev.clientX - rect.left) / rect.width));
+    const dur = duration();
+    if (!dur) return;
+    const t = frac * dur;
+    seek(t);
+    viewStart = Math.max(0, Math.min(Math.max(0, dur - visibleSec()), t - visibleSec() / 2));
     drawWave();
+}
+$('minimap').addEventListener('pointerdown', (ev) => {
+    minimapScrub = true;
+    $('minimap').setPointerCapture(ev.pointerId);
+    minimapSeek(ev);
 });
+$('minimap').addEventListener('pointermove', (ev) => { if (minimapScrub) minimapSeek(ev); });
+$('minimap').addEventListener('pointerup', () => { minimapScrub = false; });
 
 $('zoomSlider').addEventListener('input', () => {
     // Zoom around the selected line's start when there is a
@@ -488,7 +531,7 @@ $('wave').addEventListener('pointerdown', (ev) => {
     const GRAB_PX = 8;
     const rect = $('wave').getBoundingClientRect();
     const clickX = ev.clientX - rect.left;
-    const blocks = E.blocksForSession(session, mode);
+    const blocks = E.displayBlocksForSession(session, mode, duration());
     let hit = null, hitDist = Infinity, insideHit = null;
     for (const block of blocks) {
         const x1 = (block.start - viewStart) * pxPerSec;
@@ -503,6 +546,15 @@ $('wave').addEventListener('pointerdown', (ev) => {
     if (hit) {
         sel = { line: hit.block.line, word: hit.block.word };
         if (hit.edge) {
+            // Grabbing a PLACEHOLDER block's edge makes it
+            // real: stamp the word with the placeholder's
+            // span first, so the edge move below has a timing
+            // to move (moveWordEdge refuses untimed words).
+            if (hit.block.placeholder) {
+                const w = session.lines[hit.block.line].words[hit.block.word];
+                if (w && w.start === null) { w.start = hit.block.start; w.end = hit.block.end; }
+                hit.block.placeholder = false;
+            }
             drag = hit;
             $('wave').setPointerCapture(ev.pointerId);
             return;
@@ -580,6 +632,8 @@ async function load() {
 function tick() {
     const t = master.currentTime || 0;
     $('timeLabel').textContent = fmt(t) + ' / ' + fmt(duration());
+    const dur = duration();
+    if (!scrubbing && dur > 0) $('scrubBar').value = String(Math.max(0, Math.min(1000, Math.round(1000 * t / dur))));
     if (hasStems && !master.paused && Math.abs(vocAudio.currentTime - t) > 0.2) vocAudio.currentTime = t;
     if (t < viewStart || t > viewStart + visibleSec()) {
         if (!master.paused) viewStart = Math.max(0, t - 1);

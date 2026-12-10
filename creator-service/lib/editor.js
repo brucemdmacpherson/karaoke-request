@@ -77,16 +77,27 @@
     // A lyric line of only dashes ("- - - -") is a count-in line
     // (spec, Dec 9 2026): excluded from alignment upstream, and
     // rendered as markers lighting in sequence across its
-    // window. Each "-" token is one marker.
+    // window. One pip per "-" CHARACTER (Bruce's rule, Dec 9
+    // 2026: "make 1 pip equal to '-' not '----'"): "-" is one
+    // marker, "----" is four, "---- ----" is eight, however the
+    // dashes are grouped into words.
     function isCountInLine(text) {
         var s = String(text || '');
         return s.indexOf('-') >= 0 && /^[\s-]*$/.test(s);
     }
 
+    function countDashChars(s) {
+        return String(s || '').split('-').length - 1;
+    }
+
     function dashCount(line) {
         if (!line) return 0;
-        if (Array.isArray(line.words) && line.words.length) return line.words.length;
-        return String(line.text || '').split(/\s+/).filter(function (w) { return w === '-'; }).length;
+        var fromText = countDashChars(line.text);
+        if (fromText > 0) return fromText;
+        if (Array.isArray(line.words) && line.words.length) {
+            return line.words.reduce(function (sum, w) { return sum + countDashChars(w && w.text); }, 0);
+        }
+        return 0;
     }
 
     // --- Session shape -------------------------------------------
@@ -179,8 +190,13 @@
     }
 
     // Stamp an untimed count-in line with its default window:
-    // each dash word gets its equal share as start/end. Timed
-    // count-in lines are left alone (the editor owns them).
+    // the window is shared out by dash CHARACTER, so a word of
+    // "----" covers four pips' worth of the window and the
+    // stamped shares line up with the markers countInMarkers
+    // lights. (Words with no dash in them — impossible on a
+    // normalized count-in line, whose text is only dashes —
+    // fall back to an equal per-word share.) Timed count-in
+    // lines are left alone (the editor owns them).
     function applyCountInDefaults(session, durationSec) {
         var changed = 0;
         session.lines.forEach(function (line, li) {
@@ -188,11 +204,23 @@
             if (lineTiming(session, li)) return;
             var win = countInWindow(session, li, durationSec);
             if (!win || !line.words.length) return;
-            var share = (win.end - win.start) / line.words.length;
-            line.words.forEach(function (word, wi) {
-                word.start = roundCentis(win.start + share * wi);
-                word.end = roundCentis(win.start + share * (wi + 1));
-            });
+            var span = win.end - win.start;
+            var perWord = line.words.map(function (w) { return countDashChars(w && w.text); });
+            var total = perWord.reduce(function (a, b) { return a + b; }, 0);
+            if (total <= 0 || total !== dashCount(line)) {
+                var share = span / line.words.length;
+                line.words.forEach(function (word, wi) {
+                    word.start = roundCentis(win.start + share * wi);
+                    word.end = roundCentis(win.start + share * (wi + 1));
+                });
+            } else {
+                var before = 0;
+                line.words.forEach(function (word, wi) {
+                    word.start = roundCentis(win.start + span * (before / total));
+                    before += perWord[wi];
+                    word.end = roundCentis(win.start + span * (before / total));
+                });
+            }
             changed++;
         });
         return changed;
@@ -423,6 +451,199 @@
         return blocks.sort(function (a, b) { return a.start - b.start; });
     }
 
+    // --- Display blocks (Words mode placeholders) ------------------
+    // blocksForSession only emits blocks for TIMED words, so in
+    // a real draft — where the extraction or the aligner timed
+    // some words and left the rest — Words mode showed a line
+    // as just its first word (Bruce, Dec 9, 2026: "it really is
+    // only displaying the first word... there is definitely
+    // something broken there"). displayBlocksForSession is the
+    // page's view of the same timeline: every word of every
+    // line is represented. Untimed words get PLACEHOLDER blocks
+    // (placeholder: true) distributed across the line's window —
+    // the span between the timed words around them, extended
+    // out to the neighbouring lines' edges — and dragging a
+    // placeholder's edge stamps the real timing (the page
+    // stamps the word from the block, then the normal edge
+    // move applies). Lines mode delegates to blocksForSession
+    // unchanged: a line block already stands for the whole
+    // line, timed or not (untimed lines still draw nothing
+    // there, as before).
+    var PLACEHOLDER_SEC_PER_WORD = 0.35;
+
+    // The window a line's untimed words spread across: the
+    // line's own timed span when it has one, extended to the
+    // previous line's end / next line's start; for a wholly
+    // untimed line, its share of the gap between the timed
+    // lines around it (runs of untimed lines split the gap in
+    // proportion to their word counts), or an estimated span
+    // at the song's edges. Null when nothing can be estimated
+    // (no timed line anywhere and no song duration).
+    function estimateLineWindows(session, durationSec) {
+        var lines = (session && session.lines) || [];
+        var timings = lines.map(function (line, li) { return lineTiming(session, li); });
+        var dur = typeof durationSec === 'number' && durationSec > 0 ? durationSec : null;
+        var windows = lines.map(function () { return null; });
+        var timedIdx = [];
+        timings.forEach(function (t, li) { if (t) timedIdx.push(li); });
+        if (!timedIdx.length) {
+            if (dur === null) return windows;
+            var totalWords = lines.reduce(function (sum, l) { return sum + Math.max(1, l.words.length); }, 0);
+            var at = 0;
+            lines.forEach(function (line, li) {
+                var span = dur * (Math.max(1, line.words.length) / totalWords);
+                windows[li] = { start: roundCentis(at), end: roundCentis(at + span) };
+                at += span;
+            });
+            return windows;
+        }
+        lines.forEach(function (line, li) {
+            if (!timings[li]) return;
+            var prevEnd = null, nextStart = null;
+            for (var j = li - 1; j >= 0; j--) if (timings[j]) { prevEnd = timings[j].end; break; }
+            for (var k = li + 1; k < lines.length; k++) if (timings[k]) { nextStart = timings[k].start; break; }
+            var start = timings[li].start, end = timings[li].end;
+            // Untimed words before the first timed word may
+            // reach back to the previous line's end; untimed
+            // words after the last timed word may reach the
+            // next line's start.
+            windows[li] = {
+                start: start, end: end,
+                leadFrom: prevEnd !== null && prevEnd < start ? prevEnd : null,
+                trailTo: nextStart !== null && nextStart > end ? nextStart : null
+            };
+        });
+        // Wholly untimed lines: walk the runs between timed
+        // anchors and split each gap by word count.
+        var li2 = 0;
+        while (li2 < lines.length) {
+            if (timings[li2]) { li2++; continue; }
+            var runStart = li2;
+            while (li2 < lines.length && !timings[li2]) li2++;
+            var runEnd = li2 - 1; // inclusive
+            var gapStart = null, gapEnd = null;
+            for (var b = runStart - 1; b >= 0; b--) if (timings[b]) { gapStart = timings[b].end; break; }
+            for (var a = runEnd + 1; a < lines.length; a++) if (timings[a]) { gapEnd = timings[a].start; break; }
+            var runWords = 0;
+            for (var r = runStart; r <= runEnd; r++) runWords += Math.max(1, lines[r].words.length);
+            if (gapStart !== null && gapEnd !== null && gapEnd > gapStart) {
+                var pos = gapStart;
+                for (var r2 = runStart; r2 <= runEnd; r2++) {
+                    var span2 = (gapEnd - gapStart) * (Math.max(1, lines[r2].words.length) / runWords);
+                    windows[r2] = { start: roundCentis(pos), end: roundCentis(pos + span2) };
+                    pos += span2;
+                }
+            } else if (gapStart !== null) {
+                var pos2 = gapStart;
+                for (var r3 = runStart; r3 <= runEnd; r3++) {
+                    var span3 = Math.max(1, lines[r3].words.length) * PLACEHOLDER_SEC_PER_WORD;
+                    var end3 = dur !== null ? Math.min(dur, pos2 + span3) : pos2 + span3;
+                    windows[r3] = { start: roundCentis(pos2), end: roundCentis(Math.max(pos2, end3)) };
+                    pos2 += span3;
+                }
+            } else if (gapEnd !== null) {
+                var pos3 = gapEnd;
+                for (var r4 = runEnd; r4 >= runStart; r4--) {
+                    var span4 = Math.max(1, lines[r4].words.length) * PLACEHOLDER_SEC_PER_WORD;
+                    var start4 = Math.max(0, pos3 - span4);
+                    windows[r4] = { start: roundCentis(start4), end: roundCentis(pos3) };
+                    pos3 = start4;
+                }
+            }
+        }
+        return windows;
+    }
+
+    // Distribute one line's words across its window: timed
+    // words keep their real blocks; each run of untimed words
+    // splits the gap it sits in (before the first timed word:
+    // from leadFrom or an estimate back from the first start;
+    // between timed words: the gap between them; after the
+    // last: out to trailTo or an estimate forward).
+    function displayWordBlocks(session, line, li, win) {
+        var out = [];
+        var words = line.words || [];
+        if (!words.length) return out;
+        var timed = [];
+        words.forEach(function (w, wi) { if (w.start !== null && w.start !== undefined) timed.push(wi); });
+        var singer = singerTagOf(line);
+        var countIn = isCountInLine(line.text);
+        function pushBlock(wi, start, end, placeholder) {
+            out.push({
+                kind: 'word', line: li, word: wi, text: words[wi].text,
+                start: roundCentis(start), end: roundCentis(Math.max(end, start)),
+                singer: singer, countIn: countIn, placeholder: !!placeholder
+            });
+        }
+        function spread(from, to, idxs) {
+            if (!idxs.length || !(to > from)) return;
+            var share = (to - from) / idxs.length;
+            idxs.forEach(function (wi, k) { pushBlock(wi, from + share * k, from + share * (k + 1), true); });
+        }
+        if (!timed.length) {
+            if (win) spread(win.start, win.end, words.map(function (w, wi) { return wi; }));
+            return out;
+        }
+        // Leading untimed words.
+        var first = timed[0];
+        if (first > 0) {
+            var leadIdx = [];
+            for (var i = 0; i < first; i++) leadIdx.push(i);
+            var firstStart = words[first].start;
+            var avg = avgTimedWordSpan(words, timed);
+            var leadFrom = win && win.leadFrom !== null && win.leadFrom !== undefined
+                ? win.leadFrom
+                : Math.max(0, firstStart - leadIdx.length * avg);
+            spread(leadFrom, firstStart, leadIdx);
+        }
+        // Timed words and the gaps between them.
+        timed.forEach(function (wi, k) {
+            var w = words[wi];
+            pushBlock(wi, w.start, w.end !== null && w.end !== undefined ? w.end : w.start, false);
+            var nextWi = timed[k + 1];
+            if (nextWi !== undefined && nextWi > wi + 1) {
+                var gapIdx = [];
+                for (var g = wi + 1; g < nextWi; g++) gapIdx.push(g);
+                var gapFrom = w.end !== null && w.end !== undefined ? w.end : w.start;
+                spread(gapFrom, words[nextWi].start, gapIdx);
+            }
+        });
+        // Trailing untimed words.
+        var last = timed[timed.length - 1];
+        if (last < words.length - 1) {
+            var trailIdx = [];
+            for (var j = last + 1; j < words.length; j++) trailIdx.push(j);
+            var lastWord = words[last];
+            var trailFrom = lastWord.end !== null && lastWord.end !== undefined ? lastWord.end : lastWord.start;
+            var avg2 = avgTimedWordSpan(words, timed);
+            var trailTo = win && win.trailTo !== null && win.trailTo !== undefined
+                ? win.trailTo
+                : trailFrom + trailIdx.length * avg2;
+            spread(trailFrom, trailTo, trailIdx);
+        }
+        return out;
+    }
+
+    function avgTimedWordSpan(words, timedIdx) {
+        var spans = [];
+        timedIdx.forEach(function (wi) {
+            var w = words[wi];
+            if (w.end !== null && w.end !== undefined && w.end > w.start) spans.push(w.end - w.start);
+        });
+        if (!spans.length) return PLACEHOLDER_SEC_PER_WORD;
+        return spans.reduce(function (a, b) { return a + b; }, 0) / spans.length;
+    }
+
+    function displayBlocksForSession(session, mode, durationSec) {
+        if (mode === 'lines') return blocksForSession(session, mode);
+        var windows = estimateLineWindows(session, durationSec);
+        var blocks = [];
+        ((session && session.lines) || []).forEach(function (line, li) {
+            displayWordBlocks(session, line, li, windows[li]).forEach(function (b) { blocks.push(b); });
+        });
+        return blocks.sort(function (a, b) { return a.start - b.start; });
+    }
+
     // --- Undo / redo -------------------------------------------------
     // Snapshot history for the editor: commit() after every
     // mutation, undo()/redo() return the session to apply (a
@@ -493,6 +714,8 @@
         addLineBelow: addLineBelow,
         peaksFromSamples: peaksFromSamples,
         blocksForSession: blocksForSession,
+        displayBlocksForSession: displayBlocksForSession,
+        estimateLineWindows: estimateLineWindows,
         EditHistory: EditHistory
     };
 });

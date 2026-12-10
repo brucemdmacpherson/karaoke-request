@@ -4,10 +4,15 @@
 // preview bug from his screenshot: the big line rendered as
 // "I'velearnedtoslamonthebrake" — #preview is a flex row and
 // flex layout drops the whitespace-only text nodes that used
-// to separate the word spans. The model half (birth span in
-// setLineStart) is covered in tests/creator-editor.test.js;
-// this file pins the page half statically, in the style of
-// tests/no-native-dialogs.test.js. Run with: npm test
+// to separate the word spans (and, it turned out live, also
+// trims a space carried inside a span: the v0.8.0 separation
+// is a flex column-gap instead). Plus the mover-bar round:
+// the minimap click that never sought the audio, and the
+// dedicated transport scrub bar. The model half (birth span
+// in setLineStart, placeholder display blocks) is covered in
+// tests/creator-editor.test.js; this file pins the page half
+// statically, in the style of tests/no-native-dialogs.test.js.
+// Run with: npm test
 'use strict';
 const test = require('node:test');
 const assert = require('node:assert');
@@ -39,8 +44,40 @@ test('the birth span lives in the model, guarded against stomping real ends', ()
     assert.ok(LIB.includes('timing.end - timing.start > SLIVER_SEC'), 'a line with a real end is left alone');
 });
 
-test('preview words carry their space inside the span (flex drops bare text nodes)', () => {
-    assert.ok(EDITOR_JS.includes("span.textContent = word.text + (wi < line.words.length - 1 ? ' ' : '');"), 'the space rides inside the word span');
+test('preview words are separated by flex column-gap, not by any text space', () => {
+    // Pin the MECHANISM in the stylesheet, not a JS string:
+    // flex layout drops whitespace-only text nodes between
+    // items (v0.7.0's failure) AND trims trailing whitespace
+    // inside an item (v0.7.1's in-span space, which failed
+    // live the same way). A column-gap is layout space, not
+    // text, so there is no whitespace for flex to collapse.
+    const m = EDITOR_HTML.match(/#preview\s*\{([^}]*)\}/);
+    assert.ok(m, 'the #preview rule exists');
+    assert.ok(/column-gap:\s*0\.3em/.test(m[1]), '#preview separates its word items with a real column-gap');
+    assert.ok(/display:\s*flex/.test(m[1]), 'the preview is still the flex row the gap applies to');
+    assert.ok(EDITOR_JS.includes('span.textContent = word.text;'), 'word spans carry the bare word text');
+    assert.ok(!EDITOR_JS.includes("word.text + (wi < line.words.length - 1 ? ' ' : '')"), 'the failed in-span space is gone');
     assert.ok(!EDITOR_JS.includes("createTextNode(' ')"), 'no whitespace-only text nodes are appended between words');
-    assert.ok(EDITOR_HTML.includes('flex-wrap: wrap'), 'the preview wraps long lines between words');
+    assert.ok(EDITOR_HTML.includes('flex-wrap: wrap'), 'the preview still wraps long lines between words');
+});
+
+test('the minimap click seeks the audio, not just the window', () => {
+    // The old handler only moved viewStart; the audio never
+    // moved and the tick loop snapped the window back to the
+    // playhead, which read as "the song restarts" on every
+    // click. Pin that the click path computes a song time
+    // from the click fraction and SEEKS it.
+    const body = EDITOR_JS.slice(EDITOR_JS.indexOf('function minimapSeek'), EDITOR_JS.indexOf("$('minimap').addEventListener('pointermove'"));
+    assert.ok(body.includes('const t = frac * dur;'), 'the click fraction becomes a song time');
+    assert.ok(body.includes('seek(t);'), 'the minimap click seeks the audio to the clicked position');
+    assert.ok(body.includes('viewStart'), 'the window still centres on the click');
+    assert.ok(!EDITOR_JS.includes('frac * duration() - visibleSec() / 2'), 'the old window-only minimap math is gone');
+});
+
+test('a dedicated transport scrub bar sits by Play and seeks on input', () => {
+    assert.ok(EDITOR_HTML.includes('id="scrubBar"'), 'the scrub bar is in the transport row');
+    assert.ok(EDITOR_HTML.indexOf('id="scrubBar"') > EDITOR_HTML.indexOf('id="playBtn"'), 'the scrub bar sits beside the Play button');
+    assert.ok(EDITOR_JS.includes("$('scrubBar').addEventListener('input'"), 'scrubbing seeks on input');
+    assert.ok(EDITOR_JS.includes("seek((parseFloat($('scrubBar').value) / 1000) * dur);"), 'the scrub position maps to a song time and seeks it');
+    assert.ok(EDITOR_JS.includes('if (!scrubbing && dur > 0)'), 'the tick loop does not fight the thumb while scrubbing');
 });

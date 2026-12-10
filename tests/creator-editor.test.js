@@ -209,6 +209,75 @@ test('editor: blocksForSession emits word blocks and line blocks, skipping untim
     assert.deepEqual([lines[1].start, lines[1].end, lines[1].countIn], [2, 5, true]);
 });
 
+test('editor: dashCount counts dash characters, not words (1 pip = "-")', () => {
+    // Bruce's rule, Dec 9, 2026: 'make 1 pip equal to "-" not
+    // "----"'. However the dashes are grouped into words, the
+    // pip count is the character count.
+    assert.equal(Editor.dashCount({ text: '-', words: [{ text: '-' }] }), 1);
+    assert.equal(Editor.dashCount({ text: '----', words: [{ text: '----' }] }), 4);
+    assert.equal(Editor.dashCount({ text: '---- ----', words: [{ text: '----' }, { text: '----' }] }), 8);
+    assert.equal(Editor.dashCount({ text: '- - - -', words: [{ text: '-' }, { text: '-' }, { text: '-' }, { text: '-' }] }), 4);
+    assert.equal(Editor.dashCount({ text: '-- --', words: [{ text: '--' }, { text: '--' }] }), 4);
+    assert.equal(Editor.dashCount(null), 0);
+});
+
+test('editor: a "----" count-in line lights four pips across its window', () => {
+    const s = Creator.createWordSession('First line\n----\nSecond line');
+    const n = Editor.normalizeSession(s);
+    n.lines[0].words[0].start = 0; n.lines[0].words[0].end = 2;
+    n.lines[2].words[0].start = 6; n.lines[2].words[0].end = 7;
+    const markers = Editor.countInMarkers(n, 1);
+    assert.deepEqual(markers.map((m) => m.at), [2, 3, 4, 5]);
+    // And its default stamp covers the whole window with the
+    // single four-dash word (four pips' worth), not a quarter.
+    Editor.applyCountInDefaults(n);
+    assert.deepEqual(n.lines[1].words.map((w) => [w.start, w.end]), [[2, 6]]);
+});
+
+test('editor: displayBlocksForSession represents every word; untimed words are placeholders in the line window', () => {
+    const s = Creator.createWordSession('Alpha one two\nBravo three four five\nCharlie six');
+    const n = Editor.normalizeSession(s);
+    // Line 0: only the first word is timed (the classic
+    // extraction-draft shape that showed just one block).
+    n.lines[0].words[0].start = 10; n.lines[0].words[0].end = 10.4;
+    // Line 1: wholly untimed. Line 2: timed.
+    n.lines[2].words[0].start = 20; n.lines[2].words[0].end = 20.5;
+    n.lines[2].words[1].start = 20.6; n.lines[2].words[1].end = 21;
+    const blocks = Editor.displayBlocksForSession(n, 'words', 30);
+    assert.equal(blocks.length, 9, 'every word of every line has a block');
+    const byLine = (li) => blocks.filter((b) => b.line === li);
+    // The timed word keeps its real block; the rest of line 0
+    // are placeholders spread after it, before line 2 starts.
+    assert.equal(byLine(0)[0].placeholder, false);
+    assert.deepEqual([byLine(0)[0].start, byLine(0)[0].end], [10, 10.4]);
+    assert.ok(byLine(0).slice(1).every((b) => b.placeholder === true));
+    assert.ok(byLine(0)[1].start >= 10.4 && byLine(0)[2].end <= 20);
+    // The wholly untimed line's placeholders fill the gap
+    // between the timed lines around it, in order.
+    const l1 = byLine(1);
+    assert.ok(l1.every((b) => b.placeholder === true));
+    assert.ok(l1[0].start >= 10.4 && l1[l1.length - 1].end <= 20);
+    for (let i = 1; i < l1.length; i++) assert.ok(l1[i].start >= l1[i - 1].start);
+    // Timed words are never placeholders.
+    assert.ok(byLine(2).every((b) => b.placeholder === false));
+    // blocksForSession itself is unchanged: timed words only.
+    assert.equal(Editor.blocksForSession(n, 'words').length, 3);
+    // Lines mode delegates unchanged.
+    assert.deepEqual(Editor.displayBlocksForSession(n, 'lines', 30), Editor.blocksForSession(n, 'lines'));
+});
+
+test('editor: displayBlocksForSession spreads a fully untimed session across the song duration', () => {
+    const s = Editor.normalizeSession(Creator.createWordSession('One two\nThree four'));
+    const blocks = Editor.displayBlocksForSession(s, 'words', 40);
+    assert.equal(blocks.length, 4);
+    assert.ok(blocks.every((b) => b.placeholder === true));
+    assert.equal(blocks[0].start, 0);
+    assert.ok(blocks[blocks.length - 1].end <= 40);
+    // With no duration and no timed line there is nothing to
+    // estimate from: no blocks, honestly.
+    assert.equal(Editor.displayBlocksForSession(s, 'words').length, 0);
+});
+
 // --- Endpoints -------------------------------------------------------
 function listen(server) {
     return new Promise((resolve) => server.listen(0, '127.0.0.1', () => resolve(server.address().port)));
