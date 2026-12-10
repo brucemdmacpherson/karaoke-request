@@ -4,7 +4,8 @@ Start with the latest Buddy review for release findings and recommendations. The
 
 | File | What it is | Read it if you are |
 |---|---|---|
-| [v3.9.67-buddy-handoff.md](v3.9.67-buddy-handoff.md) | Paste-ready fix order and acceptance checks for Buddy and Muse. | Picking up the review findings. |
+| [status-2026-12-10.md](status-2026-12-10.md) | Which review findings are fixed on current main, what is still open, whether the public site is ready, and the security roadmap. Includes paste-ready next steps. | Starting a session, or deciding what to build next. Read this before the older reviews. |
+| [v3.9.67-buddy-handoff.md](v3.9.67-buddy-handoff.md) | Paste-ready fix order and acceptance checks for Buddy and Muse. Those items shipped in v3.9.69. | Tracing that review. Do not treat it as open work. |
 | [v3.9.67-buddy-review.md](v3.9.67-buddy-review.md) | Review of v3.9.61–v3.9.67 with priorities and verification for Buddy. | Preparing the next release or rehearsing a show. |
 | [v3.9.60-buddy-review.md](v3.9.60-buddy-review.md) | Review of history, track loading, filler transitions and the two track pickers. | Checking regressions from the previous review. |
 | [v3.9.56-buddy-review.md](v3.9.56-buddy-review.md) | Review of the browser player through v3.9.56. | Tracing earlier player and history findings. |
@@ -12,7 +13,8 @@ Start with the latest Buddy review for release findings and recommendations. The
 | [audit-review.md](audit-review.md) | A second look at `AUDIT.md`: which claims hold, which need correcting, and what the audit missed. | Anyone who will keep `AUDIT.md` current. |
 | [search-improvements.md](search-improvements.md) | Song search: what to improve without an LLM, the LLM evaluation, and an implementation plan. The prototype is [search-prototype.js](search-prototype.js). | Anyone deciding on search or the LLM idea. |
 | [cleanup-plan.md](cleanup-plan.md) | Decisions to make first, then the MoSCoW plan in phases, a working agreement, and the open questions. | Whoever sets the order of work. |
-| [v3.9-review.md](v3.9-review.md) | Follow-up review of v3.7 to v3.9.6 (the browser karaoke player): what is good, a confirmed `database.xml` write-back bug with the fix, the Spotify terms question, and which first-review items are still open. | Buddy, before using the browser player at a paying show. |
+| [v3.9-review.md](v3.9-review.md) | Follow-up review of v3.7 to v3.9.6 (the browser karaoke player): what is good, a confirmed `database.xml` write-back bug with the fix, the Spotify terms question, and which first-review items were open on that date. The "still open" table is stale; see the status check. | Tracing that review. |
+| [creator-v0.8.11-review.md](creator-v0.8.11-review.md) | End-to-end review of the standalone Creator at v0.8.11. The findings were fixed in v0.8.12. | Tracing that review. Do not treat it as open work. |
 | [docker.md](docker.md) | How the Docker setup is built, why each decision was made, what it means for data and security, and its known limits. | Anyone who wants to run the app without installing it on the host. |
 
 Related files outside this folder:
@@ -53,3 +55,4 @@ Several people and AI tools work on this project, and they do not share a memory
 | 2026-12-03 | Ken | Claude Code | Claude Sonnet 5.5 | Added docker.md describing the first Docker setup and its design decisions. |
 | 2026-12-06 | unattended | Codex | GPT-6 | Indexed the Buddy release reviews and added v3.9.67 findings and deployment notes. |
 | 2026-12-06 | unattended | Codex | GPT-6 | Indexed the paste-ready implementation handoff for Buddy and Muse. |
+| 2026-12-10 | kenmac | Grok Build | Grok 4.7 | Indexed the status check. Marked the closed reviews so they are not picked up as open work. |

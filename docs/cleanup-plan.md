@@ -150,3 +150,9 @@ Optional. Not needed to fix the Must items. Suggested as a Phase 4 item, with th
 3. Do item 1.4 (the routing fix). It is the one bug a singer can trigger by accident.
 4. Do item 1.5 (remove the owner password from `.env`).
 5. Schedule a backup test (item 2.2) before anything else changes on the live machine.
+
+## Status check (2026-12-10)
+
+`2026-12-10 | kenmac | Grok Build | Grok 4.7 | Pointed this plan at the close-out. The phase tables above are the original plan and are left as written.`
+
+Later releases closed plan items 1.1 (tests), 1.2 (lockfile), and 1.3 (nodemailer 10.x). Item 1.4 (unknown venue still falls through to the owner) is still open. The current order of work, including the public-website security roadmap, is [status-2026-12-10.md](status-2026-12-10.md). Do not treat the "Suggested first week" list above as the current queue.
