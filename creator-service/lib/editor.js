@@ -454,6 +454,30 @@
         return applied ? applied.end : roundCentis(newEnd);
     }
 
+    // The zoom control is a PERCENTAGE of the opening fit
+    // zoom (Bruce, Dec 10, 2026: "the zoom bar is WAY too
+    // variable. The left should be 100%, and the right of
+    // the bar should be maybe 200%"). 100% is the pxPerSec
+    // the editor opens with for the loaded job — the track
+    // fitted to about a 60 s window — and 200% is exactly
+    // twice that, the deepest the bar goes. The old slider
+    // was the raw pxPerSec on a linear 4..3000 scale, so
+    // the whole useful editing band sat crushed in its
+    // first sliver and the rest of the travel was
+    // magnification nobody needs. A percent outside
+    // [100, 200] clamps to the nearer end; an unusable base
+    // yields 0 rather than a NaN zoom.
+    var ZOOM_MIN_PERCENT = 100;
+    var ZOOM_MAX_PERCENT = 200;
+    function zoomPxPerSec(basePxPerSec, percent) {
+        var base = Number(basePxPerSec);
+        if (!isFinite(base) || base <= 0) return 0;
+        var pct = Number(percent);
+        if (!isFinite(pct)) pct = ZOOM_MIN_PERCENT;
+        pct = Math.min(ZOOM_MAX_PERCENT, Math.max(ZOOM_MIN_PERCENT, pct));
+        return base * pct / 100;
+    }
+
     // Split a line at word index atWord (the second half starts
     // at that word): two lines, timings and the singer tag carry
     // over. Returns the new line's index, or -1 when the split
@@ -819,6 +843,9 @@
         setLineStart: setLineStart,
         scaleLineEnd: scaleLineEnd,
         MIN_WORD_SCALE_SEC: MIN_WORD_SCALE_SEC,
+        zoomPxPerSec: zoomPxPerSec,
+        ZOOM_MIN_PERCENT: ZOOM_MIN_PERCENT,
+        ZOOM_MAX_PERCENT: ZOOM_MAX_PERCENT,
         splitLine: splitLine,
         editLineText: editLineText,
         deleteLine: deleteLine,

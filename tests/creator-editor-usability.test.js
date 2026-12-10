@@ -24,9 +24,19 @@ const EDITOR_HTML = fs.readFileSync(path.join(PUB, 'editor.html'), 'utf8');
 const EDITOR_JS = fs.readFileSync(path.join(PUB, 'editor.js'), 'utf8');
 const LIB = fs.readFileSync(path.join(__dirname, '..', 'creator-service', 'lib', 'editor.js'), 'utf8');
 
-test('the zoom goes an order of magnitude deeper than before', () => {
-    assert.ok(EDITOR_HTML.includes('id="zoomSlider" type="range" min="4" max="3000"'), 'zoom slider max is 3000 px/s');
-    assert.ok(!EDITOR_HTML.includes('max="300"'), 'the old 300 px/s ceiling is gone');
+test('the zoom slider is a percentage of the opening fit zoom, 100% to 200%', () => {
+    // Bruce, Dec 10, 2026: the old slider was the raw
+    // pxPerSec on a linear 4..3000 scale — "the zoom bar is
+    // WAY too variable. The left should be 100%, and the
+    // right of the bar should be maybe 200%." The model half
+    // (the percent -> pxPerSec mapping) is covered in
+    // tests/creator-editor.test.js; this pins the page half.
+    assert.ok(EDITOR_HTML.includes('id="zoomSlider" type="range" min="100" max="200" value="100"'), 'the slider runs 100% to 200% and starts at 100%');
+    assert.ok(!EDITOR_HTML.includes('max="3000"'), 'the 3000 px/s ceiling is gone');
+    assert.ok(!EDITOR_JS.includes('pxPerSec = parseFloat($(\'zoomSlider\').value)'), 'the slider value is no longer used as a raw pxPerSec');
+    assert.ok(EDITOR_JS.includes('pxPerSec = E.zoomPxPerSec(basePxPerSec, parseFloat($(\'zoomSlider\').value))'), 'the slider percent maps through the model helper');
+    assert.ok(EDITOR_JS.includes('basePxPerSec = Math.max(4, $(\'wave\').clientWidth / Math.min(waveDuration, 60))'), 'load captures the fit zoom as the 100% base');
+    assert.ok(EDITOR_JS.includes("$('zoomSlider').value = '100';"), 'load sets the slider to 100%');
     assert.ok(EDITOR_JS.includes('selTiming.start'), 'zoom anchors on the selected line');
     assert.ok(EDITOR_JS.includes('anchor - keepPx / pxPerSec'), 'the anchor keeps its on-screen pixel while zooming');
 });

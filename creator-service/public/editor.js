@@ -28,6 +28,10 @@ let peaks = null;
 let waveDuration = 0;
 let viewStart = 0;
 let pxPerSec = 40;
+// The zoom slider speaks percent of the opening fit zoom:
+// basePxPerSec is that fit pxPerSec, captured at load, and
+// 100% on the slider is exactly it (200% is twice it).
+let basePxPerSec = 40;
 let mode = 'words';
 let syncOn = false;
 let lastBackspaceAt = 0;
@@ -511,7 +515,7 @@ $('zoomSlider').addEventListener('input', () => {
     const anchorPx = (anchor - viewStart) * pxPerSec;
     if (anchorPx < 0 || anchorPx > w) anchor = viewStart + visibleSec() / 2;
     const keepPx = Math.min(w, Math.max(0, (anchor - viewStart) * pxPerSec));
-    pxPerSec = parseFloat($('zoomSlider').value);
+    pxPerSec = E.zoomPxPerSec(basePxPerSec, parseFloat($('zoomSlider').value));
     viewStart = Math.max(0, anchor - keepPx / pxPerSec);
     drawWave();
 });
@@ -684,8 +688,9 @@ async function load() {
             peaks = wave.peaks;
             waveDuration = wave.duration || 0;
             if (waveDuration) {
-                pxPerSec = Math.max(4, $('wave').clientWidth / Math.min(waveDuration, 60));
-                $('zoomSlider').value = String(Math.round(pxPerSec));
+                basePxPerSec = Math.max(4, $('wave').clientWidth / Math.min(waveDuration, 60));
+                pxPerSec = basePxPerSec;
+                $('zoomSlider').value = '100';
             }
         } catch (e) { /* blocks still draw without a waveform */ }
         drawWave();
