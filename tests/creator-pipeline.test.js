@@ -533,3 +533,28 @@ test('mode 2 sameSource: audio re-source refreshes the link, unlink clears the f
     assert.equal(fresh.mode2.timing, null);
     assert.equal(fresh.files.timingSource, false, 'unlinking clears files.timingSource');
 });
+
+test('multipart: a truncated body is rejected and its partial file removed (review 3.5)', async () => {
+    const { Readable } = require('node:stream');
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'creator-mp-'));
+    const boundary = 'TESTBOUNDARY';
+    // No closing boundary: the stream just stops mid-file.
+    const body = Buffer.from(
+        '--' + boundary + '\r\nContent-Disposition: form-data; name="file"; filename="a.mp3"\r\n\r\n' +
+        'x'.repeat(500));
+    const req = Readable.from([body]);
+    req.headers = { 'content-type': 'multipart/form-data; boundary=' + boundary };
+    await assert.rejects(() => parseMultipart(req, root), /Truncated multipart body/);
+    await new Promise(r => setTimeout(r, 50));
+    assert.deepEqual(fs.readdirSync(root).filter(f => f.startsWith('upload-')), [], 'the partial upload file is cleaned up');
+});
+
+test('multipart: an oversize header block is rejected (review 3.5)', async () => {
+    const { Readable } = require('node:stream');
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'creator-mp-'));
+    const boundary = 'TESTBOUNDARY';
+    const body = Buffer.from('--' + boundary + '\r\nX-Pad: ' + 'y'.repeat(20 * 1024));
+    const req = Readable.from([body]);
+    req.headers = { 'content-type': 'multipart/form-data; boundary=' + boundary };
+    await assert.rejects(() => parseMultipart(req, root), /headers are too large/);
+});

@@ -28,6 +28,7 @@ const Creator = require('./lib/creator.js');
 const Editor = require('./lib/editor.js');
 const { Packager } = require('./lib/package.js');
 const { spawn } = require('node:child_process');
+const stream = require('node:stream');
 
 const SERVICE_DIR = __dirname;
 const pkg = JSON.parse(fs.readFileSync(path.join(SERVICE_DIR, 'package.json'), 'utf8'));
@@ -47,6 +48,36 @@ function createCreatorServer(config) {
     });
     const sessions = new Map(); // token -> { username, expiresAt }
     const SESSION_MS = 12 * 60 * 60 * 1000;
+    // Expired sessions are pruned on a timer, not only when
+    // a stale cookie happens to be presented (v0.8.12,
+    // review 3.3).
+    const sessionPrune = setInterval(() => {
+        const now = Date.now();
+        for (const [token, s] of sessions) if (s.expiresAt < now) sessions.delete(token);
+    }, 10 * 60 * 1000);
+    if (sessionPrune.unref) sessionPrune.unref();
+    // Login throttling (review 3.3): /api/login is public
+    // (behind nginx at /creator/), so failed attempts per
+    // client IP are windowed; past the cap the route answers
+    // 429 until the window drains. A successful login clears
+    // the client's slate.
+    const loginFailures = new Map(); // ip -> [failure timestamps]
+    const LOGIN_WINDOW_MS = 10 * 60 * 1000;
+    const LOGIN_MAX_FAILURES = 10;
+    function loginClientIp(req) {
+        return String(req.headers['x-real-ip'] || req.socket.remoteAddress || 'unknown');
+    }
+    function loginThrottled(ip) {
+        const now = Date.now();
+        const recent = (loginFailures.get(ip) || []).filter((t) => now - t < LOGIN_WINDOW_MS);
+        loginFailures.set(ip, recent);
+        return recent.length >= LOGIN_MAX_FAILURES;
+    }
+    function noteLoginFailure(ip) {
+        const arr = loginFailures.get(ip) || [];
+        arr.push(Date.now());
+        loginFailures.set(ip, arr);
+    }
     const probes = Tools.makeProbes(config.pythonBin || 'python3');
     const venvDir = config.venvDir || path.join(SERVICE_DIR, 'creator-venv');
     const installRunner = new Tools.InstallRunner({ venvDir, pythonBin: config.pythonBin || 'python3' });
@@ -175,11 +206,21 @@ function createCreatorServer(config) {
                     'Content-Range': 'bytes ' + start + '-' + end + '/' + size,
                     'Content-Length': end - start + 1
                 }));
-                return fs.createReadStream(filePath, { start, end }).pipe(res);
+                return pipeFile(res, fs.createReadStream(filePath, { start, end }));
             }
         }
         res.writeHead(200, Object.assign({}, base, { 'Content-Length': size }));
-        return fs.createReadStream(filePath).pipe(res);
+        return pipeFile(res, fs.createReadStream(filePath));
+    }
+
+    // Stream a file to the response, destroying the read
+    // stream when the client goes away (v0.8.12, review 3.4):
+    // the editor's scrubbing aborts Range requests constantly,
+    // and a bare .pipe() left the file descriptor open on the
+    // orphaned read stream. stream.pipeline tears down both
+    // sides on close or error.
+    function pipeFile(res, readStream) {
+        stream.pipeline(readStream, res, () => {});
     }
 
     function readBody(req, limit = 1024 * 1024) {
@@ -224,7 +265,25 @@ function createCreatorServer(config) {
         });
     }
 
-    async function waveformFor(job) {
+    // In-flight waveform computations, by job id
+    // (v0.8.12, review 4.3): opening the editor fires the
+    // /editor and /waveform requests together, and both used
+    // to spawn their own ffmpeg decode of the same file and
+    // race writes to waveform.json. One shared promise per
+    // job; the entry clears when it settles.
+    const waveformInFlight = new Map();
+
+    function waveformFor(job) {
+        const pending = waveformInFlight.get(job.id);
+        if (pending) return pending;
+        const run = computeWaveform(job);
+        waveformInFlight.set(job.id, run);
+        const clear = () => { if (waveformInFlight.get(job.id) === run) waveformInFlight.delete(job.id); };
+        run.then(clear, clear);
+        return run;
+    }
+
+    async function computeWaveform(job) {
         const dir = store.dir(job.id);
         const name = fs.existsSync(path.join(dir, 'instrumental.mp3')) ? 'instrumental.mp3'
             : fs.existsSync(path.join(dir, 'source.mp3')) ? 'source.mp3' : null;
@@ -252,7 +311,13 @@ function createCreatorServer(config) {
             duration, sampleRate: 8000,
             peaks: Editor.peaksFromSamples(samples, 2000)
         };
-        try { fs.writeFileSync(cachePath, JSON.stringify(result)); } catch (e) { /* cache is a nicety */ }
+        try {
+            // Atomic publish (tmp + rename): a reader must
+            // never see a half-written cache file.
+            const tmp = cachePath + '.tmp-' + crypto.randomBytes(4).toString('hex');
+            fs.writeFileSync(tmp, JSON.stringify(result));
+            fs.renameSync(tmp, cachePath);
+        } catch (e) { /* cache is a nicety */ }
         return result;
     }
 
@@ -314,18 +379,28 @@ function createCreatorServer(config) {
             }
 
             if (p === '/api/login' && req.method === 'POST') {
+                const clientIp = loginClientIp(req);
+                if (loginThrottled(clientIp)) return sendJson(res, 429, { error: 'Too many failed login attempts. Wait a few minutes and try again.' });
                 const body = await readJson(req);
                 const username = String(body.username || '').trim().toLowerCase();
                 const digest = crypto.createHash('sha256').update(String(body.password || '')).digest();
                 const ok = config.ownerConfigured && passwordDigest &&
                     username === config.ownerUsername &&
                     crypto.timingSafeEqual(digest, passwordDigest);
-                if (!ok) return sendJson(res, 401, { error: config.ownerConfigured ? 'Invalid username or password.' : 'The Creator owner password is not configured on the server (CREATOR_OWNER_PASSWORD in the service .env). Login is disabled until it is set.' });
+                if (!ok) {
+                    noteLoginFailure(clientIp);
+                    return sendJson(res, 401, { error: config.ownerConfigured ? 'Invalid username or password.' : 'The Creator owner password is not configured on the server (CREATOR_OWNER_PASSWORD in the service .env). Login is disabled until it is set.' });
+                }
+                loginFailures.delete(clientIp);
                 const token = crypto.randomBytes(32).toString('hex');
                 sessions.set(token, { username, expiresAt: Date.now() + SESSION_MS });
+                // Secure when the request arrived over HTTPS
+                // (nginx sets X-Forwarded-Proto); plain HTTP
+                // on the LAN/localhost keeps working without.
+                const secure = req.headers['x-forwarded-proto'] === 'https' ? '; Secure' : '';
                 res.writeHead(200, {
                     'Content-Type': 'application/json',
-                    'Set-Cookie': 'creator_session=' + token + '; HttpOnly; Path=/; SameSite=Lax; Max-Age=' + Math.floor(SESSION_MS / 1000)
+                    'Set-Cookie': 'creator_session=' + token + '; HttpOnly; Path=/; SameSite=Lax' + secure + '; Max-Age=' + Math.floor(SESSION_MS / 1000)
                 });
                 return res.end(JSON.stringify({ success: true, username }));
             }
@@ -605,7 +680,13 @@ function createCreatorServer(config) {
                     const { file, fields } = await parseMultipart(req, store.dir(job.id));
                     if (!file) return sendJson(res, 400, { error: 'No file was uploaded.' });
                     const slot = String(fields.slot || '');
-                    if (slot !== 'audio' && slot !== 'timing') return sendJson(res, 400, { error: 'slot must be "audio" or "timing".' });
+                    if (slot !== 'audio' && slot !== 'timing') {
+                        // A rejected upload must not orphan
+                        // its temp file in the job dir
+                        // (review 3.5).
+                        fs.rm(file.path, { force: true }, () => {});
+                        return sendJson(res, 400, { error: 'slot must be "audio" or "timing".' });
+                    }
                     return runAsync(() => pipeline.acceptUploadSource(job, slot, file));
                 }
                 if (action === 'mode2/same-source' && req.method === 'POST') {

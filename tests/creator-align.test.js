@@ -123,3 +123,34 @@ test('the restored creator model round-trips an aligned session as enhanced LRC'
     const back = Creator.parseEnhancedLrc(lrc);
     assert.equal(back.lines[0].words[1].text, 'brave');
 });
+
+test('align_runner.py: plan_chunks caps multi-line chunk windows and write_slice clamps (review 4.1)', (t) => {
+    const { spawnSync } = require('node:child_process');
+    const probe = spawnSync('python3', ['-c', 'import wave'], { encoding: 'utf8' });
+    if (probe.status !== 0) { t.skip('python3 not available'); return; }
+    const script = `
+import importlib.util, json, sys, wave, os
+spec = importlib.util.spec_from_file_location('align_runner', sys.argv[1])
+m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+lines = [' '.join(['word'] * 10) for _ in range(20)]
+chunks = m.plan_chunks(lines, 240.0)
+assert chunks[0][1] == 0.0 and abs(chunks[-1][2] - 240.0) < 1e-9
+assert sum(len(c[0]) for c in chunks) == 20
+m.MAX_CHUNK_SECONDS = 30.0
+chunks = m.plan_chunks(lines, 240.0)
+assert all((c[2] - c[1]) <= 30.0 + 1e-9 or len(c[0]) == 1 for c in chunks), [(len(c[0]), c[2] - c[1]) for c in chunks]
+assert sum(len(c[0]) for c in chunks) == 20
+os.makedirs(sys.argv[2], exist_ok=True)
+with wave.open(os.path.join(sys.argv[2], 'a.wav'), 'wb') as w:
+    w.setnchannels(1); w.setsampwidth(2); w.setframerate(16000)
+    w.writeframes(b'\\x00\\x00' * 16000)
+m.write_slice(os.path.join(sys.argv[2], 'a.wav'), 2.0, 3.0, os.path.join(sys.argv[2], 'c.wav'))
+with wave.open(os.path.join(sys.argv[2], 'c.wav'), 'rb') as w:
+    assert w.getnframes() == 0, 'a slice starting past EOF clamps instead of raising'
+print('ok')
+`;
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'creator-alignpy-'));
+    const out = spawnSync('python3', ['-c', script, path.join(__dirname, '..', 'creator-service', 'lib', 'align_runner.py'), tmp], { encoding: 'utf8' });
+    assert.equal(out.status, 0, out.stderr || out.stdout);
+    assert.ok(out.stdout.includes('ok'));
+});

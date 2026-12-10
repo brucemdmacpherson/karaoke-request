@@ -38,6 +38,7 @@
 #   CHUNK <k>    printed after chunk k completes (1-based)
 import gc
 import json
+import math
 import os
 import shutil
 import sys
@@ -51,19 +52,18 @@ def read_lines(text_path):
         return [ln.rstrip("\n") for ln in f if ln.strip()]
 
 
-def plan_chunks(lines, duration):
-    """Split lines into (lines, start, end) chunks.
+def _plan_window(lines, win_start, win_end, n_chunks=None):
+    """Split lines proportionally across one time window.
 
-    Boundaries are proportional: a chunk's time window is its
-    lines' share of the song's total token count, applied to
-    the total duration. Lines are atomic (never split), and
+    A chunk's window is its lines' share of the window's
+    total token count. Lines are atomic (never split), and
     there is never more than one chunk per line.
     """
-    if not lines or duration <= 0:
-        return [(lines, 0.0, duration)] if lines else []
+    duration = win_end - win_start
     tokens = [max(1, len(ln.split())) for ln in lines]
     total_tokens = float(sum(tokens))
-    n_chunks = int(duration // CHUNK_SECONDS) + (1 if duration % CHUNK_SECONDS else 0)
+    if n_chunks is None:
+        n_chunks = int(duration // CHUNK_SECONDS) + (1 if duration % CHUNK_SECONDS else 0)
     n_chunks = max(1, min(n_chunks, len(lines)))
     chunks = []
     idx = 0
@@ -83,11 +83,39 @@ def plan_chunks(lines, duration):
             while take < max_take and (take == 0 or acc < target):
                 acc += tokens[idx + take]
                 take += 1
-        start = duration * used / total_tokens
+        start = win_start + duration * used / total_tokens
         used += sum(tokens[idx:idx + take])
-        end = duration * used / total_tokens
+        end = win_start + duration * used / total_tokens
         chunks.append((lines[idx:idx + take], start, end))
         idx += take
+    return chunks
+
+
+# A chunk's audio is what wav2vec2's quadratic attention
+# prices, so no chunk may span much more than CHUNK_SECONDS
+# of audio (review 4.1): token-proportional windows can run
+# far past it when a song has few lines or long instrumental
+# stretches. Multi-line chunks over the cap are re-split
+# inside their own window; a single line is atomic and keeps
+# its window (documented residual: one line holding a large
+# token share of a long song).
+MAX_CHUNK_SECONDS = CHUNK_SECONDS * 1.5
+
+
+def plan_chunks(lines, duration):
+    """Split lines into (lines, start, end) chunks."""
+    if not lines or duration <= 0:
+        return [(lines, 0.0, duration)] if lines else []
+    chunks = []
+    for chunk_lines, start, end in _plan_window(lines, 0.0, duration):
+        if end - start > MAX_CHUNK_SECONDS and len(chunk_lines) > 1:
+            # Enough pieces that each fits the cap (the
+            # sub-planner's own ~40 s grain cannot split a
+            # 36-60 s window on its own).
+            n = int(math.ceil((end - start) / MAX_CHUNK_SECONDS))
+            chunks.extend(_plan_window(chunk_lines, start, end, n_chunks=n))
+        else:
+            chunks.append((chunk_lines, start, end))
     return chunks
 
 
@@ -95,8 +123,12 @@ def write_slice(src_path, start, end, dst_path):
     with wave.open(src_path, "rb") as w:
         params = w.getparams()
         sr = w.getframerate()
-        start_f = int(start * sr)
-        end_f = min(w.getnframes(), int(round(end * sr)))
+        # Clamp BOTH ends to the file (review 4.1): float
+        # rounding at the song's tail could push start past
+        # the last frame, and wave.setpos raises past EOF.
+        n_frames = w.getnframes()
+        start_f = min(max(0, int(start * sr)), n_frames)
+        end_f = min(n_frames, int(round(end * sr)))
         w.setpos(start_f)
         frames = w.readframes(max(0, end_f - start_f))
     with wave.open(dst_path, "wb") as out:

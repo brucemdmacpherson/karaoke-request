@@ -240,3 +240,27 @@ test('bridge: KARAOKE_VENUE_ID is loaded from config and placeholder bridge pass
         fs.rmSync(dir, { recursive: true, force: true });
     }
 });
+
+test('creator service: login throttles after repeated failures (review 3.3)', async (t) => {
+    const { base } = await startCreator(t);
+    for (let i = 0; i < 10; i++) {
+        const r = await call(base, 'POST', '/api/login', { username: 'owner', password: 'wrong-' + i });
+        assert.equal(r.status, 401, 'failure ' + (i + 1) + ' is a plain 401');
+    }
+    const throttled = await call(base, 'POST', '/api/login', { username: 'owner', password: 'creator-pw' });
+    assert.equal(throttled.status, 429, 'even the right password is throttled inside the window');
+});
+
+test('creator service: session cookie is Secure when the request arrived over https (review 3.3)', async (t) => {
+    const { base } = await startCreator(t);
+    const res = await fetch(base + '/api/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Forwarded-Proto': 'https' },
+        body: JSON.stringify({ username: 'owner', password: 'creator-pw' })
+    });
+    assert.equal(res.status, 200);
+    const cookie = res.headers.get('set-cookie') || '';
+    assert.ok(cookie.includes('; Secure'), 'cookie carries Secure behind the https proxy: ' + cookie);
+    const plain = await call(base, 'POST', '/api/login', { username: 'owner', password: 'creator-pw' });
+    assert.ok(!(plain.cookie || '').includes('; Secure'), 'plain http login stays usable without Secure');
+});
