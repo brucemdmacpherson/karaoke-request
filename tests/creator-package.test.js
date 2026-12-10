@@ -110,6 +110,119 @@ test('package cdg: round-trips through the player decoder (title, then word swee
     assert.ok(countColour(afterCountIn, 10) > 0, 'count-in markers have lit (both swept colour) before the line');
 });
 
+test('package cdg: a set title card opens an instant-start song (2s hold, first page clamped)', () => {
+    const palette = R.buildPalette({ bgHex: '#000000', titleHex: '#ffffff', logoColours: [] });
+    const titleTiles = R.composeTitleTiles({ card: { artist: 'Dean Summerwind', title: 'Parked By The Lake', extraLine: '', logoX: 0, logoY: 0 } });
+    // Bruce's case: the first word starts at 0, so the first
+    // page wants to draw at ~0s — the old gate dropped the
+    // card outright. The card must still open the package.
+    const instant = { lines: [
+        { text: 'Hello world', singer: 'both', words: [
+            { text: 'Hello', start: 0, end: 0.5 }, { text: 'world', start: 0.6, end: 1.1 }] }
+    ] };
+    const lines = R.sessionToRenderLines(instant, 6);
+    const report = {};
+    const cdg = R.buildCdg({ lines, durationSec: 6, palette, titleTiles, report });
+    assert.equal(report.titleCardIncluded, true, 'the set card is reported included');
+    const duringCard = decodeAt(cdg, 1.0);
+    assert.ok(countColour(duringCard, R.TITLE_COLOUR) > 50, 'the card is on screen at 1s');
+    const lateCard = decodeAt(cdg, R.TITLE_AT_S + R.TITLE_HOLD_S - 0.1);
+    assert.ok(countColour(lateCard, R.TITLE_COLOUR) > 50, 'the card still holds just before its 2s are up');
+    assert.equal(countColour(lateCard, 7), 0, 'the first page has not drawn over the card yet');
+    assert.equal(countColour(lateCard, 10), 0, 'no swept lyric pixels before the page');
+    assert.equal(countColour(lateCard, 13), 0, 'no ghost sweep pixels over the card (7 ^ 10)');
+    const afterCard = decodeAt(cdg, R.TITLE_AT_S + R.TITLE_HOLD_S + 0.3);
+    assert.ok(countColour(afterCard, 7) + countColour(afterCard, 10) > 0, 'the first page appears right after the card');
+    // Control: no card set, no clamp — the same song's page
+    // draws at its natural ~0s.
+    const bareReport = {};
+    const bare = R.buildCdg({ lines, durationSec: 6, palette, report: bareReport });
+    assert.equal(bareReport.titleCardIncluded, false);
+    const early = decodeAt(bare, 0.5);
+    assert.ok(countColour(early, 7) + countColour(early, 10) > 0, 'without a card the page draws immediately');
+});
+
+// Deterministic wide rasterizer for the fit fixtures: a
+// solid ink band, 12px per character, so natural widths are
+// exact arithmetic.
+function wideRaster(word) {
+    const width = String(word || '').length * 12;
+    const rows = [];
+    for (let y = 0; y < 24; y++) {
+        const row = new Uint8Array(width);
+        if (y >= 6 && y <= 17) row.fill(1);
+        rows.push(row);
+    }
+    return { width, rows };
+}
+
+// Rightmost inked bitmap pixel (tiles start at screen col 1
+// = x 6) within a screen-row band, as a rendered width.
+function lyricExtent(dec, colours, y0, y1) {
+    let max = -1;
+    for (let y = y0; y <= y1; y++) {
+        for (let x = 0; x < 300; x++) {
+            if (colours.indexOf(dec.pixels[y * 300 + x]) >= 0 && x > max) max = x;
+        }
+    }
+    return max < 0 ? 0 : max - 6 + 1;
+}
+
+test('package cdg: an over-wide page is squeezed to the safe width, uniformly', () => {
+    const palette = R.buildPalette({ bgHex: '#000000', titleHex: '#ffffff', logoColours: [] });
+    // Line A natural width: 23 chars x 12 + 5 spaces x 10 =
+    // 326. Line B: 9 x 12 + 10 = 118. One page, so ONE scale
+    // (276/326) governs both.
+    const lineA = { text: 'BEFORE I LEAD WITH THE WORST', start: 5, end: 7.6, unsung: 7, sung: 10, words: [
+        { text: 'BEFORE', start: 5, end: 5.4 }, { text: 'I', start: 5.5, end: 5.7 },
+        { text: 'LEAD', start: 5.8, end: 6.2 }, { text: 'WITH', start: 6.3, end: 6.7 },
+        { text: 'THE', start: 6.8, end: 7.0 }, { text: 'WORST', start: 7.1, end: 7.6 }] };
+    const lineB = { text: 'SHORT LINE', start: 8, end: 8.9, unsung: 4, sung: 12, words: [
+        { text: 'SHORT', start: 8, end: 8.4 }, { text: 'LINE', start: 8.5, end: 8.9 }] };
+    const report = {};
+    const cdg = R.buildCdg({ lines: [lineA, lineB], durationSec: 12, palette, rasterizeWord: wideRaster, spacePx: 10, report });
+    assert.ok(Math.abs(report.pageScales[0] - R.SAFE_TEXT_PX / 326) < 1e-9, 'the page scale is safe/widest');
+    const dec = decodeAt(cdg, 10);
+    const extentA = lyricExtent(dec, [7, 10], 24, 47);
+    assert.ok(extentA <= R.SAFE_TEXT_PX, 'the widest line lands within the safe width, got ' + extentA);
+    assert.ok(extentA >= R.SAFE_TEXT_PX - 6, 'and it fills the safe width rather than vanishing, got ' + extentA);
+    const extentB = lyricExtent(dec, [4, 12], 60, 83);
+    assert.ok(Math.abs(extentB - Math.round(118 * R.SAFE_TEXT_PX / 326)) <= 3,
+        'the shorter line takes the same page scale (uniform size), got ' + extentB);
+});
+
+test('package cdg: a normal-width page renders unscaled', () => {
+    const palette = R.buildPalette({ bgHex: '#000000', titleHex: '#ffffff', logoColours: [] });
+    // Natural width: 15 chars x 12 + 2 spaces x 10 = 200,
+    // inside the safe width, so no squeeze may touch it.
+    const line = { text: 'FIFTEEN LETTER GO', start: 3, end: 4.4, unsung: 7, sung: 10, words: [
+        { text: 'FIFTEEN', start: 3, end: 3.5 }, { text: 'LETTER', start: 3.6, end: 4.0 },
+        { text: 'GO', start: 4.1, end: 4.4 }] };
+    const report = {};
+    const cdg = R.buildCdg({ lines: [line], durationSec: 8, palette, rasterizeWord: wideRaster, spacePx: 10, report });
+    assert.deepEqual(report.pageScales, [1], 'no page is scaled');
+    const dec = decodeAt(cdg, 6);
+    assert.equal(lyricExtent(dec, [7, 10], 24, 47), 200, 'the line renders at its exact natural width');
+});
+
+test('package cdg: an over-wide count-in line is fitted too', () => {
+    const palette = R.buildPalette({ bgHex: '#000000', titleHex: '#ffffff', logoColours: [] });
+    // 16 dashes: 16 x 12 + 15 spaces x 10 = 342 natural.
+    const session = { lines: [
+        { text: '- - - - - - - - - - - - - - - -', singer: 'both', words: [] },
+        { text: 'Hello world', singer: 'both', words: [
+            { text: 'Hello', start: 6, end: 6.5 }, { text: 'world', start: 6.6, end: 7.1 }] }
+    ] };
+    const lines = R.sessionToRenderLines(session, 12);
+    const report = {};
+    const cdg = R.buildCdg({ lines, durationSec: 12, palette, rasterizeWord: wideRaster, spacePx: 10, report });
+    assert.ok(Math.abs(report.pageScales[0] - R.SAFE_TEXT_PX / 342) < 1e-9, 'the count-in sets the page scale');
+    const dec = decodeAt(cdg, 3);
+    const extent = lyricExtent(dec, [7, 10], 24, 47);
+    assert.ok(extent <= R.SAFE_TEXT_PX && extent >= R.SAFE_TEXT_PX - 6,
+        'the count-in lands within the safe width, got ' + extent);
+});
+
 test('package card validation: colours checked, placement clamped', () => {
     const card = validateCard({ bgColour: 'red', textColour: '#ABCDEF', logoX: -50, logoY: 9999, logoWidth: 5000 });
     assert.equal(card.bgColour, '#000000', 'a non-hex colour falls back');
@@ -147,6 +260,8 @@ test('package build: zip holds the pair, record is honest, registration runs', a
     assert.equal(out.status, 'packaged');
     assert.equal(out.package.base, 'Custom - Dean Summerwind - Parked By The Lake');
     assert.equal(out.package.renderedBy, 'server', 'no posted bytes: the headless render path');
+    assert.equal(out.package.render.titleCardIncluded, true, 'the render report records the included card');
+    assert.ok(Array.isArray(out.package.render.pageScales), 'the render report records the page scales');
     assert.deepEqual(out.package.registration, { ok: true, venueId: 'v1' });
     assert.equal(calls.length, 1, 'the bridge registered exactly once');
     assert.equal(calls[0].track.fileName, 'Custom - Dean Summerwind - Parked By The Lake.zip');

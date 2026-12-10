@@ -102,15 +102,71 @@ class Pipeline {
             const jsonOut = await spawnCapture(this.bins.ytdlp, ['--js-runtimes', 'node:' + process.execPath, '--dump-json', '--no-warnings', url], { timeoutMs: 120000 });
             meta = JSON.parse(jsonOut.split('\n').filter(Boolean).pop());
         } catch (e) { log('metadata probe failed (continuing): ' + e.message); }
+        // A download run ALWAYS fetches fresh. The output
+        // name is fixed (<prefix>.<ext>), so a re-download
+        // over an existing file made yt-dlp report "has
+        // already been downloaded" and skip the fetch
+        // entirely — prep then re-converted the OLD file and
+        // the job silently kept the previous song (Bruce,
+        // Dec 10, 2026: he synced against one recording,
+        // pasted the karaoke version's link, and the editor
+        // kept playing the original). The previous raw file
+        // goes first, and --force-overwrites makes the skip
+        // impossible even if a file reappears.
+        const removed = this.removePreviousRaw(dir, prefix);
+        if (removed.length) {
+            log('replaced previous ' + (prefix === 'source' ? '' : prefix + ' ') + 'source (' + removed.join(', ') + ')');
+        }
         await spawnCapture(this.bins.ytdlp, [
             '--js-runtimes', 'node:' + process.execPath,
-            '-f', 'bv*+ba/b', '--no-warnings',
+            '-f', 'bv*+ba/b', '--no-warnings', '--force-overwrites',
             '-o', path.join(dir, prefix + '.%(ext)s'), url
         ], { timeoutMs: 20 * 60 * 1000, onLine: log });
         const video = this.pickVideoFile(dir, prefix);
         if (!video) throw new Error('The download produced no media file.');
         await this.extractAudio(job, video, prefix + '.mp3');
+        this.invalidateDerived(job, prefix);
         return { videoFile: video, meta };
+    }
+
+    // Remove a prefix's previous raw download(s) — whatever
+    // extension the last fetch landed on — plus any partial
+    // or sidecar files, so the fetch that follows starts
+    // clean. The extracted <prefix>.mp3 is NOT removed: the
+    // download itself regenerates it, and until it does the
+    // job keeps its previous audio rather than none.
+    // Returns the removed file names.
+    removePreviousRaw(dir, prefix) {
+        const removed = [];
+        for (const f of fs.readdirSync(dir)) {
+            if (!f.startsWith(prefix + '.')) continue;
+            if (f === prefix + '.mp3') continue;
+            fs.rmSync(path.join(dir, f), { force: true });
+            removed.push(f);
+        }
+        return removed;
+    }
+
+    // Delete the artifacts derived from a prefix's previous
+    // audio after a successful re-source, so nothing stale
+    // survives into the editor or the package: the waveform
+    // cache, the alignment inputs and outputs, and the
+    // separated stems (with their bookkeeping — a stem flag
+    // pointing at a deleted file would lie). The job's
+    // creative work — lyrics, timings, draft, title card —
+    // is NOT touched: re-sourcing is exactly how Bruce swaps
+    // the recording under work already done. (Extraction's
+    // frame dir needs no entry here: sampling removes and
+    // recreates it at the start of every run.)
+    invalidateDerived(job, prefix) {
+        const dir = this.dir(job);
+        const drop = (name) => fs.rmSync(path.join(dir, name), { force: true });
+        if (prefix === 'source' || prefix === 'audiosrc') drop('waveform.json');
+        if (prefix === 'source') {
+            ['align.wav', 'align.txt', 'aligned.json', 'instrumental.mp3', 'vocals.mp3'].forEach(drop);
+            if (job.files) { job.files.instrumental = false; job.files.vocals = false; }
+            job.separation = null;
+        }
     }
 
     async download(job, url) {
