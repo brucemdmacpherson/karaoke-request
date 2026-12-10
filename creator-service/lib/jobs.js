@@ -41,7 +41,11 @@ class JobStore {
     save(job) {
         job.updatedAt = new Date().toISOString();
         const file = path.join(this.dir(job.id), 'job.json');
-        const tmp = file + '.tmp';
+        // Unique temp name per save (v0.8.12, review 2.4): a
+        // fixed job.json.tmp let two concurrent saves of the
+        // same job race on one temp file (one rename could
+        // publish the other's half-written content).
+        const tmp = file + '.tmp-' + process.pid + '-' + crypto.randomBytes(4).toString('hex');
         fs.writeFileSync(tmp, JSON.stringify(job, null, 2));
         fs.renameSync(tmp, file);
         return job;

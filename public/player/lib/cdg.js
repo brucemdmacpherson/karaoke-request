@@ -13,13 +13,18 @@
     var WIDTH = 300, HEIGHT = 216, PACKETS_PER_SECOND = 300;
     var TILE_W = 6, TILE_H = 12, COLS = 50, ROWS = 18;
 
-    // One 12-bit CDG color is packed in 2 bytes:
-    // byte0 bits 2-5 = red, byte0 bits 0-1 + byte1 bits 6-7 = green,
-    // byte1 bits 2-5 = blue. Channels are 4-bit, scaled to 8-bit.
+    // One 12-bit CDG color is packed in 2 bytes, standard CD+G
+    // layout (v3.9.100): byte0 bits 2-5 = red, byte0 bits 0-1 =
+    // green's high 2 bits, byte1 bits 4-5 = green's low 2 bits,
+    // byte1 bits 0-3 = blue. Channels are 4-bit, scaled to 8-bit.
+    // (Before v3.9.100 this decoder used a house layout with green's
+    // low bits in byte1 bits 6-7 and blue in bits 2-5, which only
+    // matched this project's own encoders; commercial CDGs and the
+    // Creator's standard encoder both use the layout below.)
     function decodeColor(b0, b1) {
         var r = (b0 & 0x3C) >> 2;
-        var g = ((b0 & 0x03) << 2) | ((b1 & 0xC0) >> 6);
-        var b = (b1 & 0x3C) >> 2;
+        var g = ((b0 & 0x03) << 2) | ((b1 & 0x30) >> 4);
+        var b = b1 & 0x0F;
         return [r * 17, g * 17, b * 17];
     }
 

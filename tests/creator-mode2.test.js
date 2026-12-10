@@ -538,3 +538,70 @@ test('mode2 pipeline: extraction lands frame progress on the job stage, throttle
     assert.equal(done.stage.name, 'extract');
     assert.equal(done.stage.running, false);
 });
+
+test('ocr boundary: sampled frames are cleaned up after extraction (review 2.6)', async (t) => {
+    const workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'creator-ocr-'));
+    t.after(() => fs.rmSync(workDir, { recursive: true, force: true }));
+    const frameBytes = 320 * 144 * 3;
+    const boundary = Extract.createOcrBoundary({
+        probeSize: async () => ({ width: 320, height: 240 }),
+        runText: async (bin, argv) => {
+            if (bin === 'tesseract') {
+                return 'level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\n';
+            }
+            const pattern = argv[argv.length - 1];
+            for (let i = 1; i <= 2; i++) {
+                fs.writeFileSync(pattern.replace('%05d', String(i).padStart(5, '0')), 'png');
+            }
+            return '';
+        },
+        runBinary: async () => Buffer.alloc(frameBytes * 2)
+    });
+    await boundary.sampleObservations(path.join(workDir, 'timing.mp4'), { workDir });
+    assert.equal(fs.existsSync(path.join(workDir, 'extract-frames')), false, 'the frames temp dir is removed once observations are built');
+});
+
+test('ocr boundary: a swept word keeps its OWN colour, not the global centroid (review 4.4)', async (t) => {
+    const workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'creator-ocr-'));
+    t.after(() => fs.rmSync(workDir, { recursive: true, force: true }));
+    const W = 320, H = 144, frameBytes = W * H * 3;
+    // Two words on two lines. Frames 1-2: both white
+    // (unswept; two samples so each word's group reaches the
+    // swept-cluster picker's 3-sample minimum). Frame 3:
+    // word A sweeps to [255,215,0], word B to [255,180,0] —
+    // same swept cluster, different own colours.
+    const boxA = { x: 10, y: 10, w: 30, h: 12 }, boxB = { x: 10, y: 60, w: 30, h: 12 };
+    const frame = (colA, colB) => {
+        const buf = Buffer.alloc(frameBytes);
+        const fill = (box, col) => {
+            for (let y = box.y; y < box.y + box.h; y++) for (let x = box.x; x < box.x + box.w; x++) {
+                const o = (y * W + x) * 3; buf[o] = col[0]; buf[o + 1] = col[1]; buf[o + 2] = col[2];
+            }
+        };
+        fill(boxA, colA); fill(boxB, colB);
+        return buf;
+    };
+    const raw = Buffer.concat([frame([240, 240, 240], [240, 240, 240]), frame([240, 240, 240], [240, 240, 240]), frame([255, 215, 0], [255, 180, 0])]);
+    const header = 'level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext';
+    // Tesseract boxes are in the 2x prepped frame: raw box * 2.
+    const row = (block, text, box) => ['5', '1', String(block), '1', '1', '1', String(box.x * 2), String(box.y * 2), String(box.w * 2), String(box.h * 2), '90', text].join('\t');
+    const tsv = [header, row(1, 'AAA', boxA), row(2, 'BBB', boxB)].join('\n') + '\n';
+    const boundary = Extract.createOcrBoundary({
+        probeSize: async () => ({ width: 320, height: 240 }),
+        runText: async (bin, argv) => {
+            if (bin === 'tesseract') return tsv;
+            const pattern = argv[argv.length - 1];
+            for (let i = 1; i <= 3; i++) fs.writeFileSync(pattern.replace('%05d', String(i).padStart(5, '0')), 'png');
+            return '';
+        },
+        runBinary: async () => raw
+    });
+    const observations = await boundary.sampleObservations(path.join(workDir, 'timing.mp4'), { workDir, fps: 1 });
+    const f2 = observations[2];
+    const wordA = f2.lines.find(l => l.text.includes('AAA')).words[0];
+    const wordB = f2.lines.find(l => l.text.includes('BBB')).words[0];
+    assert.equal(wordA.swept, true);
+    assert.equal(wordB.swept, true);
+    assert.deepEqual(wordA.colour, [255, 215, 0], 'word A keeps its own swept colour');
+    assert.deepEqual(wordB.colour, [255, 180, 0], 'word B keeps its own swept colour, not the shared centroid');
+});

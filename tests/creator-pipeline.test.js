@@ -431,3 +431,130 @@ test('download parses yt-dlp --dump-json metadata larger than 4000 bytes', async
     assert.equal(fresh.title, 'Big Song');
     assert.equal(fresh.sourceMeta.durationSec, 210);
 });
+
+test('a running stage no longer clobbers concurrent user edits (review 2.4)', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'creator-pipe-'));
+    const store = new JobStore(path.join(root, 'jobs'));
+    const job = store.create({ mode: 1, artist: 'A', title: 'T' });
+    const pipeline = new Pipeline({ store, bins: fakeBins(root), venvDir: path.join(root, 'venv'), alignRunnerPath: fakeAlignRunner(root) });
+    const running = store.get(job.id);
+    await pipeline.runStage(running, 'test-stage', async () => {
+        running.status = 'working';
+        // The user saves lyrics through the API mid-stage,
+        // on their own freshly loaded copy.
+        const userCopy = store.get(job.id);
+        userCopy.lyrics = 'USER EDIT LYRICS';
+        store.save(userCopy);
+        // Stage logging and the stage's own field writes
+        // must not overwrite that edit.
+        pipeline.stageLog(running)('half-way there');
+        running.status = 'stage-done';
+    });
+    const after = store.get(job.id);
+    assert.equal(after.lyrics, 'USER EDIT LYRICS', 'the user edit survives the stage');
+    assert.equal(after.status, 'stage-done', 'the stage its own writes still land');
+    assert.equal(after.stage.running, false);
+    assert.ok(after.stage.log.some((l) => l.includes('half-way there')), 'stage log lines persist');
+});
+
+test('separate claims the job stage lock synchronously, before queueing (review 2.4)', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'creator-pipe-'));
+    const store = new JobStore(path.join(root, 'jobs'));
+    const job = store.create({ mode: 1, artist: 'A', title: 'T' });
+    fs.writeFileSync(path.join(store.dir(job.id), 'source.mp3'), 'audio');
+    const pipeline = new Pipeline({ store, bins: fakeBins(root), venvDir: path.join(root, 'venv'), alignRunnerPath: fakeAlignRunner(root) });
+    const pending = pipeline.separate(store.get(job.id), { mode: 'skip' });
+    // No await yet: the claim must already be visible, or a
+    // second stage could slip in behind the 202 response.
+    const claimed = store.get(job.id);
+    assert.equal(claimed.stage.running, true, 'stage is claimed synchronously');
+    assert.equal(claimed.stage.name, 'separate');
+    await assert.rejects(
+        () => pipeline.runStage(store.get(job.id), 'align', async () => {}),
+        /already running/,
+        'a second stage is refused while the separation is queued'
+    );
+    await pending;
+    const done = store.get(job.id);
+    assert.equal(done.status, 'separated');
+    assert.equal(done.stage.running, false, 'the claim is released when the separation lands');
+});
+
+test('separation and alignment clean up their temp artifacts (review 2.6)', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'creator-pipe-clean-'));
+    const store = new JobStore(path.join(root, 'jobs'));
+    const job = store.create({ mode: 1, artist: 'Test Artist', title: 'Test Song' });
+    const pipeline = new Pipeline({
+        store, bins: fakeBins(root), venvDir: path.join(root, 'venv'),
+        modelDir: path.join(root, 'models'), alignRunnerPath: fakeAlignRunner(root)
+    });
+    const venvBin = path.join(root, 'venv', 'bin');
+    fs.writeFileSync(path.join(venvBin, 'python'), '#!/bin/sh\nexec python3 "$@"\n', { mode: 0o755 });
+    pipeline.modelRegistry = () => [{ filename: 'UVR-MDX-NET-Inst_HQ_3.onnx' }, { filename: 'UVR_MDXNET_KARA_2.onnx' }];
+    const uploadPath = path.join(root, 'song.mp3');
+    fs.writeFileSync(uploadPath, 'fake mp3 bytes');
+    await pipeline.acceptUpload(job, { filename: 'song.mp3', path: uploadPath });
+    await pipeline.separate(store.get(job.id), { mode: 'full', engine: 'mdx' });
+    const dir = store.dir(job.id);
+    assert.ok(fs.existsSync(path.join(dir, 'instrumental.mp3')), 'the stems were copied out');
+    assert.equal(fs.existsSync(path.join(dir, 'separation')), false, 'the raw separation tree is removed');
+    const fresh = store.get(job.id);
+    fresh.lyrics = 'Hello brave world';
+    store.save(fresh);
+    await pipeline.align(fresh);
+    assert.equal(store.get(job.id).status, 'aligned');
+    assert.equal(fs.existsSync(path.join(dir, 'align.wav')), false, 'the aligner WAV is removed');
+});
+
+test('mode 2 sameSource: audio re-source refreshes the link, unlink clears the flag (review 2.5)', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'creator-pipe-m2-'));
+    const store = new JobStore(path.join(root, 'jobs'));
+    const job = store.create({ mode: 2 });
+    const pipeline = new Pipeline({
+        store, bins: fakeBins(root), venvDir: path.join(root, 'venv'),
+        modelDir: path.join(root, 'models'), alignRunnerPath: fakeAlignRunner(root)
+    });
+    const dir = store.dir(job.id);
+    fs.writeFileSync(path.join(dir, 'audiosrc.mp3'), 'audio v1');
+    pipeline.setSlot(store.get(job.id), 'audio', { kind: 'upload', videoFile: 'v1.mp4', mp3: 'audiosrc.mp3' });
+    pipeline.setSameSource(store.get(job.id), true);
+    let fresh = store.get(job.id);
+    assert.equal(fresh.mode2.timing.videoFile, 'v1.mp4');
+    assert.equal(fresh.files.timingSource, true);
+    // Re-source the audio: the linked timing descriptor must
+    // follow the new audio, not the old one.
+    fs.writeFileSync(path.join(dir, 'audiosrc.mp3'), 'audio v2');
+    pipeline.setSlot(store.get(job.id), 'audio', { kind: 'upload', videoFile: 'v2.mp4', mp3: 'audiosrc.mp3' });
+    fresh = store.get(job.id);
+    assert.equal(fresh.mode2.timing.videoFile, 'v2.mp4', 'the linked timing descriptor refreshed on audio re-source');
+    assert.equal(fresh.mode2.timing.linkedFromAudio, true);
+    pipeline.setSameSource(store.get(job.id), false);
+    fresh = store.get(job.id);
+    assert.equal(fresh.mode2.timing, null);
+    assert.equal(fresh.files.timingSource, false, 'unlinking clears files.timingSource');
+});
+
+test('multipart: a truncated body is rejected and its partial file removed (review 3.5)', async () => {
+    const { Readable } = require('node:stream');
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'creator-mp-'));
+    const boundary = 'TESTBOUNDARY';
+    // No closing boundary: the stream just stops mid-file.
+    const body = Buffer.from(
+        '--' + boundary + '\r\nContent-Disposition: form-data; name="file"; filename="a.mp3"\r\n\r\n' +
+        'x'.repeat(500));
+    const req = Readable.from([body]);
+    req.headers = { 'content-type': 'multipart/form-data; boundary=' + boundary };
+    await assert.rejects(() => parseMultipart(req, root), /Truncated multipart body/);
+    await new Promise(r => setTimeout(r, 50));
+    assert.deepEqual(fs.readdirSync(root).filter(f => f.startsWith('upload-')), [], 'the partial upload file is cleaned up');
+});
+
+test('multipart: an oversize header block is rejected (review 3.5)', async () => {
+    const { Readable } = require('node:stream');
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'creator-mp-'));
+    const boundary = 'TESTBOUNDARY';
+    const body = Buffer.from('--' + boundary + '\r\nX-Pad: ' + 'y'.repeat(20 * 1024));
+    const req = Readable.from([body]);
+    req.headers = { 'content-type': 'multipart/form-data; boundary=' + boundary };
+    await assert.rejects(() => parseMultipart(req, root), /headers are too large/);
+});

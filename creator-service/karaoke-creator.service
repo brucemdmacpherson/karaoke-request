@@ -4,12 +4,23 @@ After=network.target karaoke.service
 
 [Service]
 Type=simple
-User=root
+# Dedicated unprivileged user (created and chown'd by
+# install.sh), not root (v0.8.12, review 3.6): a bug or
+# compromise in Node, yt-dlp, ffmpeg or the Python tools
+# must not land as root. Memory bounds keep a child-process
+# spike (the Dec 9, 2026 aligner OOM took the whole box's
+# swap with it) inside this unit's cgroup: systemd throttles
+# at MemoryHigh and kills THIS unit at MemoryMax instead of
+# the kernel OOM-killing bystanders.
+User=karaoke-creator
+Group=karaoke-creator
 WorkingDirectory=/opt/karaoke-creator
 ExecStart=/usr/bin/node server.js
 Restart=on-failure
 RestartSec=5
 Environment=NODE_ENV=production
+MemoryHigh=4G
+MemoryMax=6G
 
 [Install]
 WantedBy=multi-user.target

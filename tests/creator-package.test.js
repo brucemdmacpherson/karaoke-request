@@ -795,6 +795,58 @@ test('package cdg: CLUT round-trips full 4-bit green channel through CdgDecoder'
     assert.deepStrictEqual(dec.palette[3], [255, 255, 255]);
 });
 
+// v0.8.12: the CLUT bytes on the wire must follow the STANDARD
+// CD+G layout, verified here with a decoder written in this test
+// from the spec (byte 1 = 00RRRRGG, byte 2 = 00GGBBBB) rather
+// than the project's own decoder, so an encoder/decoder pair that
+// agreed with each other but not with the standard would fail.
+function standardDecodeColor(b0, b1) {
+    const r = (b0 >> 2) & 0x0F;
+    const g = ((b0 & 0x03) << 2) | ((b1 >> 4) & 0x03);
+    const b = b1 & 0x0F;
+    return [r * 17, g * 17, b * 17];
+}
+
+test('package cdg: CLUT packets on the wire decode to the palette under an independent standard decoder', () => {
+    const palette = R.buildPalette({
+        bgHex: '#102030', titleHex: '#ffffff',
+        logoColours: ['#0000ff', '#00ff00', '#3b82f6']
+    });
+    const cdg = R.buildCdg({
+        lines: [{ text: 'HI', start: 5, end: 6, unsung: 7, sung: 10, words: [{ text: 'HI', start: 5, end: 6 }] }],
+        durationSec: 7, palette
+    });
+    // Find the first low (30) and high (31) CLUT load packets.
+    const found = {};
+    for (let off = 0; off + 24 <= cdg.length; off += 24) {
+        if (cdg[off] !== 0x09) continue;
+        const instr = cdg[off + 1] & 0x3F;
+        if ((instr === 30 || instr === 31) && !(instr in found)) found[instr] = off;
+        if (found[30] !== undefined && found[31] !== undefined) break;
+    }
+    assert.ok(found[30] !== undefined && found[31] !== undefined, 'both CLUT packets are emitted');
+    for (let i = 0; i < 16; i++) {
+        const pkt = found[i < 8 ? 30 : 31], slot = i % 8;
+        const decoded = standardDecodeColor(cdg[pkt + 4 + slot * 2], cdg[pkt + 5 + slot * 2]);
+        assert.deepStrictEqual(decoded, palette[i].map((v) => v * 17), 'palette index ' + i + ' survives the wire in standard layout');
+    }
+    // Named spot checks: white (idx 3), pure blue, pure green, mixed.
+    assert.deepStrictEqual(palette[3], [15, 15, 15]);
+    assert.deepStrictEqual(palette[R.LOGO_SLOTS[0]], [0, 0, 15]);
+    assert.deepStrictEqual(palette[R.LOGO_SLOTS[1]], [0, 15, 0]);
+    assert.deepStrictEqual(palette[R.LOGO_SLOTS[2]], [3, 8, 15]);
+});
+
+test('player decoder: hand-computed standard CLUT byte pairs decode to the spec colours', () => {
+    // Byte pairs computed by hand from the standard layout
+    // (byte 1 = (r << 2) | (g >> 2); byte 2 = ((g & 3) << 4) | b).
+    assert.deepStrictEqual(CdgDecoder.decodeColor(0x3F, 0x3F), [255, 255, 255], 'white (15,15,15)');
+    assert.deepStrictEqual(CdgDecoder.decodeColor(0x00, 0x0F), [0, 0, 255], 'pure blue (0,0,15)');
+    assert.deepStrictEqual(CdgDecoder.decodeColor(0x03, 0x30), [0, 255, 0], 'pure green (0,15,0)');
+    assert.deepStrictEqual(CdgDecoder.decodeColor(0x0E, 0x0F), [51, 136, 255], 'mixed (3,8,15)');
+    assert.deepStrictEqual(CdgDecoder.decodeColor(0x2F, 0x1F), [187, 221, 255], 'mixed with green low bits (11,13,15)');
+});
+
 test('package cdg: odd-width word sweeps every pixel column including the last', () => {
     const oddRaster = () => {
         const rows = [];
@@ -813,4 +865,31 @@ test('package cdg: odd-width word sweeps every pixel column including the last',
     const dec = decodeAt(cdg, 5.5);
     assert.equal(countColour(dec, 7), 0, 'no unsung pixel column left behind on an odd-width word');
     assert.ok(countColour(dec, 10) > 0, 'word swept to sung colour');
+});
+
+test('package cdg: group draw times quantize UP to exact packet slots (review 1.3)', () => {
+    const palette = R.buildPalette({ bgHex: '#000000', titleHex: '#ffffff', logoColours: [] });
+    // Line start 10.001 -> raw drawAt = 10.001 - 2.5 = 7.501,
+    // which is NOT a packet slot (7.501 * 300 = 2250.3). The
+    // old 10 ms rounding put the preset at slot 2250 (7.5s),
+    // up to 5 ms before the scheduled time and potentially
+    // inside a previous burst; slot-exact ceiling puts it at
+    // slot 2251.
+    const lines = [{ text: 'HI', start: 10.001, end: 11, unsung: 7, sung: 10, words: [{ text: 'HI', start: 10.001, end: 11 }] }];
+    const cdg = R.buildCdg({ lines, durationSec: 12, palette });
+    const slots = packetSlots(cdg);
+    const presets = presetSlots(slots);
+    assert.equal(presets[1], 2251, 'page preset lands on the ceiling packet slot, not rounded down');
+});
+
+test('package session: stamped count-in dash with a missing end gets the standard fallback (review 1.4)', () => {
+    const session = { lines: [
+        { text: '- - -', singer: 'both', words: [
+            { text: '-', start: 2, end: 2.5 }, { text: '-', start: 2.5, end: null }, { text: '-', start: 3, end: 3.5 }] },
+        { text: 'Hello', singer: 'both', words: [{ text: 'Hello', start: 5, end: 6 }] }
+    ] };
+    const lines = R.sessionToRenderLines(session, 8);
+    assert.equal(lines[0].countIn, true);
+    assert.equal(lines[0].words[1].end, 2.9, 'missing dash end falls back to start + 0.4 instead of being skipped by the sweep');
+    assert.equal(lines[0].words[0].end, 2.5, 'a well-formed dash end is untouched');
 });

@@ -16,6 +16,13 @@ function parseContentType(header) {
     return (m[1] || m[2]).trim();
 }
 
+// Caps beyond the file size (v0.8.12, review 3.5): a part's
+// header block and a text field's value are buffered in
+// memory, so both are bounded; the file part streams to disk
+// under maxFileBytes as before.
+const MAX_HEADER_BYTES = 16 * 1024;
+const MAX_FIELD_BYTES = 64 * 1024;
+
 // req: the HTTP request. destDir: where the file part lands.
 // Returns { fields, file: { fieldName, filename, path, size } }.
 function parseMultipart(req, destDir, { maxFileBytes = 512 * 1024 * 1024 } = {}) {
@@ -31,10 +38,16 @@ function parseMultipart(req, destDir, { maxFileBytes = 512 * 1024 * 1024 } = {})
         let file = null;
         let failed = false;
 
+        const unlinkQuiet = (p) => { if (p) fs.rm(p, { force: true }, () => {}); };
         const fail = (e) => {
             if (failed) return;
             failed = true;
-            if (current && current.stream) current.stream.destroy();
+            // Leave nothing behind (review 3.5): the partial
+            // file being written, any completed file part,
+            // and the request stream itself all go away.
+            if (current && current.stream) { current.stream.destroy(); unlinkQuiet(current.path); }
+            if (file) unlinkQuiet(file.path);
+            if (req.destroy) req.destroy();
             reject(e);
         };
 
@@ -58,6 +71,10 @@ function parseMultipart(req, destDir, { maxFileBytes = 512 * 1024 * 1024 } = {})
             const name = /name="([^"]*)"/.exec(disp[1]);
             const filename = /filename="([^"]*)"/.exec(disp[1]);
             if (filename) {
+                // One file part is supported; a second one
+                // replaces the first, whose temp file is
+                // removed instead of orphaned (review 3.5).
+                if (file) { unlinkQuiet(file.path); file = null; }
                 const safe = path.basename(filename[1]).replace(/[^\w.\- ]+/g, '_') || 'upload.bin';
                 const dest = path.join(destDir, 'upload-' + crypto.randomBytes(3).toString('hex') + '-' + safe);
                 current = { name: name && name[1], filename: filename[1], path: dest, size: 0, stream: fs.createWriteStream(dest) };
@@ -76,6 +93,7 @@ function parseMultipart(req, destDir, { maxFileBytes = 512 * 1024 * 1024 } = {})
                 current.stream.write(chunk);
             } else {
                 current.value = (current.value || '') + chunk.toString('utf8');
+                if (current.value.length > MAX_FIELD_BYTES) return fail(new Error('Multipart field is too large'));
             }
         }
 
@@ -95,7 +113,10 @@ function parseMultipart(req, destDir, { maxFileBytes = 512 * 1024 * 1024 } = {})
                     progressed = true;
                 } else if (state === 'headers') {
                     const idx = buffer.indexOf('\r\n\r\n');
-                    if (idx === -1) break;
+                    if (idx === -1) {
+                        if (buffer.length > MAX_HEADER_BYTES) return fail(new Error('Multipart part headers are too large'));
+                        break;
+                    }
                     const headerText = buffer.slice(0, idx).toString('utf8');
                     buffer = buffer.slice(idx + 4);
                     startPart(headerText);
@@ -125,8 +146,11 @@ function parseMultipart(req, destDir, { maxFileBytes = 512 * 1024 * 1024 } = {})
         });
         req.on('end', async () => {
             if (failed) return;
-            if (state !== 'done' && state !== 'body') return fail(new Error('Truncated multipart body'));
-            if (state === 'body') endPart();
+            // Only the closing boundary completes a body
+            // (review 3.5): a stream that ends mid-part used
+            // to resolve with the truncated file accepted as
+            // whole.
+            if (state !== 'done') return fail(new Error('Truncated multipart body'));
             // Do not resolve until the file stream has flushed:
             // callers move the file the moment we resolve.
             if (fileFinished) await fileFinished;
