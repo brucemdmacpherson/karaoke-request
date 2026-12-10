@@ -54,6 +54,21 @@
     // pages — so a page often shows 2 or 3 source lines when
     // wrapping is heavy, which Bruce explicitly accepted.
     var ROWS_PER_PAGE = 4;
+    // Draw-ahead scheduling (v0.8.10): a page's draw is a
+    // burst of packets (memory preset + every tile) that
+    // the stream can only carry at PACKETS_PER_SECOND, so
+    // the burst occupies drawPackets / PACKETS_PER_SECOND
+    // seconds of stream and any sweep packet timestamped
+    // inside it queues behind the whole burst. buildCdg
+    // therefore schedules each page's draw start from the
+    // page's ACTUAL packet count: the draw begins
+    // drawSeconds + DRAW_AHEAD_MARGIN_S before the page's
+    // first word, so the page finishes painting just
+    // before that word is due to sweep. PAGE_LEAD_IN_S
+    // remains the ordinary lead and a floor for the
+    // schedule: the draw-ahead lead only ever extends past
+    // it as far as a page's draw truly needs.
+    var DRAW_AHEAD_MARGIN_S = 0.1;
     var TITLE_COLOUR = 3;
     var LOGO_SLOTS = [1, 2, 6, 8, 9, 11, 14, 15];
     // The Sync Editor's singer pairs (lib/editor.js
@@ -436,10 +451,13 @@
     // Group render lines into pages of display ROWS: pack
     // lines into a page until the next line's wrapped rows
     // would exceed the ROWS_PER_PAGE budget, then start a
-    // new page. Page timing is the old writer's: a page shows
-    // PAGE_LEAD_IN_S before its first line sings and never
-    // before the previous page's last line has ended. Each
-    // page carries its source lines (in order) and its rows
+    // new page. The showAt computed here is the starting
+    // point (the old writer's rule: PAGE_LEAD_IN_S before
+    // the first line sings, never before the previous
+    // page's last line has ended); buildCdg re-schedules
+    // each page's draw from its actual packet count
+    // (draw-ahead, v0.8.10) before emitting. Each page
+    // carries its source lines (in order) and its rows
     // (each with the screen row it draws at).
     function planPages(lines, rasterizeWord, spacePx) {
         var timed = (lines || []).filter(function (l) { return l && typeof l.start === 'number'; });
@@ -484,28 +502,28 @@
 
         // A set title card ALWAYS opens the package: it emits
         // at TITLE_AT_S and holds for TITLE_HOLD_S seconds,
-        // and the first lyric page clamps to no earlier than
-        // the card's end (a page that sings during the card
-        // simply appears right after it, the standard CDG
-        // behaviour for instant-start songs). No first-page
-        // timing may silently drop a card that was set.
+        // and the first lyric page's draw clamps to no
+        // earlier than the card's end (the floor in the
+        // draw-ahead scheduling below; a page that sings
+        // during the card simply appears right after it, the
+        // standard CDG behaviour for instant-start songs).
+        // No first-page timing may silently drop a card that
+        // was set.
         var hasCard = !!(input.titleTiles && input.titleTiles.length);
         if (hasCard) {
             input.titleTiles.forEach(function (tile) {
                 emit(TITLE_AT_S, tilePacket(true, 0, tile.colour, tile.row, tile.col, tile.block));
             });
-            if (pages.length) {
-                pages[0].showAt = Math.max(pages[0].showAt, TITLE_AT_S + TITLE_HOLD_S);
-            }
         }
         if (input.report) {
             input.report.titleCardIncluded = hasCard;
             input.report.pageScales = [];
             input.report.pageRows = [];
+            input.report.pageDrawSeconds = [];
+            input.report.pageDrawLeads = [];
         }
 
-        pages.forEach(function (page) {
-            emit(page.showAt, memoryPresetPacket(0));
+        pages.forEach(function (page, pageIndex) {
             // Wrapping (planPages) already brought every row
             // inside SAFE_TEXT_PX at natural size, so the
             // uniform page scale is the BACKSTOP only: it
@@ -519,25 +537,74 @@
             var widest = 0;
             page.rows.forEach(function (row) { if (row.laid.width > widest) widest = row.laid.width; });
             var scale = widest > SAFE_TEXT_PX ? Math.max(MIN_PAGE_SCALE, SAFE_TEXT_PX / widest) : 1;
+
+            // Prepare every row's tiles BEFORE emitting any
+            // of them: the draw-ahead scheduling below needs
+            // the page's true draw packet count up front.
+            // Centre each row on the canvas: shift it right
+            // by half the slack, snapped DOWN to whole tiles
+            // (tile blocks are the draw granularity); the
+            // sub-tile remainder, under 6px, is the precision
+            // limit of the format. The sweep math stays in
+            // bitmap coordinates (tileX from the unshifted
+            // columns); only the emitted tile columns carry
+            // the shift.
+            var prepared = page.rows.map(function (row) {
+                var laid = scale < 1 ? scaleLaidLine(row.laid, scale) : row.laid;
+                var offsetTiles = Math.max(0, Math.floor((CANVAS_W - laid.width) / 2 / TILE_W));
+                return { row: row, laid: laid, offsetTiles: offsetTiles, tiles: lineTiles(laid.rows, row.row, TEXT_COL) };
+            });
+            var drawPackets = 1; // the memory preset
+            prepared.forEach(function (p) { drawPackets += p.tiles.length; });
+            var drawSeconds = drawPackets / PACKETS_PER_SECOND;
+
+            // Draw-ahead scheduling (see DRAW_AHEAD_MARGIN_S):
+            // the draw starts lead seconds before the page's
+            // first word, where the lead covers the page's
+            // whole draw burst plus the margin, and never
+            // less than the ordinary PAGE_LEAD_IN_S — so an
+            // easy page draws exactly where it always did,
+            // and a heavy page's lead extends only as far as
+            // its draw needs. Two floors bind it: page 1
+            // never draws over a set title card (or before
+            // 0), and a later page never draws before the
+            // previous page's last word has ended (+ the
+            // small gap planPages always kept) — a page
+            // cannot paint over the previous page while it is
+            // still singing. When a floor forces the draw
+            // later than the ideal, the burst still overruns
+            // into the first word's window and that word's
+            // sweep slips by the residue: that residue is
+            // the format's hard limit, not a scheduling
+            // choice, and the render report's pageDrawLeads
+            // shows it (a lead below the draw time means the
+            // floor bound the page).
+            var firstStart = page.lines[0].start;
+            var lead = Math.max(PAGE_LEAD_IN_S, drawSeconds + DRAW_AHEAD_MARGIN_S);
+            var floor;
+            if (pageIndex === 0) {
+                floor = hasCard ? TITLE_AT_S + TITLE_HOLD_S : 0;
+            } else {
+                var prevLines = pages[pageIndex - 1].lines;
+                floor = prevLines[prevLines.length - 1].end + 0.05;
+            }
+            page.showAt = Math.round(Math.max(floor, firstStart - lead) * 100) / 100;
+
             if (input.report) {
                 input.report.pageScales.push(scale);
                 input.report.pageRows.push(page.rows.length);
+                input.report.pageDrawSeconds.push(Math.round(drawSeconds * 1000) / 1000);
+                input.report.pageDrawLeads.push(Math.round((firstStart - page.showAt) * 1000) / 1000);
             }
-            page.rows.forEach(function (row) {
+
+            emit(page.showAt, memoryPresetPacket(0));
+            prepared.forEach(function (p) {
+                var row = p.row;
                 var line = row.line;
-                var laid = scale < 1 ? scaleLaidLine(row.laid, scale) : row.laid;
-                // Centre the row on the canvas: shift it right
-                // by half the slack, snapped DOWN to whole
-                // tiles (tile blocks are the draw granularity);
-                // the sub-tile remainder, under 6px, is the
-                // precision limit of the format. The sweep
-                // math stays in bitmap coordinates (tileX from
-                // the unshifted columns); only the emitted
-                // tile columns carry the shift.
-                var offsetTiles = Math.max(0, Math.floor((CANVAS_W - laid.width) / 2 / TILE_W));
-                var tiles = lineTiles(laid.rows, row.row, TEXT_COL);
+                var laid = p.laid;
+                var tiles = p.tiles;
                 tiles.forEach(function (tile) {
-                    emit(page.showAt, tilePacket(false, 0, line.unsung, tile.row, tile.col + offsetTiles, tile.block));
+                    emit(page.showAt, tilePacket(false, 0, line.unsung, tile.row, tile.col + p.offsetTiles, tile.block));
                 });
                 // Per-word sweep: within each word's own
                 // window, walk the front across its pixel span
@@ -572,7 +639,7 @@
                                 });
                             });
                             if (block.some(function (brow) { return brow.some(Boolean); })) {
-                                emit(t, tilePacket(true, 0, xorColour, tile.row, tile.col + offsetTiles, block));
+                                emit(t, tilePacket(true, 0, xorColour, tile.row, tile.col + p.offsetTiles, block));
                             }
                         });
                     }
@@ -621,6 +688,8 @@
         TITLE_COLOUR: TITLE_COLOUR,
         TITLE_AT_S: TITLE_AT_S,
         TITLE_HOLD_S: TITLE_HOLD_S,
+        PAGE_LEAD_IN_S: PAGE_LEAD_IN_S,
+        DRAW_AHEAD_MARGIN_S: DRAW_AHEAD_MARGIN_S,
         SAFE_TEXT_PX: SAFE_TEXT_PX,
         MIN_PAGE_SCALE: MIN_PAGE_SCALE,
         LOGO_SLOTS: LOGO_SLOTS,

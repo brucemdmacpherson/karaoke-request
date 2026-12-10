@@ -156,6 +156,49 @@ function wideRaster(word) {
     return { width, rows };
 }
 
+// Densest rasterizer for the draw-ahead fixtures: solid
+// ink in all 24 rows, 12px per character, so a full-width
+// row inks every tile it touches.
+function denseRaster(word) {
+    const width = String(word || '').length * 12;
+    const rows = [];
+    for (let y = 0; y < 24; y++) rows.push(new Uint8Array(width).fill(1));
+    return { width, rows };
+}
+
+// Stream-level packet inspection: one entry per 24-byte
+// slot ({ inst, c0, c1, row, col } for a graphics packet,
+// null for filler), so a test can assert WHERE in the
+// stream a packet landed, not just what the screen shows.
+function packetSlots(cdg) {
+    const out = [];
+    for (let i = 0; i < cdg.length / 24; i++) {
+        const o = i * 24;
+        if (cdg[o] !== 0x09) { out.push(null); continue; }
+        out.push({ inst: cdg[o + 1] & 0x3F, c0: cdg[o + 4] & 0x0F, c1: cdg[o + 5] & 0x0F, row: cdg[o + 6] & 0x1F, col: cdg[o + 7] & 0x3F });
+    }
+    return out;
+}
+// Slots of the memory-preset packets (instruction 1):
+// entry 0 is the stream-init preset at t=0; the rest are
+// the page draws, in page order.
+function presetSlots(slots) {
+    const out = [];
+    slots.forEach((s, i) => { if (s && s.inst === 1) out.push(i); });
+    return out;
+}
+// A page's draw burst at its preset slot: the preset plus
+// the run of normal tile packets (instruction 6) right
+// after it, and the slot of the first XOR (sweep) packet
+// at or after the burst (skipping filler slots).
+function burstAt(slots, presetSlot) {
+    let n = 0;
+    while (slots[presetSlot + 1 + n] && slots[presetSlot + 1 + n].inst === 6) n++;
+    let sw = presetSlot + 1 + n;
+    while (sw < slots.length && !(slots[sw] && slots[sw].inst === 38)) sw++;
+    return { packets: 1 + n, firstSweep: sw < slots.length ? sw : -1 };
+}
+
 // Ink bounds within a screen-row band, in decoder pixels
 // (the canvas sits at offset x=6, so a rendered width is
 // right - left + 1 and the canvas centre is x=150).
@@ -329,6 +372,138 @@ test('package cdg: an over-wide count-in line wraps too', () => {
     assert.equal(first.width, R.SAFE_TEXT_PX, 'the first count-in row fills the safe width exactly');
     const [c2y0, c2y1] = rowBand(1);
     assert.equal(bandInk(dec, [7, 10], c2y0, c2y1).width, 56, 'the remaining dashes wrapped to the second row');
+});
+
+test('package cdg: draw-ahead — a dense page is scheduled from its packet count, first sweep on time', () => {
+    const palette = R.buildPalette({ bgHex: '#000000', titleHex: '#ffffff', logoColours: [] });
+    // The densest page the format admits: four full-width
+    // rows, every tile inked (a page burst is bounded by
+    // the tile geometry — 4 rows x 48 tile columns x 2
+    // tile rows + the preset = 385 packets at most — so
+    // this fixture's 369 packets, 1.23s of stream, is the
+    // heaviest draw a page can carry). The draw-ahead
+    // scheduler must size the page's lead from THAT count:
+    // the render report's draw time equals the burst the
+    // stream actually carries, divided by the packet rate.
+    const mk = (start) => {
+        const w = { text: 'X'.repeat(23), start, end: start + 2 };
+        return { text: w.text, start, end: start + 2, unsung: 7, sung: 10, words: [w] };
+    };
+    const lines = [mk(10), mk(12.5), mk(15), mk(17.5)];
+    const report = {};
+    const cdg = R.buildCdg({ lines, durationSec: 25, palette, rasterizeWord: denseRaster, spacePx: 0, report });
+    const slots = packetSlots(cdg);
+    const presets = presetSlots(slots);
+    const burst = burstAt(slots, presets[1]);
+    assert.equal(burst.packets, 369, 'four full rows of tiles plus the preset');
+    assert.equal(report.pageDrawSeconds[0], Math.round(burst.packets / R.PACKETS_PER_SECOND * 1000) / 1000,
+        'the reported draw time is the actual emitted packet count over the packet rate');
+    assert.equal(report.pageDrawSeconds[0], 1.23);
+    // The burst (1.23s) plus the margin still fits inside
+    // the ordinary lead, so this page keeps it exactly —
+    // and because the draw was scheduled ahead of the
+    // word, the first sweep packet lands on its own
+    // timestamp (the first 2px step of the first word's
+    // window), not at the end of the burst.
+    assert.equal(report.pageDrawLeads[0], R.PAGE_LEAD_IN_S, 'the ordinary lead covers this draw');
+    assert.equal(presets[1], Math.round((10 - R.PAGE_LEAD_IN_S) * R.PACKETS_PER_SECOND), 'the draw starts one lead before the first word');
+    const firstStepT = 10 + 2 * (2 / 276); // word window 10..12, span 276px, first front step at x=2
+    assert.ok(Math.abs(burst.firstSweep - Math.round(firstStepT * R.PACKETS_PER_SECOND)) <= 1,
+        'the first sweep packet lands at its word-start step within one packet slot');
+    const early = decodeAt(cdg, 10.1);
+    assert.ok(countColour(early, 10) > 0, 'the first word is already sweeping just after its start');
+});
+
+// Two pages back to back: page 1 fills the row budget and
+// its last word ends at 8.0; page 2 (four dense rows) has
+// its first word at 8.3, only 0.3s later. Shared by the
+// residue test and the no-early-draw test.
+function backToBackCdg() {
+    const palette = R.buildPalette({ bgHex: '#000000', titleHex: '#ffffff', logoColours: [] });
+    const one = (start, end) => {
+        const w = { text: 'X'.repeat(23), start, end };
+        return { text: w.text, start, end, unsung: 7, sung: 10, words: [w] };
+    };
+    const lines = [
+        one(2, 3.5), one(3.5, 5), one(5, 6.5), one(6.5, 8),
+        one(8.3, 10.3), one(10.3, 12.3), one(12.3, 14.3), one(14.3, 16.3)
+    ];
+    const report = {};
+    const cdg = R.buildCdg({ lines, durationSec: 20, palette, rasterizeWord: denseRaster, spacePx: 0, report });
+    return { cdg, report, slots: packetSlots(cdg) };
+}
+
+test('package cdg: draw-ahead — a back-to-back page draws from the previous page\'s end, slip is only the residue', () => {
+    const { cdg, report, slots } = backToBackCdg();
+    const presets = presetSlots(slots);
+    // The floor binds: page 2 may not draw before page 1's
+    // last word ends (8.0) plus the small gap, however far
+    // ahead its draw would ideally start.
+    assert.equal(presets[2], Math.round((8 + 0.05) * R.PACKETS_PER_SECOND),
+        'page 2 draws at the previous page\'s end plus the gap, the earliest legal slot');
+    assert.equal(report.pageDrawLeads[1], 0.25, 'the effective lead is the 0.3s gap minus the 0.05 draw gap');
+    assert.equal(report.pageDrawSeconds[1], 1.23, 'page 2 is the same dense page');
+    // The burst (1.23s) cannot fit the 0.25s of stream
+    // before the first word (8.3), so the first sweep
+    // queues right behind the burst — and the slip is
+    // EXACTLY that overrun, the format's hard limit, with
+    // nothing added by the scheduling.
+    const burst = burstAt(slots, presets[2]);
+    assert.equal(burst.packets, 369);
+    assert.equal(burst.firstSweep, presets[2] + burst.packets, 'the first sweep follows the burst immediately');
+    const slip = (burst.firstSweep - Math.round(8.3 * R.PACKETS_PER_SECOND)) / R.PACKETS_PER_SECOND;
+    assert.ok(Math.abs(slip - (burst.packets / R.PACKETS_PER_SECOND - 0.25)) < 0.01,
+        'the slip is only the unavoidable residue (draw time minus the available gap), got ' + slip);
+});
+
+test('package cdg: draw-ahead — an easy page keeps the 2.5s lead exactly', () => {
+    const palette = R.buildPalette({ bgHex: '#000000', titleHex: '#ffffff', logoColours: [] });
+    const line = { text: 'FIFTEEN LETTER GO', start: 10, end: 11.4, unsung: 7, sung: 10, words: [
+        { text: 'FIFTEEN', start: 10, end: 10.5 }, { text: 'LETTER', start: 10.6, end: 11 },
+        { text: 'GO', start: 11.1, end: 11.4 }] };
+    const report = {};
+    const cdg = R.buildCdg({ lines: [line], durationSec: 14, palette, rasterizeWord: wideRaster, spacePx: 10, report });
+    const slots = packetSlots(cdg);
+    const presets = presetSlots(slots);
+    const burst = burstAt(slots, presets[1]);
+    assert.equal(burst.packets, 65, 'a light page: 64 tiles (the word gaps leave tile columns uninked) plus the preset');
+    assert.equal(report.pageDrawSeconds[0], Math.round(burst.packets / R.PACKETS_PER_SECOND * 1000) / 1000, 'the reported draw time matches the stream');
+    assert.ok(report.pageDrawSeconds[0] + R.DRAW_AHEAD_MARGIN_S < R.PAGE_LEAD_IN_S, 'the draw fits well inside the ordinary lead');
+    assert.equal(report.pageDrawLeads[0], R.PAGE_LEAD_IN_S, 'the lead used is exactly the ordinary lead');
+    assert.equal(presets[1], Math.round((10 - R.PAGE_LEAD_IN_S) * R.PACKETS_PER_SECOND),
+        'the draw starts exactly one ordinary lead before the first word, as before v0.8.10');
+});
+
+test('package cdg: draw-ahead — page 1 never draws before a set title card\'s hold ends', () => {
+    const palette = R.buildPalette({ bgHex: '#000000', titleHex: '#ffffff', logoColours: [] });
+    const titleTiles = R.composeTitleTiles({ card: { artist: 'Dean Summerwind', title: 'Parked By The Lake', extraLine: '', logoX: 0, logoY: 0 } });
+    // Instant-start song (first word at 0): the draw-ahead
+    // ideal is far in the past, so the card floor decides.
+    const instant = { lines: [
+        { text: 'Hello world', singer: 'both', words: [
+            { text: 'Hello', start: 0, end: 0.5 }, { text: 'world', start: 0.6, end: 1.1 }] }
+    ] };
+    const lines = R.sessionToRenderLines(instant, 6);
+    const report = {};
+    const cdg = R.buildCdg({ lines, durationSec: 6, palette, titleTiles, report });
+    const slots = packetSlots(cdg);
+    const presets = presetSlots(slots);
+    const cardEnd = Math.round((R.TITLE_AT_S + R.TITLE_HOLD_S) * R.PACKETS_PER_SECOND);
+    assert.ok(presets[1] >= cardEnd, 'no page draw packet precedes the card\'s hold end');
+    assert.equal(presets[1], cardEnd, 'the draw starts the moment the card releases the screen');
+    assert.equal(report.pageDrawLeads[0], -(R.TITLE_AT_S + R.TITLE_HOLD_S),
+        'the report shows the cost honestly: the page drew 2.3s after its first word was due');
+});
+
+test('package cdg: draw-ahead — no page draws before the previous page\'s last sweep', () => {
+    const { slots } = backToBackCdg();
+    const presets = presetSlots(slots);
+    let lastSweep1 = -1;
+    for (let i = 0; i < presets[2]; i++) if (slots[i] && slots[i].inst === 38) lastSweep1 = i;
+    assert.ok(lastSweep1 > 0, 'page 1 has sweep packets');
+    assert.ok(lastSweep1 <= Math.round(8 * R.PACKETS_PER_SECOND) + 2,
+        'page 1\'s last sweep lands at its last word\'s end (8.0), within the few slots the packer spends serialising the front\'s final same-instant packets — its own lead was ample');
+    assert.ok(presets[2] > lastSweep1, 'page 2\'s draw (preset) comes strictly after page 1\'s final sweep packet');
 });
 
 test('renderer metrics: the editor line guide derives from the safe width and the measured character width', () => {
