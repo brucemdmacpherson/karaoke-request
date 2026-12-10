@@ -1182,6 +1182,7 @@
         extractLyricsFromPage: extractLyricsFromPage,
         foldOcrText: foldOcrText,
         lyricSimilarity: lyricSimilarity,
+        levenshtein: levenshtein,
         detectLineEvents: detectLineEvents,
         matchOcrEvents: matchOcrEvents,
         buildAutoSyncSession: buildAutoSyncSession,

@@ -74,13 +74,71 @@ test('mode2 extract: sweep marks stamp per-word timings; the unswept line degrad
     const third = session.lines[3];
     assert.equal(third.words[0].start, 20);
     assert.ok(third.words[1].start > third.words[0].start && third.words[2].start > third.words[1].start);
-    assert.equal(report.degradedLines.length, 1);
+    assert.equal(report.degradedLines.length, 2);
     assert.equal(report.degradedLines[0].lineIndex, 3);
     assert.match(report.degradedLines[0].reason, /no sweep marks/);
-    // A line never seen on screen stays untimed and is reported.
-    assert.equal(session.lines[4].words.every(w => w.start === null), true);
-    assert.deepEqual(report.unmatchedLines, [4]);
+    // A line never seen on screen no longer stays untimed:
+    // it gets an interpolated window after the last matched
+    // line, is flagged degraded with the interpolation
+    // reason, and is listed as interpolated (never as a
+    // match, so offset anchors stay honest).
+    const never = session.lines[4];
+    assert.ok(never.words.every(w => w.start !== null), 'the never-seen line carries interpolated word times');
+    assert.ok(never.words[0].start >= third.words[2].end, 'its window follows the previous line');
+    for (let i = 1; i < never.words.length; i++) assert.ok(never.words[i].start > never.words[i - 1].start);
+    assert.deepEqual(report.interpolatedLines, [4]);
+    assert.equal(report.degradedLines[1].lineIndex, 4);
+    assert.match(report.degradedLines[1].reason, /interpolated/);
+    assert.deepEqual(report.unmatchedLines, []);
+    assert.equal(report.matched.length, 3, 'interpolated lines never count as matches');
     assert.equal(report.usable, true);
+});
+
+test('mode2 extract: garble-variant readings merge into one event with unioned marks', () => {
+    // The same displayed line read two slightly different
+    // ways across its frames (the stylised-font failure):
+    // keyed by exact text, these are two starved instances.
+    const obs = [];
+    for (let f = 0; f < 4; f++) {
+        obs.push({ t: 10 + f * 0.5, lines: [{ text: 'DEIOre L CVerl) Lull Ule KEY', highlighted: f >= 2, words: [{ text: 'DEIOre', swept: f >= 2 }, { text: 'L', swept: false }] }] });
+        obs.push({ t: 10.25 + f * 0.5, lines: [{ text: 'DEIOre 1 CVerl) LUll Ule KEY', highlighted: false, words: [{ text: 'DEIOre', swept: false }, { text: '1', swept: false }] }] });
+    }
+    const events = Extract.buildSweepEvents(obs);
+    assert.equal(events.length, 1, 'the two garbles of one display moment are one event');
+    assert.equal(events[0].appearT, 10);
+    assert.ok(events[0].wordMarks.length >= 1, 'sweep marks survive the merge');
+    // The same text far away in time is a repeat, not a variant.
+    const obs2 = [...obs, { t: 90, lines: [{ text: 'DEIOre L CVerl) Lull Ule KEY', highlighted: false, words: [] }] }, { t: 91, lines: [{ text: 'DEIOre L CVerl) Lull Ule KEY', highlighted: false, words: [] }] }];
+    assert.equal(Extract.buildSweepEvents(obs2).length, 2, 'a chorus repeat stays its own event');
+});
+
+test('mode2 extract: the soft scorer reads garbled lines the exact-token scorer cannot', () => {
+    const garbled = 'DEIOre L CVerl) Lull Ule KEY';
+    const knownLine = 'Before I even turn the key';
+    assert.ok(Creator.lyricSimilarity(garbled, knownLine) < Extract.MATCH_THRESHOLD,
+        'the production similarity alone cannot attach this garble');
+    assert.ok(Extract.extractionSimilarity(garbled, knownLine) >= Extract.MATCH_THRESHOLD,
+        'the soft token overlap attaches it');
+    // A genuinely different line still cannot attach.
+    assert.ok(Extract.extractionSimilarity('Completely other words here now', knownLine) < Extract.MATCH_THRESHOLD);
+    assert.ok(Extract.extractionSimilarity('Waving through a window oh', 'Is anybody waving back at me') < Extract.MATCH_THRESHOLD);
+});
+
+test('mode2 extract: an unmatched line between two matches is interpolated, flagged, and not a match', () => {
+    const obs = [
+        ...lineObs('Hello brave world', 10, { 0: 10.5, 1: 11, 2: 11.5 }),
+        ...lineObs('Second line sings', 20, { 0: 20.5, 1: 21, 2: 21.5 })
+    ];
+    const { session, report } = Extract.buildExtractionDraft('Hello brave world\nMiddle unseen line\nSecond line sings', obs);
+    assert.equal(report.matched.length, 2);
+    assert.deepEqual(report.interpolatedLines, [1]);
+    const mid = session.lines[1];
+    assert.ok(mid.words.every(w => w.start !== null));
+    assert.ok(mid.words[0].start > 11.5 && mid.words[mid.words.length - 1].start < 20.5,
+        'the interpolated window sits between the matched lines');
+    const flag = report.degradedLines.find(d => d.lineIndex === 1);
+    assert.ok(flag && /interpolated/.test(flag.reason), 'flagged degraded with the interpolation reason');
+    assert.deepEqual(report.unmatchedLines, []);
 });
 
 test('mode2 extract: a video with no readable sweep at all still produces a draft', () => {
@@ -294,8 +352,13 @@ test('mode2 pipeline: two uploads + extraction produce an extraction draft with 
     assert.ok(Math.abs(fresh.draft.lines[1].words[0].start - 12) <= 0.15, 'shifted start ' + fresh.draft.lines[1].words[0].start);
     assert.equal(fresh.extractInfo.offset.measured, true);
     assert.ok(Math.abs(fresh.extractInfo.offset.offsetFirst - 1.5) <= 0.15);
-    assert.equal(fresh.extractInfo.degradedLines.length, 1);
+    // Degraded: line 3 (appearance fallback) and line 4 (the
+    // never-seen line, interpolated after the last match).
+    assert.equal(fresh.extractInfo.degradedLines.length, 2);
     assert.equal(fresh.extractInfo.degradedLines[0].lineIndex, 3);
+    assert.deepEqual(fresh.extractInfo.interpolatedLines, [4]);
+    assert.equal(fresh.extractInfo.degradedLines[1].lineIndex, 4);
+    assert.match(fresh.extractInfo.degradedLines[1].reason, /interpolated/);
 });
 
 test('mode2 pipeline: pure rebrand links the timing source to the audio source', async (t) => {
@@ -414,6 +477,38 @@ test('ocr boundary: sampleObservations reports progress per frame', async (t) =>
     });
     assert.equal(observations.length, 4);
     assert.deepEqual(calls, [[0, 4], [1, 4], [2, 4], [3, 4], [4, 4]]);
+});
+
+test('mode2 ocr: stills are prepped (upscale + grayscale) and box mapping divides the upscale back out', async (t) => {
+    // Geometry: for a 320x240 video the colour stream is
+    // 320x144 and a tesseract box (in the 2x prepped frame)
+    // maps into it at half scale on both axes.
+    const geo = Extract.ocrFrameGeometry({ width: 320, height: 240 });
+    assert.equal(geo.rawW, 320);
+    assert.equal(geo.rawH, 144);
+    assert.equal(geo.scaleX, 0.5);
+    assert.equal(geo.scaleY, 0.5);
+    assert.ok(Extract.OCR_PREP_FILTER.includes('scale=iw*2:ih*2'), 'stills are upscaled for tesseract');
+    assert.ok(Extract.OCR_PREP_FILTER.includes('format=gray'), 'stills are grayscaled for tesseract');
+
+    // The boundary's stills command carries the prep chain.
+    const workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'creator-ocr-'));
+    t.after(() => fs.rmSync(workDir, { recursive: true, force: true }));
+    const seen = [];
+    const boundary = Extract.createOcrBoundary({
+        probeSize: async () => ({ width: 320, height: 240 }),
+        runText: async (bin, argv) => {
+            seen.push(argv.join(' '));
+            if (bin === 'tesseract') return 'level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\n';
+            const pattern = argv[argv.length - 1];
+            fs.writeFileSync(pattern.replace('%05d', '00001'), 'png');
+            return '';
+        },
+        runBinary: async () => Buffer.alloc(320 * 144 * 3)
+    });
+    await boundary.sampleObservations(path.join(workDir, 'timing.mp4'), { workDir });
+    const stills = seen.find(a => a.includes('frame-%05d'));
+    assert.ok(stills && stills.includes(Extract.OCR_PREP_FILTER), 'the frame sampling applies the OCR prep filter');
 });
 
 test('mode2 pipeline: extraction lands frame progress on the job stage, throttled', async (t) => {

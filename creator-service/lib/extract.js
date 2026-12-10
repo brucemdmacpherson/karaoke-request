@@ -113,7 +113,7 @@ function buildSweepEvents(observations) {
             }
         });
     });
-    return instances
+    return mergeSimilarEvents(instances)
         .filter(ev => ev.seen >= 2 || ev.singT !== null)
         .map(ev => {
             let colourHint = null;
@@ -134,6 +134,58 @@ function buildSweepEvents(observations) {
             };
         })
         .sort((a, b) => a.appearT - b.appearT);
+}
+
+// Merge readings that are variants of the same on-screen
+// line. The instance key above is the EXACT folded text, so
+// a stylised lyric font that OCR reads three slightly
+// different ways ("DEIOre L CVerl) Lull Ule KEY" and two
+// near-identical garbles) fragments one displayed line into
+// several starved instances: each too short-lived to trust,
+// their sweep marks scattered across the fragments. Two
+// instances merge when their spans overlap (or nearly
+// touch — variants of one display moment) AND their texts
+// are highly similar; the most-read variant supplies the
+// merged text, sweep marks union with the earliest time per
+// word, and colour votes add up. Chorus repeats minutes
+// apart never merge (their spans are nowhere near each
+// other), and the similarity bar sits well above the match
+// threshold so merely-related lines stay separate.
+const MERGE_SIMILARITY = 0.75;
+const MERGE_GAP_S = 2;
+
+function mergeSimilarEvents(instances) {
+    const sorted = (instances || []).slice().sort((a, b) => a.appearT - b.appearT);
+    const merged = [];
+    for (const inst of sorted) {
+        let target = null;
+        for (const m of merged) {
+            if (inst.appearT > m.lastT + MERGE_GAP_S) continue;
+            if (Creator.lyricSimilarity(inst.text, m.text) >= MERGE_SIMILARITY) { target = m; break; }
+        }
+        if (!target) { merged.push(inst); continue; }
+        target.lastT = Math.max(target.lastT, inst.lastT);
+        if (inst.singT !== null && inst.singT !== undefined) {
+            target.singT = target.singT === null || target.singT === undefined
+                ? inst.singT : Math.min(target.singT, inst.singT);
+        }
+        if (inst.seen > target.seen) target.text = inst.text;
+        target.seen += inst.seen;
+        target.wordCount = Math.max(target.wordCount, inst.wordCount);
+        for (const k of Object.keys(inst.wordMarks || {})) {
+            if (target.wordMarks[k] === undefined || inst.wordMarks[k] < target.wordMarks[k]) {
+                target.wordMarks[k] = inst.wordMarks[k];
+            }
+        }
+        for (const ck of Object.keys(inst.colourVotes || {})) {
+            target.colourVotes[ck] = (target.colourVotes[ck] || 0) + inst.colourVotes[ck];
+            if (inst.colourByKey && inst.colourByKey[ck]) {
+                target.colourByKey = target.colourByKey || Object.create(null);
+                target.colourByKey[ck] = inst.colourByKey[ck];
+            }
+        }
+    }
+    return merged;
 }
 
 // Judge one event's marks as a usable sweep for a line of
@@ -216,11 +268,37 @@ function suggestSingerTag(rgb) {
 
 // --- Matching ------------------------------------------------
 // The ordered fuzzy match from the old Creator (in-order scan,
-// 0.55 threshold, never looks behind the last match taken),
-// extended from line stamps to word timings with the per-line
+// never looks behind the last match taken), extended from
+// line stamps to word timings with the per-line
 // sweep/appearance decision. knownLines are the session's
 // line texts; count-in lines are excluded as targets.
-const MATCH_THRESHOLD = 0.55;
+//
+// The scorer is extraction-specific. lyricSimilarity blends
+// its character ratio with an exact-token Jaccard, and the
+// Jaccard collapses when the OCR garbles most words of a
+// line (the Sing King case: one exact token in six), even
+// though the garble is visibly the same line — its raw
+// character ratio stays informative (0.59 for a line the
+// blend scores 0.39). So the extraction score is the better
+// of the two: the production blend, or the raw folded
+// character ratio. Measured on the live job's 65 real
+// garbled readings: at the 0.50 threshold this attaches 33
+// whose true line outscored every other line, and attaches
+// nothing to a wrong line; the production blend alone
+// attached 13. The ordered scan (a match only ever moves
+// forward) is the second guard. Very short lines skip the
+// character path: ratios on a handful of characters are
+// noise, so they keep the production score.
+const MATCH_THRESHOLD = 0.5;
+
+function extractionSimilarity(a, b) {
+    const base = Creator.lyricSimilarity(a, b);
+    const x = Creator.foldOcrText(a), y = Creator.foldOcrText(b);
+    if (!x || !y) return base;
+    if (Math.min(x.length, y.length) < 8) return base;
+    const charRatio = 1 - Creator.levenshtein(x, y) / Math.max(x.length, y.length);
+    return Math.max(base, Math.round(charRatio * 1000) / 1000);
+}
 
 function matchExtraction(knownLines, events) {
     const known = [];
@@ -235,7 +313,7 @@ function matchExtraction(knownLines, events) {
     (events || []).forEach((ev) => {
         let best = null;
         for (let j = cursor; j < known.length; j++) {
-            const sc = Creator.lyricSimilarity(ev.text, known[j].text);
+            const sc = extractionSimilarity(ev.text, known[j].text);
             if (!best || sc > best.score) best = { pos: j, score: sc };
             if (sc >= 0.92) break;
         }
@@ -288,22 +366,113 @@ function matchExtraction(knownLines, events) {
         }));
         entry.singerHint = suggestSingerTag(entry.event.colourHint);
     }
+    // Fallback for lines no event matched: interpolate their
+    // windows between the matched lines around them and
+    // distribute word times evenly inside, so the draft
+    // carries an editable estimate for EVERY line instead of
+    // leaving most of the song untimed (the live Sing King
+    // job matched 12 of 62 lines, which starved the editor's
+    // sweep and Words mode). Interpolated lines are flagged
+    // degraded with their own reason, and stay OUT of
+    // `matched` — the offset measurement anchors on real
+    // matches only.
+    const interpolated = interpolateUnmatched(known, perLine, knownLines);
+    for (const entry of interpolated) {
+        degraded.push({ lineIndex: entry.lineIndex, text: knownLines[entry.lineIndex], reason: entry.degradedReason });
+    }
+
     const matchedIdx = Object.create(null);
     matched.forEach(m => { matchedIdx[m.lineIndex] = true; });
-    const unmatchedLines = known.filter(k => !matchedIdx[k.i]).map(k => k.i);
-    return { perLine, matched: ordered, degraded, sweptLines, unmatchedLines, unmatchedOcr };
+    const unmatchedLines = known.filter(k => !matchedIdx[k.i] && !perLine[k.i]).map(k => k.i);
+    return { perLine, matched: ordered, degraded, sweptLines, unmatchedLines, unmatchedOcr, interpolatedLines: interpolated.map(e => e.lineIndex) };
+}
+
+// Estimated span of one unmatched line when only one side is
+// anchored: roughly 0.45 s per word, never under 1.2 s.
+function estimateLineSpan(text) {
+    const words = String(text || '').split(/\s+/).filter(Boolean).length;
+    return Math.max(1.2, words * 0.45);
+}
+
+// Give every run of unmatched known lines between two
+// matched anchors (or one anchor and a song edge) a window:
+// the gap split in proportion to word counts, words spread
+// evenly inside their line's share. Returns the new perLine
+// entries (also written into perLine).
+function interpolateUnmatched(known, perLine, knownLines) {
+    const out = [];
+    const matchedPos = [];
+    known.forEach((k, pos) => { if (perLine[k.i]) matchedPos.push(pos); });
+    if (!matchedPos.length) return out;
+    const anchors = matchedPos.concat([known.length]);
+    let prevPos = -1;
+    for (const nextPos of anchors) {
+        const runStart = prevPos + 1, runEnd = nextPos - 1;
+        if (runEnd >= runStart) {
+            const prevEntry = prevPos >= 0 ? perLine[known[prevPos].i] : null;
+            const nextEntry = nextPos < known.length ? perLine[known[nextPos].i] : null;
+            let gapStart, gapEnd;
+            if (prevEntry && nextEntry) { gapStart = prevEntry.end; gapEnd = nextEntry.start; }
+            else if (nextEntry) {
+                gapEnd = nextEntry.start;
+                let est = 0;
+                for (let r = runStart; r <= runEnd; r++) est += estimateLineSpan(knownLines[known[r].i]);
+                gapStart = Math.max(0, gapEnd - est);
+            } else {
+                gapStart = prevEntry.end;
+                let est = 0;
+                for (let r = runStart; r <= runEnd; r++) est += estimateLineSpan(knownLines[known[r].i]);
+                gapEnd = gapStart + est;
+            }
+            if (gapEnd > gapStart) {
+                let totalWords = 0;
+                for (let r = runStart; r <= runEnd; r++) {
+                    totalWords += Math.max(1, String(knownLines[known[r].i]).split(/\s+/).filter(Boolean).length);
+                }
+                let pos = gapStart;
+                for (let r = runStart; r <= runEnd; r++) {
+                    const lineIndex = known[r].i;
+                    const wordTotal = String(knownLines[lineIndex]).split(/\s+/).filter(Boolean).length;
+                    const span = (gapEnd - gapStart) * (Math.max(1, wordTotal) / totalWords);
+                    const start = roundCentis(pos), end = roundCentis(pos + span);
+                    const starts = [];
+                    for (let k = 0; k < wordTotal; k++) {
+                        starts.push(roundCentis(start + (end - start) * (wordTotal > 1 ? k / wordTotal : 0)));
+                    }
+                    const entry = {
+                        lineIndex, score: 0, event: null,
+                        start, end, mode: 'interpolated',
+                        degradedReason: 'the line was not read on screen; its timing is interpolated between the matched lines around it',
+                        singerHint: null,
+                        words: starts.map((s, k) => ({ start: s, end: k + 1 < starts.length ? starts[k + 1] : end }))
+                    };
+                    perLine[lineIndex] = entry;
+                    out.push(entry);
+                    pos += span;
+                }
+            }
+        }
+        prevPos = nextPos;
+    }
+    return out;
 }
 
 // The whole draft: a word session for the known lyrics with
 // the extraction applied, plus the report the job shows.
-// Always returns a session: unmatched lines stay untimed for
-// the editor's Start Sync, degraded lines carry appearance
-// timing and a flag, never a dead end.
+// Always returns a session: matched lines carry sweep or
+// appearance timing, lines no event matched carry
+// interpolated timing between their matched neighbours, and
+// every estimated line is flagged degraded — never a dead
+// end, never a silent guess.
 function buildExtractionDraft(lyricsText, observations) {
     const session = Creator.createWordSession(lyricsText);
     const events = buildSweepEvents(observations);
     const m = matchExtraction(session.lines.map(l => l.text), events);
-    for (const entry of m.matched) {
+    // Every perLine entry lands in the draft: true matches
+    // (sweep or appearance) and the interpolated fallbacks
+    // for lines no event matched.
+    const entries = Object.keys(m.perLine).map(k => m.perLine[k]).sort((a, b) => a.lineIndex - b.lineIndex);
+    for (const entry of entries) {
         const line = session.lines[entry.lineIndex];
         entry.words.forEach((w, wi) => {
             if (line.words[wi]) {
@@ -319,6 +488,7 @@ function buildExtractionDraft(lyricsText, observations) {
             matched: m.matched.map(e => ({ lineIndex: e.lineIndex, t: e.start, score: e.score, mode: e.mode })),
             sweptLines: m.sweptLines,
             degradedLines: m.degraded,
+            interpolatedLines: m.interpolatedLines,
             unmatchedLines: m.unmatchedLines,
             unmatchedOcr: m.unmatchedOcr,
             usable: m.matched.length >= 2
@@ -490,6 +660,33 @@ function spawnBinary(bin, argv, timeoutMs = 20 * 60 * 1000) {
     });
 }
 
+// OCR frame preparation: the stills tesseract reads are the
+// cropped lyric region upscaled 2x (lanczos) and grayscaled.
+// The stock boundary fed tesseract the native-resolution
+// crop, and on the Sing King video (a stylised lyric font at
+// modest resolution) most lines came back garbled past
+// recognition. Upscaling is the single biggest cheap win
+// for tesseract on small text; the word boxes tesseract
+// reports are in the PREPPED frame's pixels, so the colour
+// sampling maps them back through ocrFrameGeometry, which
+// divides the upscale back out.
+const OCR_UPSCALE = 2;
+const OCR_PREP_FILTER = 'scale=iw*' + OCR_UPSCALE + ':ih*' + OCR_UPSCALE + ':flags=lanczos,format=gray';
+
+// Geometry shared by the boundary and its tests: the raw
+// colour stream's dimensions (320 wide, the crop's aspect)
+// and the factors that map a tesseract box (prepped-frame
+// pixels) into raw-stream pixels.
+function ocrFrameGeometry(size) {
+    const rawW = 320;
+    const rawH = Math.max(2, Math.round(size.height * 0.6 * (rawW / size.width)));
+    return {
+        rawW, rawH,
+        scaleX: rawW / (size.width * OCR_UPSCALE),
+        scaleY: rawH / (size.height * 0.6 * OCR_UPSCALE)
+    };
+}
+
 function createOcrBoundary({ ffmpeg = 'ffmpeg', ffprobe = 'ffprobe', tesseract = 'tesseract', runText, runBinary, probeSize } = {}) {
     const text = runText || ((bin, argv, ms) => spawnText(bin, argv, ms));
     const binary = runBinary || ((bin, argv, ms) => spawnBinary(bin, argv, ms));
@@ -512,13 +709,13 @@ function createOcrBoundary({ ffmpeg = 'ffmpeg', ffprobe = 'ffprobe', tesseract =
         fs.rmSync(framesDir, { recursive: true, force: true });
         fs.mkdirSync(framesDir, { recursive: true });
         const crop = 'crop=iw:ih*0.6:0:ih*0.4';
-        await text(ffmpeg, ['-y', '-v', 'error', '-i', videoPath, '-vf', 'fps=' + fps + ',' + crop, path.join(framesDir, 'frame-%05d.png')], 20 * 60 * 1000);
+        await text(ffmpeg, ['-y', '-v', 'error', '-i', videoPath, '-vf', 'fps=' + fps + ',' + crop + ',' + OCR_PREP_FILTER, path.join(framesDir, 'frame-%05d.png')], 20 * 60 * 1000);
         const frameFiles = fs.readdirSync(framesDir).filter(f => /^frame-\d+\.png$/i.test(f)).sort();
         if (!frameFiles.length) throw new Error('ffmpeg sampled no frames from the timing video.');
 
         const size = await videoSize(videoPath);
-        const rawW = 320;
-        const rawH = Math.max(2, Math.round(size.height * 0.6 * (rawW / size.width)));
+        const geo = ocrFrameGeometry(size);
+        const rawW = geo.rawW, rawH = geo.rawH;
         const raw = await binary(ffmpeg, ['-y', '-v', 'error', '-i', videoPath, '-vf', 'fps=' + fps + ',' + crop + ',scale=' + rawW + ':' + rawH, '-f', 'rawvideo', '-pix_fmt', 'rgb24', 'pipe:1']);
         const frameBytes = rawW * rawH * 3;
         const rawFrames = Math.floor(raw.length / frameBytes);
@@ -535,8 +732,8 @@ function createOcrBoundary({ ffmpeg = 'ffmpeg', ffprobe = 'ffprobe', tesseract =
             const frame = rawFrames > i
                 ? { data: raw.subarray(i * frameBytes, (i + 1) * frameBytes), width: rawW, height: rawH }
                 : null;
-            const scaleX = frame ? rawW / size.width : 1;
-            const scaleY = frame ? rawH / (size.height * 0.6) : 1;
+            const scaleX = frame ? geo.scaleX : 1;
+            const scaleY = frame ? geo.scaleY : 1;
             const obsLines = lines.map(line => {
                 const words = line.words.map(w => {
                     let colour = null;
@@ -585,9 +782,9 @@ function createOcrBoundary({ ffmpeg = 'ffmpeg', ffprobe = 'ffprobe', tesseract =
 }
 
 module.exports = {
-    EVENT_GAP_S, MATCH_THRESHOLD,
-    frameInterval, buildSweepEvents, judgeSweep, wordStartsFromMarks,
-    suggestSingerTag, matchExtraction, buildExtractionDraft,
+    EVENT_GAP_S, MATCH_THRESHOLD, MERGE_SIMILARITY,
+    frameInterval, buildSweepEvents, mergeSimilarEvents, judgeSweep, wordStartsFromMarks,
+    suggestSingerTag, extractionSimilarity, matchExtraction, buildExtractionDraft,
     blendFraction, clusterWordColours, pickSweptCluster, wordColourInFrame,
-    parseTsvWords, createOcrBoundary
+    parseTsvWords, createOcrBoundary, OCR_UPSCALE, OCR_PREP_FILTER, ocrFrameGeometry
 };
