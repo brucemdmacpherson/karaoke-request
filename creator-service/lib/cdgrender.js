@@ -54,20 +54,28 @@
     // pages — so a page often shows 2 or 3 source lines when
     // wrapping is heavy, which Bruce explicitly accepted.
     var ROWS_PER_PAGE = 4;
-    // Draw-ahead scheduling (v0.8.10): a page's draw is a
-    // burst of packets (memory preset + every tile) that
-    // the stream can only carry at PACKETS_PER_SECOND, so
-    // the burst occupies drawPackets / PACKETS_PER_SECOND
-    // seconds of stream and any sweep packet timestamped
-    // inside it queues behind the whole burst. buildCdg
-    // therefore schedules each page's draw start from the
-    // page's ACTUAL packet count: the draw begins
-    // drawSeconds + DRAW_AHEAD_MARGIN_S before the page's
-    // first word, so the page finishes painting just
-    // before that word is due to sweep. PAGE_LEAD_IN_S
-    // remains the ordinary lead and a floor for the
-    // schedule: the draw-ahead lead only ever extends past
-    // it as far as a page's draw truly needs.
+    // Draw-ahead scheduling (v0.8.10): a draw is a burst
+    // of packets (memory preset + tiles) that the stream
+    // can only carry at PACKETS_PER_SECOND, so the burst
+    // occupies drawPackets / PACKETS_PER_SECOND seconds of
+    // stream and any sweep packet timestamped inside it
+    // queues behind the whole burst. buildCdg therefore
+    // schedules each draw start from its ACTUAL packet
+    // count: the draw begins drawSeconds +
+    // DRAW_AHEAD_MARGIN_S before the first word it serves,
+    // so the painting finishes just before that word is
+    // due to sweep. PAGE_LEAD_IN_S remains the ordinary
+    // lead and a floor for the schedule: the draw-ahead
+    // lead only ever extends past it as far as a draw
+    // truly needs.
+    // Staggered per-line draw (v0.8.11): the unit of
+    // scheduling is no longer the page but the LINE GROUP
+    // (one source line and every row it wraps into). Only
+    // a page's first group must land before the page's
+    // first word; later groups are due at their own line's
+    // start and paint while the earlier lines sing, so a
+    // back-to-back page boundary only holds the first
+    // line's burst hostage, not the whole page's.
     var DRAW_AHEAD_MARGIN_S = 0.1;
     var TITLE_COLOUR = 3;
     var LOGO_SLOTS = [1, 2, 6, 8, 9, 11, 14, 15];
@@ -455,8 +463,9 @@
     // point (the old writer's rule: PAGE_LEAD_IN_S before
     // the first line sings, never before the previous
     // page's last line has ended); buildCdg re-schedules
-    // each page's draw from its actual packet count
-    // (draw-ahead, v0.8.10) before emitting. Each page
+    // each page's draw per line group from the groups'
+    // actual packet counts (draw-ahead v0.8.10, staggered
+    // per line v0.8.11) before emitting. Each page
     // carries its source lines (in order) and its rows
     // (each with the screen row it draws at).
     function planPages(lines, rasterizeWord, spacePx) {
@@ -521,6 +530,8 @@
             input.report.pageRows = [];
             input.report.pageDrawSeconds = [];
             input.report.pageDrawLeads = [];
+            input.report.pageLineDrawSeconds = [];
+            input.report.pageLineSlips = [];
         }
 
         pages.forEach(function (page, pageIndex) {
@@ -554,57 +565,105 @@
                 var offsetTiles = Math.max(0, Math.floor((CANVAS_W - laid.width) / 2 / TILE_W));
                 return { row: row, laid: laid, offsetTiles: offsetTiles, tiles: lineTiles(laid.rows, row.row, TEXT_COL) };
             });
-            var drawPackets = 1; // the memory preset
-            prepared.forEach(function (p) { drawPackets += p.tiles.length; });
-            var drawSeconds = drawPackets / PACKETS_PER_SECOND;
-
-            // Draw-ahead scheduling (see DRAW_AHEAD_MARGIN_S):
-            // the draw starts lead seconds before the page's
-            // first word, where the lead covers the page's
-            // whole draw burst plus the margin, and never
-            // less than the ordinary PAGE_LEAD_IN_S — so an
-            // easy page draws exactly where it always did,
-            // and a heavy page's lead extends only as far as
-            // its draw needs. Two floors bind it: page 1
-            // never draws over a set title card (or before
-            // 0), and a later page never draws before the
-            // previous page's last word has ended (+ the
-            // small gap planPages always kept) — a page
-            // cannot paint over the previous page while it is
-            // still singing. When a floor forces the draw
-            // later than the ideal, the burst still overruns
-            // into the first word's window and that word's
-            // sweep slips by the residue: that residue is
-            // the format's hard limit, not a scheduling
-            // choice, and the render report's pageDrawLeads
-            // shows it (a lead below the draw time means the
-            // floor bound the page).
-            var firstStart = page.lines[0].start;
-            var lead = Math.max(PAGE_LEAD_IN_S, drawSeconds + DRAW_AHEAD_MARGIN_S);
-            var floor;
+            // Staggered per-line draw (v0.8.11; see
+            // DRAW_AHEAD_MARGIN_S): group the page's rows by
+            // source line — a line group holds every row the
+            // line wraps into, because a wrapped line's
+            // sweep continues onto its next row, so the
+            // whole group is due at the line's start. Each
+            // group is scheduled like a page was in v0.8.10:
+            // its draw starts lead seconds before its line's
+            // first word, where the lead covers the group's
+            // own burst plus the margin and never less than
+            // the ordinary PAGE_LEAD_IN_S. The floors: the
+            // page's memory preset and its first group keep
+            // the v0.8.10 floors exactly (page 1 never draws
+            // over a set title card, or before 0; a later
+            // page never draws before the previous page's
+            // last word has ended + the small gap — a page
+            // cannot paint over the previous page while it
+            // is still singing), and a later group never
+            // draws before its own page's preset. When a
+            // floor forces a draw later than the ideal, the
+            // burst overruns into that line's first word and
+            // its sweep slips by the residue: that residue
+            // is the format's hard limit, not a scheduling
+            // choice, and the render report shows it per
+            // line (pageLineSlips: draw finish minus the
+            // line's first word, so at or below zero means
+            // the line swept on time). The page-level fields
+            // keep their v0.8.10 meaning for the first
+            // group, whose burst carries the memory preset.
+            var groups = [];
+            prepared.forEach(function (p) {
+                var g = groups[groups.length - 1];
+                if (!g || g.line !== p.row.line) {
+                    g = { line: p.row.line, rows: [], drawPackets: 0, drawSeconds: 0, drawAt: 0 };
+                    groups.push(g);
+                }
+                g.rows.push(p);
+                g.drawPackets += p.tiles.length;
+            });
+            groups[0].drawPackets += 1; // the memory preset
+            var pageFloor;
             if (pageIndex === 0) {
-                floor = hasCard ? TITLE_AT_S + TITLE_HOLD_S : 0;
+                pageFloor = hasCard ? TITLE_AT_S + TITLE_HOLD_S : 0;
             } else {
                 var prevLines = pages[pageIndex - 1].lines;
-                floor = prevLines[prevLines.length - 1].end + 0.05;
+                pageFloor = prevLines[prevLines.length - 1].end + 0.05;
             }
-            page.showAt = Math.round(Math.max(floor, firstStart - lead) * 100) / 100;
+            groups.forEach(function (g, gi) {
+                g.drawSeconds = g.drawPackets / PACKETS_PER_SECOND;
+                var lead = Math.max(PAGE_LEAD_IN_S, g.drawSeconds + DRAW_AHEAD_MARGIN_S);
+                var drawAt = Math.max(gi === 0 ? pageFloor : groups[0].drawAt, g.line.start - lead);
+                if (gi > 0) {
+                    var prev = groups[gi - 1];
+                    var serialFloor = prev.drawAt + prev.drawSeconds;
+                    // Serialisation guard: a burst may not
+                    // be scheduled inside the previous
+                    // group's burst — the packer serialises
+                    // same-instant packets anyway, and the
+                    // schedule (and the report's slips) must
+                    // say where the burst truly lands.
+                    drawAt = Math.max(drawAt, serialFloor);
+                    // First-word guard: a burst still in
+                    // flight across the previous line's
+                    // first word queues that word's whole
+                    // sweep behind it (the burst's packets
+                    // all sort before the sweep's first
+                    // step), so when a burst would straddle
+                    // that word, pull it earlier to clear
+                    // the word by the margin — the stream
+                    // there is the previous line's lead-in
+                    // and is idle. The floors still win when
+                    // they bind: a floored page boundary is
+                    // the hard-limit case, not this one.
+                    if (drawAt <= prev.line.start && drawAt + g.drawSeconds > prev.line.start - DRAW_AHEAD_MARGIN_S) {
+                        drawAt = Math.max(gi === 0 ? pageFloor : groups[0].drawAt, serialFloor,
+                            prev.line.start - g.drawSeconds - DRAW_AHEAD_MARGIN_S);
+                    }
+                }
+                g.drawAt = Math.round(drawAt * 100) / 100;
+            });
+            page.showAt = groups[0].drawAt;
 
             if (input.report) {
                 input.report.pageScales.push(scale);
                 input.report.pageRows.push(page.rows.length);
-                input.report.pageDrawSeconds.push(Math.round(drawSeconds * 1000) / 1000);
-                input.report.pageDrawLeads.push(Math.round((firstStart - page.showAt) * 1000) / 1000);
+                input.report.pageDrawSeconds.push(Math.round(groups[0].drawSeconds * 1000) / 1000);
+                input.report.pageDrawLeads.push(Math.round((page.lines[0].start - page.showAt) * 1000) / 1000);
+                input.report.pageLineDrawSeconds.push(groups.map(function (g) { return Math.round(g.drawSeconds * 1000) / 1000; }));
+                input.report.pageLineSlips.push(groups.map(function (g) { return Math.round((g.drawAt + g.drawSeconds - g.line.start) * 1000) / 1000; }));
             }
 
             emit(page.showAt, memoryPresetPacket(0));
-            prepared.forEach(function (p) {
+            groups.forEach(function (g) { g.rows.forEach(function (p) {
                 var row = p.row;
                 var line = row.line;
                 var laid = p.laid;
                 var tiles = p.tiles;
                 tiles.forEach(function (tile) {
-                    emit(page.showAt, tilePacket(false, 0, line.unsung, tile.row, tile.col + p.offsetTiles, tile.block));
+                    emit(g.drawAt, tilePacket(false, 0, line.unsung, tile.row, tile.col + p.offsetTiles, tile.block));
                 });
                 // Per-word sweep: within each word's own
                 // window, walk the front across its pixel span
@@ -622,13 +681,14 @@
                     for (var x = span.x0 + 2; x <= span.x1; x += 2) {
                         var t = span.start + (span.end - span.start) * ((x - span.x0) / (span.x1 - span.x0));
                         // A sweep packet may never precede its
-                        // own page's draw (the title card can
-                        // hold page 1 past a word's window): it
-                        // would XOR ghost pixels over whatever
-                        // is on screen instead. Clamped to the
-                        // page draw, the word simply lands
-                        // already sung.
-                        if (t < page.showAt) t = page.showAt;
+                        // own line group's draw (the title card
+                        // can hold page 1's first group past a
+                        // word's window): it would XOR ghost
+                        // pixels over a row that has not been
+                        // painted yet. Clamped to the group
+                        // draw, the word simply lands already
+                        // sung.
+                        if (t < g.drawAt) t = g.drawAt;
                         tiles.forEach(function (tile) {
                             var tileX = (tile.col - TEXT_COL) * TILE_W;
                             if (x <= tileX || x > tileX + TILE_W + 2) return;
@@ -644,7 +704,7 @@
                         });
                     }
                 });
-            });
+            }); });
         });
 
         events.sort(function (a, b) { return (a.t - b.t) || (a.seq - b.seq); });
