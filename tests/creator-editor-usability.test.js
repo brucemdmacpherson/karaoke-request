@@ -24,23 +24,45 @@ const EDITOR_HTML = fs.readFileSync(path.join(PUB, 'editor.html'), 'utf8');
 const EDITOR_JS = fs.readFileSync(path.join(PUB, 'editor.js'), 'utf8');
 const LIB = fs.readFileSync(path.join(__dirname, '..', 'creator-service', 'lib', 'editor.js'), 'utf8');
 
-test('the zoom slider is a percentage of the opening fit zoom, 100% to 800%', () => {
+test('the zoom slider is a percentage of the opening fit zoom, 100% to the Max zoom setting', () => {
     // Bruce, Dec 10, 2026: the old slider was the raw
     // pxPerSec on a linear 4..3000 scale — "the zoom bar is
     // WAY too variable. The left should be 100%, and the
-    // right of the bar should be maybe 200%." He raised the
-    // cap to 300% later the same day, to 500% the next
-    // night, and to 800% later that night. The model half
-    // (the percent -> pxPerSec mapping) is covered in
-    // tests/creator-editor.test.js; this pins the page half.
-    assert.ok(EDITOR_HTML.includes('id="zoomSlider" type="range" min="100" max="800" value="100"'), 'the slider runs 100% to 800% and starts at 100%');
+    // right of the bar should be maybe 200%." The hardcoded
+    // cap then went 300%, 500%, 800%, one release per step,
+    // before it became a per-machine setting defaulting to
+    // 800%. The static HTML carries that default; the page
+    // script re-bounds the slider from the stored setting.
+    // The model half (the percent -> pxPerSec mapping) is
+    // covered in tests/creator-editor.test.js; this pins
+    // the page half.
+    assert.ok(EDITOR_HTML.includes('id="zoomSlider" type="range" min="100" max="800" value="100"'), 'the slider runs 100% to the 800% default and starts at 100%');
     assert.ok(!EDITOR_HTML.includes('max="3000"'), 'the 3000 px/s ceiling is gone');
     assert.ok(!EDITOR_JS.includes('pxPerSec = parseFloat($(\'zoomSlider\').value)'), 'the slider value is no longer used as a raw pxPerSec');
-    assert.ok(EDITOR_JS.includes('pxPerSec = E.zoomPxPerSec(basePxPerSec, parseFloat($(\'zoomSlider\').value))'), 'the slider percent maps through the model helper');
+    assert.ok(EDITOR_JS.includes('pxPerSec = E.zoomPxPerSec(basePxPerSec, parseFloat($(\'zoomSlider\').value), zoomMaxPercent)'), 'the slider percent maps through the model helper under the effective max');
     assert.ok(EDITOR_JS.includes('basePxPerSec = Math.max(4, $(\'wave\').clientWidth / Math.min(waveDuration, 60))'), 'load captures the fit zoom as the 100% base');
     assert.ok(EDITOR_JS.includes("$('zoomSlider').value = '100';"), 'load sets the slider to 100%');
     assert.ok(EDITOR_JS.includes('selTiming.start'), 'zoom anchors on the selected line');
     assert.ok(EDITOR_JS.includes('anchor - keepPx / pxPerSec'), 'the anchor keeps its on-screen pixel while zooming');
+});
+
+test('the Max zoom field rescales the slider in place and persists per machine', () => {
+    // Bruce approved the spec Dec 10, 2026: "make the zoom
+    // cap a setting instead of a release." The field sits
+    // beside the slider (200% to 2000%, step 100, default
+    // 800%), changing it re-bounds the slider in the same
+    // session, and the value persists in localStorage on
+    // the Creator origin.
+    assert.ok(EDITOR_HTML.includes('id="zoomMaxInput" type="number" min="200" max="2000" step="100" value="800"'), 'the Max zoom field carries the setting bounds and the 800% default');
+    assert.ok(EDITOR_JS.includes("const ZOOM_MAX_STORAGE_KEY = 'creatorEditorZoomMaxPercent';"), 'the persistence key is plainly named');
+    assert.ok(EDITOR_JS.includes('localStorage.getItem(ZOOM_MAX_STORAGE_KEY)'), 'the stored setting is read at startup');
+    assert.ok(EDITOR_JS.includes('let zoomMaxPercent = E.ZOOM_MAX_PERCENT;'), 'the setting starts at the 800% default');
+    assert.ok(EDITOR_JS.includes('zoomMaxPercent = E.clampZoomMaxPercent(storedZoomMax)'), 'a stored value is clamped into the setting bounds');
+    assert.ok(EDITOR_JS.includes("$('zoomSlider').max = String(zoomMaxPercent);"), 'the slider max is set from the setting');
+    assert.ok(EDITOR_JS.includes("$('zoomMaxInput').addEventListener('change'"), 'the field has a change handler');
+    assert.ok(EDITOR_JS.includes('localStorage.setItem(ZOOM_MAX_STORAGE_KEY, String(zoomMaxPercent))'), 'a change persists the new setting');
+    assert.ok(EDITOR_JS.includes("if (parseFloat($('zoomSlider').value) > zoomMaxPercent)"), 'a zoom above the new max is detected');
+    assert.ok(EDITOR_JS.includes("$('zoomSlider').value = String(zoomMaxPercent);"), 'that zoom clamps down to the new max');
 });
 
 test('edge handles have a minimum on-screen grab width, nearest edge wins', () => {

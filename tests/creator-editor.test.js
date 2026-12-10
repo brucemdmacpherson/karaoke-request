@@ -257,10 +257,13 @@ test('editor: scaleLineEnd leaves untimed words untimed and refuses an untimed l
 
 test('editor: zoomPxPerSec maps the slider percent onto the opening fit zoom', () => {
     // Bruce, Dec 10, 2026: the zoom bar's left is 100% (the
-    // pxPerSec the editor opens with) and its right is 800%
-    // (exactly eight times that; raised from 200% to 300%,
-    // then to 500%, and then to 800% as he used the bar) —
-    // not the old linear 4..3000 px/s.
+    // pxPerSec the editor opens with) and its right is the
+    // Max zoom setting, 800% by default (exactly eight times
+    // the fit zoom; the hardcoded cap went 200% to 300%,
+    // then to 500%, then to 800% as he used the bar, one
+    // release per step, before the cap became a setting) —
+    // not the old linear 4..3000 px/s. Called with no
+    // setting, the mapping is the default behaviour.
     assert.equal(Editor.ZOOM_MIN_PERCENT, 100);
     assert.equal(Editor.ZOOM_MAX_PERCENT, 800);
     assert.equal(Editor.zoomPxPerSec(40, 100), 40, '100% is the fit zoom itself');
@@ -268,10 +271,28 @@ test('editor: zoomPxPerSec maps the slider percent onto the opening fit zoom', (
     assert.equal(Editor.zoomPxPerSec(40, 300), 120, '300% is exactly three times the fit zoom');
     assert.equal(Editor.zoomPxPerSec(40, 500), 200, '500% is exactly five times the fit zoom');
     assert.equal(Editor.zoomPxPerSec(40, 800), 320, '800% is exactly eight times the fit zoom');
-    assert.equal(Editor.zoomPxPerSec(40, 900), 320, 'a percent past the right end clamps at 800%');
+    assert.equal(Editor.zoomPxPerSec(40, 900), 320, 'a percent past the right end clamps at the default 800%');
     assert.equal(Editor.zoomPxPerSec(40, 20), 40, 'a percent below the left end clamps at 100%');
     assert.equal(Editor.zoomPxPerSec(0, 150), 0, 'an unusable base yields 0, not NaN');
     assert.equal(Editor.zoomPxPerSec(40, NaN), 40, 'an unusable percent falls back to 100%');
+});
+
+test('editor: the Max zoom setting re-bounds the slider mapping', () => {
+    // The setting (the field beside the slider) is bounded
+    // to [200, 2000] and defaults to 800; zoomPxPerSec takes
+    // it as the effective cap.
+    assert.equal(Editor.ZOOM_SETTING_MIN_PERCENT, 200);
+    assert.equal(Editor.ZOOM_SETTING_MAX_PERCENT, 2000);
+    assert.equal(Editor.clampZoomMaxPercent(800), 800, 'the default passes through');
+    assert.equal(Editor.clampZoomMaxPercent(1200), 1200, 'a setting inside the bounds passes through');
+    assert.equal(Editor.clampZoomMaxPercent(100), 200, 'a setting below the floor clamps up to 200%');
+    assert.equal(Editor.clampZoomMaxPercent(5000), 2000, 'a setting above the ceiling clamps down to 2000%');
+    assert.equal(Editor.clampZoomMaxPercent(NaN), 800, 'an unusable setting falls back to the 800% default');
+    assert.equal(Editor.zoomPxPerSec(40, 1200, 1200), 480, 'a 1200% setting permits 1200%');
+    assert.equal(Editor.zoomPxPerSec(40, 1300, 1200), 480, 'a percent past a 1200% setting clamps at 1200%');
+    assert.equal(Editor.zoomPxPerSec(40, 900, 300), 120, 'lowering the max to 300% re-bounds a 900% zoom');
+    assert.equal(Editor.zoomPxPerSec(40, 5000, 99999), 800, 'an out-of-range setting clamps to 2000% before it caps');
+    assert.equal(Editor.zoomPxPerSec(40, 900, NaN), 320, 'an unusable setting falls back to the 800% default cap');
 });
 
 test('editor: peaksFromSamples reduces to per-bucket min/max', () => {

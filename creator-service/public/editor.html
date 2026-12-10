@@ -153,6 +153,9 @@
             <span style="border-left:1px solid #3f3f46;height:22px"></span>
             <span class="muted">Zoom</span>
             <input id="zoomSlider" type="range" min="100" max="800" value="100" style="flex:0 1 220px;min-width:110px">
+            <span class="muted">Max zoom</span>
+            <input id="zoomMaxInput" type="number" min="200" max="2000" step="100" value="800" style="width:84px" title="Deepest zoom the slider reaches, in percent of the opening view. Saved on this machine.">
+            <span class="muted">%</span>
         </div>
         <canvas id="wave" style="margin-top:8px"></canvas>
         <canvas id="minimap"></canvas>

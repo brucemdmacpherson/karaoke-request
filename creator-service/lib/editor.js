@@ -463,21 +463,36 @@
     // later that night when he asked for a bit more zoom).
     // 100% is the pxPerSec the editor opens with for the
     // loaded job — the track fitted to about a 60 s window
-    // — and 800% is exactly eight times that, the deepest
-    // the bar goes. The old slider was the raw pxPerSec on
-    // a linear 4..3000 scale, so the whole useful editing
-    // band sat crushed in its first sliver and the rest of
-    // the travel was magnification nobody needs. A percent
-    // outside [100, 800] clamps to the nearer end; an
-    // unusable base yields 0 rather than a NaN zoom.
+    // — and the slider's right end is the MAX ZOOM SETTING:
+    // 800% by default (exactly eight times the fit zoom),
+    // but the setting itself is Bruce's to change in the
+    // editor (the "Max zoom" field beside the slider,
+    // persisted per machine; Dec 10, 2026: four releases in
+    // one night just to move this number was enough). The
+    // setting clamps to [200, 2000]; a percent outside
+    // [100, the effective max] clamps to the nearer end; an
+    // unusable base yields 0 rather than a NaN zoom. The old
+    // slider was the raw pxPerSec on a linear 4..3000 scale,
+    // so the whole useful editing band sat crushed in its
+    // first sliver and the rest of the travel was
+    // magnification nobody needs.
     var ZOOM_MIN_PERCENT = 100;
     var ZOOM_MAX_PERCENT = 800;
-    function zoomPxPerSec(basePxPerSec, percent) {
+    var ZOOM_SETTING_MIN_PERCENT = 200;
+    var ZOOM_SETTING_MAX_PERCENT = 2000;
+    function clampZoomMaxPercent(value) {
+        var max = Number(value);
+        if (!isFinite(max)) return ZOOM_MAX_PERCENT;
+        return Math.min(ZOOM_SETTING_MAX_PERCENT, Math.max(ZOOM_SETTING_MIN_PERCENT, max));
+    }
+    function zoomPxPerSec(basePxPerSec, percent, maxPercent) {
         var base = Number(basePxPerSec);
         if (!isFinite(base) || base <= 0) return 0;
+        var cap = (maxPercent === undefined || maxPercent === null)
+            ? ZOOM_MAX_PERCENT : clampZoomMaxPercent(maxPercent);
         var pct = Number(percent);
         if (!isFinite(pct)) pct = ZOOM_MIN_PERCENT;
-        pct = Math.min(ZOOM_MAX_PERCENT, Math.max(ZOOM_MIN_PERCENT, pct));
+        pct = Math.min(cap, Math.max(ZOOM_MIN_PERCENT, pct));
         return base * pct / 100;
     }
 
@@ -847,8 +862,11 @@
         scaleLineEnd: scaleLineEnd,
         MIN_WORD_SCALE_SEC: MIN_WORD_SCALE_SEC,
         zoomPxPerSec: zoomPxPerSec,
+        clampZoomMaxPercent: clampZoomMaxPercent,
         ZOOM_MIN_PERCENT: ZOOM_MIN_PERCENT,
         ZOOM_MAX_PERCENT: ZOOM_MAX_PERCENT,
+        ZOOM_SETTING_MIN_PERCENT: ZOOM_SETTING_MIN_PERCENT,
+        ZOOM_SETTING_MAX_PERCENT: ZOOM_SETTING_MAX_PERCENT,
         splitLine: splitLine,
         editLineText: editLineText,
         deleteLine: deleteLine,
