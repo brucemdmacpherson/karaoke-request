@@ -51,7 +51,10 @@ const { spawn } = require('node:child_process');
 const Creator = require('./creator.js');
 const Align = require('./align.js');
 
-function roundCentis(t) { return Math.round((Number(t) || 0) * 100) / 100; }
+// Shared with creator.js (v0.8.12, review 5.5): the identical
+// private copies in each module were deduped onto the one
+// exported implementation.
+const roundCentis = Creator.roundCentis;
 
 // --- Sweep events -------------------------------------------
 // Same instance rules as Creator.detectLineEvents: a line

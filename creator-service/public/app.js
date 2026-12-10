@@ -302,7 +302,7 @@ async function mode2Upload(slot, fileInput) {
     form.append('slot', slot);
     form.append('file', file);
     const res = await fetch('api/jobs/' + encodeURIComponent(currentJobId) + '/mode2/upload', { method: 'POST', body: form });
-    if (!res.ok) { const j = await res.json().catch(() => ({})); $('jobStage').textContent = 'Upload failed: ' + (j.error || ('HTTP ' + res.status)); return; }
+    if (!res.ok) { const j = await res.json().catch(() => ({})); $('jobNote').textContent = 'Upload failed: ' + (j.error || ('HTTP ' + res.status)); return; }
     refreshJob();
 }
 
@@ -320,7 +320,7 @@ $('m2SameSource').onchange = async () => {
     try {
         await api('POST', 'api/jobs/' + encodeURIComponent(currentJobId) + '/mode2/same-source', { same: $('m2SameSource').checked });
     } catch (e) {
-        $('jobStage').textContent = 'Error: ' + e.message;
+        $('jobNote').textContent = 'Error: ' + e.message;
         return;
     }
     refreshJob();
@@ -341,7 +341,7 @@ $('jobUploadBtn').onclick = async () => {
     const form = new FormData();
     form.append('file', file);
     const res = await fetch('api/jobs/' + encodeURIComponent(currentJobId) + '/upload', { method: 'POST', body: form });
-    if (!res.ok) { const j = await res.json().catch(() => ({})); $('jobStage').textContent = 'Upload failed: ' + (j.error || ('HTTP ' + res.status)); return; }
+    if (!res.ok) { const j = await res.json().catch(() => ({})); $('jobNote').textContent = 'Upload failed: ' + (j.error || ('HTTP ' + res.status)); return; }
     refreshJob();
 };
 $('jobSaveLyricsBtn').onclick = async () => {

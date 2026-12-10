@@ -30,6 +30,11 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { spawn } = require('node:child_process');
 const Creator = require('./creator.js');
+const Editor = require('./editor.js');
+
+// The count-in test lives in editor.js (v0.8.12, review
+// 5.5); this module used to carry an identical private copy.
+const isCountInLine = Editor.isCountInLine;
 
 // Approximate the aligner's tokenization (it lowercases and
 // strips punctuation during normalization): split on whitespace
@@ -42,9 +47,7 @@ function tokenizeLine(text) {
         .filter(w => /[\p{L}\p{N}]/u.test(w));
 }
 
-function isCountInLine(text) {
-    return /^[\s-]*$/.test(String(text || '')) && String(text).includes('-');
-}
+
 
 // Distribute the flat aligned stream over the session's lines.
 // Mutates the session (a Creator.createWordSession result) and

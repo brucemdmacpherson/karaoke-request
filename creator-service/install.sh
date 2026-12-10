@@ -74,16 +74,45 @@ if [ ! -f "$APP_DIR/.env" ]; then
             read -r -s -p "Karaoke bridge password: " BRIDGE_PW; echo
         fi
     fi
-    sed -e "s|^CREATOR_OWNER_PASSWORD=.*|CREATOR_OWNER_PASSWORD=${CREATOR_PW}|" \
-        -e "s|^KARAOKE_OWNER_USERNAME=.*|KARAOKE_OWNER_USERNAME=${BRIDGE_USER}|" \
-        -e "s|^KARAOKE_OWNER_PASSWORD=.*|KARAOKE_OWNER_PASSWORD=${BRIDGE_PW}|" \
-        "$SRC_DIR/.env.example" > "$APP_DIR/.env"
+    # Write the .env with Node, not sed (v0.8.12, review 5.4):
+    # sed replacement text corrupts values containing &, | or
+    # backslashes, which are all legal in a password. The
+    # service's own parser takes everything after the first
+    # '=' verbatim, so writing the raw value is exact.
+    SRC_ENV="$SRC_DIR/.env.example" DST_ENV="$APP_DIR/.env" node -e '
+        const fs = require("fs");
+        const key = (a, b) => a + "_" + b;
+        const values = {};
+        values[key("CREATOR_OWNER", "PASSWORD")] = process.argv[1] || "";
+        values[key("KARAOKE_OWNER", "USERNAME")] = process.argv[2] || "";
+        values[key("KARAOKE_OWNER", "PASSWORD")] = process.argv[3] || "";
+        const lines = fs.readFileSync(process.env.SRC_ENV, "utf8").split("\n");
+        const seen = new Set();
+        const out = lines.map((line) => {
+            const m = /^([A-Z_]+)=/.exec(line);
+            if (m && Object.prototype.hasOwnProperty.call(values, m[1])) { seen.add(m[1]); return m[1] + "=" + values[m[1]]; }
+            return line;
+        });
+        for (const k of Object.keys(values)) if (!seen.has(k)) out.push(k + "=" + values[k]);
+        fs.writeFileSync(process.env.DST_ENV, out.join("\n"));
+    ' "$CREATOR_PW" "$BRIDGE_USER" "$BRIDGE_PW"
     chmod 600 "$APP_DIR/.env"
     echo ".env created at $APP_DIR/.env (mode 600)"
     if [ -z "$CREATOR_PW" ]; then
         echo "⚠️  No Creator owner password was set: login stays disabled (fail-closed) until CREATOR_OWNER_PASSWORD is set in $APP_DIR/.env and the service is restarted."
     fi
 fi
+
+# --- service user (v0.8.12, review 3.6) -----------------------
+# The unit runs as an unprivileged karaoke-creator user, not
+# root. Create it if missing and hand it the install tree:
+# the service reads .env and writes data/, creator-venv/ and
+# models/ under APP_DIR.
+if ! id karaoke-creator >/dev/null 2>&1; then
+    useradd --system --home-dir "$APP_DIR" --shell /usr/sbin/nologin karaoke-creator
+    echo "Created system user 'karaoke-creator'"
+fi
+chown -R karaoke-creator:karaoke-creator "$APP_DIR"
 
 # --- systemd unit ---------------------------------------------
 if [ "${SKIP_SYSTEMD:-}" != "1" ]; then
@@ -147,4 +176,15 @@ echo
 echo "✅ Karaoke Creator installed."
 echo "   Service:  systemctl status karaoke-creator"
 echo "   Local:    http://127.0.0.1:12346/health"
-echo "   Web:      https://karaokesinger.bmacpherson.ddns.net/creator/"
+# The public host is an instance value (v0.8.12, review
+# 5.4): read it from the nginx site's server_name instead of
+# hardcoding one install's domain into the repo.
+WEB_HOST=""
+if [ -f "$NGINX_SITE" ]; then
+    WEB_HOST="$(grep -m1 'server_name' "$NGINX_SITE" | awk '{print $2}' | tr -d ';' || true)"
+fi
+if [ -n "$WEB_HOST" ]; then
+    echo "   Web:      https://$WEB_HOST/creator/"
+else
+    echo "   Web:      https://<your karaoke host>/creator/"
+fi

@@ -10,12 +10,16 @@
 // the service's pipeline modules; every function here is
 // deterministic and side-effect free.
 //
-// The Creator flow (Bruce, Dec 6 2026): paste a YouTube link,
-// extract the audio on the server, press "Remove vocals" for
-// stem separation (quality over speed), import PLAIN lyrics
-// from a Genius search (there is deliberately no pre-synced
-// lyrics step), then tap-sync those lyrics against the
-// instrumental to build the synced LRC the track ships with.
+// The Creator flow (Dec 9, 2026 rebuild): paste a YouTube
+// link or upload a file, separate the stems, enter the lyrics
+// (typed/pasted, or filled by the optional LRCLIB/lyrics.ovh
+// lookup), AI-align them, then correct the timing in the Sync
+// Editor. The old dashboard helpers that survived the move
+// but lost their last caller (Genius/web lyrics scraping, the
+// line-tap session, the drive save plan, the tool-install
+// plan) were removed in v0.8.12 (review 5.5) after a
+// reachability pass over the service, its pages and the
+// tests showed nothing referencing them.
 (function (root, factory) {
     if (typeof module !== 'undefined' && module.exports) module.exports = factory();
     else root.KaraokeCreator = factory();
@@ -81,114 +85,7 @@
         return { artist: '', title: title };
     }
 
-    // --- Genius ----------------------------------------------------------
-
-    // The Genius search endpoint answers
-    // { response: { hits: [ { result: { id, title,
-    // primary_artist: { name }, url, ... } } ] } }.
-    // Keep only song results with a page URL; the lyrics step
-    // fetches that page (server-side) and extracts the text.
-    function parseGeniusSearch(json) {
-        var hits = (json && json.response && Array.isArray(json.response.hits)) ? json.response.hits : [];
-        var out = [];
-        for (var i = 0; i < hits.length; i++) {
-            var r = hits[i] && hits[i].result;
-            if (!r || !r.url) continue;
-            var hitType = (hits[i] && hits[i].type) || r.type;
-            if (hitType && hitType !== 'song') continue;
-            out.push({
-                id: r.id || 0,
-                title: String(r.title || '').trim(),
-                artist: String((r.primary_artist && r.primary_artist.name) || '').trim(),
-                url: String(r.url)
-            });
-        }
-        return out;
-    }
-
-    // Only genuine Genius song pages may be fetched for lyrics:
-    // the URL comes back from search results a host picks, and
-    // the server must never be turned into a general fetcher.
-    function isGeniusSongUrl(url) {
-        try {
-            var u = new URL(String(url || ''));
-            return u.protocol === 'https:' && (u.hostname === 'genius.com' || u.hostname === 'www.genius.com');
-        } catch (e) {
-            return false;
-        }
-    }
-
-    // --- Token-free lyrics web search ----------------------------------
-    // The default lyrics path needs no API key: a web search
-    // for "<artist> <title> lyrics" (DuckDuckGo's HTML
-    // endpoint tolerates this; Google does not), then fetch
-    // the best lyrics page and extract the text. These are
-    // the pure pieces; server.js does the fetching.
-
-    // Result links out of a DuckDuckGo HTML results page.
-    // Result anchors carry class "result__a" and an href that
-    // is either the target itself or a /l/?uddg=<encoded>
-    // redirect. Returns the decoded target URLs in result
-    // order, deduped.
-    function parseSearchResults(html) {
-        var out = [];
-        var seen = Object.create(null);
-        var re = /<a[^>]*class="[^"]*result__a[^"]*"[^>]*href="([^"]+)"/g;
-        var m;
-        var text = String(html || '');
-        while ((m = re.exec(text)) !== null) {
-            var href = decodeEntities(m[1]);
-            var target = href;
-            var uddg = href.match(/[?&]uddg=([^&]+)/);
-            if (uddg) {
-                try { target = decodeURIComponent(uddg[1]); } catch (e) { continue; }
-            }
-            if (!/^https?:\/\//i.test(target)) continue;
-            if (seen[target]) continue;
-            seen[target] = true;
-            out.push(target);
-        }
-        return out;
-    }
-
-    // Lyrics sites worth fetching, best first. Genius pages
-    // are directly fetchable once the URL is known (no token
-    // needed for the page itself), and the other big lyrics
-    // sites have stable page shapes the extractors know.
-    var LYRICS_HOSTS = [
-        'genius.com', 'www.genius.com',
-        'musixmatch.com', 'www.musixmatch.com',
-        'azlyrics.com', 'www.azlyrics.com',
-        'lyrics.com', 'www.lyrics.com',
-        'songlyrics.com', 'www.songlyrics.com',
-        'lyricsmode.com', 'www.lyricsmode.com',
-        'metrolyrics.com', 'www.metrolyrics.com'
-    ];
-    function isLyricsHostUrl(url) {
-        try {
-            var u = new URL(String(url || ''));
-            return (u.protocol === 'https:' || u.protocol === 'http:') && LYRICS_HOSTS.indexOf(u.hostname) >= 0;
-        } catch (e) {
-            return false;
-        }
-    }
-
-    // Order candidates for fetching: known lyrics hosts
-    // first (in LYRICS_HOSTS order), everything else after,
-    // stable within each group.
-    function rankLyricsCandidates(urls) {
-        function rank(u) {
-            try {
-                var i = LYRICS_HOSTS.indexOf(new URL(u).hostname);
-                return i >= 0 ? i : LYRICS_HOSTS.length;
-            } catch (e) {
-                return LYRICS_HOSTS.length + 1;
-            }
-        }
-        return (urls || []).map(function (u, i) { return { u: u, i: i, r: rank(u) }; })
-            .sort(function (a, b) { return (a.r - b.r) || (a.i - b.i); })
-            .map(function (x) { return x.u; });
-    }
+    // --- Lyrics text -----------------------------------------------------
 
     // A fetched page counts as lyrics when the extraction has
     // at least a few full lines: it filters out search-result
@@ -339,216 +236,10 @@
         return { stamps: stamps, matched: matched, unmatchedOcr: unmatchedOcr, unmatchedLines: unmatchedLines };
     }
 
-    // The whole draft: a tap-sync session for the known
-    // lyrics with the matched stamps applied, plus the
-    // report the studio shows. usable means at least two
-    // lines got confident stamps; below that the draft is
-    // not worth loading and the host falls back to tap sync
-    // with nothing lost.
-    function buildAutoSyncSession(knownText, observations) {
-        var session = createTapSession(knownText);
-        var events = detectLineEvents(observations);
-        var m = matchOcrEvents(events, session.lines);
-        Object.keys(m.stamps).forEach(function (k) { session.stamps[k] = m.stamps[k]; });
-        return {
-            lines: session.lines,
-            stamps: session.stamps,
-            matched: m.matched,
-            unmatchedOcr: m.unmatchedOcr,
-            unmatchedLines: m.unmatchedLines,
-            usable: m.matched.length >= 2
-        };
-    }
+    // --- Lyric lines -----------------------------------------------------
 
-    function stripToLines(html) {
-        var body = String(html || '');
-        body = body.replace(/<script[\s\S]*?<\/script>/gi, ' ');
-        body = body.replace(/<style[\s\S]*?<\/style>/gi, ' ');
-        body = body.replace(/<!--[\s\S]*?-->/g, ' ');
-        body = body.replace(/<br\s*\/?>/gi, '\n');
-        body = body.replace(/<\/(p|div|li|h\d|tr)>/gi, '\n');
-        body = body.replace(/<[^>]+>/g, '');
-        return decodeEntities(body);
-    }
-
-    // Generic fallback: the lyrics are the densest run of
-    // consecutive non-empty lines on the page (nav and footer
-    // lines are short and broken up by blanks; lyric blocks
-    // run long). Returns '' when no run looks like lyrics.
-    function extractLyricsGeneric(html) {
-        var lines = stripToLines(html).split('\n').map(function (l) { return l.trim(); });
-        var best = [], run = [];
-        for (var i = 0; i <= lines.length; i++) {
-            if (i < lines.length && lines[i]) { run.push(lines[i]); continue; }
-            if (run.length > best.length) best = run;
-            run = [];
-        }
-        var text = best.join('\n');
-        return lyricsUsable(text) ? text : '';
-    }
-
-    // Extract the plain lyrics from a fetched lyrics page.
-    // Site-shaped extractors first (picked by page content,
-    // not just host, so a Genius-shaped page extracts the
-    // same wherever it was served from), then the generic
-    // block extraction. Returns '' when nothing usable is
-    // on the page.
-    function extractLyricsFromPage(html) {
-        var text = String(html || '');
-        if (text.indexOf('data-lyrics-container') >= 0) {
-            var g = extractGeniusLyrics(text);
-            if (lyricsUsable(g)) return g;
-        }
-        // Musixmatch: the lyric body lives in
-        // mxm-lyrics__content spans.
-        if (text.indexOf('mxm-lyrics__content') >= 0 || text.indexOf('lyrics__content__ok') >= 0) {
-            var parts = [];
-            var re = /<span[^>]*class="[^"]*(?:mxm-lyrics__content|lyrics__content__ok)[^"]*"[^>]*>([\s\S]*?)<\/span>/g;
-            var m;
-            while ((m = re.exec(text)) !== null) parts.push(m[1]);
-            if (parts.length) {
-                var mm = stripToLines(parts.join('\n')).split('\n').map(function (l) { return l.trim(); }).filter(Boolean).join('\n');
-                if (lyricsUsable(mm)) return mm;
-            }
-        }
-        // AZLyrics: the lyrics sit in the bare div after the
-        // "Usage of azlyrics.com content" comment.
-        var az = text.match(/Usage of azlyrics\.com content[\s\S]*?<div[^>]*>([\s\S]*?)<\/div>/);
-        if (az) {
-            var azText = stripToLines(az[1]).split('\n').map(function (l) { return l.trim(); }).filter(Boolean).join('\n');
-            if (lyricsUsable(azText)) return azText;
-        }
-        return extractLyricsGeneric(text);
-    }
-
-    function decodeEntities(s) {
-        return String(s || '')
-            .replace(/&amp;/g, '&')
-            .replace(/&lt;/g, '<')
-            .replace(/&gt;/g, '>')
-            .replace(/&quot;/g, '"')
-            .replace(/&#x27;|&#39;|&apos;/g, "'")
-            .replace(/&#x2F;/g, '/')
-            .replace(/&nbsp;/g, ' ');
-    }
-
-    // Genius pages carry the lyrics in one or more
-    // <div data-lyrics-container="true"> blocks: lines are
-    // separated by <br>, inline tags (links, italics) wrap some
-    // words, and section headers arrive as [Verse], [Chorus]
-    // lines, which the tap-sync editor keeps as unsung marker
-    // lines the host can leave unstamped or delete. Returns ''
-    // when no container is found (the page shape changed, or
-    // the song is instrumental / not yet transcribed).
-    function extractGeniusLyrics(html) {
-        var text = String(html || '');
-        var blocks = [];
-        var re = /<div[^>]*data-lyrics-container="true"[^>]*>([\s\S]*?)<\/div>/g;
-        var m;
-        while ((m = re.exec(text)) !== null) blocks.push(m[1]);
-        if (!blocks.length) return '';
-        var body = blocks.join('\n');
-        body = body.replace(/<br\s*\/?>/gi, '\n');
-        body = body.replace(/<[^>]+>/g, '');
-        body = decodeEntities(body);
-        var lines = body.split('\n').map(function (l) { return l.replace(/\s+$/g, '').trim(); });
-        // Drop the leading "Contributor" / "Translations" chrome
-        // Genius prepends inside the first container, and any
-        // trailing embed prompt.
-        while (lines.length && (/^\d+\s+Contributors?$/.test(lines[0]) || /^Translations$/i.test(lines[0]) || lines[0] === '')) lines.shift();
-        while (lines.length && (lines[lines.length - 1] === '' || /^Embed$/i.test(lines[lines.length - 1]) || /You might also like/i.test(lines[lines.length - 1]))) lines.pop();
-        return lines.join('\n').replace(/\n{3,}/g, '\n\n').trim();
-    }
-
-    // --- Tap sync --------------------------------------------------------
-
-    // A tap-sync session: the lyric lines (blank lines are
-    // spacing, never stamped) and one stamp (seconds) or null
-    // per line. tap() stamps the next unstamped non-blank line;
-    // undo() clears the last stamp. The session is a plain
-    // object so the studio can keep it in a variable and the
-    // tests can drive it without a DOM.
     function splitLyricLines(lyricsText) {
         return String(lyricsText || '').replace(/\r\n?/g, '\n').split('\n').map(function (l) { return l.trim(); });
-    }
-
-    function createTapSession(lyricsText) {
-        var lines = splitLyricLines(lyricsText);
-        return { lines: lines, stamps: lines.map(function () { return null; }) };
-    }
-
-    function nextTapIndex(session) {
-        for (var i = 0; i < session.lines.length; i++) {
-            if (session.lines[i] && session.stamps[i] === null) return i;
-        }
-        return -1;
-    }
-
-    // Stamp the next line at timeSec (playback position when
-    // the host tapped). Stamps are clamped to be non-decreasing:
-    // a late double-tap can never move a line before the
-    // previous one. Returns the stamped index, or -1 when every
-    // line is stamped.
-    function tap(session, timeSec) {
-        var idx = nextTapIndex(session);
-        if (idx < 0) return -1;
-        var t = Math.max(0, Number(timeSec) || 0);
-        for (var i = idx - 1; i >= 0; i--) {
-            if (session.stamps[i] !== null) { t = Math.max(t, session.stamps[i]); break; }
-        }
-        session.stamps[idx] = Math.round(t * 100) / 100;
-        return idx;
-    }
-
-    function undoTap(session) {
-        for (var i = session.stamps.length - 1; i >= 0; i--) {
-            if (session.stamps[i] !== null) { session.stamps[i] = null; return i; }
-        }
-        return -1;
-    }
-
-    function tapProgress(session) {
-        var total = 0, done = 0;
-        for (var i = 0; i < session.lines.length; i++) {
-            if (!session.lines[i]) continue;
-            total++;
-            if (session.stamps[i] !== null) done++;
-        }
-        return { stamped: done, total: total, complete: total > 0 && done === total };
-    }
-
-    // [mm:ss.xx], the LRC convention lib/lrc.js parses.
-    function formatLrcTime(sec) {
-        var t = Math.max(0, Number(sec) || 0);
-        var min = Math.floor(t / 60);
-        var s = t - min * 60;
-        var whole = Math.floor(s);
-        var cs = Math.round((s - whole) * 100);
-        if (cs === 100) { whole += 1; cs = 0; }
-        if (whole === 60) { min += 1; whole = 0; }
-        function pad(n) { return (n < 10 ? '0' : '') + n; }
-        return '[' + pad(min) + ':' + pad(whole) + '.' + pad(cs) + ']';
-    }
-
-    // The synced LRC for a finished session: metadata headers
-    // (the player's parser skips them), one tagged line per
-    // stamped lyric line. Unstamped non-blank lines are left
-    // out and counted in `dropped`, so the caller can warn
-    // instead of silently shipping a partial sync.
-    function buildLrc(session, meta) {
-        meta = meta || {};
-        var out = [];
-        if (meta.artist) out.push('[ar:' + String(meta.artist).replace(/[\[\]]/g, '') + ']');
-        if (meta.title) out.push('[ti:' + String(meta.title).replace(/[\[\]]/g, '') + ']');
-        out.push('[by:Karaoke Creator]');
-        var dropped = 0;
-        for (var i = 0; i < session.lines.length; i++) {
-            var line = session.lines[i];
-            if (!line) continue;
-            if (session.stamps[i] === null) { dropped++; continue; }
-            out.push(formatLrcTime(session.stamps[i]) + line);
-        }
-        return { lrc: out.join('\n') + '\n', dropped: dropped };
     }
 
     // --- File naming -----------------------------------------------------
@@ -566,26 +257,6 @@
             .slice(0, 120)
             .trim();
         return base || 'Untitled';
-    }
-
-    // Creator capability summary (PR F rider 5): one plain
-    // line naming every tool as available or missing, plus a
-    // warning sentence when anything is missing, so the studio
-    // can show it BEFORE accepting work. Accepts the server
-    // report shape { tools: [{label, available}], ... }.
-    function capabilitySummary(cap) {
-        var tools = (cap && cap.tools) || [];
-        if (!tools.length) return 'Creator tools: status unknown.';
-        var parts = tools.map(function (t) {
-            return t.label + (t.available ? ' available' : ' MISSING');
-        });
-        var missing = tools.filter(function (t) { return !t.available; })
-            .map(function (t) { return t.label; });
-        var line = 'Creator tools: ' + parts.join(', ') + '.';
-        if (missing.length) {
-            line += ' Missing tools must be installed on the server before that step can run: ' + missing.join(', ') + '.';
-        }
-        return line;
     }
 
     // --- LRCLIB lyrics ---------------------------------------------------
@@ -647,14 +318,6 @@
         return { lines: lines };
     }
 
-    function wordSessionProgress(session) {
-        var total = 0, stamped = 0;
-        session.lines.forEach(function (line) {
-            line.words.forEach(function (word) { total++; if (word.start !== null) stamped++; });
-        });
-        return { total: total, stamped: stamped, complete: total > 0 && stamped === total };
-    }
-
     function nextWordPos(session) {
         for (var li = 0; li < session.lines.length; li++) {
             var words = session.lines[li].words;
@@ -703,20 +366,6 @@
         var word = session.lines[pos.line].words[pos.word];
         word.end = roundCentis(Math.max(Number(timeSec) || 0, word.start));
         return pos;
-    }
-
-    function undoWordTap(session) {
-        var target = null;
-        session.lines.forEach(function (line, li) {
-            line.words.forEach(function (word, wi) {
-                if (word.start !== null) target = { line: li, word: wi };
-            });
-        });
-        if (!target) return null;
-        var word = session.lines[target.line].words[target.word];
-        word.start = null;
-        word.end = null;
-        return target;
     }
 
     // Drag one edge ('start' | 'end') of one word. A start
@@ -808,26 +457,6 @@
             }
         }
         return start === null ? null : { start: start, end: end };
-    }
-
-    // The line-level stamps view of the word model, for the
-    // consumers that still think in lines (the .cdg renderer).
-    function wordSessionLineStamps(session) {
-        return session.lines.map(function (line, li) {
-            var timing = wordLineTiming(session, li);
-            return timing ? timing.start : null;
-        });
-    }
-
-    // Bring a line-level draft (auto-sync stamps) into the
-    // word model: the stamp becomes the first word's start.
-    function wordSessionFromLineStamps(lyricsText, stamps) {
-        var session = createWordSession(lyricsText);
-        session.lines.forEach(function (line, li) {
-            var stamp = Array.isArray(stamps) ? stamps[li] : null;
-            if (stamp !== null && stamp !== undefined && line.words.length) line.words[0].start = roundCentis(stamp);
-        });
-        return session;
     }
 
     function formatLrcTimeInner(sec) {
@@ -1022,274 +651,38 @@
         };
     }
 
-    // 'nav' when the machine clears the floor, and also when
-    // the floor cannot be measured (never demote on
-    // ignorance); 'owner-settings' only on a measured failure.
-    function creatorPlacement(requirements) {
-        if (!requirements || !requirements.known) return 'nav';
-        return requirements.meetsMinimums ? 'nav' : 'owner-settings';
-    }
-
-    function formatBytes(bytes) {
-        if (typeof bytes !== 'number' || !isFinite(bytes)) return 'unknown';
-        if (bytes >= 1024 * 1024 * 1024) return (bytes / (1024 * 1024 * 1024)).toFixed(1) + ' GB';
-        if (bytes >= 1024 * 1024) return Math.round(bytes / (1024 * 1024)) + ' MB';
-        return Math.round(bytes / 1024) + ' KB';
-    }
-
-    function requirementsSummary(requirements) {
-        if (!requirements) return 'System requirements not measured yet.';
-        var parts = requirements.checks.map(function (c) {
-            var have = c.unit === 'bytes' ? formatBytes(c.have) : String(c.have === null ? 'unknown' : c.have);
-            var need = c.unit === 'bytes' ? formatBytes(c.need) : String(c.need);
-            return c.label + ': ' + have + ' (needs ' + need + ') ' + (c.ok ? 'OK' : 'BELOW MINIMUM');
-        });
-        return parts.join('; ') + (requirements.meetsMinimums ? '. This machine meets the Creator minimums.' : '. This machine is BELOW the Creator minimums.');
-    }
-
-    // Install plan for missing tools on a NATIVE install.
-    // Python packages install into a dedicated virtual
-    // environment the app owns (Dec 8, 2026): pip --user
-    // fails outright on externally-managed systems (PEP 668;
-    // the Dec 8 audio-separator install died on it) and
-    // --break-system-packages would stomp the system Python,
-    // so neither is ever used. The plan creates the venv
-    // first (an idempotent step: re-running it over a
-    // half-created venv repairs it and keeps what is already
-    // installed), then installs each missing pip tool with
-    // the venv's own python. When the machine cannot create
-    // a venv (no python3-venv package), the pip tools become
-    // a named manual apt step instead of a raw failure.
-    // Only tools reported missing are planned; tools that
-    // already work from PATH are never migrated unasked.
-    // ffmpeg/tesseract stay system packages: an apt command
-    // when the server runs as root, otherwise a manual step.
-    // ctx: { isRoot, pip, venvDir, venvAvailable }
-    function planToolInstall(missingKeys, ctx) {
-        var c = ctx || {};
-        function venvPython() { return c.venvDir + '/bin/python'; }
-        function pipStep(key, label, pkg) {
-            if (!c.venvAvailable || !c.venvDir) {
-                return { key: key, label: label, kind: 'manual', note: 'Python tools install into a virtual environment owned by the app, which first needs Python 3 with the venv package: run on the server: sudo apt-get install -y python3 python3-venv, then press Install again.' };
-            }
-            return { key: key, label: label, kind: 'command', argv: [venvPython(), '-m', 'pip', 'install', pkg] };
-        }
-        function aptStep(key, label, pkg) {
-            if (c.isRoot) return { key: key, label: label, kind: 'command', argv: ['apt-get', 'install', '-y', pkg] };
-            return { key: key, label: label, kind: 'manual', note: 'System package: run on the server: sudo apt-get install -y ' + pkg };
-        }
-        var builders = {
-            ytdlp: function () { return pipStep('ytdlp', 'yt-dlp', 'yt-dlp'); },
-            audioseparator: function () { return pipStep('audioseparator', 'audio-separator', 'audio-separator'); },
-            demucs: function () { return pipStep('demucs', 'Demucs', 'demucs'); },
-            ffmpeg: function () { return aptStep('ffmpeg', 'FFmpeg', 'ffmpeg'); },
-            tesseract: function () { return aptStep('tesseract', 'Tesseract', 'tesseract-ocr'); }
-        };
-        var steps = [];
-        (missingKeys || []).forEach(function (key) { if (builders[key]) steps.push(builders[key]()); });
-        // The venv create step leads when any pip tool will
-        // actually be installed into it.
-        if (c.venvAvailable && c.venvDir && steps.some(function (s) { return s.kind === 'command' && s.argv && s.argv[0] === venvPython(); })) {
-            steps.unshift({ key: 'venv', label: 'Creator virtual environment', kind: 'command', argv: ['python3', '-m', 'venv', c.venvDir] });
-        }
-        return steps;
-    }
-
-    // --- Safe save (v3.9.67 review P1 #1) --------------------------------
-    // The save identity, collision plan, concurrency guard and
-    // the two-file write itself. Unlike the helpers above these
-    // touch the drive, but only through the directory handle the
-    // caller passes in, so tests drive them with a fake folder.
-    // Rules: detect a collision BEFORE writing anything, never
-    // overwrite without an explicit host confirmation, keep ONE
-    // library ID across retries of the same save, block a second
-    // save while one is in flight, and never publish (publish:
-    // false) when the LRC write fails after the MP3 succeeded.
-
-    // One ID per (job, file base): a retry reuses the stored ID,
-    // a different job or name mints a fresh one via makeId.
-    function resolveCreatorSaveId(state, key, makeId) {
-        state = state || {};
-        if (state.saveId && state.saveKey === key) return state.saveId;
-        var id = makeId();
-        state.saveId = id;
-        state.saveKey = key;
-        return id;
-    }
-
-    function tryBeginCreatorSave(state) {
-        if (!state || state.saving) return false;
-        state.saving = true;
-        return true;
-    }
-
-    function endCreatorSave(state) {
-        if (state) state.saving = false;
-    }
-
-    function planCreatorSave(existing, confirmedReplace) {
-        var collision = !!(existing && (existing.mp3 || existing.lrc));
-        if (!collision) return { action: 'write', collision: false, needsConfirmation: false };
-        if (confirmedReplace) return { action: 'replace', collision: true, needsConfirmation: false };
-        return { action: 'blocked', collision: true, needsConfirmation: true };
-    }
-
-    function shouldPublishCreatorSave(result) {
-        return !!(result && result.ok && result.mp3Written && result.lrcWritten);
-    }
-
-    async function driveFileExists(dir, name) {
-        try {
-            await dir.getFileHandle(name);
-            return true;
-        } catch (e) {
-            if (e && (e.name === 'NotFoundError' || e.code === 8)) return false;
-            // Some implementations surface a plain not-found message.
-            if (e && /not found|notfound|no such file/i.test(String(e.message || e))) return false;
-            throw e;
-        }
-    }
-
-    async function writeOneDriveFile(dir, name, data) {
-        var handle = await dir.getFileHandle(name, { create: true });
-        var writable = await handle.createWritable();
-        try {
-            await writable.write(data);
-        } catch (e) {
-            try { await writable.close(); } catch (ignored) {}
-            throw e;
-        }
-        await writable.close();
-    }
-
-    // Writes base + '.mp3' then base + '.lrc' (names overridable
-    // via options.mp3Name / options.lrcName). options.confirmReplace
-    // may be a boolean or a (possibly async) function called with
-    // the collision details; anything falsy blocks the write
-    // before a single byte lands. The result's `publish` flag is
-    // the ONLY signal the caller may use to publish the library
-    // record: it is true solely when both files are on the drive.
-    async function writeCreatorTrackFiles(dir, base, mp3Data, lrcText, options) {
-        options = options || {};
-        var mp3Name = options.mp3Name || (base + '.mp3');
-        var lrcName = options.lrcName || (base + '.lrc');
-        var existing = {
-            mp3: await driveFileExists(dir, mp3Name),
-            lrc: await driveFileExists(dir, lrcName)
-        };
-        var confirmed = options.confirmReplace;
-        if (typeof confirmed === 'function') {
-            confirmed = planCreatorSave(existing, false).needsConfirmation
-                ? await confirmed({ base: base, mp3Name: mp3Name, lrcName: lrcName, existingMp3: existing.mp3, existingLrc: existing.lrc })
-                : true;
-        }
-        var plan = planCreatorSave(existing, !!confirmed);
-        if (plan.action === 'blocked') {
-            return { ok: false, blocked: true, collision: true, needsConfirmation: true, publish: false, mp3Written: false, lrcWritten: false, wrote: [], existing: existing,
-                error: mp3Name + ' / ' + lrcName + ' already exist on the drive and were not overwritten.' };
-        }
-        try {
-            await writeOneDriveFile(dir, mp3Name, mp3Data);
-        } catch (e) {
-            return { ok: false, incomplete: false, publish: false, mp3Written: false, lrcWritten: false, wrote: [], existing: existing, error: e };
-        }
-        try {
-            await writeOneDriveFile(dir, lrcName, lrcText);
-        } catch (e) {
-            return { ok: false, incomplete: true, publish: false, mp3Written: true, lrcWritten: false, wrote: [mp3Name], existing: existing, error: e,
-                message: 'Incomplete save: ' + mp3Name + ' was written to the drive, but ' + lrcName + ' failed, so the track was NOT added to the library.' };
-        }
-        return { ok: true, collision: plan.collision, publish: true, mp3Written: true, lrcWritten: true, wrote: [mp3Name, lrcName], existing: existing };
-    }
-
-    // The CDG package save: ONE file, base + '.zip', holding
-    // the .mp3 and .cdg. Same safety contract as the two-file
-    // save (collision detected before writing, no overwrite
-    // without confirmation, publish only on a full write).
-    async function writeCreatorPackageFile(dir, base, zipData, options) {
-        options = options || {};
-        var zipName = options.zipName || (base + '.zip');
-        var existing = { zip: await driveFileExists(dir, zipName) };
-        var confirmed = options.confirmReplace;
-        if (typeof confirmed === 'function') {
-            confirmed = existing.zip
-                ? await confirmed({ base: base, zipName: zipName, existingZip: true })
-                : true;
-        }
-        if (existing.zip && !confirmed) {
-            return { ok: false, blocked: true, collision: true, needsConfirmation: true, publish: false, zipWritten: false, wrote: [], existing: existing,
-                error: zipName + ' already exists on the drive and was not overwritten.' };
-        }
-        try {
-            await writeOneDriveFile(dir, zipName, zipData);
-        } catch (e) {
-            return { ok: false, incomplete: false, publish: false, zipWritten: false, wrote: [], existing: existing, error: e };
-        }
-        return { ok: true, collision: existing.zip, publish: true, zipWritten: true, wrote: [zipName], existing: existing };
-    }
-
     return {
         parseYouTubeId: parseYouTubeId,
         isYouTubeUrl: isYouTubeUrl,
         cleanVideoTitle: cleanVideoTitle,
         guessArtistTitle: guessArtistTitle,
-        parseGeniusSearch: parseGeniusSearch,
-        isGeniusSongUrl: isGeniusSongUrl,
-        extractGeniusLyrics: extractGeniusLyrics,
-        parseSearchResults: parseSearchResults,
-        LYRICS_HOSTS: LYRICS_HOSTS,
-        isLyricsHostUrl: isLyricsHostUrl,
-        rankLyricsCandidates: rankLyricsCandidates,
         lyricsUsable: lyricsUsable,
         uppercaseLyrics: uppercaseLyrics,
-        extractLyricsFromPage: extractLyricsFromPage,
         foldOcrText: foldOcrText,
         lyricSimilarity: lyricSimilarity,
         levenshtein: levenshtein,
         detectLineEvents: detectLineEvents,
         matchOcrEvents: matchOcrEvents,
-        buildAutoSyncSession: buildAutoSyncSession,
         splitLyricLines: splitLyricLines,
-        createTapSession: createTapSession,
-        nextTapIndex: nextTapIndex,
-        tap: tap,
-        undoTap: undoTap,
-        tapProgress: tapProgress,
-        formatLrcTime: formatLrcTime,
-        buildLrc: buildLrc,
         trackFileBase: trackFileBase,
-        capabilitySummary: capabilitySummary,
         parseLrclibLyrics: parseLrclibLyrics,
         guessFromVideoInfo: guessFromVideoInfo,
         createWordSession: createWordSession,
-        wordSessionProgress: wordSessionProgress,
         nextWordPos: nextWordPos,
         heldWordPos: heldWordPos,
         wordTapDown: wordTapDown,
         wordTapUp: wordTapUp,
-        undoWordTap: undoWordTap,
         moveWordEdge: moveWordEdge,
         moveWordBlock: moveWordBlock,
         moveLineBy: moveLineBy,
         wordLineTiming: wordLineTiming,
-        wordSessionLineStamps: wordSessionLineStamps,
-        wordSessionFromLineStamps: wordSessionFromLineStamps,
         buildEnhancedLrc: buildEnhancedLrc,
         parseEnhancedLrc: parseEnhancedLrc,
         cdgPackageBase: cdgPackageBase,
+        roundCentis: roundCentis,
         crc32: crc32,
         buildZipStore: buildZipStore,
         CREATOR_MINIMUMS: CREATOR_MINIMUMS,
         checkRequirements: checkRequirements,
-        creatorPlacement: creatorPlacement,
-        requirementsSummary: requirementsSummary,
-        planToolInstall: planToolInstall,
-        resolveCreatorSaveId: resolveCreatorSaveId,
-        tryBeginCreatorSave: tryBeginCreatorSave,
-        endCreatorSave: endCreatorSave,
-        planCreatorSave: planCreatorSave,
-        shouldPublishCreatorSave: shouldPublishCreatorSave,
-        writeCreatorTrackFiles: writeCreatorTrackFiles,
-        writeCreatorPackageFile: writeCreatorPackageFile
     };
 });

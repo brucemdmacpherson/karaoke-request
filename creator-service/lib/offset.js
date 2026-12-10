@@ -17,11 +17,13 @@
 // boundary (injectable at the pipeline for tests).
 'use strict';
 const { spawn } = require('node:child_process');
+const Creator = require('./creator.js');
 
 const DRIFT_THRESHOLD_S = 0.3;
 const MIN_ANCHOR_SCORE = 0.2;
 
-function roundCentis(t) { return Math.round((Number(t) || 0) * 100) / 100; }
+// Shared implementation (v0.8.12, review 5.5).
+const roundCentis = Creator.roundCentis;
 
 // RMS energy envelope of mono samples at hopSec resolution.
 function envelopeFromSamples(samples, sampleRate, hopSec = 0.05) {

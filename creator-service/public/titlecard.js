@@ -283,7 +283,14 @@ $('pkgBuild').addEventListener('click', async () => {
             const wave = await api('GET', 'api/jobs/' + encodeURIComponent(jobId) + '/waveform');
             duration = wave.duration || null;
         } catch (e) { /* duration falls back to the last line end */ }
-        const lines = CdgRender.sessionToRenderLines(ed.timings, duration);
+        // Prefer the session that actually has lines
+        // (v0.8.12, review 5.3): GET /editor already merges
+        // job.timings || job.draft server-side, but if the
+        // timings ever come back empty the saved draft is
+        // the right source, matching package.js's fallback.
+        const session = (ed.timings && Array.isArray(ed.timings.lines) && ed.timings.lines.length)
+            ? ed.timings : (ed.draft || ed.timings);
+        const lines = CdgRender.sessionToRenderLines(session, duration);
         if (!lines.length) throw new Error('This job has no timed lyrics yet.');
         const cdg = CdgRender.buildCdg({
             lines, durationSec: duration, palette,
