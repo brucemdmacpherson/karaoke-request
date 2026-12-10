@@ -30,19 +30,30 @@
     var PACKET_BYTES = 24, PACKETS_PER_SECOND = 300;
     var TILE_W = 6, TILE_H = 12, COLS = 50, ROWS = 18;
     var CANVAS_W = 288, CANVAS_H = 192, CANVAS_COL = 1, CANVAS_ROW = 1;
-    var LINES_PER_PAGE = 4, LINE_STRIDE_ROWS = 3, FIRST_LINE_ROW = 2, TEXT_COL = 1;
+    var LINE_STRIDE_ROWS = 3, FIRST_LINE_ROW = 2, TEXT_COL = 1;
     var MAX_TEXT_PX = 288, PAGE_LEAD_IN_S = 2.5, TITLE_AT_S = 0.3;
     // A set title card ALWAYS opens the package: it emits at
     // TITLE_AT_S and holds TITLE_HOLD_S seconds before the
     // first lyric page may draw over it.
     var TITLE_HOLD_S = 2;
-    // Lyric pages are fitted to this width: the 288px canvas
-    // minus one tile (6px) of margin on each side, matching
-    // the one-tile inset TEXT_COL gives the text on the left.
-    // A page whose widest line exceeds it is squeezed by one
-    // uniform factor (never below MIN_PAGE_SCALE, the
-    // legibility floor) so no line runs off the canvas.
+    // Lyric rows are fitted to this width: the 288px canvas
+    // minus one tile (6px) of margin on each side. A source
+    // line is word-wrapped at natural size into rows inside
+    // this width and every row is centred on the canvas
+    // (v0.8.8); the uniform page squeeze (never below
+    // MIN_PAGE_SCALE, the legibility floor) survives only as
+    // the backstop for a row that wrapping cannot fit (a
+    // single word wider than the safe width, or a line kept
+    // whole because it would wrap past the page's row
+    // budget).
     var SAFE_TEXT_PX = CANVAS_W - 2 * TILE_W, MIN_PAGE_SCALE = 0.5;
+    // A page holds at most this many DISPLAY ROWS (the canvas
+    // geometry fits exactly four: FIRST_LINE_ROW plus three
+    // LINE_STRIDE_ROWS steps). Pages are packed by rows, not
+    // by source lines, and a source line never splits across
+    // pages — so a page often shows 2 or 3 source lines when
+    // wrapping is heavy, which Bruce explicitly accepted.
+    var ROWS_PER_PAGE = 4;
     var TITLE_COLOUR = 3;
     var LOGO_SLOTS = [1, 2, 6, 8, 9, 11, 14, 15];
     // The Sync Editor's singer pairs (lib/editor.js
@@ -137,6 +148,31 @@
         }
         return { width: width, rows: rows };
     }
+
+    // The Sync Editor's per-line character guide (v0.8.8,
+    // piece 2): how many characters a lyric line may carry
+    // before it would overflow the CDG safe width at natural
+    // size. Derived, not invented: the built-in lyric
+    // rasterizer's measured average character width over a
+    // representative sample (8px per character cell for the
+    // default rasterizer), and the layout's word gap at its
+    // default (spacePx 8) costs exactly one more character
+    // cell per gap, so a line of N characters (words joined
+    // by single spaces, as the editor stores them) renders
+    // N * AVG_CHAR_PX wide. floor(SAFE_TEXT_PX / AVG_CHAR_PX)
+    // characters therefore fit at 100% with no wrap and no
+    // squeeze. It is a GUIDE for the editor only: nothing
+    // blocks on it, and the renderer's wrap (piece 1) covers
+    // lines that legitimately run longer.
+    var CHAR_SAMPLE = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
+    function measureAvgCharPx(rasterizeWord) {
+        var rasterize = rasterizeWord || defaultRasterizeWord;
+        var total = 0;
+        for (var i = 0; i < CHAR_SAMPLE.length; i++) total += rasterize(CHAR_SAMPLE[i]).width;
+        return total / CHAR_SAMPLE.length;
+    }
+    var AVG_CHAR_PX = measureAvgCharPx();
+    var LINE_CHAR_LIMIT = Math.floor(SAFE_TEXT_PX / AVG_CHAR_PX);
 
     // Lay a line's words out left to right. Returns the composed
     // 24-row bitmap plus each word's pixel span, so the sweep
@@ -366,25 +402,66 @@
         return out;
     }
 
-    // Group render lines into pages of four (the old writer's
-    // paging, carrying the extra fields through).
-    function planPages(lines) {
+    // Word-wrap one render line at natural size: greedily
+    // pack its words into rows whose composed width fits
+    // SAFE_TEXT_PX, breaking only at word boundaries. Returns
+    // [{ words, laid }] — each row's words (the line's own
+    // word objects, so timings carry) and its composed
+    // bitmap. A word wider than the safe width sits alone on
+    // its row and overflows it; the page scale in buildCdg
+    // is the backstop for that row. A line that would wrap
+    // past ROWS_PER_PAGE rows is NOT wrapped at all: it stays
+    // whole on a single (over-wide) row and the same backstop
+    // shrinks it, because a source line never splits across
+    // pages and a page cannot hold it either way.
+    function wrapLineRows(line, rasterizeWord, spacePx) {
+        var rasterize = rasterizeWord || defaultRasterizeWord;
+        var words = line.words && line.words.length ? line.words : [{ text: line.text, start: line.start, end: line.end }];
+        var full = layoutLine(words, rasterize, spacePx);
+        var groups = [], a = 0;
+        for (var b = 0; b < words.length; b++) {
+            if (b > a && full.spans[b].x1 - full.spans[a].x0 > SAFE_TEXT_PX) {
+                groups.push([a, b]);
+                a = b;
+            }
+        }
+        groups.push([a, words.length]);
+        if (groups.length > ROWS_PER_PAGE) groups = [[0, words.length]];
+        return groups.map(function (g) {
+            var subset = words.slice(g[0], g[1]);
+            return { words: subset, laid: layoutLine(subset, rasterize, spacePx) };
+        });
+    }
+
+    // Group render lines into pages of display ROWS: pack
+    // lines into a page until the next line's wrapped rows
+    // would exceed the ROWS_PER_PAGE budget, then start a
+    // new page. Page timing is the old writer's: a page shows
+    // PAGE_LEAD_IN_S before its first line sings and never
+    // before the previous page's last line has ended. Each
+    // page carries its source lines (in order) and its rows
+    // (each with the screen row it draws at).
+    function planPages(lines, rasterizeWord, spacePx) {
         var timed = (lines || []).filter(function (l) { return l && typeof l.start === 'number'; });
         var pages = [];
-        for (var i = 0; i < timed.length; i += LINES_PER_PAGE) {
-            var group = timed.slice(i, i + LINES_PER_PAGE);
-            var prevEnd = pages.length ? pages[pages.length - 1].lines[pages[pages.length - 1].lines.length - 1].end : 0;
-            var showAt = Math.max(0, prevEnd + 0.05, group[0].start - PAGE_LEAD_IN_S);
-            if (pages.length && showAt < prevEnd) showAt = prevEnd;
-            pages.push({
-                showAt: Math.round(showAt * 100) / 100,
-                lines: group.map(function (line, li) {
-                    var copy = Object.assign({}, line);
-                    copy.row = FIRST_LINE_ROW + li * LINE_STRIDE_ROWS;
-                    return copy;
-                })
+        var page = null;
+        timed.forEach(function (line) {
+            var rows = wrapLineRows(line, rasterizeWord, spacePx);
+            if (!page || page.rows.length + rows.length > ROWS_PER_PAGE) {
+                var prevEnd = pages.length ? pages[pages.length - 1].lines[pages[pages.length - 1].lines.length - 1].end : 0;
+                var showAt = Math.max(0, prevEnd + 0.05, line.start - PAGE_LEAD_IN_S);
+                if (pages.length && showAt < prevEnd) showAt = prevEnd;
+                page = { showAt: Math.round(showAt * 100) / 100, rows: [], lines: [] };
+                pages.push(page);
+            }
+            rows.forEach(function (row) {
+                page.rows.push({
+                    line: line, words: row.words, laid: row.laid,
+                    row: FIRST_LINE_ROW + page.rows.length * LINE_STRIDE_ROWS
+                });
             });
-        }
+            page.lines.push(line);
+        });
         return pages;
     }
 
@@ -403,7 +480,7 @@
         emit(0, borderPresetPacket(0));
         emit(0, memoryPresetPacket(0));
 
-        var pages = planPages(input.lines);
+        var pages = planPages(input.lines, rasterize, input.spacePx);
 
         // A set title card ALWAYS opens the package: it emits
         // at TITLE_AT_S and holds for TITLE_HOLD_S seconds,
@@ -424,38 +501,52 @@
         if (input.report) {
             input.report.titleCardIncluded = hasCard;
             input.report.pageScales = [];
+            input.report.pageRows = [];
         }
 
         pages.forEach(function (page) {
             emit(page.showAt, memoryPresetPacket(0));
-            // Fit the page before drawing any of it: lay every
-            // line out at natural width, let the widest line
-            // set ONE scale for the whole page (uniform size
-            // within a page, the CDG authoring convention), and
-            // squeeze only when it overflows SAFE_TEXT_PX.
-            var entries = page.lines.map(function (line) {
-                return {
-                    line: line,
-                    laid: layoutLine(line.words && line.words.length ? line.words : [{ text: line.text }], rasterize, input.spacePx)
-                };
-            });
+            // Wrapping (planPages) already brought every row
+            // inside SAFE_TEXT_PX at natural size, so the
+            // uniform page scale is the BACKSTOP only: it
+            // engages when a row still overflows (a single
+            // word wider than the safe width, or a line kept
+            // whole past the row budget) and squeezes the
+            // whole page by one factor, floored at
+            // MIN_PAGE_SCALE — a row wider than
+            // SAFE_TEXT_PX / MIN_PAGE_SCALE still runs past
+            // at the floor, the legibility trade v0.8.7 made.
             var widest = 0;
-            entries.forEach(function (e) { if (e.laid.width > widest) widest = e.laid.width; });
+            page.rows.forEach(function (row) { if (row.laid.width > widest) widest = row.laid.width; });
             var scale = widest > SAFE_TEXT_PX ? Math.max(MIN_PAGE_SCALE, SAFE_TEXT_PX / widest) : 1;
-            if (input.report) input.report.pageScales.push(scale);
-            entries.forEach(function (entry) {
-                var line = entry.line;
-                var laid = scale < 1 ? scaleLaidLine(entry.laid, scale) : entry.laid;
-                var tiles = lineTiles(laid.rows, line.row, TEXT_COL);
+            if (input.report) {
+                input.report.pageScales.push(scale);
+                input.report.pageRows.push(page.rows.length);
+            }
+            page.rows.forEach(function (row) {
+                var line = row.line;
+                var laid = scale < 1 ? scaleLaidLine(row.laid, scale) : row.laid;
+                // Centre the row on the canvas: shift it right
+                // by half the slack, snapped DOWN to whole
+                // tiles (tile blocks are the draw granularity);
+                // the sub-tile remainder, under 6px, is the
+                // precision limit of the format. The sweep
+                // math stays in bitmap coordinates (tileX from
+                // the unshifted columns); only the emitted
+                // tile columns carry the shift.
+                var offsetTiles = Math.max(0, Math.floor((CANVAS_W - laid.width) / 2 / TILE_W));
+                var tiles = lineTiles(laid.rows, row.row, TEXT_COL);
                 tiles.forEach(function (tile) {
-                    emit(page.showAt, tilePacket(false, 0, line.unsung, tile.row, tile.col, tile.block));
+                    emit(page.showAt, tilePacket(false, 0, line.unsung, tile.row, tile.col + offsetTiles, tile.block));
                 });
                 // Per-word sweep: within each word's own
                 // window, walk the front across its pixel span
                 // in 2px steps, XORing newly covered glyph
-                // pixels (unsung ^ sung flips them).
+                // pixels (unsung ^ sung flips them). The spans
+                // are this ROW's words, so a wrapped line's
+                // sweep simply continues onto its next row.
                 var xorColour = (line.unsung ^ line.sung) & 0x0F;
-                var spans = (line.words && line.words.length ? line.words : [{ start: line.start, end: line.end }]).map(function (w, wi) {
+                var spans = row.words.map(function (w, wi) {
                     var span = laid.spans[wi] || { x0: 0, x1: laid.width };
                     return { x0: span.x0, x1: span.x1, start: w.start, end: w.end };
                 });
@@ -481,7 +572,7 @@
                                 });
                             });
                             if (block.some(function (brow) { return brow.some(Boolean); })) {
-                                emit(t, tilePacket(true, 0, xorColour, tile.row, tile.col, block));
+                                emit(t, tilePacket(true, 0, xorColour, tile.row, tile.col + offsetTiles, block));
                             }
                         });
                     }
@@ -517,7 +608,12 @@
         drawLogo: drawLogo,
         canvasToTiles: canvasToTiles,
         layoutLine: layoutLine,
+        wrapLineRows: wrapLineRows,
         planPages: planPages,
+        measureAvgCharPx: measureAvgCharPx,
+        AVG_CHAR_PX: AVG_CHAR_PX,
+        LINE_CHAR_LIMIT: LINE_CHAR_LIMIT,
+        ROWS_PER_PAGE: ROWS_PER_PAGE,
         sessionToRenderLines: sessionToRenderLines,
         defaultRasterizeWord: defaultRasterizeWord,
         hexToCdg: hexToCdg,

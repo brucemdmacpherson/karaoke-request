@@ -137,6 +137,12 @@ function renderLineList() {
     list.innerHTML = '';
     const t = master.currentTime || 0;
     const playing = currentLineAt(t);
+    // CDG line-length guide (v0.8.8): the renderer's shared
+    // limit (safe width / measured character width). Only a
+    // line OVER it is flagged, with its overage; the flag is
+    // a guide for splitting, never a block on editing or
+    // saving — the compiled CDG wraps long lines regardless.
+    const lineLimit = (typeof CdgRender !== 'undefined' && CdgRender.LINE_CHAR_LIMIT) || 0;
     session.lines.forEach((line, li) => {
         const timing = E.lineTiming(session, li);
         const row = document.createElement('div');
@@ -166,6 +172,14 @@ function renderLineList() {
         tag.onchange = () => { E.setSingerTag(session, li, tag.value); commitEdit(); };
         head.appendChild(time);
         head.appendChild(text);
+        const over = lineLimit ? (line.text || '').length - lineLimit : 0;
+        if (over > 0) {
+            const chars = document.createElement('span');
+            chars.className = 'lchars';
+            chars.textContent = over + ' over';
+            chars.title = 'This line is ' + over + ' characters over the CDG line guide (' + lineLimit + '): the compiled track will wrap it onto a second row. Split the line to choose the break yourself.';
+            head.appendChild(chars);
+        }
         head.appendChild(tag);
         row.appendChild(head);
 

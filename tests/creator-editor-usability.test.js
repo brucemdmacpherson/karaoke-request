@@ -133,6 +133,25 @@ test('a block body press becomes a whole-block move once the pointer travels', (
     assert.ok(EDITOR_JS.includes("hit.edge ? 'ew-resize' : 'grab'"), 'hover cursor separates edge trims from body moves');
 });
 
+test('only lines over the CDG character guide are flagged, with the overage', () => {
+    // Bruce, Dec 10, 2026: no character count on every line —
+    // only a flag on lines over the renderer's limit, stating
+    // HOW MANY characters over ("7 over"). The limit itself
+    // is derived in the renderer (safe width / measured
+    // character width) and pinned in
+    // tests/creator-package.test.js; this pins the page half:
+    // the shared value, the overage-only badge, its styling.
+    assert.ok(EDITOR_HTML.includes('<script src="cdgrender-lib.js"></script>'), 'the editor page loads the renderer module');
+    assert.ok(EDITOR_HTML.indexOf('cdgrender-lib.js') < EDITOR_HTML.indexOf('src="editor.js"'), 'the renderer loads before the editor script that reads it');
+    assert.ok(EDITOR_JS.includes('CdgRender.LINE_CHAR_LIMIT'), 'the page reads the shared limit, never a local copy');
+    assert.ok(EDITOR_JS.includes("const over = lineLimit ? (line.text || '').length - lineLimit : 0;"), 'the overage is text length minus the limit');
+    assert.ok(EDITOR_JS.includes('if (over > 0)'), 'a line at or under the limit gets no flag');
+    assert.ok(EDITOR_JS.includes("chars.textContent = over + ' over';"), 'the flag states the overage number');
+    assert.ok(EDITOR_JS.includes("chars.className = 'lchars';"), 'the flag is a styled badge');
+    assert.ok(/\.lineRow \.lchars\s*\{[^}]*background:\s*#dc2626/.test(EDITOR_HTML), 'the badge has its own in-page styling');
+    assert.ok(!EDITOR_JS.includes('chars.textContent = (line.text'), 'no per-line character count is shown on within-limit lines');
+});
+
 test('the lines-mode end edge scales the whole line, not just the last word', () => {
     // Bruce, Dec 10, 2026: "when shrinking or stretching whole
     // lines in the editor, it only manipulates the last word
