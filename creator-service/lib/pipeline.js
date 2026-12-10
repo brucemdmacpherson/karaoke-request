@@ -75,7 +75,15 @@ class Pipeline {
             this.setStage(job, { running: false, finishedAt: new Date().toISOString() });
             return out;
         } catch (e) {
-            this.setStage(job, { running: false, error: e.message, finishedAt: new Date().toISOString() });
+            // The failure reason belongs in the stage log as
+            // well as the error field: the log is what the job
+            // page shows, and a stage that died (an OOM-killed
+            // aligner, say) must say why it ended, never just
+            // stop. (A stage whose PROCESS died with the service
+            // cannot do even this; the boot reconciliation in
+            // jobs.js covers that case.)
+            const log = ((job.stage && job.stage.log) || []).concat('stage failed: ' + e.message).slice(-60);
+            this.setStage(job, { running: false, error: e.message, log, finishedAt: new Date().toISOString() });
             throw e;
         }
     }
@@ -279,6 +287,15 @@ class Pipeline {
             const vocalPath = fs.existsSync(path.join(dir, 'vocals.mp3')) ? path.join(dir, 'vocals.mp3')
                 : fs.existsSync(path.join(dir, 'source.mp3')) ? path.join(dir, 'source.mp3') : null;
             if (!vocalPath) throw new Error('The job has no audio to align against yet.');
+            // Progress: the aligner runs as a child process in
+            // ~40-second chunks (the chunking is the OOM fix —
+            // see align_runner.py) and announces each finished
+            // chunk; runAlign forwards those as { done, total }
+            // in the same shape extraction uses, and they land
+            // on the stage for the job page's bar. Chunks are
+            // few, so every one is persisted (extraction throttles
+            // because its frames number in the hundreds).
+            log('align: preparing the audio');
             const wav = path.join(dir, 'align.wav');
             await spawnCapture(this.bins.ffmpeg, ['-y', '-v', 'error', '-i', vocalPath, '-ar', '16000', '-ac', '1', wav], { timeoutMs: 10 * 60 * 1000 });
             // The aligner sees only sung lines; count-in ("-")
@@ -293,8 +310,11 @@ class Pipeline {
                 audioWav: wav, textFile, outJson,
                 modelFile: path.join(this.modelDir, 'aligner.onnx')
             });
-            const { words } = await Align.runAlign(cmd, {});
+            const { words } = await Align.runAlign(cmd, {
+                onProgress: (done, total) => this.setStage(job, { progress: { done, total } })
+            });
             log('aligner placed ' + words.length + ' words');
+            log('align: placing the words');
             const session = Creator.createWordSession(lyrics);
             const result = Align.applyAlignment(session, words);
             job.draft = session;

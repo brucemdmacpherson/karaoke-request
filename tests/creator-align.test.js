@@ -82,6 +82,37 @@ test('runAlign reads the runner JSON output and rejects a failed run', async () 
     await assert.rejects(Align.runAlign({ bin: 'false', argv: [] }), /Alignment failed/);
 });
 
+test('runAlign forwards the runner chunk announcements as progress', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'creator-align-prog-'));
+    const outJson = path.join(dir, 'aligned.json');
+    // A stand-in runner speaking the chunk protocol: CHUNKS
+    // once, CHUNK per finished chunk, then the words JSON.
+    const talker = 'console.log("CHUNKS 3"); console.log("CHUNK 1"); console.log("noise line"); console.log("CHUNK 2"); console.log("CHUNK 3"); require("fs").writeFileSync(process.argv[2], "[]")';
+    const seen = [];
+    const ok = await Align.runAlign(
+        { bin: process.execPath, argv: ['-e', talker, 'pad', outJson] },
+        { onProgress: (done, total) => seen.push({ done, total }) }
+    );
+    assert.equal(ok.words.length, 0);
+    assert.deepEqual(seen, [
+        { done: 0, total: 3 },
+        { done: 1, total: 3 },
+        { done: 2, total: 3 },
+        { done: 3, total: 3 }
+    ], 'progress opens at 0 of the announced total and walks each chunk');
+});
+
+test('runAlign names the signal when the aligner is killed', async () => {
+    // The Dec 9, 2026 OOM: the kernel killed the aligner child
+    // and the old message read "exit null". The rejection must
+    // say the process was killed, and by what.
+    const suicide = 'process.kill(process.pid, "SIGKILL")';
+    await assert.rejects(
+        Align.runAlign({ bin: process.execPath, argv: ['-e', suicide] }),
+        /killed by SIGKILL/
+    );
+});
+
 test('the restored creator model round-trips an aligned session as enhanced LRC', () => {
     const session = Creator.createWordSession('Hello brave world');
     Align.applyAlignment(session, [

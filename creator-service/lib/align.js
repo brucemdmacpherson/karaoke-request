@@ -13,6 +13,10 @@
 // known text — the same job class, no transcription), proven
 // to install and import on the box's Python 3.14 the same day;
 // it runs via lib/align_runner.py in the toolchain venv.
+// The runner aligns in ~40-second chunks (a whole-song pass
+// OOM-killed the service on Dec 9, 2026 — see the runner's
+// header) and announces chunk progress on stdout, which
+// runAlign forwards to its onProgress callback.
 //
 // The mapping back to the job's words is positional with a
 // normalization-aware check: the aligner emits a flat word
@@ -100,7 +104,7 @@ function buildAlignCommand({ python, runnerPath, audioWav, textFile, outJson, mo
     };
 }
 
-function runAlign(command, { timeoutMs = 30 * 60 * 1000 } = {}) {
+function runAlign(command, { timeoutMs = 30 * 60 * 1000, onProgress } = {}) {
     return new Promise((resolve, reject) => {
         const child = spawn(command.bin, command.argv, {
             env: Object.assign({}, process.env, command.env || {}),
@@ -108,12 +112,39 @@ function runAlign(command, { timeoutMs = 30 * 60 * 1000 } = {}) {
         });
         let out = '';
         let err = '';
+        // The runner aligns in chunks and announces them on
+        // stdout (CHUNKS <n> once, CHUNK <k> per finished chunk);
+        // parse complete lines as they stream in and forward
+        // them as { done, total } progress. Runners that print
+        // nothing simply never report progress — nothing is
+        // fabricated for them.
+        let pending = '';
+        let chunkTotal = 0;
+        const onLine = (line) => {
+            const m = /^(CHUNKS|CHUNK) (\d+)$/.exec(line.trim());
+            if (!m || !onProgress) return;
+            if (m[1] === 'CHUNKS') { chunkTotal = Number(m[2]); if (chunkTotal > 0) onProgress(0, chunkTotal); }
+            else if (chunkTotal > 0) onProgress(Math.min(Number(m[2]), chunkTotal), chunkTotal);
+        };
         const timer = setTimeout(() => { child.kill('SIGKILL'); reject(new Error('Alignment timed out')); }, timeoutMs);
-        child.stdout.on('data', (d) => { out += d; });
+        child.stdout.on('data', (d) => {
+            const s = String(d);
+            out += s;
+            pending += s;
+            let nl;
+            while ((nl = pending.indexOf('\n')) >= 0) { onLine(pending.slice(0, nl)); pending = pending.slice(nl + 1); }
+        });
         child.stderr.on('data', (d) => { err += d; });
         child.on('error', (e) => { clearTimeout(timer); reject(e); });
-        child.on('close', (code) => {
+        child.on('close', (code, signal) => {
             clearTimeout(timer);
+            if (pending) { onLine(pending); pending = ''; }
+            // A killed child closes with a null code and the
+            // signal set; name it, so the stage log says what
+            // actually happened (on the show box a SIGKILL here
+            // is the kernel out-of-memory killer — see the
+            // runner's chunking note).
+            if (signal) return reject(new Error('Alignment failed: the aligner process was killed by ' + signal + (err ? ': ' + err.slice(-400) : '')));
             if (code !== 0) return reject(new Error('Alignment failed (exit ' + code + '): ' + err.slice(-400)));
             try {
                 const words = JSON.parse(fs.readFileSync(command.argv[3], 'utf8'));

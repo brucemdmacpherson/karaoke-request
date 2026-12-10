@@ -81,3 +81,42 @@ test('a dedicated transport scrub bar sits by Play and seeks on input', () => {
     assert.ok(EDITOR_JS.includes("seek((parseFloat($('scrubBar').value) / 1000) * dur);"), 'the scrub position maps to a song time and seeks it');
     assert.ok(EDITOR_JS.includes('if (!scrubbing && dur > 0)'), 'the tick loop does not fight the thumb while scrubbing');
 });
+
+test('editor: every time readout is plain seconds, matching the Set Start field', () => {
+    // Bruce, Dec 9, 2026: the Set Start field takes plain
+    // seconds (12.5), so the editor's readouts must speak
+    // seconds too — no m:ss conversion in his head. fmt() is
+    // the single formatter behind the transport readout and
+    // the line-list badges.
+    assert.ok(EDITOR_JS.includes('return t.toFixed(1);'),
+        'fmt renders plain seconds with one decimal');
+    assert.ok(!EDITOR_JS.includes('Math.floor(t / 60)'),
+        'the m:ss minute split is gone from the editor');
+    assert.ok(!EDITOR_JS.includes('--:--') && !EDITOR_HTML.includes('--:--'),
+        'the m:ss-shaped placeholder is gone');
+    assert.ok(EDITOR_JS.includes("return '--.-';"), 'the untimed placeholder is seconds-shaped');
+    assert.ok(EDITOR_HTML.includes('>0.0 / 0.0</span>'),
+        'the transport label starts in seconds before the first paint');
+    // The Set Start field itself is unchanged: raw seconds in,
+    // centisecond steps.
+    assert.ok(EDITOR_JS.includes("startInput.type = 'number'; startInput.step = '0.01';"),
+        'Set Start still takes raw seconds');
+});
+
+test('a block body press becomes a whole-block move once the pointer travels', () => {
+    // Bruce, Dec 9, 2026: moving a word or line meant trimming
+    // the front edge, then the back edge — "I think it should
+    // be the center of the block." The page half: a press
+    // inside a block arms a pending move; past the threshold
+    // it drives the clamped model helpers; a press that never
+    // travels stays a click (select + seek on release).
+    assert.ok(EDITOR_JS.includes('let pendingMove = null'), 'the pending-move state exists');
+    assert.ok(EDITOR_JS.includes('MOVE_THRESHOLD_PX'), 'a travel threshold separates click from move');
+    assert.ok(EDITOR_JS.includes('C.moveWordBlock(session, pm.block.line, pm.block.word, step, duration())'), 'words mode moves the whole word');
+    assert.ok(EDITOR_JS.includes('C.moveLineBy(session, pm.block.line, step, duration())'), 'lines mode moves the whole line');
+    assert.ok(EDITOR_JS.includes('pm.applied += appliedNow'), 'the shift tracks what actually applied, so boundaries do not stick');
+    assert.ok(EDITOR_JS.includes('else if (seekOnClick) seek(pm.block.start);'), 'an untravelled press still seeks to the block start');
+    assert.ok(EDITOR_JS.includes("if (pm.block.placeholder && pm.block.word >= 0)"), 'a placeholder body stamps real before moving, like an edge grab');
+    assert.ok(EDITOR_JS.includes("'grabbing'"), 'the cursor shows the move while it runs');
+    assert.ok(EDITOR_JS.includes("hit.edge ? 'ew-resize' : 'grab'"), 'hover cursor separates edge trims from body moves');
+});

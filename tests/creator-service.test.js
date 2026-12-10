@@ -14,6 +14,7 @@ const os = require('node:os');
 const path = require('node:path');
 
 const { createCreatorServer } = require('../creator-service/server.js');
+const { JobStore } = require('../creator-service/lib/jobs.js');
 const { KaraokeBridge } = require('../creator-service/lib/bridge.js');
 const { loadConfig } = require('../creator-service/lib/env.js');
 
@@ -172,6 +173,51 @@ test('creator env: placeholders and blanks do not count as configured', () => {
         assert.equal(cfg.bridgeConfigured, false);
     } finally {
         if (prev === undefined) delete process.env.CREATOR_ENV_FILE; else process.env.CREATOR_ENV_FILE = prev;
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test('boot reconciles a stage left running by a previous service life', () => {
+    // The Dec 9, 2026 OOM: the kernel killed the unit mid-align
+    // and the job's stage stayed { running: true } forever,
+    // wedging the job. Booting the service must clear it.
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'creator-reconcile-'));
+    try {
+        const jobsDir = path.join(dir, 'data', 'jobs');
+        const seed = new JobStore(jobsDir);
+        const stale = seed.create({ mode: 2, title: 'Waving Through A Window' });
+        stale.stage = { name: 'align', running: true, error: null, log: ['align: preparing the audio'], progress: null, startedAt: '2026-12-10T04:53:11.344Z' };
+        seed.save(stale);
+        const done = seed.create({ mode: 1, title: 'Finished Job' });
+        done.stage = { name: 'align', running: false, error: null, log: ['aligner placed 10 words'], progress: { done: 2, total: 2 } };
+        seed.save(done);
+
+        createCreatorServer({
+            envFile: path.join(dir, '.env'),
+            port: 0,
+            bind: '127.0.0.1',
+            dataDir: path.join(dir, 'data'),
+            jobsDir,
+            assetsDir: path.join(dir, 'data', 'assets'),
+            ownerUsername: 'owner',
+            ownerPassword: 'creator-pw',
+            ownerConfigured: true,
+            karaokeBase: 'http://127.0.0.1:1',
+            karaokeUsername: '',
+            karaokePassword: '',
+            bridgeConfigured: false
+        });
+
+        const after = new JobStore(jobsDir);
+        const cleared = after.get(stale.id);
+        assert.equal(cleared.stage.running, false, 'the stale stage no longer reads running');
+        assert.equal(cleared.stage.error, 'interrupted');
+        assert.equal(cleared.stage.log[0], 'align: preparing the audio', 'the original log survives');
+        assert.match(cleared.stage.log[cleared.stage.log.length - 1], /restarted while this stage was running; marked interrupted/);
+        const untouched = after.get(done.id);
+        assert.deepEqual(untouched.stage, done.stage, 'a finished stage is left exactly as it was');
+        assert.equal(after.reconcileInterruptedStages(), 0, 'a second sweep finds nothing left to clear');
+    } finally {
         fs.rmSync(dir, { recursive: true, force: true });
     }
 });

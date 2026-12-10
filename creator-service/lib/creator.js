@@ -747,6 +747,52 @@
         return null;
     }
 
+    // Clamp a whole-block shift so the span [start, end] stays
+    // inside [0, durationSec] (no upper clamp when no duration
+    // is given). Returns the delta that can actually apply.
+    function clampShift(deltaSec, start, end, durationSec) {
+        var d = Number(deltaSec) || 0;
+        if (start + d < 0) d = -start;
+        if (durationSec !== null && durationSec !== undefined && end + d > durationSec) d = durationSec - end;
+        return d;
+    }
+
+    // Shift ONE whole word by delta seconds, its duration
+    // preserved (Bruce, Dec 9, 2026: dragging a block's body
+    // should move the block, not just trim its edges). Returns
+    // the applied delta (after clamping), or null when the
+    // word is untimed — an estimated word is stamped real by
+    // the caller first, the same rule as edge grabs.
+    function moveWordBlock(session, lineIdx, wordIdx, deltaSec, durationSec) {
+        var line = session.lines[lineIdx];
+        if (!line) return null;
+        var word = line.words[wordIdx];
+        if (!word || word.start === null) return null;
+        var end = word.end !== null ? word.end : word.start;
+        var d = clampShift(deltaSec, word.start, end, durationSec);
+        word.start = roundCentis(word.start + d);
+        word.end = roundCentis(end + d);
+        return roundCentis(d);
+    }
+
+    // Shift EVERY timed word of a line by the same delta, so
+    // the line's whole span moves with its internal spacing
+    // intact. Untimed words stay untimed. Returns the applied
+    // delta, or null when the line has no timed words.
+    function moveLineBy(session, lineIdx, deltaSec, durationSec) {
+        var line = session.lines[lineIdx];
+        if (!line) return null;
+        var span = wordLineTiming(session, lineIdx);
+        if (!span) return null;
+        var d = clampShift(deltaSec, span.start, span.end, durationSec);
+        line.words.forEach(function (word) {
+            if (word.start === null) return;
+            word.start = roundCentis(word.start + d);
+            if (word.end !== null) word.end = roundCentis(word.end + d);
+        });
+        return roundCentis(d);
+    }
+
     // Line timing derived from its words: first word's start,
     // last timed word's end (or its start). Null when no word
     // on the line is timed.
@@ -1223,6 +1269,8 @@
         wordTapUp: wordTapUp,
         undoWordTap: undoWordTap,
         moveWordEdge: moveWordEdge,
+        moveWordBlock: moveWordBlock,
+        moveLineBy: moveLineBy,
         wordLineTiming: wordLineTiming,
         wordSessionLineStamps: wordSessionLineStamps,
         wordSessionFromLineStamps: wordSessionFromLineStamps,

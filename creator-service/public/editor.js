@@ -48,10 +48,14 @@ async function api(method, path, body) {
 }
 
 function fmt(t) {
-    if (t === null || t === undefined || !isFinite(t)) return '--:--.-';
-    const m = Math.floor(t / 60);
-    const s = t - m * 60;
-    return m + ':' + (s < 10 ? '0' : '') + s.toFixed(1);
+    // Plain seconds everywhere in this editor (Bruce, Dec 9,
+    // 2026): the Set Start field takes seconds, so every
+    // readout speaks seconds too and nothing needs converting
+    // from m:ss in his head. One decimal — the precision he
+    // types there (12.5). Every editor readout (transport,
+    // line badges) routes through this one function.
+    if (t === null || t === undefined || !isFinite(t)) return '--.-';
+    return t.toFixed(1);
 }
 
 function duration() {
@@ -138,7 +142,7 @@ function renderLineList() {
         head.style.flexWrap = 'nowrap';
         const time = document.createElement('button');
         time.className = 'ltime';
-        time.textContent = timing ? fmt(timing.start) : '--:--.-';
+        time.textContent = timing ? fmt(timing.start) : '--.-';
         time.title = 'Seek to this line and select it';
         time.onclick = () => { selectLine(li, -1); if (timing) seek(timing.start); };
         const text = document.createElement('span');
@@ -513,21 +517,28 @@ $('zoomSlider').addEventListener('input', () => {
 });
 $('modeSel').onchange = () => { mode = $('modeSel').value; drawWave(); };
 
-// Drag a block's edges to adjust that word's start/end; a plain
-// click seeks. In Lines mode the start edge moves the whole
-// line, the end edge moves the last word's end.
+// Drag a block's edges to trim it; drag its BODY to move the
+// whole block (Bruce, Dec 9, 2026: "I think it should be the
+// center of the block" — moving a word or line meant moving
+// the front edge, then the back edge). A press inside a block
+// that never travels is still a plain click: select + seek.
+// In Lines mode the start edge moves the whole line, the end
+// edge moves the last word's end.
 let drag = null;
+let pendingMove = null;
+const MOVE_THRESHOLD_PX = 4;
 function waveTime(ev) {
     const rect = $('wave').getBoundingClientRect();
     return viewStart + (ev.clientX - rect.left) / pxPerSec;
 }
-$('wave').addEventListener('pointerdown', (ev) => {
-    const t = waveTime(ev);
-    // Hit-test in PIXEL space with a minimum grab width: an
-    // edge handle is always at least GRAB_PX wide on screen,
-    // however far out the zoom sits, and the nearest edge
-    // wins — so even a sliver block (both handles overlapping)
-    // can be grabbed by its closer edge and extended.
+// Hit-test in PIXEL space with a minimum grab width: an edge
+// handle is always at least GRAB_PX wide on screen, however
+// far out the zoom sits, and the nearest edge wins — so even
+// a sliver block (both handles overlapping) can be grabbed by
+// its closer edge and extended. Returns { block, edge } with
+// edge 'start' | 'end' near an edge, edge null inside a block,
+// or null over empty timeline.
+function hitTestWave(ev) {
     const GRAB_PX = 8;
     const rect = $('wave').getBoundingClientRect();
     const clickX = ev.clientX - rect.left;
@@ -542,7 +553,11 @@ $('wave').addEventListener('pointerdown', (ev) => {
         if (dEnd <= GRAB_PX && dEnd < hitDist) { hit = { block, edge: 'end' }; hitDist = dEnd; }
         if (clickX >= x1 && clickX <= x2) insideHit = { block, edge: null };
     }
-    if (!hit) hit = insideHit;
+    return hit || insideHit;
+}
+$('wave').addEventListener('pointerdown', (ev) => {
+    const t = waveTime(ev);
+    const hit = hitTestWave(ev);
     if (hit) {
         sel = { line: hit.block.line, word: hit.block.word };
         if (hit.edge) {
@@ -556,17 +571,61 @@ $('wave').addEventListener('pointerdown', (ev) => {
                 hit.block.placeholder = false;
             }
             drag = hit;
+            $('wave').style.cursor = 'ew-resize';
             $('wave').setPointerCapture(ev.pointerId);
             return;
         }
+        // Inside a block: possibly a click, possibly a move.
+        // Selection renders now (as a click always did); the
+        // seek waits for the release, and never fires at all
+        // if the press turns into a move drag.
         renderLineList(); renderPreview(); drawWave();
-        seek(hit.block.start);
+        pendingMove = { block: hit.block, downX: ev.clientX, downT: t, applied: 0, active: false };
+        $('wave').setPointerCapture(ev.pointerId);
         return;
     }
     seek(t);
 });
 $('wave').addEventListener('pointermove', (ev) => {
-    if (!drag) return;
+    if (pendingMove) {
+        const pm = pendingMove;
+        const t = waveTime(ev);
+        if (!pm.active) {
+            if (Math.abs(ev.clientX - pm.downX) < MOVE_THRESHOLD_PX) return;
+            // The move takes over. A PLACEHOLDER block is
+            // stamped real first, exactly like an edge grab,
+            // so there is a timing to move.
+            if (pm.block.placeholder && pm.block.word >= 0) {
+                const w = session.lines[pm.block.line].words[pm.block.word];
+                if (w && w.start === null) { w.start = pm.block.start; w.end = pm.block.end; }
+                pm.block.placeholder = false;
+            }
+            pm.active = true;
+            $('wave').style.cursor = 'grabbing';
+        }
+        // Shift measured from the press point and applied
+        // through the clamped helpers, tracking how much has
+        // actually applied: the block follows the pointer
+        // exactly, rides a boundary without sticking, and
+        // keeps its duration and internal spacing.
+        const step = (t - pm.downT) - pm.applied;
+        if (step !== 0) {
+            const appliedNow = mode === 'lines'
+                ? C.moveLineBy(session, pm.block.line, step, duration())
+                : C.moveWordBlock(session, pm.block.line, pm.block.word, step, duration());
+            if (appliedNow !== null) pm.applied += appliedNow;
+        }
+        renderPreview();
+        drawWave();
+        return;
+    }
+    if (!drag) {
+        // Hover feedback: ew-resize over an edge handle, grab
+        // over a block body, default over empty timeline.
+        const hit = hitTestWave(ev);
+        $('wave').style.cursor = hit ? (hit.edge ? 'ew-resize' : 'grab') : '';
+        return;
+    }
     const t = waveTime(ev);
     const { block, edge } = drag;
     if (mode === 'lines') {
@@ -583,9 +642,19 @@ $('wave').addEventListener('pointermove', (ev) => {
     renderPreview();
     drawWave();
 });
-$('wave').addEventListener('pointerup', () => {
-    if (drag) { drag = null; commitEdit(); }
-});
+function endWavePointer(seekOnClick) {
+    if (pendingMove) {
+        const pm = pendingMove;
+        pendingMove = null;
+        $('wave').style.cursor = '';
+        if (pm.active) commitEdit();
+        else if (seekOnClick) seek(pm.block.start);
+        return;
+    }
+    if (drag) { drag = null; $('wave').style.cursor = ''; commitEdit(); }
+}
+$('wave').addEventListener('pointerup', () => endWavePointer(true));
+$('wave').addEventListener('pointercancel', () => endWavePointer(false));
 
 // --- Load --------------------------------------------------------------
 async function load() {

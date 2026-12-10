@@ -142,6 +142,62 @@ test('skip separation aligns against the source audio', async () => {
     assert.equal(store.get(job.id).alignInfo.alignedAgainst, 'source.mp3');
 });
 
+function fakeChunkAlignRunner(root) {
+    // Like fakeAlignRunner, but speaks the real runner's chunk
+    // progress protocol on stdout: CHUNKS <n> once, then
+    // CHUNK <k> per finished chunk.
+    const p = path.join(root, 'fake-chunk-align-runner.py');
+    fs.writeFileSync(p, [
+        'import json, sys',
+        'print("CHUNKS 2", flush=True)',
+        'words = []',
+        't = 1.0',
+        'lines = open(sys.argv[2]).read().splitlines()',
+        'half = (len(lines) + 1) // 2',
+        'for ci, part in enumerate([lines[:half], lines[half:]]):',
+        '    for line in part:',
+        '        for tok in line.split():',
+        '            words.append({"text": tok, "start": t, "end": t + 0.2})',
+        '            t += 0.25',
+        '    print("CHUNK %d" % (ci + 1), flush=True)',
+        'json.dump(words, open(sys.argv[3], "w"))'
+    ].join('\n'));
+    return p;
+}
+
+test('align reports the aligner chunk progress on the stage', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'creator-pipe-alignprog-'));
+    const store = new JobStore(path.join(root, 'jobs'));
+    const job = store.create({ mode: 1 });
+    const pipeline = new Pipeline({
+        store, bins: fakeBins(root), venvDir: path.join(root, 'venv'),
+        modelDir: path.join(root, 'models'), alignRunnerPath: fakeChunkAlignRunner(root)
+    });
+    const venvBin = path.join(root, 'venv', 'bin');
+    fs.writeFileSync(path.join(venvBin, 'python'), '#!/bin/sh\nexec python3 "$@"\n', { mode: 0o755 });
+    const uploadPath = path.join(root, 'karaoke.mp3');
+    fs.writeFileSync(uploadPath, 'bytes');
+    await pipeline.acceptUpload(job, { filename: 'karaoke.mp3', path: uploadPath });
+    await pipeline.separate(store.get(job.id), { mode: 'skip', engine: 'mdx' });
+    const fresh = store.get(job.id);
+    fresh.lyrics = 'One two\nThree four';
+    store.save(fresh);
+    // Record every progress patch the stage persists, in order:
+    // the runner announces 2 chunks, so the stage must walk
+    // 0/2 -> 1/2 -> 2/2 as they complete.
+    const seen = [];
+    const origSetStage = pipeline.setStage.bind(pipeline);
+    pipeline.setStage = (j, patch) => { if (patch.progress) seen.push(patch.progress); return origSetStage(j, patch); };
+    await pipeline.align(fresh);
+    assert.deepEqual(seen, [
+        { done: 0, total: 2 },
+        { done: 1, total: 2 },
+        { done: 2, total: 2 }
+    ], 'progress walks the announced chunks in order');
+    assert.deepEqual(store.get(job.id).stage.progress, { done: 2, total: 2 }, 'the finished stage keeps the completed progress');
+    assert.equal(store.get(job.id).status, 'aligned');
+});
+
 test('multipart parser streams the file part and collects fields', async () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'creator-mp-'));
     const boundary = '----test-boundary-42';

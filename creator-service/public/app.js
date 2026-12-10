@@ -188,12 +188,18 @@ async function refreshJob() {
     $('jobStage').textContent = stage.name
         ? 'Stage: ' + stage.name + (stage.running ? ' — running…' : stage.error ? ' — failed: ' + stage.error : ' — done')
         : '';
-    const prog = (stage.name === 'extract' && stage.running && stage.progress && stage.progress.total) ? stage.progress : null;
+    const prog = (stage.running && stage.progress && stage.progress.total && (stage.name === 'extract' || stage.name === 'align')) ? stage.progress : null;
     $('jobProgress').classList.toggle('hidden', !prog);
     if (prog) {
         const pct = Math.min(100, Math.round(100 * prog.done / prog.total));
         $('jobProgressFill').style.width = pct + '%';
-        $('jobProgressText').textContent = 'Extracting: frame ' + prog.done + ' of ' + prog.total + ' (' + pct + '%)';
+        // The label names the stage's own unit: extraction counts
+        // OCR frames; alignment counts the aligner's chunks (the
+        // runner aligns the song chunk by chunk and reports each
+        // finished chunk — see align_runner.py).
+        $('jobProgressText').textContent = stage.name === 'align'
+            ? 'Aligning: chunk ' + prog.done + ' of ' + prog.total + ' (' + pct + '%)'
+            : 'Extracting: frame ' + prog.done + ' of ' + prog.total + ' (' + pct + '%)';
     }
     const log = $('jobLog');
     if (stage.log && stage.log.length) {

@@ -71,6 +71,31 @@ class JobStore {
     remove(id) {
         fs.rmSync(this.dir(id), { recursive: true, force: true });
     }
+
+    // Boot sweep: a stage still marked running belongs to a
+    // previous life of the service (a crash, an OOM kill of the
+    // unit, a restart mid-stage) — nothing is running now, and
+    // runStage would refuse every new stage on that job forever
+    // ("a stage is already running"). Mark each such stage
+    // interrupted, with the reason in its log, so the job is
+    // usable again and the history says what happened. Returns
+    // how many jobs were reconciled.
+    reconcileInterruptedStages(now = new Date().toISOString()) {
+        let cleared = 0;
+        for (const job of this.list()) {
+            if (job.stage && job.stage.running) {
+                job.stage = Object.assign({}, job.stage, {
+                    running: false,
+                    error: 'interrupted',
+                    finishedAt: now,
+                    log: (job.stage.log || []).concat('service restarted while this stage was running; marked interrupted').slice(-60)
+                });
+                this.save(job);
+                cleared++;
+            }
+        }
+        return cleared;
+    }
 }
 
 module.exports = { JobStore, newJobId };

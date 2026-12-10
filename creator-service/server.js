@@ -34,6 +34,11 @@ const pkg = JSON.parse(fs.readFileSync(path.join(SERVICE_DIR, 'package.json'), '
 
 function createCreatorServer(config) {
     const store = new JobStore(config.jobsDir);
+    // Any stage still marked running is a leftover from a
+    // previous life of this process (crash / OOM kill / restart);
+    // reconcile before anything can act on the stale flag.
+    const reconciled = store.reconcileInterruptedStages();
+    if (reconciled) console.log('Reconciled ' + reconciled + ' job(s) whose stage was left running by a previous service life.');
     fs.mkdirSync(config.assetsDir, { recursive: true });
     const bridge = new KaraokeBridge({
         base: config.karaokeBase,
