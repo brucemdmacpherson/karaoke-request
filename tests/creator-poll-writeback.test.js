@@ -43,6 +43,16 @@ test('refreshJob and renderMode2 write back only through the guard', () => {
     assert.ok(!APP.includes("$('m2TimingUrl').value = m2.timing.url"), 'no unguarded Mode 2 timing URL assignment remains');
 });
 
+test('the extraction progress bar is wired to the stage progress', () => {
+    const html = fs.readFileSync(path.join(__dirname, '..', 'creator-service', 'public', 'index.html'), 'utf8');
+    assert.ok(html.includes('id="jobProgress"'), 'progress container exists in the page');
+    assert.ok(html.includes('id="jobProgressFill"'), 'progress fill exists in the page');
+    assert.ok(html.includes('id="jobProgressText"'), 'progress label exists in the page');
+    assert.ok(APP.includes("stage.name === 'extract' && stage.running && stage.progress"), 'the bar shows only for a running extraction with progress');
+    assert.ok(APP.includes("$('jobProgressFill').style.width = pct + '%'"), 'the fill width is set from the percent');
+    assert.ok(APP.includes("$('jobProgressText').textContent"), 'the label is set from done/total');
+});
+
 test('save and fetch keep the dirty flags honest', () => {
     assert.ok(APP.includes("dirtyFields.delete('jobArtist');"), 'lyrics Save clears the artist flag');
     assert.ok(APP.includes("dirtyFields.delete('jobTitle');"), 'lyrics Save clears the title flag');

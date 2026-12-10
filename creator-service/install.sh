@@ -89,7 +89,12 @@ fi
 if [ "${SKIP_SYSTEMD:-}" != "1" ]; then
     cp "$SRC_DIR/karaoke-creator.service" "$SERVICE_FILE"
     systemctl daemon-reload
-    systemctl enable --now karaoke-creator >/dev/null 2>&1 || systemctl restart karaoke-creator
+    systemctl enable karaoke-creator >/dev/null 2>&1 || true
+    # Always restart: `enable --now` exits 0 on an already
+    # running service without bouncing it, so the old process
+    # kept serving the previous version after the Dec 9 v0.6.1
+    # install until it was restarted by hand.
+    systemctl restart karaoke-creator
     echo "systemd service 'karaoke-creator' installed and (re)started"
 fi
 

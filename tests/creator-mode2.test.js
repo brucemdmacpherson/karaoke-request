@@ -388,3 +388,58 @@ test('mode2 editor handoff: an extraction draft opens with Restore Extracted Syn
     assert.equal(out.json.draft.lines[0].words[0].start, 10.5);
     assert.equal(out.json.hasStems, false, 'Mode 2 has no stems: the editor stem toggle stays absent');
 });
+
+test('ocr boundary: sampleObservations reports progress per frame', async (t) => {
+    const workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'creator-ocr-'));
+    t.after(() => fs.rmSync(workDir, { recursive: true, force: true }));
+    const frameBytes = 320 * 144 * 3; // rawW 320, rawH from the 320x240 probe
+    const boundary = Extract.createOcrBoundary({
+        probeSize: async () => ({ width: 320, height: 240 }),
+        runText: async (bin, argv) => {
+            if (bin === 'tesseract') {
+                return 'level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\n';
+            }
+            // ffmpeg frame sampling: materialize 4 stills at the pattern path.
+            const pattern = argv[argv.length - 1];
+            for (let i = 1; i <= 4; i++) {
+                fs.writeFileSync(pattern.replace('%05d', String(i).padStart(5, '0')), 'png');
+            }
+            return '';
+        },
+        runBinary: async () => Buffer.alloc(frameBytes * 4)
+    });
+    const calls = [];
+    const observations = await boundary.sampleObservations(path.join(workDir, 'timing.mp4'), {
+        workDir, onProgress: (done, total) => calls.push([done, total])
+    });
+    assert.equal(observations.length, 4);
+    assert.deepEqual(calls, [[0, 4], [1, 4], [2, 4], [3, 4], [4, 4]]);
+});
+
+test('mode2 pipeline: extraction lands frame progress on the job stage, throttled', async (t) => {
+    let midRun = null;
+    const { store, job, pipeline } = await mode2Job(t, {
+        ocrBoundary: {
+            sampleObservations: async (videoPath, opts) => {
+                assert.equal(typeof opts.onProgress, 'function', 'the pipeline passes a progress callback');
+                opts.onProgress(0, 12);
+                opts.onProgress(3, 12); // not first/last/%5: throttled away, no save
+                opts.onProgress(5, 12);
+                midRun = store.get(job.id).stage.progress;
+                opts.onProgress(12, 12);
+                return songObservations();
+            }
+        }
+    });
+    await upload(pipeline, store, job, 'audio', 'song.mp3', 'audio bytes');
+    await upload(pipeline, store, job, 'timing', 'karaoke.mp4', 'video bytes');
+    const fresh = store.get(job.id);
+    fresh.lyrics = LYRICS;
+    store.save(fresh);
+    await pipeline.extract(store.get(job.id));
+    assert.deepEqual(midRun, { done: 5, total: 12 }, 'the persisted stage carried the throttled mid-run progress');
+    const done = store.get(job.id);
+    assert.deepEqual(done.stage.progress, { done: 12, total: 12 }, 'the final frame count stays on the stage');
+    assert.equal(done.stage.name, 'extract');
+    assert.equal(done.stage.running, false);
+});

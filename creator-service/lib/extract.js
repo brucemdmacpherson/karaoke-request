@@ -507,7 +507,7 @@ function createOcrBoundary({ ffmpeg = 'ffmpeg', ffprobe = 'ffprobe', tesseract =
     // karaoke pacing, coarse enough to keep the OCR pass
     // bounded. The lyric region crop (lower 60%) is the old
     // boundary's, kept.
-    async function sampleObservations(videoPath, { workDir, fps = 3 } = {}) {
+    async function sampleObservations(videoPath, { workDir, fps = 3, onProgress } = {}) {
         const framesDir = path.join(workDir, 'extract-frames');
         fs.rmSync(framesDir, { recursive: true, force: true });
         fs.mkdirSync(framesDir, { recursive: true });
@@ -528,6 +528,7 @@ function createOcrBoundary({ ffmpeg = 'ffmpeg', ffprobe = 'ffprobe', tesseract =
         const colourSamples = [];
         const groups = new Map(); // folded line + word index -> [{mean}...] in time order
         const count = Math.min(frameFiles.length, rawFrames || frameFiles.length);
+        if (onProgress) onProgress(0, count);
         for (let i = 0; i < count; i++) {
             const tsv = await text(tesseract, [path.join(framesDir, frameFiles[i]), 'stdout', '--psm', '6', 'tsv'], 60000);
             const lines = parseTsvWords(tsv);
@@ -556,6 +557,7 @@ function createOcrBoundary({ ffmpeg = 'ffmpeg', ffprobe = 'ffprobe', tesseract =
                 return { text: line.text, words };
             });
             perFrame.push({ t: roundCentis(i / fps), lines: obsLines });
+            if (onProgress) onProgress(i + 1, count);
         }
 
         // Pass 2: cluster the colours, decide which is the
