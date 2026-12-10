@@ -198,6 +198,22 @@
         return lines.length >= 4 && String(text || '').trim().length >= 40;
     }
 
+    // Lyric text is ALL CAPS by default (Bruce, Dec 9, 2026:
+    // "I would prefer that the lyrics by default are caps" —
+    // and CDG lyrics are traditionally uppercase). Applied at
+    // every server intake seam — the lyrics save, the lyrics
+    // fetch result, and session builds (lib/editor.js carries
+    // the same one-liner) — so the stored job.lyrics and
+    // everything derived from them (draft lines, editor
+    // session text, CDG rendering, LRC export) are uppercase.
+    // Unicode-aware (String.toUpperCase); non-letters pass
+    // through unchanged, so count-in dash lines are naturally
+    // unaffected. Artist and title are NOT lyric text and
+    // never pass through here.
+    function uppercaseLyrics(text) {
+        return String(text === null || text === undefined ? '' : text).toUpperCase();
+    }
+
     // --- Video auto-sync -------------------------------------
     // For a source that is already a karaoke track, the server
     // samples frames and OCRs the on-screen lyrics. The OCR is
@@ -1179,6 +1195,7 @@
         isLyricsHostUrl: isLyricsHostUrl,
         rankLyricsCandidates: rankLyricsCandidates,
         lyricsUsable: lyricsUsable,
+        uppercaseLyrics: uppercaseLyrics,
         extractLyricsFromPage: extractLyricsFromPage,
         foldOcrText: foldOcrText,
         lyricSimilarity: lyricSimilarity,

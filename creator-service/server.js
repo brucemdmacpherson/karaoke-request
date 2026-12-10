@@ -104,6 +104,54 @@ function createCreatorServer(config) {
         res.end(body);
     }
 
+    // Job audio files are served with HTTP Range support. The
+    // Sync Editor's audio elements must be able to SEEK — the
+    // scrub bar, a waveform click, the minimap and the arrow keys
+    // all set currentTime — and a browser cannot seek into an
+    // unbuffered position against a plain 200 stream: it re-reads
+    // from byte zero, so playback "restarts" (Bruce, Dec 9, 2026).
+    // Behaviour: Accept-Ranges on every file response; one Range
+    // (bounded bytes=a-b, open-ended bytes=a-, suffix bytes=-b)
+    // gets a 206 with Content-Range and exactly that slice, the
+    // end clamped to the file; an unsatisfiable range (start at
+    // or past EOF, end before start, zero suffix) gets a 416 with
+    // Content-Range: bytes */size; a malformed or multi-range
+    // header is ignored and the whole file streams as 200,
+    // exactly as before this change.
+    function serveJobFile(req, res, filePath) {
+        const size = fs.statSync(filePath).size;
+        const base = { 'Content-Type': 'audio/mpeg', 'Accept-Ranges': 'bytes' };
+        const header = req.headers.range;
+        if (typeof header === 'string') {
+            const m = /^bytes=(\d*)-(\d*)$/.exec(header.trim());
+            if (m && (m[1] !== '' || m[2] !== '')) {
+                let start = null;
+                let end = null;
+                let unsatisfiable = false;
+                if (m[1] === '') {
+                    const suffix = parseInt(m[2], 10);
+                    if (suffix <= 0) unsatisfiable = true;
+                    else { start = Math.max(0, size - suffix); end = size - 1; }
+                } else {
+                    start = parseInt(m[1], 10);
+                    end = m[2] === '' ? size - 1 : Math.min(parseInt(m[2], 10), size - 1);
+                    if (start >= size || end < start) unsatisfiable = true;
+                }
+                if (unsatisfiable) {
+                    res.writeHead(416, { 'Accept-Ranges': 'bytes', 'Content-Range': 'bytes */' + size, 'Content-Length': 0 });
+                    return res.end();
+                }
+                res.writeHead(206, Object.assign({}, base, {
+                    'Content-Range': 'bytes ' + start + '-' + end + '/' + size,
+                    'Content-Length': end - start + 1
+                }));
+                return fs.createReadStream(filePath, { start, end }).pipe(res);
+            }
+        }
+        res.writeHead(200, Object.assign({}, base, { 'Content-Length': size }));
+        return fs.createReadStream(filePath).pipe(res);
+    }
+
     function readBody(req, limit = 1024 * 1024) {
         return new Promise((resolve, reject) => {
             const chunks = [];
@@ -317,7 +365,37 @@ function createCreatorServer(config) {
                 const draftSource = job.draftSource || (job.mode === 2 ? 'extraction' : 'ai');
                 if (action === 'editor' && req.method === 'GET') {
                     const draft = job.draft ? Editor.normalizeSession(job.draft) : null;
-                    const timings = Editor.normalizeSession(job.timings || job.draft || { lines: [] });
+                    let timings = Editor.normalizeSession(job.timings || job.draft || { lines: [] });
+                    // Lyrics first (v0.8.1): a job with saved
+                    // lyrics but no sync yet still opens in the
+                    // editor, session built from the lyrics box
+                    // line by line, words split, count-in lines
+                    // recognised, everything untimed — Bruce:
+                    // "I don't want to have to extract Sync in
+                    // order to start editing the lyrics." The
+                    // fallback is supplied here so the page needs
+                    // no special case; it is served, never saved,
+                    // and an Align/Extract run still overwrites
+                    // job.timings wholesale when it happens.
+                    if (!timings.lines.length && String(job.lyrics || '').trim()) {
+                        timings = Editor.normalizeSession(Creator.createWordSession(job.lyrics));
+                        // Default timings (v0.8.1): the lines
+                        // arrive spread evenly across the track
+                        // (Editor.applyDefaultTimings) so the
+                        // first play sweeps and every block
+                        // starts somewhere grabbable. Duration
+                        // is the waveform/probe figure the
+                        // editor itself reports, with the
+                        // download metadata as a fallback; no
+                        // measurable duration leaves the lines
+                        // untimed rather than failing the open.
+                        let durationSec = job.sourceMeta && job.sourceMeta.durationSec || null;
+                        try {
+                            const wave = await waveformFor(job);
+                            if (wave && wave.duration) durationSec = wave.duration;
+                        } catch (e) { /* duration stays whatever the metadata said */ }
+                        Editor.applyDefaultTimings(timings, durationSec);
+                    }
                     Editor.applyCountInDefaults(timings, job.sourceMeta && job.sourceMeta.durationSec || null);
                     return sendJson(res, 200, {
                         job: {
@@ -466,7 +544,7 @@ function createCreatorServer(config) {
                     const body = await readJson(req);
                     if (body.artist !== undefined) job.artist = String(body.artist);
                     if (body.title !== undefined) job.title = String(body.title);
-                    if (body.lyrics !== undefined) job.lyrics = String(body.lyrics);
+                    if (body.lyrics !== undefined) job.lyrics = Creator.uppercaseLyrics(body.lyrics);
                     store.save(job);
                     return sendJson(res, 200, { job });
                 }
@@ -518,8 +596,7 @@ function createCreatorServer(config) {
                     if (!names[kind]) return sendJson(res, 404, { error: 'Unknown file kind' });
                     const filePath = path.join(store.dir(job.id), names[kind]);
                     if (!fs.existsSync(filePath)) return sendJson(res, 404, { error: 'That file does not exist yet for this job.' });
-                    res.writeHead(200, { 'Content-Type': 'audio/mpeg', 'Content-Length': fs.statSync(filePath).size });
-                    return fs.createReadStream(filePath).pipe(res);
+                    return serveJobFile(req, res, filePath);
                 }
             }
 

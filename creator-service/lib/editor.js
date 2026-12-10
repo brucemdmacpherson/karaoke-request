@@ -104,15 +104,27 @@
     // Bring any stored session (draft, timings, an older save)
     // into the editor's shape: every line has text, a normalized
     // singer tag, and words with numeric-or-null start/end.
+    // Lyric text rides ALL CAPS by default (Bruce, Dec 9,
+    // 2026; Creator.uppercaseLyrics in lib/creator.js is the
+    // same one-liner at the lyrics intakes). Every session
+    // build passes line and word text through here, so a
+    // session entering from any path — a draft built from
+    // job.lyrics, an editor save with hand-edited lines —
+    // keeps the convention. Unicode-aware; non-letters are
+    // untouched, so count-in dash lines are unaffected.
+    function capsText(s) {
+        return String(s || '').toUpperCase();
+    }
+
     function normalizeSession(session) {
         var out = { lines: [] };
         var lines = (session && Array.isArray(session.lines)) ? session.lines : [];
         out.lines = lines.map(function (line) {
-            var text = String((line && line.text) || '');
+            var text = capsText((line && line.text) || '');
             var words = (line && Array.isArray(line.words) ? line.words : [])
                 .map(function (w) {
                     return {
-                        text: String((w && w.text) || ''),
+                        text: capsText((w && w.text) || ''),
                         start: w && typeof w.start === 'number' && isFinite(w.start) ? roundCentis(w.start) : null,
                         end: w && typeof w.end === 'number' && isFinite(w.end) ? roundCentis(w.end) : null
                     };
@@ -187,6 +199,43 @@
             out.push({ index: k, at: roundCentis(win.start + (win.end - win.start) * (k / dashes)) });
         }
         return out;
+    }
+
+    // Default timings for a lyrics-first session (v0.8.1):
+    // when the editor opens on lyrics that have never been
+    // synced, the lines arrive already spread across the track
+    // — the duration divided equally by the number of lines
+    // that carry words (blank spacing lines take no slice),
+    // each line's words sharing its slice evenly — so the
+    // preview sweeps from the first play and every block
+    // starts somewhere sensible to grab (Bruce: "default
+    // timing should equally space out the lyrics across the
+    // song... divided equally against the total track
+    // length"). Starting points for editing, nothing more:
+    // Save persists them like any timing, and an Align/Extract
+    // run still overwrites the session wholesale. Count-in
+    // lines take their slice like any other line; their pips
+    // divide the window by dash count as usual. Lines that
+    // already carry a timed word are left alone, and without
+    // a usable duration the session stays untimed rather
+    // than failing.
+    function applyDefaultTimings(session, durationSec) {
+        var dur = Number(durationSec);
+        if (!session || !Array.isArray(session.lines) || !isFinite(dur) || dur <= 0) return session;
+        var targets = session.lines.filter(function (line) {
+            return line.words && line.words.length && line.words.every(function (w) { return w.start === null || w.start === undefined; });
+        });
+        if (!targets.length) return session;
+        var slice = dur / targets.length;
+        targets.forEach(function (line, i) {
+            var start = i * slice;
+            var share = slice / line.words.length;
+            line.words.forEach(function (word, wi) {
+                word.start = roundCentis(start + share * wi);
+                word.end = roundCentis(start + share * (wi + 1));
+            });
+        });
+        return session;
     }
 
     // Stamp an untimed count-in line with its default window:
@@ -702,6 +751,7 @@
         countInWindow: countInWindow,
         countInMarkers: countInMarkers,
         applyCountInDefaults: applyCountInDefaults,
+        applyDefaultTimings: applyDefaultTimings,
         shiftAllTimings: shiftAllTimings,
         clearLineTimings: clearLineTimings,
         clearTimings: clearTimings,
