@@ -30,7 +30,7 @@ let viewStart = 0;
 let pxPerSec = 40;
 // The zoom slider speaks percent of the opening fit zoom:
 // basePxPerSec is that fit pxPerSec, captured at load, and
-// 100% on the slider is exactly it (500% is five times it).
+// 100% on the slider is exactly it (800% is eight times it).
 let basePxPerSec = 40;
 let mode = 'words';
 let syncOn = false;
