@@ -121,7 +121,13 @@
 
     function encodeColor(r, g, b) {
         r &= 0x0F; g &= 0x0F; b &= 0x0F;
-        return [((r << 2) | (g >> 2)) & 0x3F, (((g & 0x03) << 6) | (b << 2)) & 0xFF];
+        // Standard CD+G CLUT packing (v0.8.12; the v0.8.11 review's
+        // directed fix): byte 1 = 00RRRRGG (red, then green's high
+        // 2 bits), byte 2 = 00GGBBBB (green's low 2 bits in bits
+        // 5-4, then blue in bits 3-0). Matches the player decoder
+        // (public/player/lib/cdg.js decodeColor) AND every
+        // standards-based CD+G player, so compiled packages travel.
+        return [((r << 2) | (g >> 2)) & 0x3F, (((g & 0x03) << 4) | b) & 0x3F];
     }
 
     function packet(instruction, data16) {

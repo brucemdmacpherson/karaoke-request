@@ -37,11 +37,12 @@
     var PAGE_LEAD_IN_S = 2.5;      // page drawn this long before its first line
     var TITLE_AT_S = 0.3;
 
-    // 4-bit-per-channel CDG colour packing (inverse of
-    // lib/cdg.js decodeColor).
+    // 4-bit-per-channel CDG colour packing, standard CD+G layout
+    // (inverse of lib/cdg.js decodeColor as of v3.9.100): byte 1 =
+    // 00RRRRGG, byte 2 = 00GGBBBB.
     function encodeColor(r, g, b) {
         r &= 0x0F; g &= 0x0F; b &= 0x0F;
-        return [((r << 2) | (g >> 2)) & 0x3F, (((g & 0x03) << 6) | (b << 2)) & 0x3F];
+        return [((r << 2) | (g >> 2)) & 0x3F, (((g & 0x03) << 4) | b) & 0x3F];
     }
 
     var PALETTE = (function () {
