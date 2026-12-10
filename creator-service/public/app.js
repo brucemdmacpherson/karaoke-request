@@ -143,14 +143,34 @@ async function loadJobs() {
 let currentJobId = null;
 let jobPoll = null;
 
+// Fields the 2s poll must never overwrite while they hold
+// unsaved edits: they are only sent to the server by an
+// explicit save action, so the fetched copy is stale until then.
+const dirtyFields = new Set();
+for (const id of ['jobArtist', 'jobTitle', 'jobLyrics', 'm2AudioUrl', 'm2TimingUrl']) {
+    $(id).addEventListener('input', () => dirtyFields.add(id));
+}
+function writeBack(id, value) {
+    const el = $(id);
+    const v = value || '';
+    if (document.activeElement === el) return;
+    if (dirtyFields.has(id)) {
+        if (el.value === v) dirtyFields.delete(id);
+        return;
+    }
+    el.value = v;
+}
+
 function closeJob() {
     currentJobId = null;
+    dirtyFields.clear();
     if (jobPoll) { clearInterval(jobPoll); jobPoll = null; }
     $('jobCard').classList.add('hidden');
 }
 
 async function openJob(id) {
     currentJobId = id;
+    dirtyFields.clear();
     $('jobCard').classList.remove('hidden');
     await refreshJob();
     if (jobPoll) clearInterval(jobPoll);
@@ -161,9 +181,9 @@ async function refreshJob() {
     if (!currentJobId) return;
     const { job } = await api('GET', 'api/jobs/' + encodeURIComponent(currentJobId));
     $('jobHeading').textContent = 'Job · Mode ' + job.mode + ' · ' + job.status;
-    if (document.activeElement !== $('jobArtist')) $('jobArtist').value = job.artist || '';
-    if (document.activeElement !== $('jobTitle')) $('jobTitle').value = job.title || '';
-    if (document.activeElement !== $('jobLyrics')) $('jobLyrics').value = job.lyrics || '';
+    writeBack('jobArtist', job.artist);
+    writeBack('jobTitle', job.title);
+    writeBack('jobLyrics', job.lyrics);
     const stage = job.stage || {};
     $('jobStage').textContent = stage.name
         ? 'Stage: ' + stage.name + (stage.running ? ' — running…' : stage.error ? ' — failed: ' + stage.error : ' — done')
@@ -216,8 +236,8 @@ function renderMode2(job) {
     $('m2TimingStatus').textContent = 'Timing source: ' + slotText(m2.timing);
     if (document.activeElement !== $('m2SameSource')) $('m2SameSource').checked = !!m2.sameSource;
     $('m2TimingFields').classList.toggle('hidden', !!m2.sameSource);
-    if (document.activeElement !== $('m2AudioUrl') && m2.audio && m2.audio.url) $('m2AudioUrl').value = m2.audio.url;
-    if (document.activeElement !== $('m2TimingUrl') && m2.timing && m2.timing.url) $('m2TimingUrl').value = m2.timing.url;
+    if (m2.audio && m2.audio.url) writeBack('m2AudioUrl', m2.audio.url);
+    if (m2.timing && m2.timing.url) writeBack('m2TimingUrl', m2.timing.url);
     $('m2EditorBtn').onclick = () => { location.href = 'editor.html?job=' + encodeURIComponent(job.id); };
     const info = $('m2ExtractInfo');
     info.innerHTML = '';
@@ -311,6 +331,7 @@ $('jobSaveLyricsBtn').onclick = async () => {
     await api('PUT', 'api/jobs/' + encodeURIComponent(currentJobId) + '/lyrics', {
         artist: $('jobArtist').value, title: $('jobTitle').value, lyrics: $('jobLyrics').value
     });
+    dirtyFields.delete('jobArtist'); dirtyFields.delete('jobTitle'); dirtyFields.delete('jobLyrics');
     $('jobLyricsNote').textContent = 'Saved.';
     loadJobs();
 };
@@ -321,6 +342,7 @@ $('jobFetchLyricsBtn').onclick = async () => {
             artist: $('jobArtist').value, title: $('jobTitle').value
         });
         $('jobLyrics').value = out.lyrics;
+        dirtyFields.add('jobLyrics');
         $('jobLyricsNote').textContent = 'Filled from ' + out.source + ' — check it over, it is never trusted as final.';
     } catch (e) {
         $('jobLyricsNote').textContent = e.message;
