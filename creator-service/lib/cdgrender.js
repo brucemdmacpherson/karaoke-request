@@ -121,7 +121,7 @@
 
     function encodeColor(r, g, b) {
         r &= 0x0F; g &= 0x0F; b &= 0x0F;
-        return [((r << 2) | (g >> 2)) & 0x3F, (((g & 0x03) << 6) | (b << 2)) & 0x3F];
+        return [((r << 2) | (g >> 2)) & 0x3F, (((g & 0x03) << 6) | (b << 2)) & 0xFF];
     }
 
     function packet(instruction, data16) {
@@ -678,8 +678,9 @@
                 });
                 spans.forEach(function (span) {
                     if (!(span.x1 > span.x0) || !(span.end > span.start)) return;
-                    for (var x = span.x0 + 2; x <= span.x1; x += 2) {
-                        var t = span.start + (span.end - span.start) * ((x - span.x0) / (span.x1 - span.x0));
+                    for (var x = span.x0 + 2; x < span.x1 + 2; x += 2) {
+                        var sweepX = Math.min(x, span.x1);
+                        var t = span.start + (span.end - span.start) * ((sweepX - span.x0) / (span.x1 - span.x0));
                         // A sweep packet may never precede its
                         // own line group's draw (the title card
                         // can hold page 1's first group past a
@@ -691,11 +692,11 @@
                         if (t < g.drawAt) t = g.drawAt;
                         tiles.forEach(function (tile) {
                             var tileX = (tile.col - TEXT_COL) * TILE_W;
-                            if (x <= tileX || x > tileX + TILE_W + 2) return;
+                            if (sweepX <= tileX || x - 2 >= tileX + TILE_W) return;
                             var block = tile.block.map(function (brow, by) {
                                 return brow.map(function (v, bx) {
                                     var px = tileX + bx;
-                                    return v && px >= x - 2 && px < x ? 1 : 0;
+                                    return v && px >= x - 2 && px < sweepX ? 1 : 0;
                                 });
                             });
                             if (block.some(function (brow) { return brow.some(Boolean); })) {
