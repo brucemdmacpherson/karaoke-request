@@ -15,14 +15,14 @@ const Align = require('./align.js');
 const Extract = require('./extract.js');
 const Offset = require('./offset.js');
 
-function spawnCapture(bin, argv, { env, timeoutMs = 30 * 60 * 1000, onLine } = {}) {
+function spawnCapture(bin, argv, { env, timeoutMs = 30 * 60 * 1000, maxBytes = 4000, onLine } = {}) {
     return new Promise((resolve, reject) => {
         const child = spawn(bin, argv, { env: Object.assign({}, process.env, env || {}), windowsHide: true });
         let tail = '';
         const timer = setTimeout(() => { child.kill('SIGKILL'); reject(new Error(bin + ' timed out')); }, timeoutMs);
         const push = (d) => {
             const text = String(d);
-            tail = (tail + text).slice(-4000);
+            tail = (tail + text).slice(-maxBytes);
             if (onLine) for (const line of text.split(/\r?\n/)) if (line.trim()) onLine(line.trim());
         };
         child.stdout.on('data', push);
@@ -99,7 +99,7 @@ class Pipeline {
         if (!Creator.isYouTubeUrl(url)) throw new Error('That does not look like a YouTube link.');
         let meta = null;
         try {
-            const jsonOut = await spawnCapture(this.bins.ytdlp, ['--js-runtimes', 'node:' + process.execPath, '--dump-json', '--no-warnings', url], { timeoutMs: 120000 });
+            const jsonOut = await spawnCapture(this.bins.ytdlp, ['--js-runtimes', 'node:' + process.execPath, '--dump-json', '--no-warnings', url], { timeoutMs: 120000, maxBytes: 2 * 1024 * 1024 });
             meta = JSON.parse(jsonOut.split('\n').filter(Boolean).pop());
         } catch (e) { log('metadata probe failed (continuing): ' + e.message); }
         // A download run ALWAYS fetches fresh. The output
@@ -227,17 +227,31 @@ class Pipeline {
     // audio to <prefix>.mp3. Returns { file, hasVideo }.
     async uploadToPrefix(job, file, prefix) {
         const dir = this.dir(job);
+        const log = this.stageLog(job);
+        const removed = this.removePreviousRaw(dir, prefix);
+        if (removed.length) {
+            log('replaced previous ' + (prefix === 'source' ? '' : prefix + ' ') + 'source (' + removed.join(', ') + ')');
+        }
         const ext = path.extname(file.filename || '').toLowerCase() || '.bin';
         const destName = prefix + ext;
         const dest = path.join(dir, destName);
-        fs.renameSync(file.path, dest);
-        const hasVideo = this.probeHasVideo(dest);
-        if (hasVideo) {
-            await this.extractAudio(job, destName, prefix + '.mp3');
-        } else {
-            await spawnCapture(this.bins.ffmpeg, ['-y', '-v', 'error', '-i', dest, '-codec:a', 'libmp3lame', '-b:a', '192k', path.join(dir, prefix + '.mp3')], { timeoutMs: 10 * 60 * 1000 });
+        // Stage .mp3 uploads under a distinct temp name so ffmpeg
+        // never reads and truncates the same file in-place.
+        const stagePath = ext === '.mp3' ? path.join(dir, prefix + '.upload.mp3') : dest;
+        fs.renameSync(file.path, stagePath);
+        const hasVideo = this.probeHasVideo(stagePath);
+        const outMp3 = path.join(dir, prefix + '.mp3');
+        try {
+            if (hasVideo) {
+                await this.extractAudio(job, path.basename(stagePath), prefix + '.mp3');
+            } else {
+                await spawnCapture(this.bins.ffmpeg, ['-y', '-v', 'error', '-i', stagePath, '-codec:a', 'libmp3lame', '-b:a', '192k', outMp3], { timeoutMs: 10 * 60 * 1000 });
+            }
+        } finally {
+            if (stagePath !== dest) fs.rmSync(stagePath, { force: true });
         }
-        return { file: destName, hasVideo: !!hasVideo };
+        this.invalidateDerived(job, prefix);
+        return { file: ext === '.mp3' ? prefix + '.mp3' : destName, hasVideo: !!hasVideo };
     }
 
     async acceptUpload(job, file) {

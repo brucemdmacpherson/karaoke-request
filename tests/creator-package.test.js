@@ -782,3 +782,35 @@ test('package preset + logo asset: saved at service level and seed new cards', a
     const again = new Packager({ store, dataDir: packager.dataDir, bridge: null, ffmpegRunner: async () => {} });
     assert.equal(again.getPreset().bgColour, '#112233', 'the preset persists on disk');
 });
+
+test('package cdg: CLUT round-trips full 4-bit green channel through CdgDecoder', () => {
+    const palette = R.buildPalette({ bgHex: '#000000', titleHex: '#ffffff', logoColours: [] });
+    const titleTiles = R.composeTitleTiles({ card: { title: 'WHITE', bgColour: '#000000', textColour: '#ffffff' } });
+    const cdg = R.buildCdg({
+        lines: [{ text: 'HI', start: 5, end: 6, unsung: 7, sung: 10, words: [{ text: 'HI', start: 5, end: 6 }] }],
+        durationSec: 7, palette, titleTiles
+    });
+    const dec = decodeAt(cdg, 1.0);
+    // Title colour index 3 (#ffffff -> [255, 255, 255]) must not lose green bits.
+    assert.deepStrictEqual(dec.palette[3], [255, 255, 255]);
+});
+
+test('package cdg: odd-width word sweeps every pixel column including the last', () => {
+    const oddRaster = () => {
+        const rows = [];
+        for (let y = 0; y < 24; y++) {
+            const row = new Uint8Array(5);
+            if (y >= 6 && y <= 17) row.fill(1);
+            rows.push(row);
+        }
+        return { width: 5, rows };
+    };
+    const palette = R.buildPalette({ bgHex: '#000000', titleHex: '#ffffff', logoColours: [] });
+    const cdg = R.buildCdg({
+        lines: [{ text: 'A', start: 4, end: 5, unsung: 7, sung: 10, words: [{ text: 'A', start: 4, end: 5 }] }],
+        durationSec: 6, palette, rasterizeWord: oddRaster
+    });
+    const dec = decodeAt(cdg, 5.5);
+    assert.equal(countColour(dec, 7), 0, 'no unsung pixel column left behind on an odd-width word');
+    assert.ok(countColour(dec, 10) > 0, 'word swept to sung colour');
+});

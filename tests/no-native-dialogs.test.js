@@ -21,6 +21,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 
 const PUBLIC = path.join(__dirname, '..', 'public');
+const CREATOR_PUBLIC = path.join(__dirname, '..', 'creator-service', 'public');
 const VENDOR_DIRS = [
     path.join(PUBLIC, 'vendor'),
     path.join(PUBLIC, 'player', 'vendor')
@@ -46,13 +47,13 @@ function clientFiles(dir) {
 }
 
 test('no shipped client file calls a native dialog', () => {
-    const files = clientFiles(PUBLIC);
+    const files = clientFiles(PUBLIC).concat(clientFiles(CREATOR_PUBLIC));
     assert.ok(files.length > 20, 'the scan actually covers the client tree (' + files.length + ' files)');
     const offenders = [];
     for (const file of files) {
         const src = fs.readFileSync(file, 'utf8');
         for (const { name, re } of CALL_PATTERNS) {
-            if (re.test(src)) offenders.push(path.relative(PUBLIC, file) + ': ' + name);
+            if (re.test(src)) offenders.push(path.relative(path.join(__dirname, '..'), file) + ': ' + name);
         }
     }
     assert.deepStrictEqual(offenders, [],
