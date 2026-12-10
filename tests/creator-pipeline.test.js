@@ -402,3 +402,32 @@ test('mp3 upload does not collide in-place and re-upload invalidates derived art
     assert.equal(fresh.separation, null);
     assert.equal(fresh.lyrics, 'Keep these lyrics');
 });
+
+test('download parses yt-dlp --dump-json metadata larger than 4000 bytes', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'creator-pipe-bigjson-'));
+    const store = new JobStore(path.join(root, 'jobs'));
+    const job = store.create({ mode: 1 });
+    const bins = fakeBins(root);
+    const pad = 'x'.repeat(6000);
+    bins.ytdlp = writeBin(path.join(root, 'fakebin'), 'yt-dlp', [
+        'for a in "$@"; do',
+        '  if [ "$a" = "--dump-json" ]; then',
+        '    printf \'{"id":"big1","title":"Big Artist - Big Song","duration":210,"uploader":"Test","pad":"' + pad + '"}\\n\'',
+        '    exit 0',
+        '  fi',
+        'done',
+        'out=""; prev=""',
+        'for a in "$@"; do if [ "$prev" = "-o" ]; then out="$a"; fi; prev="$a"; done',
+        'printf "media" > "$(printf "%s" "$out" | sed "s/%(ext)s/mp4/")"',
+        'exit 0'
+    ].join('\n'));
+    const pipeline = new Pipeline({
+        store, bins, venvDir: path.join(root, 'venv'),
+        modelDir: path.join(root, 'models'), alignRunnerPath: fakeAlignRunner(root)
+    });
+    await pipeline.download(store.get(job.id), 'https://www.youtube.com/watch?v=big12345678');
+    const fresh = store.get(job.id);
+    assert.equal(fresh.artist, 'Big Artist');
+    assert.equal(fresh.title, 'Big Song');
+    assert.equal(fresh.sourceMeta.durationSec, 210);
+});

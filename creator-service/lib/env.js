@@ -65,6 +65,7 @@ function loadConfig(serviceDir) {
         karaokeBase: (get('KARAOKE_BASE_URL') || 'http://127.0.0.1:12345').replace(/\/+$/, ''),
         karaokeUsername: (get('KARAOKE_OWNER_USERNAME') || '').trim(),
         karaokePassword: get('KARAOKE_OWNER_PASSWORD') || '',
+        karaokeVenueId: (get('KARAOKE_VENUE_ID') || '').trim(),
         bridgeConfigured: isSet(get('KARAOKE_OWNER_PASSWORD')) && !!(get('KARAOKE_OWNER_USERNAME') || '').trim()
     };
 }

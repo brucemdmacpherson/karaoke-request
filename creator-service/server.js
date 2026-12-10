@@ -42,8 +42,8 @@ function createCreatorServer(config) {
     fs.mkdirSync(config.assetsDir, { recursive: true });
     const bridge = new KaraokeBridge({
         base: config.karaokeBase,
-        username: config.karaokeUsername,
-        password: config.karaokePassword
+        username: config.bridgeConfigured ? config.karaokeUsername : '',
+        password: config.bridgeConfigured ? config.karaokePassword : ''
     });
     const sessions = new Map(); // token -> { username, expiresAt }
     const SESSION_MS = 12 * 60 * 60 * 1000;
@@ -74,6 +74,7 @@ function createCreatorServer(config) {
         store,
         dataDir: config.dataDir,
         bridge,
+        venueId: config.karaokeVenueId || undefined,
         ffmpegBin: config.ffmpegBin || 'ffmpeg'
     });
 

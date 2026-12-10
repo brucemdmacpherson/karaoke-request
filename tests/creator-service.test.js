@@ -221,3 +221,22 @@ test('boot reconciles a stage left running by a previous service life', () => {
         fs.rmSync(dir, { recursive: true, force: true });
     }
 });
+
+test('bridge: KARAOKE_VENUE_ID is loaded from config and placeholder bridge password stays unconfigured', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'creator-venue-'));
+    try {
+        fs.writeFileSync(path.join(dir, '.env'), [
+            'CREATOR_OWNER_PASSWORD=secret',
+            'KARAOKE_OWNER_USERNAME=owner',
+            'KARAOKE_OWNER_PASSWORD=change-me',
+            'KARAOKE_VENUE_ID=venue-42'
+        ].join('\n'));
+        const cfg = loadConfig(dir);
+        assert.equal(cfg.karaokeVenueId, 'venue-42');
+        assert.equal(cfg.bridgeConfigured, false, 'placeholder bridge password does not count as configured');
+        const { bridge } = createCreatorServer(cfg);
+        assert.equal(bridge.configured(), false, 'bridge does not attempt login with placeholder password');
+    } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});

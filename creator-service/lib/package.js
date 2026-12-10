@@ -81,10 +81,11 @@ function spawnCapture(bin, argv) {
 }
 
 class Packager {
-    constructor({ store, dataDir, bridge, ffmpegBin, ffmpegRunner }) {
+    constructor({ store, dataDir, bridge, venueId, ffmpegBin, ffmpegRunner }) {
         this.store = store;
         this.dataDir = dataDir;
         this.bridge = bridge || null;
+        this.venueId = venueId || null;
         this.ffmpegBin = ffmpegBin || 'ffmpeg';
         this.ffmpegRunner = ffmpegRunner || null;
         this.settingsPath = path.join(dataDir, 'creator-settings.json');
@@ -227,6 +228,7 @@ class Packager {
         if (this.bridge && this.bridge.configured()) {
             try {
                 const out = await this.bridge.registerPackage({
+                    venueId: this.venueId || undefined,
                     track: {
                         id: 'creator:' + job.id,
                         artist: job.artist || '', title: job.title || '',
