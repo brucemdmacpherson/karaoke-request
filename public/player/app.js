@@ -358,8 +358,8 @@ function paintOutputDeviceUI() {
     sel.disabled = !supported;
     if (note) {
         note.textContent = supported
-            ? 'Karaoke tracks only; filler music keeps its own output. The device\'s latency is folded into the lyric sync automatically.'
-            : 'This browser cannot choose an output device, so karaoke tracks use the system default output.';
+            ? 'Karaoke tracks and local (folder) filler play through this device; the karaoke device\'s latency is folded into the lyric sync automatically. Spotify filler always uses the system default: the Spotify player runs in its own frame and cannot be routed.'
+            : 'This browser cannot choose an output device, so karaoke tracks and filler use the system default output.';
     }
     updateDeviceUnlockUI();
 }
@@ -379,6 +379,10 @@ async function applyKaraokeOutputDevice(reason) {
         if (reason) loadLog('output device not applied', 'this browser cannot route the karaoke audio to a chosen device; the system default output is used');
         return false;
     }
+    // v3.9.101: the local filler deck follows the same
+    // device (applyFillerOutputDevice, by the deck code);
+    // every re-apply path funnels through here.
+    await applyFillerOutputDevice();
     const id = savedKaraokeOutputDeviceId();
     let target = id;
     if (id && karaokeDeviceListKnown && !karaokeDeviceList.some(d => d.deviceId === id)) {
@@ -2878,12 +2882,62 @@ let fillerCtx = null, fillerGainNode = null;
 let localFillerFadeLevel = 1;        // deck gain multiplier, 0..1
 const localFillerFadeGen = { n: 0 }; // deck volume ramps
 
+// The deck context, created FOR the saved output device
+// (v3.9.101, Bruce reversing the Dec 8 karaoke-only split:
+// "I do want the filler songs linked to the selected audio
+// device"). Same construction as createKaraokeAudioContext:
+// the sinkId option at construction, plain construction as
+// the fallback; applyFillerOutputDevice aligns the sink on
+// the built context (the vanished-device fallback, a
+// mid-show device change).
+function createFillerAudioContext() {
+    const AC = window.AudioContext || window.webkitAudioContext;
+    const id = savedKaraokeOutputDeviceId();
+    if (id) {
+        try { return new AC({ sinkId: id }); } catch (e) { /* plain construction below */ }
+    }
+    return new AC();
+}
+
+// Route the LOCAL filler deck to the same device the karaoke
+// track uses, with the same fallback: a saved device that is
+// not connected (on a known device list) routes to the
+// system default and the saved choice is kept for its
+// return. Called from applyKaraokeOutputDevice, so the
+// settings change, a device plug/unplug, and the boot apply
+// all move the deck with the karaoke output. Spotify filler
+// is NOT routable this way: the Web Playback SDK plays
+// inside its own iframe and exposes no media element or
+// output API (see the settings note in paintOutputDeviceUI).
+async function applyFillerOutputDevice() {
+    if (!fillerCtx || typeof fillerCtx.setSinkId !== 'function') return;
+    const id = savedKaraokeOutputDeviceId();
+    let target = id;
+    if (id && karaokeDeviceListKnown && !karaokeDeviceList.some(d => d.deviceId === id)) {
+        target = '';
+        loadLog('filler output device fallback', 'the saved output device is not connected; the local filler fell back to the system default (the saved choice is kept and returns when the device does)');
+    }
+    if ((fillerCtx.sinkId || '') === target) return;
+    try {
+        await fillerCtx.setSinkId(target);
+        loadLog('filler output device routed', 'the local filler now plays through ' + (target ? 'the chosen device' : 'the system default'));
+    } catch (e) {
+        loadLog('filler output device fallback', 'routing the local filler output failed (' + (e && e.message ? e.message : e) + '); the system default output is used');
+        try { await fillerCtx.setSinkId(''); } catch (e2) {}
+    }
+}
+
 function ensureFillerAudio() {
     if (!fillerCtx) {
-        fillerCtx = new (window.AudioContext || window.webkitAudioContext)();
+        fillerCtx = createFillerAudioContext();
         fillerGainNode = fillerCtx.createGain();
         fillerGainNode.gain.value = state.volume * fillerVolumeLevel() * localFillerFadeLevel;
         fillerGainNode.connect(fillerCtx.destination);
+        // Align the fallback case (the saved device is gone
+        // and construction landed on the default, or the
+        // sinkId construction was refused): fire and forget,
+        // the deck's first start must not wait on it.
+        applyFillerOutputDevice().catch(() => {});
     }
     if (fillerCtx.state === 'suspended') fillerCtx.resume();
     return fillerCtx;
@@ -4590,7 +4644,7 @@ async function recheckPickerRowTrack(rowTrack) {
 // a corrupt zip (see markTrackCorrupted): the track is marked
 // corrupted instead of missing, so it stays pickable and the
 // picker shows why it failed.
-async function skipBadZipTrack(item, track, reason, depth, fadeInMs, fadeOutMs, corruptErr, gen) {
+async function skipBadZipTrack(item, track, reason, depth, fadeInMs, fadeOutMs, corruptErr, gen, autoplay) {
     if (corruptErr) {
         await markTrackCorrupted(track, corruptErr);
         setStatus(reason + ' Marked corrupted in the library.');
@@ -4627,7 +4681,12 @@ async function skipBadZipTrack(item, track, reason, depth, fadeInMs, fadeOutMs, 
     state.queue.play(nextId);
     saveQueueSession();
     refreshQueue();
-    return loadTrack(next, true, (depth || 0) + 1, fadeInMs, fadeOutMs);
+    // v3.9.101: the skip inherits the originating load's
+    // autoplay intent. A host Play on a bad track still lands
+    // on the next singer playing (the host pressed Play); an
+    // automatic or cued load skips to the next singer CUED,
+    // never sounding on its own.
+    return loadTrack(next, !!autoplay, (depth || 0) + 1, fadeInMs, fadeOutMs);
 }
 
 // Validate a loaded .cdg file (v3.9.14): count its graphics
@@ -5493,7 +5552,7 @@ async function loadTrackLoad(item, autoplay, depth, fadeInMs, fadeOutMs, gen) {
                     releaseLoadingQueue(gen, item.queueId);
                     return await skipBadZipTrack(item, track,
                         'Could not open the zip for ' + label + ': ' +
-                        (e && e.message ? e.message : String(e)), depth, fadeInMs, fadeOutMs, e, gen);
+                        (e && e.message ? e.message : String(e)), depth, fadeInMs, fadeOutMs, e, gen, autoplay);
                 }
                 let audioEntry = track.audioEntry ? zip.file(track.audioEntry) : null;
                 let cdgEntry = track.graphicsEntry ? zip.file(track.graphicsEntry) : null;
@@ -5543,7 +5602,7 @@ async function loadTrackLoad(item, autoplay, depth, fadeInMs, fadeOutMs, gen) {
                     }
                     releaseLoadingQueue(gen, item.queueId);
                     return await skipBadZipTrack(item, track,
-                        'That zip has no mp3+cdg pair inside: ' + label + '.', depth, fadeInMs, fadeOutMs, undefined, gen);
+                        'That zip has no mp3+cdg pair inside: ' + label + '.', depth, fadeInMs, fadeOutMs, undefined, gen, autoplay);
                 }
                 // v3.9.43: inflate each entry ONCE. JSZip's async()
                 // re-inflates on every call, so the old code inflated
@@ -5597,7 +5656,7 @@ async function loadTrackLoad(item, autoplay, depth, fadeInMs, fadeOutMs, gen) {
                         releaseLoadingQueue(gen, item.queueId);
                         return await skipBadZipTrack(item, track,
                             'Could not read the zip entries for ' + label + ': ' +
-                            (e && e.message ? e.message : String(e)), depth, fadeInMs, fadeOutMs, e, gen);
+                            (e && e.message ? e.message : String(e)), depth, fadeInMs, fadeOutMs, e, gen, autoplay);
                     }
                     loadLog('inflate end', 'audio ' + audioBuf.byteLength + ' bytes, cdg ' + cdgBuf.byteLength + ' bytes');
                 }
@@ -6988,7 +7047,12 @@ async function onTrackEnded() {
         }
         const waiting = state.queue.state.queue.some(x => !x.paused);
         if (waiting) {
-            await loadNowPlaying(true, CROSSFADE_MS);
+            // v3.9.101 (Bruce, Dec 10, 2026, live): a karaoke
+            // track NEVER starts without the host pressing
+            // Play, anywhere. The filler ending cues the
+            // waiting singer PAUSED; the stage is set and
+            // nothing sounds until Play.
+            await loadNowPlaying(false, CROSSFADE_MS);
             return;
         }
         return;
@@ -7095,8 +7159,8 @@ async function onTrackEnded() {
         // on, the filler fills the gap after every song, even when
         // singers are waiting. The next singer starts when the
         // host starts it. When auto music is off, or filler mode
-        // is off, the next singer takes the stage at once, as
-        // before. v3.9.53: when filler is CONFIGURED (Spotify
+        // is off, the next singer is CUED at once (v3.9.101:
+        // loaded paused, never auto-started). v3.9.53: when filler is CONFIGURED (Spotify
         // linked, or a filler folder stored) a failed start no
         // longer hands the stage to the next singer; only when no
         // filler is configured at all does the next singer take
@@ -7180,7 +7244,15 @@ async function onTrackEnded() {
                 // to the idle state instead of leaving the finished
                 // track as the stale current track. v3.9.27: the
                 // next song fades in over CROSSFADE_MS.
-                const ok = await loadTrack(next, true, 0, CROSSFADE_MS);
+                // v3.9.101 (Bruce, Dec 10, 2026, live on
+                // turnitupent.us): this advance used to autoplay
+                // the next singer whenever the filler branch did
+                // not take the gap, including with Auto start OFF.
+                // A karaoke track never starts without the host
+                // pressing Play: the advance now loads the next
+                // singer CUED AND PAUSED (autoplay false), stage
+                // set, nothing sounding until Play.
+                const ok = await loadTrack(next, false, 0, CROSSFADE_MS);
                 if (ok) return;
             }
         }
@@ -10872,14 +10944,16 @@ function onSpotifyPlayerState(s) {
         // Auto music (v3.9.12): a new filler track is just the
         // next song in the gap; the waiting singer starts when
         // the host starts it. Without auto music, a waiting
-        // singer takes the stage at the track boundary, and the
-        // filler fades out first instead of cutting off.
+        // singer is CUED at the track boundary (v3.9.101: cued
+        // and paused, never auto-started; the host presses
+        // Play), and the filler fades out first instead of
+        // cutting off.
         if (!autoMusicOn()) {
             const waiting = state.queue.state.queue.some(x => !x.paused);
             if (waiting) {
                 // v3.9.27: filler giving way to the next singer
                 // is a song-to-song transition (CROSSFADE_MS).
-                fadeOutFiller(CROSSFADE_MS).then(() => loadNowPlaying(true));
+                fadeOutFiller(CROSSFADE_MS).then(() => loadNowPlaying(false));
             }
         }
         return;
@@ -10888,13 +10962,14 @@ function onSpotifyPlayerState(s) {
     if (s.paused && !state.spotifyPauseIntentional) {
         // Auto music on: an unexpected pause is just the filler
         // stopping, so resume it and keep filling the gap. Auto
-        // music off: a waiting singer takes the stage instead.
+        // music off: a waiting singer is cued instead (v3.9.101:
+        // paused, never auto-started).
         if (!autoMusicOn()) {
             const waiting = state.queue.state.queue.some(x => !x.paused);
             if (waiting) {
                 // v3.9.27: filler giving way to the next singer
                 // is a song-to-song transition (CROSSFADE_MS).
-                fadeOutFiller(CROSSFADE_MS).then(() => loadNowPlaying(true));
+                fadeOutFiller(CROSSFADE_MS).then(() => loadNowPlaying(false));
                 return;
             }
         }
