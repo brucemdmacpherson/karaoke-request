@@ -7047,6 +7047,35 @@ app.post('/api/admin/server-email/test', requireAdmin, requireOwner, async (req,
     res.status(400).json({ error: result.error });
 });
 
+// Process up is not the same as data readable. 200 only when the
+// data files that exist still parse. A missing file is fine (a
+// fresh install has none). The body never includes the path or
+// the parse error; that stays in the log.
+app.get('/healthz', (req, res) => {
+    const rootFiles = ['accounts.json', 'songs.json', 'setup.json', 'server-email.json', 'server-settings.json'];
+    try {
+        for (const name of rootFiles) {
+            const file = path.join(__dirname, name);
+            if (fs.existsSync(file)) JSON.parse(fs.readFileSync(file, 'utf8'));
+        }
+        const hostsDir = path.join(__dirname, 'hosts');
+        if (fs.existsSync(hostsDir)) {
+            for (const dir of fs.readdirSync(hostsDir)) {
+                const d = path.join(hostsDir, dir);
+                if (!fs.statSync(d).isDirectory()) continue;
+                for (const f of ['state.json', 'history.json', 'suggestions.json', 'comments.json']) {
+                    const file = path.join(d, f);
+                    if (fs.existsSync(file)) JSON.parse(fs.readFileSync(file, 'utf8'));
+                }
+            }
+        }
+        res.status(200).json({ ok: true });
+    } catch (e) {
+        console.error('healthz failed:', e.message);
+        res.status(503).json({ ok: false });
+    }
+});
+
 app.get('/admin', (req, res) => res.sendFile(path.join(__dirname, 'public', 'admin.html')));
 
 // Dedicated singer queue view. The main page links here with a

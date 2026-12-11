@@ -483,6 +483,24 @@ A corrupt data file is preserved next to the live file with a
 server refuses to start until you restore a good copy (see
 Troubleshooting).
 
+A whole-folder snapshot is separate from those per-write copies.
+`scripts/backup-data.sh` copies `accounts.json`, `songs.json`,
+`setup.json`, `server-email.json`, `server-settings.json`, `hosts/`,
+`players/`, and `public/uploads/` into a timestamped folder and keeps
+the newest 14. It does not install itself. Take a snapshot while the
+service is running; stop the service only to restore:
+
+```bash
+scripts/backup-data.sh /opt/karaoke-system /var/backups/karaoke-data
+sudo systemctl stop karaoke
+scripts/restore-data.sh /opt/karaoke-system /var/backups/karaoke-data/<stamp>
+sudo systemctl start karaoke
+```
+
+`GET /healthz` returns 200 when those data files still parse, and 503
+when one of them does not. A missing file is fine. The body is
+`{"ok":true}` or `{"ok":false}` and never includes the file path.
+
 ## Useful commands
 
 ```bash
