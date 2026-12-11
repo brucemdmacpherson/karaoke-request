@@ -1,5 +1,7 @@
 ## Unreleased
 
+- **Notes for Buddy on what landed where.** docs/2026-12-11-handoff.md lists the safe fixes on main and the five commits on branch security-roadmap, with a note he can paste. No application behavior in this entry.
+
 - **The update-check tests use a version that stays newer than the app.** They compared the running version with 3.9.99, which stopped counting as newer once the app passed 3.9.99, so four tests failed on current main. The fixtures are now 9.9.99. No show behavior changed.
 
 - **Deleting a host removes that host's venue logos, and two leftovers are gone.** The host folder was removed but logo files in `public/uploads/` were left behind. They are deleted with the host. The unused `diskStorage` upload config is removed. `server-settings.json` (footer switches, runtime data) is listed in `.gitignore`. Test: tests/host-delete-logos.test.js.

@@ -4,7 +4,8 @@ Start with the latest Buddy review for release findings and recommendations. The
 
 | File | What it is | Read it if you are |
 |---|---|---|
-| [status-2026-12-10.md](status-2026-12-10.md) | Which review findings are fixed on current main, what is still open, whether the public site is ready, and the security roadmap. Includes paste-ready next steps. | Starting a session, or deciding what to build next. Read this before the older reviews. |
+| [2026-12-11-handoff.md](2026-12-11-handoff.md) | Which security-roadmap items landed on main, which are on branch `security-roadmap` for Buddy to cherry-pick, and a paste-ready note. | Starting a session, or handing work to Buddy. Read this before the Dec 10 status. |
+| [status-2026-12-10.md](status-2026-12-10.md) | Which review findings are fixed on current main, what is still open, whether the public site is ready, and the security roadmap. Includes paste-ready next steps. | Starting a session, or deciding what to build next. Read the Dec 11 handoff first. |
 | [v3.9.67-buddy-handoff.md](v3.9.67-buddy-handoff.md) | Paste-ready fix order and acceptance checks for Buddy and Muse. Those items shipped in v3.9.69. | Tracing that review. Do not treat it as open work. |
 | [v3.9.67-buddy-review.md](v3.9.67-buddy-review.md) | Review of v3.9.61–v3.9.67 with priorities and verification for Buddy. | Preparing the next release or rehearsing a show. |
 | [v3.9.60-buddy-review.md](v3.9.60-buddy-review.md) | Review of history, track loading, filler transitions and the two track pickers. | Checking regressions from the previous review. |
@@ -56,3 +57,4 @@ Several people and AI tools work on this project, and they do not share a memory
 | 2026-12-06 | unattended | Codex | GPT-6 | Indexed the Buddy release reviews and added v3.9.67 findings and deployment notes. |
 | 2026-12-06 | unattended | Codex | GPT-6 | Indexed the paste-ready implementation handoff for Buddy and Muse. |
 | 2026-12-10 | kenmac | Grok Build | Grok 4.7 | Indexed the status check. Marked the closed reviews so they are not picked up as open work. |
+| 2026-12-11 | kenmac | Grok Build | Grok 4.7 | Indexed the handoff that splits safe fixes on main from the security-roadmap branch. |
