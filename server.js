@@ -1021,6 +1021,13 @@ const publicLimiter = rateLimit({ windowMs: 60 * 1000, max: 60, message: 'Too ma
 // catalog/backup uploads stay ~1.5 MB per chunk, so they are
 // unaffected; the songbook endpoint still enforces its own 20 MB.
 app.use(express.json({ limit: '25mb' }));
+// A POST with no JSON body leaves req.body undefined. Routes that
+// read req.body.x then throw, and the old error handler sent that
+// internal message to the client. Treat a missing body as {}.
+app.use((req, res, next) => {
+    if (req.body == null) req.body = {};
+    next();
+});
 
 // --- FIRST-RUN SETUP: send browsers to the wizard until setup is done ---
 // Only HTML pages redirect; API calls never do. The wizard itself,
@@ -7046,10 +7053,23 @@ app.get('/admin', (req, res) => res.sendFile(path.join(__dirname, 'public', 'adm
 // "View Queue" button; this page polls /api/rotation every 15 seconds.
 app.get('/queue', (req, res) => res.sendFile(path.join(__dirname, 'public', 'queue.html')));
 
-// Upload errors (file too big, wrong type) land here as clean JSON.
+// Unexpected failures stay in the server log. The client gets a
+// short fixed message, never err.message (a bad upload or a thrown
+// stack used to come back as internal text). A few client mistakes
+// keep a specific, already-safe message.
 app.use((err, req, res, next) => {
-    if (err) return res.status(400).json({ error: err.message || 'Upload failed' });
-    next();
+    if (!err) return next();
+    console.error('Request failed:', err);
+    if (err.type === 'entity.too.large' || err.status === 413 || err.code === 'LIMIT_FILE_SIZE') {
+        return res.status(413).json({ error: 'That upload is too large.' });
+    }
+    if (err.type === 'entity.parse.failed' || (err instanceof SyntaxError && err.status === 400)) {
+        return res.status(400).json({ error: 'Could not read that request.' });
+    }
+    if (err.message === 'Logo must be a PNG, JPG, GIF, or WebP image') {
+        return res.status(400).json({ error: err.message });
+    }
+    return res.status(500).json({ error: 'Something went wrong. Please try again.' });
 });
 
 // === AUTO-UPDATE STATUS FILE ===
