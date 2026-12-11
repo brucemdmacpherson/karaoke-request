@@ -11,8 +11,9 @@
 //  - SONG LIBRARY stays shared company-wide (songs.json): every
 //    host draws from the same songbook.
 //  - SINGER PAGES are venue-scoped: /?venue=<id> and
-//    /queue?venue=<id>. No venue param falls back to the
-//    owner's active venue, so existing links keep working.
+//    /queue?venue=<id>. A named venue id or code that does not
+//    exist is rejected. A request that names neither still falls
+//    back to the owner's active venue, so old links keep working.
 //  - MIGRATION: first v3 boot creates the owner account from
 //    OWNER_USERNAME / OWNER_PASSWORD (or ADMIN_PASSWORD) and
 //    moves the v2 files. There is no fallback owner password:
@@ -878,8 +879,14 @@ function requireManager(req, res, next) {
 }
 
 // Resolve the host + venue for a PUBLIC request, from a venueId
-// OR a venue code. No venueId/code (or an unknown one) falls back
-// to the owner's active venue, so existing singer links keep working.
+// OR a venue code. A venueId or code that was sent and does not
+// match a live venue is an error: it must not fall through to the
+// owner's venue (a stale QR or a guessed id used to file the
+// request in the owner's inbox). Only a request that sends
+// neither value falls back to the owner's active venue, so old
+// links that name no venue keep working. A venueId that misses
+// does not then try the code: the caller named an id, and it
+// was wrong.
 function resolvePublicHost(req) {
     const raw = req.query.venueId || (req.body && req.body.venueId) || null;
     if (raw !== null && raw !== undefined && String(raw) !== '') {
@@ -889,11 +896,13 @@ function resolvePublicHost(req) {
             const venue = host.state.venues.find(v => String(v.id) === String(raw) && !v.deleted);
             if (venue) return { accountId, host, venue };
         }
+        return { error: 'That venue was not found. Check the code and try again.' };
     }
     const code = req.query.code || (req.body && req.body.code) || null;
     if (code !== null && code !== undefined && String(code) !== '') {
         const found = findVenueByCode(code);
         if (found) return found;
+        return { error: 'That venue was not found. Check the code and try again.' };
     }
     const owner = ownerAccount();
     const host = loadHost(owner.id);
@@ -901,6 +910,16 @@ function resolvePublicHost(req) {
         || host.state.venues.find(v => !v.deleted)
         || host.state.venues[0];
     return { accountId: owner.id, host, venue };
+}
+// Public routes: answer 404 and return null when the caller named
+// a venue that does not exist. Otherwise return the resolution.
+function takePublicHost(req, res) {
+    const resolved = resolvePublicHost(req);
+    if (resolved.error) {
+        res.status(404).json({ error: resolved.error });
+        return null;
+    }
+    return resolved;
 }
 
 // === SECURITY HARDENING (v3.1 audit) ===
@@ -5157,7 +5176,9 @@ function spotifyRedirectConfig() {
 // Spotify link flow, and it is not a secret (it must match the URI
 // registered in the operator's Spotify app).
 app.get('/api/config', (req, res) => {
-    const { host, venue } = resolvePublicHost(req);
+    const resolved = takePublicHost(req, res);
+    if (!resolved) return;
+    const { host, venue } = resolved;
     const redirect = spotifyRedirectConfig();
     res.json({
         ...publicVenue(venue),
@@ -5180,7 +5201,9 @@ app.post('/api/admin/toggle-requests', requireAdmin, (req, res) => {
 // Public read: the singer pages need these to render (tip button,
 // history button, request fields, initials on queue). Venue-scoped.
 app.get('/api/settings', (req, res) => {
-    const { host, venue } = resolvePublicHost(req);
+    const resolved = takePublicHost(req, res);
+    if (!resolved) return;
+    const { host, venue } = resolved;
     // v3.3: tip lives on the venue now, not the host. The singer pages
     // read tipEnabled/tipUrl/tipLabel from here, so they need no change.
     // Host-level tip settings are kept only as a fallback for very old data.
@@ -5247,7 +5270,9 @@ app.post('/api/admin/footer-settings', requireAdmin, requireOwner, (req, res) =>
 // ROUTES: POLLS (per host, keyed by venue + month/year)
 // ============================================================
 app.get('/api/polls', (req, res) => {
-    const { host, venue } = resolvePublicHost(req);
+    const resolved = takePublicHost(req, res);
+    if (!resolved) return;
+    const { host, venue } = resolved;
     const venueId = req.query.venueId ? String(req.query.venueId) : String(venue.id);
     const month = req.query.month ? parseInt(req.query.month) : null;
     const year = req.query.year ? parseInt(req.query.year) : null;
@@ -5374,7 +5399,9 @@ function publicPoll(p) {
     return rest;
 }
 app.post('/api/polls/vote', publicLimiter, (req, res) => {
-    const { host } = resolvePublicHost(req);
+    const resolved = takePublicHost(req, res);
+    if (!resolved) return;
+    const { host } = resolved;
     const venueId = String(req.body.venueId);
     const poll = activePollFor(host, venueId);
     if (!poll) return res.status(404).json({ error: 'Poll not found' });
@@ -5420,7 +5447,9 @@ app.get('/api/songs', publicLimiter, (req, res) => {
     // Bounded: a 100-char query with at most 5 terms keeps the
     // 96k-song scan short no matter what a client sends.
     const rawQuery = (req.query.q || '').trim().slice(0, 100);
-    const { venue } = resolvePublicHost(req);
+    const resolved = takePublicHost(req, res);
+    if (!resolved) return;
+    const { venue } = resolved;
     if (songs.length > 0) {
         const { terms, matches } = searchLibrary(rawQuery);
         if (terms.length === 0) {
@@ -5465,7 +5494,9 @@ app.get('/api/songs', publicLimiter, (req, res) => {
 // A singer's request goes to the INBOX of the host who owns the
 // venue (venueId in the body). The host accepts it into the rotation.
 app.post('/api/request', publicLimiter, (req, res) => {
-    const { host, venue } = resolvePublicHost(req);
+    const resolved = takePublicHost(req, res);
+    if (!resolved) return;
+    const { host, venue } = resolved;
     const st = host.state;
     if (!st.requestsEnabled) {
         return res.status(400).json({ error: "Song requests are currently paused by the host." });
@@ -5641,7 +5672,9 @@ app.post('/api/request', publicLimiter, (req, res) => {
 // are shown; an "End of Rotation" marker is appended when more
 // rotations are waiting.
 app.get('/api/rotation', (req, res) => {
-    const { accountId, host, venue } = resolvePublicHost(req);
+    const resolved = takePublicHost(req, res);
+    if (!resolved) return;
+    const { accountId, host, venue } = resolved;
     const st = host.state;
     // Dec 8, 2026: for a browser-player venue the live queue
     // lives in the shared player-state file (the single source
@@ -6270,7 +6303,9 @@ app.get('/api/history', requireAdmin, (req, res) => {
 // with no history. Indistinguishable on purpose, so nobody can probe
 // for whether a singer (e.g. the host) exists or is hidden.
 app.get('/api/my-history', (req, res) => {
-    const { host } = resolvePublicHost(req);
+    const resolved = takePublicHost(req, res);
+    if (!resolved) return;
+    const { host } = resolved;
     const st = host.state;
     const name = (req.query.name || '').trim().toLowerCase();
     const initials = (req.query.initials || '').trim().toLowerCase();
@@ -6730,7 +6765,9 @@ app.post('/api/songs/import-confirm', requireAdmin, requireOwner, (req, res) => 
 // host's suggestions.json, and the host gets an email if SMTP is
 // set up. The form lives in the singer page footer.
 app.post('/api/suggestions', publicLimiter, (req, res) => {
-    const { host, venue } = resolvePublicHost(req);
+    const resolved = takePublicHost(req, res);
+    if (!resolved) return;
+    const { host, venue } = resolved;
     const { name, email, phone, artist, title, url } = req.body || {};
     if (!name || typeof name !== 'string' || !name.trim()) {
         return res.status(400).json({ error: 'Your name is required.' });
@@ -6773,7 +6810,9 @@ app.post('/api/suggestions', publicLimiter, (req, res) => {
 // A singer leaves a comment for the host (feedback, thanks, a
 // complaint, whatever). Same pattern as suggestions.
 app.post('/api/comments', publicLimiter, (req, res) => {
-    const { host, venue } = resolvePublicHost(req);
+    const resolved = takePublicHost(req, res);
+    if (!resolved) return;
+    const { host, venue } = resolved;
     const { name, email, phone, text } = req.body || {};
     if (!name || typeof name !== 'string' || !name.trim()) {
         return res.status(400).json({ error: 'Your name is required.' });
