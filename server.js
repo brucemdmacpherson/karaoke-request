@@ -839,10 +839,35 @@ function publicVenue(v) {
 }
 
 // === ADMIN AUTH ===
-// Tokens map to accounts. A token is issued at login and lives until
-// the server restarts. Admin routes resolve the caller's own host
-// state from the token, so hosts can never touch each other's data.
-const adminTokens = new Map(); // token -> accountId
+// Tokens map to accounts. A token is issued at login and dies
+// after 12 hours with no authenticated request, or when the
+// password changes (other sessions), or when the server restarts.
+// Admin routes resolve the caller's own host state from the
+// token, so hosts can never touch each other's data.
+// ADMIN_IDLE_MS is for tests. A show machine must leave it unset.
+const adminTokens = new Map(); // token -> { accountId, lastSeen }
+const DEFAULT_ADMIN_IDLE_MS = 12 * 60 * 60 * 1000;
+function adminIdleMs() {
+    const n = Number(process.env.ADMIN_IDLE_MS);
+    if (Number.isFinite(n) && n >= 500) return n;
+    return DEFAULT_ADMIN_IDLE_MS;
+}
+function tokenAccountId(value) {
+    return value && typeof value === 'object' ? value.accountId : value;
+}
+function issueAdminToken(accountId) {
+    const token = crypto.randomBytes(32).toString('hex');
+    adminTokens.set(token, { accountId, lastSeen: Date.now() });
+    return token;
+}
+function dropAdminTokens(accountId, exceptToken) {
+    for (const [token, value] of adminTokens) {
+        if (tokenAccountId(value) === accountId && token !== exceptToken) {
+            adminTokens.delete(token);
+            sessionActivity.remove(token);
+        }
+    }
+}
 // Session activity for the idle-gated auto-update status
 // file. Every authenticated request stamps its token here, so the
 // status file can report how many dashboard sessions were active
@@ -851,10 +876,17 @@ const sessionActivity = UpdateStatus.createActivityTracker(UpdateStatus.SESSION_
 function requireAdmin(req, res, next) {
     const header = req.headers['authorization'] || '';
     const token = header.startsWith('Bearer ') ? header.slice(7) : req.headers['x-admin-token'];
-    const accountId = token && adminTokens.get(token);
+    const rec = token && adminTokens.get(token);
+    if (rec && typeof rec === 'object' && (Date.now() - rec.lastSeen) > adminIdleMs()) {
+        adminTokens.delete(token);
+        sessionActivity.remove(token);
+        return res.status(401).json({ error: 'Admin login required' });
+    }
+    const accountId = tokenAccountId(rec);
     const account = accountId && accounts.find(a => a.id === accountId);
     if (!account) return res.status(401).json({ error: 'Admin login required' });
     req.account = account;
+    if (rec && typeof rec === 'object') rec.lastSeen = Date.now();
     if (token) sessionActivity.touch(token, Date.now());
     // v3.8 (M1): a corrupt host file must never silently reset the
     // host's data. loadJson throws on corrupt files; answer 503
@@ -1579,8 +1611,7 @@ app.post('/api/auth', authLimiter, (req, res) => {
         return res.status(401).json({ error: 'Invalid username or password' });
     }
     loginFailures.delete(username);
-    const token = crypto.randomBytes(32).toString('hex');
-    adminTokens.set(token, account.id);
+    const token = issueAdminToken(account.id);
     // A fresh login is material activity for the
     // auto-update status file; publish it at once rather than
     // waiting for the periodic rewrite.
@@ -1626,9 +1657,7 @@ app.post('/api/admin/change-password', requireAdmin, (req, res) => {
     // stays valid.
     const authHeader = req.headers['authorization'] || '';
     const currentToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7) : req.headers['x-admin-token'];
-    for (const [token, accountId] of adminTokens) {
-        if (accountId === req.account.id && token !== currentToken) adminTokens.delete(token);
-    }
+    dropAdminTokens(req.account.id, currentToken);
     res.json({ success: true });
 });
 
@@ -1695,8 +1724,7 @@ app.post('/api/setup/owner', authLimiter, (req, res) => {
     migrateLegacyInto(ownerId);
     rebuildVenueIndex();
     ensureVenueCodes();
-    const token = crypto.randomBytes(32).toString('hex');
-    adminTokens.set(token, ownerId);
+    const token = issueAdminToken(ownerId);
     res.json({ success: true, token, account: publicAccount(account) });
 });
 
@@ -1851,9 +1879,7 @@ app.post('/api/admin/hosts/:id/reset-password', requireAdmin, requireManager, (r
     saveJson(accountsFile, accounts);
     // Invalidate all of this host's tokens so the old password's
     // sessions stop working.
-    for (const [token, accountId] of adminTokens) {
-        if (accountId === account.id) adminTokens.delete(token);
-    }
+    dropAdminTokens(account.id);
     res.json({ success: true });
 });
 
@@ -1888,9 +1914,7 @@ app.delete('/api/admin/hosts/:id', requireAdmin, requireOwner, (req, res) => {
     }
     accounts.splice(idx, 1);
     saveJson(accountsFile, accounts);
-    for (const [token, accountId] of adminTokens) {
-        if (accountId === account.id) adminTokens.delete(token);
-    }
+    dropAdminTokens(account.id);
     try {
         const doomed = loadHost(account.id);
         for (const v of doomed.state.venues || []) deleteLogoFile(v.logo);
