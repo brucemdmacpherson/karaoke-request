@@ -1504,10 +1504,6 @@ const uploadCSV = multer({
     storage: multer.memoryStorage(),
     limits: { fileSize: 50 * 1024 * 1024 } // 50 MB is plenty for a song CSV
 });
-const diskStorage = multer.diskStorage({
-    destination: function (req, file, cb) { cb(null, path.join(__dirname, 'public', 'uploads')) },
-    filename: function (req, file, cb) { cb(null, Date.now() + path.extname(file.originalname).toLowerCase()) }
-});
 // Logo uploads: the client-supplied mimetype is NOT trusted (an
 // .html file can claim to be image/png). The fileFilter checks the
 // extension, and saveLogoFile below checks the magic bytes of the
@@ -1887,6 +1883,12 @@ app.delete('/api/admin/hosts/:id', requireAdmin, requireOwner, (req, res) => {
     saveJson(accountsFile, accounts);
     for (const [token, accountId] of adminTokens) {
         if (accountId === account.id) adminTokens.delete(token);
+    }
+    try {
+        const doomed = loadHost(account.id);
+        for (const v of doomed.state.venues || []) deleteLogoFile(v.logo);
+    } catch (e) {
+        console.error('Could not remove logos for a deleted host:', e.message);
     }
     hostCache.delete(account.id);
     try { fs.rmSync(hostDir(account.id), { recursive: true, force: true }); } catch (e) { /* already gone */ }

@@ -9,6 +9,7 @@
 credentials*.json
 *secret*
 server-email.json
+server-settings.json
 
 # Runtime data (never commit live data)
 accounts.json
