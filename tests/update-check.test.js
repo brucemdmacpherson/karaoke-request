@@ -148,9 +148,11 @@ test('artifact name and download URL', () => {
 });
 
 test('status payload: update only when strictly newer and parseable', () => {
-    const newer = UpdateCheck.buildUpdateStatus({ checkedAt: 1000, latestVersion: '3.9.99', summary: 's' }, RUNNING_VERSION, true);
+    // The fixture stays above any 3.x release so a patch bump of the
+    // app does not make "newer" older than the running version.
+    const newer = UpdateCheck.buildUpdateStatus({ checkedAt: 1000, latestVersion: '9.9.99', summary: 's' }, RUNNING_VERSION, true);
     assert.strictEqual(newer.updateAvailable, true);
-    assert.strictEqual(newer.artifactName, 'karaoke-request-3.9.99');
+    assert.strictEqual(newer.artifactName, 'karaoke-request-9.9.99');
     assert.strictEqual(newer.currentVersion, RUNNING_VERSION);
     assert.ok(newer.checkedAt);
     const same = UpdateCheck.buildUpdateStatus({ checkedAt: 1000, latestVersion: RUNNING_VERSION, summary: 's' }, RUNNING_VERSION, true);
@@ -166,7 +168,7 @@ test('status payload: update only when strictly newer and parseable', () => {
 // --- Server behavior (GitHub boundary faked) -------------------
 
 test('detection: a newer main version surfaces at the endpoint and logs one line', async (t) => {
-    const gh = await fakeGithub('3.9.99');
+    const gh = await fakeGithub('9.9.99');
     t.after(() => gh.server.close());
     const srv = await startServer({ env: { UPDATE_CHECK_TOKEN: 'test-token', UPDATE_CHECK_API_BASE: gh.base, UPDATE_CHECK_BOOT_DELAY_MS: '0' } });
     t.after(() => srv.stop());
@@ -175,25 +177,25 @@ test('detection: a newer main version surfaces at the endpoint and logs one line
         const r = await srv.request('GET', '/api/update-check', undefined, { token });
         return (r.json && r.json.updateAvailable) ? r.json : null;
     });
-    assert.strictEqual(status.latestVersion, '3.9.99');
+    assert.strictEqual(status.latestVersion, '9.9.99');
     assert.strictEqual(status.currentVersion, RUNNING_VERSION);
     assert.ok(status.summary.includes('a fake release for the update-check tests'), 'summary: ' + status.summary);
-    assert.strictEqual(status.artifactName, 'karaoke-request-3.9.99');
+    assert.strictEqual(status.artifactName, 'karaoke-request-9.9.99');
     assert.ok(status.downloadUrl.includes('/actions/workflows/docker-build.yml'), 'download URL: ' + status.downloadUrl);
     assert.ok(status.checkedAt, 'checkedAt is reported');
     assert.strictEqual(status.configured, true);
     assert.strictEqual(gh.state.hits, 2, 'one check fetches package.json and CHANGES.md exactly once');
     assert.ok(gh.state.authHeaders.every(h => h === 'Bearer test-token'),
         'a configured token is sent as a Bearer header on every fetch: ' + JSON.stringify(gh.state.authHeaders));
-    await waitFor(() => srv.log().includes('Update available: v3.9.99'), 5000);
+    await waitFor(() => srv.log().includes('Update available: v9.9.99'), 5000);
 });
 
 test('cooldown: a fresh cached result means no fetch at boot, and the endpoint serves the cache', async (t) => {
-    const gh = await fakeGithub('3.9.98');
+    const gh = await fakeGithub('9.9.98');
     t.after(() => gh.server.close());
     const srv = await startServer({
         env: { UPDATE_CHECK_TOKEN: 'test-token', UPDATE_CHECK_API_BASE: gh.base, UPDATE_CHECK_BOOT_DELAY_MS: '0' },
-        files: { 'update-check.json': { checkedAt: Date.now(), latestVersion: '3.9.97', summary: 'seeded summary', lastLoggedVersion: '3.9.97', lastError: null } }
+        files: { 'update-check.json': { checkedAt: Date.now(), latestVersion: '9.9.97', summary: 'seeded summary', lastLoggedVersion: '9.9.97', lastError: null } }
     });
     t.after(() => srv.stop());
     await sleep(1500); // long past the boot check's moment
@@ -202,7 +204,7 @@ test('cooldown: a fresh cached result means no fetch at boot, and the endpoint s
     const r = await srv.request('GET', '/api/update-check', undefined, { token });
     assert.strictEqual(r.status, 200);
     assert.strictEqual(r.json.updateAvailable, true);
-    assert.strictEqual(r.json.latestVersion, '3.9.97', 'the cached result is served, not the fake GitHub one');
+    assert.strictEqual(r.json.latestVersion, '9.9.97', 'the cached result is served, not the fake GitHub one');
     assert.strictEqual(r.json.summary, 'seeded summary');
 });
 
@@ -211,7 +213,7 @@ test('tokenless path: with no token the check still runs (public repo) and sends
     // Dec 7, 2026 ("no token, no check"), which left a fresh
     // install on an old version with no notice at all: the repo
     // is public, so the unauthenticated API serves the check.
-    const gh = await fakeGithub('3.9.99');
+    const gh = await fakeGithub('9.9.99');
     t.after(() => gh.server.close());
     const srv = await startServer({ env: { UPDATE_CHECK_API_BASE: gh.base, UPDATE_CHECK_BOOT_DELAY_MS: '0' } });
     t.after(() => srv.stop());
@@ -220,7 +222,7 @@ test('tokenless path: with no token the check still runs (public repo) and sends
         const r = await srv.request('GET', '/api/update-check', undefined, { token });
         return (r.json && r.json.updateAvailable) ? r.json : null;
     });
-    assert.strictEqual(status.latestVersion, '3.9.99');
+    assert.strictEqual(status.latestVersion, '9.9.99');
     assert.strictEqual(status.configured, true, 'the check needs no configuration on a public repo');
     assert.strictEqual(gh.state.hits, 2, 'the tokenless check fetches package.json and CHANGES.md');
     assert.ok(gh.state.authHeaders.every(h => h === null),

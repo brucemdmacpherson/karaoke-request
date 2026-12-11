@@ -1,5 +1,7 @@
 ## Unreleased
 
+- **The update-check tests use a version that stays newer than the app.** They compared the running version with 3.9.99, which stopped counting as newer once the app passed 3.9.99, so four tests failed on current main. The fixtures are now 9.9.99. No show behavior changed.
+
 - **Deleting a host removes that host's venue logos, and two leftovers are gone.** The host folder was removed but logo files in `public/uploads/` were left behind. They are deleted with the host. The unused `diskStorage` upload config is removed. `server-settings.json` (footer switches, runtime data) is listed in `.gitignore`. Test: tests/host-delete-logos.test.js.
 
 - **A health check and a whole-folder data snapshot (roadmap S8, the parts that do not change a running show).** `GET /healthz` returns 200 when the data files that exist still parse, and 503 when one of them does not. The body is only `{"ok":true}` or `{"ok":false}`. `scripts/backup-data.sh` copies accounts, songs, setup, mail settings, server settings, hosts, players, and uploaded logos into a timestamped folder and keeps the newest 14. `scripts/restore-data.sh` copies one snapshot back. Neither script installs a timer; the host adds the nightly run. Tests: tests/healthz-backup.test.js.
