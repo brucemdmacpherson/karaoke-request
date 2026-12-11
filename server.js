@@ -6141,7 +6141,7 @@ app.post('/api/queue/:id/edit', requireAdmin, (req, res) => {
     if (initials !== undefined) item.initials = String(initials).trim().slice(0, 3).toUpperCase();
     if (artist !== undefined) item.artist = String(artist).trim().slice(0, 120);
     if (title !== undefined) item.title = String(title).trim().slice(0, 120);
-    if (singers !== undefined) item.singers = Math.max(1, Math.min(10, parseInt(singers) || 1));
+    if (singers !== undefined) item.singers = Math.max(1, Math.min(4, parseInt(singers) || 1));
     if (pitch !== undefined) {
         // Same -5..+5 range and "+2"/"0" format as /api/request.
         const p = Math.max(-5, Math.min(5, parseInt(pitch) || 0));

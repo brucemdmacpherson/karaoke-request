@@ -1,5 +1,7 @@
 ## Unreleased
 
+- **Editing a queue row caps the singer count at 4, the same as adding a request.** The edit path allowed 10. A typed 10 is stored as 4. A typed 3 stays 3. Test: tests/queue-edit-singer-cap.test.js.
+
 - **The five-song cap follows the phone as well as the typed name (roadmap S7, the cap only).** The first request from a browser sets an HttpOnly cookie, and that cookie counts toward the same five. Changing the name and initials no longer starts a fresh allowance. The name-and-initials check is still there. Clearing the cookie, or using another phone, gets a new allowance, the same limit the poll vote cookie already has. A history re-request that lands straight in the player queue is still counted by name only. No retention period and no privacy notice: those wait on a decision about how long to keep singer data. Tests: tests/singer-cookie-cap.test.js.
 
 - **The karaoke service file gains a sandbox, and it is not installed by this change (roadmap S4).** `karaoke.service` now sets NoNewPrivileges, PrivateTmp, ProtectHome, and ProtectSystem=strict, keeps `/opt/karaoke-system` writable (the app saves JSON beside the code), and marks `server.js`, the package files, the singer pages, and `public/player` read-only. Uploads stay writable. Copying this unit onto a show machine can stop saves if a path is wrong, so nothing here restarts the service. Confirm a request still saves before leaving it on. Test: tests/karaoke-service-sandbox.test.js.
