@@ -4426,7 +4426,8 @@ function insertLocalQueue(h, venue, item) {
         title: track ? String(track.title || item.title) : item.title,
         rotation: assignRotation(h, item.name, item.initials),
         timestamp: new Date(),
-        trackId: attach.trackId
+        trackId: attach.trackId,
+        ...(item.singerId ? { singerId: item.singerId } : {})
     };
     if (!attach.trackId && attach.attachFailure) {
         row.attachError = attachFailureMessage(item, attach.attachFailure);
@@ -5432,6 +5433,21 @@ function voterIdFrom(req) {
     return m ? m[1] : null;
 }
 function voterHash(id) { return crypto.createHash('sha256').update(id).digest('hex'); }
+// The five-song cap is also keyed on this cookie, so retyping the
+// name does not reset it. The name-and-initials check stays.
+// Clearing the cookie gets a fresh allowance; that is the same
+// limit the poll vote cookie has.
+function singerIdFrom(req) {
+    const m = (req.headers.cookie || '').match(/(?:^|;\s*)karaoke_singer=([A-Za-z0-9]{16,64})/);
+    return m ? m[1] : null;
+}
+function ensureSingerId(req, res) {
+    const existing = singerIdFrom(req);
+    if (existing) return existing;
+    const id = crypto.randomBytes(16).toString('hex');
+    res.append('Set-Cookie', `karaoke_singer=${id}; Path=/; Max-Age=${365 * 24 * 3600}; HttpOnly; SameSite=Lax`);
+    return id;
+}
 // Public view of a poll: the voter-hash list is server-side only.
 function publicPoll(p) {
     if (!p) return null;
@@ -5570,6 +5586,7 @@ app.post('/api/request', publicLimiter, (req, res) => {
         return res.status(400).json({ error: "Name, initials, artist, and title are all required." });
     }
     initials = cleanInitials;
+    const singerId = ensureSingerId(req, res);
 
     // The 5-song cap and the duplicate guard count the inbox
     // (not yet accepted), the rotation (already accepted), and,
@@ -5592,8 +5609,13 @@ app.post('/api/request', publicLimiter, (req, res) => {
         ].filter(q => q.name.toLowerCase() === cleanName.toLowerCase() &&
             (q.fromQueue || q.initials.toLowerCase() === initials.toLowerCase()));
     }
+    let cookieCount = [...st.inbox, ...st.queue].filter(q => q.singerId === singerId).length;
+    if (venue && browserPlayerOn(venue, host.accountId)) {
+        const ps = loadPlayerState(venue);
+        cookieCount += [...(ps.pendingRequests || []), ...(ps.queue || [])].filter(q => q.singerId === singerId).length;
+    }
 
-    if (mine.length + playerMine.length >= 5) {
+    if (mine.length + playerMine.length >= 5 || cookieCount >= 5) {
         return res.status(400).json({ error: "Song cap reached! You can only have 5 songs in the queue at a time." });
     }
     const isDup = q => foldText(q.artist) === foldText(cleanArtist) && foldText(q.title) === foldText(cleanTitle);
@@ -5632,7 +5654,8 @@ app.post('/api/request', publicLimiter, (req, res) => {
         name: cleanName, initials,
         singers: singerCount, pitch: pitchStr,
         artist: cleanArtist, title: cleanTitle,
-        trackId: cleanTrackId
+        trackId: cleanTrackId,
+        singerId
     };
     // History re-request exemption (Bruce, Dec 6, 2026: "I'm
     // okay with songs from the history going straight to
@@ -5676,6 +5699,7 @@ app.post('/api/request', publicLimiter, (req, res) => {
             singers: singerCount, pitch: pitchStr,
             artist: cleanArtist, title: cleanTitle,
             timestamp: new Date().toISOString(),
+            singerId,
             ...(cleanTrackId ? { trackId: cleanTrackId } : {}),
             ...(attach.trackId ? { suggestedTrackId: attach.trackId } : {})
         });
@@ -5696,6 +5720,7 @@ app.post('/api/request', publicLimiter, (req, res) => {
         pitch: pitchStr,
         artist: cleanArtist, title: cleanTitle,
         timestamp: new Date(),
+        singerId,
         ...(cleanTrackId ? { trackId: cleanTrackId } : {})
     });
     saveHost(host.accountId);
