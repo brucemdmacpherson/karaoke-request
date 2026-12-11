@@ -1,5 +1,7 @@
 ## Unreleased
 
+- **Admin login tokens expire after 12 quiet hours, and a password change logs the other sessions out (roadmap S3).** Any authenticated request moves that token's deadline, so a dashboard that is open during a show stays logged in. A token that sits unused for 12 hours stops working. Changing your own password drops every other session for that account and keeps the one that made the change. Resetting a host's password drops all of that host's sessions, which it already did. The server still forgets every token on restart. `ADMIN_IDLE_MS` shortens the window for tests and must stay unset on a show machine. Tests: tests/admin-session-idle.test.js.
+
 - **Public reads are rate-limited, and history lookups are tighter (roadmap S2).** `/api/config`, `/api/settings`, `/api/rotation`, and `/api/polls` allow 2,000 calls a minute per IP. That is high on purpose: the singer page polls config every 3 seconds, and a room of phones on the venue Wi-Fi often shares one public address. `/api/my-history` allows 30 a minute per IP, because it is not polled and it returns a singer's songs. Tests: tests/public-read-limits.test.js.
 
 - **The update-check tests use a version that stays newer than the app.** They compared the running version with 3.9.99, which stopped counting as newer once the app passed 3.9.99, so four tests failed on current main. The fixtures are now 9.9.99. No show behavior changed.
