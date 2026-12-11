@@ -1,5 +1,7 @@
 ## Unreleased
 
+- **Public reads are rate-limited, and history lookups are tighter (roadmap S2).** `/api/config`, `/api/settings`, `/api/rotation`, and `/api/polls` allow 2,000 calls a minute per IP. That is high on purpose: the singer page polls config every 3 seconds, and a room of phones on the venue Wi-Fi often shares one public address. `/api/my-history` allows 30 a minute per IP, because it is not polled and it returns a singer's songs. Tests: tests/public-read-limits.test.js.
+
 - **Notes for Buddy on what landed where.** docs/2026-12-11-handoff.md lists the safe fixes on main and the five commits on branch security-roadmap, with a note he can paste. No application behavior in this entry.
 
 - **The update-check tests use a version that stays newer than the app.** They compared the running version with 3.9.99, which stopped counting as newer once the app passed 3.9.99, so four tests failed on current main. The fixtures are now 9.9.99. No show behavior changed.

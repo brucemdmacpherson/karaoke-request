@@ -1011,6 +1011,13 @@ function rateLimit({ windowMs, max, message }) {
 const authLimiter = rateLimit({ windowMs: 15 * 60 * 1000, max: 20, message: 'Too many login attempts. Try again in 15 minutes.' });
 // Public writes: a bar full of singers still fits comfortably.
 const publicLimiter = rateLimit({ windowMs: 60 * 1000, max: 60, message: 'Too many requests. Slow down and try again in a bit.' });
+// Public reads. The singer page polls /api/config every 3 seconds,
+// and a whole room often shares one public IP (the venue Wi-Fi).
+// 2,000 a minute is about 30 a second: a room of phones still fits,
+// and a tight loop still trips. History is not polled, so it is
+// much tighter. Search keeps its own limiter.
+const publicReadLimiter = rateLimit({ windowMs: 60 * 1000, max: 2000, message: 'Too many requests. Slow down and try again in a bit.' });
+const historyLimiter = rateLimit({ windowMs: 60 * 1000, max: 30, message: 'Too many history lookups. Try again in a minute.' });
 
 // 2 MB body cap: the default 100 KB rejects a big import-confirm
 // payload (~10k decisions is ~800 KB), and 2 MB still bounds abuse.
@@ -5184,7 +5191,7 @@ function spotifyRedirectConfig() {
 // config (see spotifyRedirectConfig): the player needs it for the
 // Spotify link flow, and it is not a secret (it must match the URI
 // registered in the operator's Spotify app).
-app.get('/api/config', (req, res) => {
+app.get('/api/config', publicReadLimiter, (req, res) => {
     const resolved = takePublicHost(req, res);
     if (!resolved) return;
     const { host, venue } = resolved;
@@ -5209,7 +5216,7 @@ app.post('/api/admin/toggle-requests', requireAdmin, (req, res) => {
 // --- HOST SETTINGS ---
 // Public read: the singer pages need these to render (tip button,
 // history button, request fields, initials on queue). Venue-scoped.
-app.get('/api/settings', (req, res) => {
+app.get('/api/settings', publicReadLimiter, (req, res) => {
     const resolved = takePublicHost(req, res);
     if (!resolved) return;
     const { host, venue } = resolved;
@@ -5278,7 +5285,7 @@ app.post('/api/admin/footer-settings', requireAdmin, requireOwner, (req, res) =>
 // ============================================================
 // ROUTES: POLLS (per host, keyed by venue + month/year)
 // ============================================================
-app.get('/api/polls', (req, res) => {
+app.get('/api/polls', publicReadLimiter, (req, res) => {
     const resolved = takePublicHost(req, res);
     if (!resolved) return;
     const { host, venue } = resolved;
@@ -5680,7 +5687,7 @@ app.post('/api/request', publicLimiter, (req, res) => {
 // uses /api/rotation/status. Only the current rotation's singers
 // are shown; an "End of Rotation" marker is appended when more
 // rotations are waiting.
-app.get('/api/rotation', (req, res) => {
+app.get('/api/rotation', publicReadLimiter, (req, res) => {
     const resolved = takePublicHost(req, res);
     if (!resolved) return;
     const { accountId, host, venue } = resolved;
@@ -6311,7 +6318,7 @@ app.get('/api/history', requireAdmin, (req, res) => {
 // singer, the endpoint returns the exact same empty result as a singer
 // with no history. Indistinguishable on purpose, so nobody can probe
 // for whether a singer (e.g. the host) exists or is hidden.
-app.get('/api/my-history', (req, res) => {
+app.get('/api/my-history', historyLimiter, (req, res) => {
     const resolved = takePublicHost(req, res);
     if (!resolved) return;
     const { host } = resolved;
