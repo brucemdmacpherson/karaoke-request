@@ -1,5 +1,7 @@
 ## Unreleased
 
+- **Editing a queue row caps the singer count at 4, the same as adding a request.** The edit path allowed 10. A typed 10 is stored as 4. A typed 3 stays 3. Test: tests/queue-edit-singer-cap.test.js.
+
 - **The karaoke service file gains a sandbox, and it is not installed by this change (roadmap S4).** `karaoke.service` now sets NoNewPrivileges, PrivateTmp, ProtectHome, and ProtectSystem=strict, keeps `/opt/karaoke-system` writable (the app saves JSON beside the code), and marks `server.js`, the package files, the singer pages, and `public/player` read-only. Uploads stay writable. Copying this unit onto a show machine can stop saves if a path is wrong, so nothing here restarts the service. Confirm a request still saves before leaving it on. Test: tests/karaoke-service-sandbox.test.js.
 
 - **Admin login tokens expire after 12 quiet hours, and a password change logs the other sessions out (roadmap S3).** Any authenticated request moves that token's deadline, so a dashboard that is open during a show stays logged in. A token that sits unused for 12 hours stops working. Changing your own password drops every other session for that account and keeps the one that made the change. Resetting a host's password drops all of that host's sessions, which it already did. The server still forgets every token on restart. `ADMIN_IDLE_MS` shortens the window for tests and must stay unset on a show machine. Tests: tests/admin-session-idle.test.js.
