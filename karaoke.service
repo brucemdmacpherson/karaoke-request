@@ -12,5 +12,20 @@ Restart=on-failure
 RestartSec=5
 Environment=NODE_ENV=production
 
+# Sandbox (roadmap S4). Do not install this unit on a show machine
+# until a request still saves and the player still syncs.
+# ProtectSystem=strict makes the rest of the machine read-only.
+# The app writes its JSON in /opt/karaoke-system (a .tmp sibling,
+# then rename), so that tree stays writable. ReadOnlyPaths pins
+# the code entry points. A new file created next to server.js
+# would still be writable; this is not a complete sandbox.
+# public/uploads stays writable because it is not in the list.
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+ReadWritePaths=/opt/karaoke-system
+ReadOnlyPaths=/opt/karaoke-system/server.js /opt/karaoke-system/package.json /opt/karaoke-system/package-lock.json /opt/karaoke-system/public/index.html /opt/karaoke-system/public/queue.html /opt/karaoke-system/public/admin.html /opt/karaoke-system/public/setup.html /opt/karaoke-system/public/player
+
 [Install]
 WantedBy=multi-user.target

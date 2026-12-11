@@ -1,5 +1,13 @@
 ## Unreleased
 
+- **Editing a queue row caps the singer count at 4, the same as adding a request.** The edit path allowed 10. A typed 10 is stored as 4. A typed 3 stays 3. Test: tests/queue-edit-singer-cap.test.js.
+
+- **The karaoke service file gains a sandbox, and it is not installed by this change (roadmap S4).** `karaoke.service` now sets NoNewPrivileges, PrivateTmp, ProtectHome, and ProtectSystem=strict, keeps `/opt/karaoke-system` writable (the app saves JSON beside the code), and marks `server.js`, the package files, the singer pages, and `public/player` read-only. Uploads stay writable. Copying this unit onto a show machine can stop saves if a path is wrong, so nothing here restarts the service. Confirm a request still saves before leaving it on. Test: tests/karaoke-service-sandbox.test.js.
+
+- **Admin login tokens expire after 12 quiet hours, and a password change logs the other sessions out (roadmap S3).** Any authenticated request moves that token's deadline, so a dashboard that is open during a show stays logged in. A token that sits unused for 12 hours stops working. Changing your own password drops every other session for that account and keeps the one that made the change. Resetting a host's password drops all of that host's sessions, which it already did. The server still forgets every token on restart. `ADMIN_IDLE_MS` shortens the window for tests and must stay unset on a show machine. Tests: tests/admin-session-idle.test.js.
+
+- **Public reads are rate-limited, and history lookups are tighter (roadmap S2).** `/api/config`, `/api/settings`, `/api/rotation`, and `/api/polls` allow 2,000 calls a minute per IP. That is high on purpose: the singer page polls config every 3 seconds, and a room of phones on the venue Wi-Fi often shares one public address. `/api/my-history` allows 30 a minute per IP, because it is not polled and it returns a singer's songs. Tests: tests/public-read-limits.test.js.
+
 - **Notes for Buddy on what landed where.** docs/2026-12-11-handoff.md lists the safe fixes on main and the five commits on branch security-roadmap, with a note he can paste. No application behavior in this entry.
 
 - **The update-check tests use a version that stays newer than the app.** They compared the running version with 3.9.99, which stopped counting as newer once the app passed 3.9.99, so four tests failed on current main. The fixtures are now 9.9.99. No show behavior changed.
