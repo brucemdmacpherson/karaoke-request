@@ -101,6 +101,10 @@
             <button id="saveBtn" class="green">Save</button>
             <a id="downloadBtn" href="#"><button class="secondary" type="button">Download Lyrics</button></a>
             <span id="saveNote" class="muted"></span>
+            <span style="border-left:1px solid #3f3f46;height:22px"></span>
+            <button id="buildPkgBtn" class="green">Build package</button>
+            <a id="pkgDownload" href="#" class="hidden"><button class="secondary" type="button">Download package</button></a>
+            <span id="pkgStatus" class="muted"></span>
         </div>
         <div id="syncHint" class="muted hidden" style="margin-top:8px">
             Sync pass running: HOLD Space while each word is sung, release between words.
@@ -168,6 +172,7 @@
 <script src="creator-lib.js"></script>
 <script src="editor-lib.js"></script>
 <script src="cdgrender-lib.js"></script>
+<script src="pkgbuild.js"></script>
 <script src="editor.js"></script>
 </body>
 </html>

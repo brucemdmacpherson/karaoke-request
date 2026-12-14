@@ -516,11 +516,15 @@ class Pipeline {
                 const guess = Creator.guessFromVideoInfo(meta);
                 if (!job.artist && guess.artist) job.artist = guess.artist;
                 if (!job.title && guess.title) job.title = guess.title;
-                job.sourceMeta = { id: meta.id || null, durationSec: meta.duration || null, uploader: meta.uploader || null };
+                job.sourceMeta = { id: meta.id || null, durationSec: meta.duration || null, uploader: meta.uploader || null, title: meta.title || null };
             }
             this.setSlot(job, slot, {
                 kind: 'url', url, videoFile, mp3: prefix + '.mp3',
-                meta: meta ? { id: meta.id || null, durationSec: meta.duration || null } : null
+                // The title rides along so the Mode 2 wizard
+                // can name what was downloaded ("Downloaded:
+                // <title> (3:42)") instead of showing the
+                // server file name (v0.8.13).
+                meta: meta ? { id: meta.id || null, durationSec: meta.duration || null, title: meta.title || null } : null
             });
             return job;
         });
