@@ -287,6 +287,29 @@
         return Math.round(f * w);
     }
 
+    // START drag math (Bruce, Dec 14, 2026): the head's
+    // mirror of the END drag. Dragging the START readout
+    // left/right moves the audio start by the same
+    // milliseconds-per-pixel rates (DRAG_MS_PER_PX, Shift for
+    // DRAG_FINE_MS_PER_PX), rounded to whole milliseconds and
+    // clamped to [0, durationSec], so the two readouts feel
+    // identical in the hand. The math is the end's, shared
+    // rather than copied, so the rates can never drift apart.
+    function dragAudioStartSec(startSec, deltaPx, durationSec, fine) {
+        return dragAudioEndSec(startSec, deltaPx, durationSec, fine);
+    }
+
+    // The audio-start marker's x position: the vertical bar
+    // the player draws where the audible audio begins and
+    // the silent header ends, the head's mirror of the end
+    // marker (display only; the drag lives on the START
+    // readout, like the end's). -1 when there is nothing to
+    // mark; a start at 0 draws nothing either (there is no
+    // header to identify).
+    function audioStartMarkerX(audioStartSec, durationSec, widthPx) {
+        return audioEndMarkerX(audioStartSec, durationSec, widthPx);
+    }
+
     // BPM display text: the value only when the track record
     // actually carries one (see the header note), shown as a
     // whole number (Bruce, Dec 5, 2026: drop the decimals;
@@ -318,10 +341,12 @@
         formatTime: formatTime,
         formatTimeMs: formatTimeMs,
         dragAudioEndSec: dragAudioEndSec,
+        dragAudioStartSec: dragAudioStartSec,
         DRAG_MS_PER_PX: DRAG_MS_PER_PX,
         DRAG_FINE_MS_PER_PX: DRAG_FINE_MS_PER_PX,
         parseTimeInput: parseTimeInput,
         audioEndMarkerX: audioEndMarkerX,
+        audioStartMarkerX: audioStartMarkerX,
         bpmLabel: bpmLabel
     };
 });

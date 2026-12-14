@@ -2498,9 +2498,14 @@ function cleanLibraryBackupRecord(t) {
     // Without this the server file would drop the persisted
     // start on every upsert and full upload, and a much-used
     // song would be re-detected on every load.
+    // audioStartManual marks a host-set value (the START
+    // readout drag) the detector must never replace, the
+    // mirror of audioEndManual above; it rides only a record
+    // that carries a value.
     const audioStartVal = Number(t.audioStartMs);
     if (isFinite(audioStartVal) && audioStartVal >= 0) {
         out.audioStartMs = Math.round(audioStartVal);
+        out.audioStartManual = !!t.audioStartManual;
     }
     // Per-track sync offset, clamped to the slider range the
     // player's lib/sync.js enforces (-3000..+3000 ms).

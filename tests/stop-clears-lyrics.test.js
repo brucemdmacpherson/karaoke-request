@@ -138,7 +138,8 @@ test('operator wiring: stopPlayback raises the flag, the state broadcast carries
     const stopBody = appJs.match(/function stopPlayback\(\) \{[\s\S]*?\n\}/);
     assert.ok(stopBody, 'stopPlayback exists');
     assert.ok(stopBody[0].includes('stageStopped = true;'), 'stopPlayback raises the stopped flag');
-    assert.ok(stopBody[0].includes('state.position = 0;'), 'stopPlayback still resets the position to 0');
+    assert.ok(stopBody[0].includes('state.position = trackStartPosition(state.current);'),
+        'stopPlayback resets the position to the track start point (Dec 14, 2026: onset - 2 s, 0 when no onset was determined)');
     assert.ok(appJs.includes('stopped: stageStopped,'), 'broadcastState carries the stopped flag');
     const startBody = appJs.match(/function startAt\(offset\) \{[\s\S]*?\n\}/);
     assert.ok(startBody && startBody[0].includes('stageStopped = false;'), 'startAt clears the flag (Play restarts the song)');
