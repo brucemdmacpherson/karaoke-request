@@ -294,6 +294,29 @@ $('saveBtn').onclick = async () => {
     }
 };
 
+// Build package straight from the editor (v0.8.13, Bruce's
+// ask): save the session first so the package carries what is
+// on screen, then run the shared build — the same saved-card
+// render and POST /package the Title Card page's build ends
+// with.
+$('buildPkgBtn').onclick = async () => {
+    const btn = $('buildPkgBtn');
+    btn.disabled = true;
+    $('pkgStatus').textContent = 'Saving, then rendering and packaging…';
+    try {
+        await api('PUT', 'api/jobs/' + encodeURIComponent(jobId) + '/timings', { session });
+        const pkg = await PkgBuild.buildPackage(jobId, api);
+        $('pkgStatus').textContent = PkgBuild.describe(pkg);
+        const dl = $('pkgDownload');
+        dl.classList.remove('hidden');
+        dl.href = 'api/jobs/' + encodeURIComponent(jobId) + '/package.zip';
+    } catch (e) {
+        $('pkgStatus').textContent = 'Package failed: ' + e.message;
+    } finally {
+        btn.disabled = false;
+    }
+};
+
 // --- Playback ------------------------------------------------------
 function seek(t) {
     const target = Math.max(0, Math.min(t, duration() || t));

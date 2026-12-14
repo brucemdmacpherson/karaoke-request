@@ -112,7 +112,7 @@ async function loadJobs() {
         row.innerHTML = '<div><div></div><div class="muted"></div></div>';
         row.firstElementChild.firstElementChild.textContent = name;
         row.firstElementChild.lastElementChild.textContent =
-            'Mode ' + job.mode + ' · ' + job.status + ' · ' + new Date(job.createdAt).toLocaleString();
+            'Mode ' + job.mode + ' · ' + (job.mode === 2 ? mode2ListStatus(job) : job.status) + ' · ' + new Date(job.createdAt).toLocaleString();
         const actions = document.createElement('div');
         actions.className = 'row';
         const open = document.createElement('button');
@@ -170,6 +170,10 @@ function closeJob() {
 
 async function openJob(id) {
     currentJobId = id;
+    currentJob = null;
+    m2TimingChoice = null;
+    m2RedoSteps.clear();
+    for (const k of Object.keys(m2StepErrors)) delete m2StepErrors[k];
     dirtyFields.clear();
     $('jobCard').classList.remove('hidden');
     await refreshJob();
@@ -180,7 +184,8 @@ async function openJob(id) {
 async function refreshJob() {
     if (!currentJobId) return;
     const { job } = await api('GET', 'api/jobs/' + encodeURIComponent(currentJobId));
-    $('jobHeading').textContent = 'Job · Mode ' + job.mode + ' · ' + job.status;
+    currentJob = job;
+    $('jobHeading').textContent = 'Job · Mode ' + job.mode + ' · ' + (job.mode === 2 ? mode2ListStatus(job) : job.status);
     writeBack('jobArtist', job.artist);
     writeBack('jobTitle', job.title);
     writeBack('jobLyrics', job.lyrics);
@@ -193,13 +198,15 @@ async function refreshJob() {
     if (prog) {
         const pct = Math.min(100, Math.round(100 * prog.done / prog.total));
         $('jobProgressFill').style.width = pct + '%';
-        // The label names the stage's own unit: extraction counts
-        // OCR frames; alignment counts the aligner's chunks (the
-        // runner aligns the song chunk by chunk and reports each
-        // finished chunk — see align_runner.py).
+        // The label names the stage's own unit: alignment
+        // counts the aligner's chunks (the runner aligns the
+        // song chunk by chunk and reports each finished chunk —
+        // see align_runner.py); extraction speaks in percent
+        // (v0.8.13 — the frame count is an OCR sampling unit,
+        // it stays in the stage log).
         $('jobProgressText').textContent = stage.name === 'align'
             ? 'Aligning: chunk ' + prog.done + ' of ' + prog.total + ' (' + pct + '%)'
-            : 'Extracting: frame ' + prog.done + ' of ' + prog.total + ' (' + pct + '%)';
+            : 'Reading the words on screen… ' + pct + '%';
     }
     const log = $('jobLog');
     if (stage.log && stage.log.length) {
@@ -235,100 +242,468 @@ async function refreshJob() {
     renderMode2(job);
 }
 
-// --- Job detail (Mode 2 flow) --------------------------------
-function slotText(slot) {
-    if (!slot) return 'not set yet';
-    return (slot.kind === 'url' ? 'YouTube link' : 'uploaded file') + ': ' + (slot.videoFile || slot.mp3 || '') + (slot.linkedFromAudio ? ' (same as the audio source)' : '');
+// --- Job detail (Mode 2 wizard, v0.8.13) ---------------------
+// The Mode 2 panel is six numbered steps (proposal:
+// creator-mode2-ui-redesign-proposal.md; mockup approved by
+// Bruce Dec 14, 2026). Every back-end call is the one the old
+// panel made — mode2/source-url, mode2/upload,
+// mode2/same-source, extract, the lyrics PUT — only the
+// presentation changed. Step state is derived fresh from the
+// job record on every poll: a step is done when its input
+// exists on the job, working while its stage runs, and needs
+// attention when its stage failed or (Step 5) when a source
+// changed after the timing was read.
+let currentJob = null;
+let m2TimingChoice = null;   // 'same' | 'diff' once Bruce picks; null follows the job
+const m2RedoSteps = new Set();
+const m2StepErrors = {};     // step key -> { headline, raw }
+const m2SummarySigs = {};    // step key -> last summary text rendered
+let m2BuildBusy = false;
+
+function fmtDuration(sec) {
+    if (!sec || !isFinite(sec)) return '';
+    const s = Math.round(sec);
+    return Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0');
 }
 
-function renderMode2(job) {
-    const isMode2 = job.mode === 2;
-    $('mode1PanelA').classList.toggle('hidden', isMode2);
-    $('mode1PanelB').classList.toggle('hidden', isMode2);
-    $('mode2Panel').classList.toggle('hidden', !isMode2);
-    if (!isMode2) return;
+function lyricLineCount(text) {
+    return String(text || '').split('\n').filter(l => l.trim()).length;
+}
+
+// The jobs list and the job heading speak the steps, not the
+// internal status string.
+function mode2ListStatus(job) {
+    if (job.package) return 'packaged';
+    if (job.extractInfo) return 'timing read, ready to check';
     const m2 = job.mode2 || {};
-    $('m2AudioStatus').textContent = 'Audio source: ' + slotText(m2.audio);
-    $('m2TimingStatus').textContent = 'Timing source: ' + slotText(m2.timing);
-    if (document.activeElement !== $('m2SameSource')) $('m2SameSource').checked = !!m2.sameSource;
-    $('m2TimingFields').classList.toggle('hidden', !!m2.sameSource);
-    if (m2.audio && m2.audio.url) writeBack('m2AudioUrl', m2.audio.url);
-    if (m2.timing && m2.timing.url) writeBack('m2TimingUrl', m2.timing.url);
-    $('m2EditorBtn').onclick = () => { location.href = 'editor.html?job=' + encodeURIComponent(job.id); };
+    if (m2.audio && m2.timing) {
+        return lyricLineCount(job.lyrics) > 0
+            ? 'audio and video in, ready to read the timing'
+            : 'audio and video in, waiting for lyrics';
+    }
+    if (m2.audio) return 'audio in, waiting for the timing video';
+    return job.status === 'new' ? 'just started' : job.status;
+}
+
+// What a finished slot shows in its step summary: the video's
+// own title and duration (stored in the slot's meta at
+// download time), never the server file name.
+function slotSummary(slot) {
+    if (!slot) return '';
+    const meta = slot.meta || {};
+    if (slot.kind === 'url') {
+        const dur = fmtDuration(meta.durationSec);
+        return (meta.title ? '“' + meta.title + '”' : 'YouTube link') + (dur ? ' — ' + dur : '') + ' from YouTube';
+    }
+    return 'Uploaded file: ' + (slot.videoFile || slot.mp3 || '');
+}
+
+// A finished source stage that postdates the extraction means
+// the timing on file was read from the previous source: flag
+// Step 5 instead of letting it go stale silently.
+function extractionStale(job) {
+    const ex = job.extractInfo;
+    if (!ex || !ex.at) return false;
+    const st = job.stage || {};
+    if (st.running || st.error || !st.finishedAt) return false;
+    if (!['download-audio', 'upload-audio', 'download-timing', 'upload-timing'].includes(st.name)) return false;
+    return st.finishedAt > ex.at;
+}
+
+function stageErrorFor(job, names) {
+    const st = job.stage || {};
+    if (st.running || !st.error || !names.includes(st.name)) return null;
+    return st.error;
+}
+
+function renderStepError(el, err) {
+    if (!err) { el.classList.add('hidden'); el.innerHTML = ''; return; }
+    el.innerHTML = '';
+    el.appendChild(document.createTextNode(err.headline));
+    if (err.raw) {
+        const span = document.createElement('span');
+        span.className = 'raw';
+        span.textContent = err.raw;
+        el.appendChild(span);
+    }
+    el.classList.remove('hidden');
+}
+
+function setStepError(key, headline, raw) {
+    m2StepErrors[key] = { headline, raw };
+    if (currentJob) renderMode2(currentJob);
+}
+
+function fillSummary(el, key, text) {
+    const sig = text;
+    if (m2SummarySigs[key] !== sig) {
+        m2SummarySigs[key] = sig;
+        // The step's data changed under it: any open Redo
+        // closes, the new summary is the current truth.
+        m2RedoSteps.delete(key);
+        el.innerHTML = '';
+        const check = document.createElement('span');
+        check.className = 'ok';
+        check.textContent = '✓';
+        el.appendChild(check);
+        el.appendChild(document.createTextNode(text));
+        el.appendChild(document.createTextNode(' '));
+        const redo = document.createElement('button');
+        redo.type = 'button';
+        redo.className = 'linkbtn';
+        redo.textContent = 'Redo';
+        redo.onclick = () => { m2RedoSteps.add(key); if (currentJob) renderMode2(currentJob); };
+        el.appendChild(redo);
+    }
+    el.classList.remove('hidden');
+}
+
+function renderExtractInfo(job, stale) {
     const info = $('m2ExtractInfo');
     info.innerHTML = '';
     const ex = job.extractInfo;
     if (!ex) return;
-    const lines = [];
-    lines.push('Extraction: ' + ex.matched + ' lines matched, ' + (ex.sweptLines || []).length + ' with per-word sweep timing.');
-    const off = ex.offset || {};
-    if (off.measured) {
-        lines.push('Offset: the timing source runs ' + Math.abs(off.offsetFirst).toFixed(1) + ' s ' + (off.offsetFirst >= 0 ? 'later' : 'earlier') +
-            ' at the first line, ' + Math.abs(off.offsetLast).toFixed(1) + ' s ' + (off.offsetLast >= 0 ? 'later' : 'earlier') + ' at the last' +
-            (off.stretchApplied ? ' (drift ' + off.drift.toFixed(1) + ' s: a linear stretch was applied)' : ' (no drift)') + '. The shift has been applied to the draft.');
-    } else if (off.note) {
-        lines.push('Offset: ' + off.note);
+    const add = (text, cls) => {
+        const d = document.createElement('div');
+        if (cls) d.className = cls;
+        d.textContent = text;
+        info.appendChild(d);
+    };
+    if (stale) {
+        const d = document.createElement('div');
+        d.className = 'steperror';
+        d.textContent = 'The audio or the timing video changed after this timing was read. Read the timing again so it matches the new source.';
+        info.appendChild(d);
     }
-    for (const text of lines) {
-        const div = document.createElement('div');
-        div.className = 'muted';
-        div.textContent = text;
-        info.appendChild(div);
-    }
+    const unmatched = ex.unmatchedLines || [];
+    const total = (ex.matched || 0) + unmatched.length;
+    add(total ? ex.matched + ' of ' + total + ' lines timed from the screen.' : 'No lines were timed from the screen.');
+    const swept = (ex.sweptLines || []).length;
+    if (swept) add(swept + (swept === 1 ? ' line has' : ' lines have') + ' word-by-word highlighting.');
     if (ex.degradedLines && ex.degradedLines.length) {
         const head = document.createElement('div');
         head.style.marginTop = '6px';
-        head.textContent = '⚠ Lines whose sweep could not be read (appearance timing only — check these first in the editor):';
+        head.textContent = '⚠ Lines that could not be read clearly (check these first in the editor):';
         info.appendChild(head);
         for (const d of ex.degradedLines) {
-            const div = document.createElement('div');
-            div.className = 'muted';
-            div.textContent = 'Line ' + (d.lineIndex + 1) + ': “' + d.text + '” — ' + d.reason;
-            info.appendChild(div);
+            add('Line ' + (d.lineIndex + 1) + ': “' + d.text + '” — ' + d.reason, 'muted');
         }
     }
-    if (ex.unmatchedLines && ex.unmatchedLines.length) {
-        const div = document.createElement('div');
-        div.className = 'muted';
-        div.textContent = 'Lines never seen on screen (left untimed): ' + ex.unmatchedLines.map(i => i + 1).join(', ');
-        info.appendChild(div);
+    if (unmatched.length) {
+        add('Lines that never appeared on screen and have no timing yet: ' + unmatched.map(i => i + 1).join(', '), 'muted');
+    }
+    const off = ex.offset || {};
+    if (off.measured) {
+        const dir = (v) => v >= 0 ? 'behind' : 'ahead of';
+        let text = 'The video\'s sound ran about ' + Math.abs(off.offsetFirst).toFixed(1) + ' seconds ' + dir(off.offsetFirst) + ' the new audio at the start and ' +
+            Math.abs(off.offsetLast).toFixed(1) + ' seconds ' + dir(off.offsetLast) + ' it at the end, so the timings were shifted to match the new audio.';
+        if (off.stretchApplied) text += ' The gap changed across the song, so the timings were stretched as well.';
+        add(text, 'muted');
+    } else if (off.note) {
+        add(off.note + ' Check the start of the song in the editor.', 'muted');
+    }
+}
+
+function showStep6Package(pkg) {
+    $('m2PkgStatus').textContent = PkgBuild.describe(pkg);
+    $('m2PkgStatus').dataset.sig = pkg.createdAt || '';
+    const dl = $('m2PkgDownload');
+    dl.classList.remove('hidden');
+    dl.href = 'api/jobs/' + encodeURIComponent(currentJobId) + '/package.zip';
+}
+
+function renderMode2(job) {
+    const isMode2 = job.mode === 2;
+    $('jobCard').classList.toggle('mode2', isMode2);
+    $('mode1PanelA').classList.toggle('hidden', isMode2);
+    $('mode1PanelB').classList.toggle('hidden', isMode2);
+    $('mode2PanelA').classList.toggle('hidden', !isMode2);
+    $('mode2PanelB').classList.toggle('hidden', !isMode2);
+    $('sharedFeedback').classList.toggle('hidden', isMode2);
+    if (!isMode2) {
+        // The step wrappers also wrap Mode 1's shared fields;
+        // leave them plain and fully visible there.
+        for (const id of ['m2Step1Body', 'm2Step4Body']) $(id).classList.remove('hidden');
+        for (const id of ['m2Step1Summary', 'm2Step4Summary']) $(id).classList.add('hidden');
+        return;
+    }
+    const m2 = job.mode2 || {};
+    const stage = job.stage || {};
+    if (m2.audio && m2.audio.url) writeBack('m2AudioUrl', m2.audio.url);
+    if (m2.timing && m2.timing.url) writeBack('m2TimingUrl', m2.timing.url);
+    const stale = extractionStale(job);
+    const states = [];   // per step: { cls, label } — '' cls means "next step" candidate
+
+    // --- Step 1: name the song
+    const s1Done = !!(job.artist && job.title) && !dirtyFields.has('jobArtist') && !dirtyFields.has('jobTitle');
+    if (s1Done) {
+        fillSummary($('m2Step1Summary'), 1, job.artist + ' — ' + job.title);
+        states[1] = { cls: 'done', label: 'Done' };
+    } else {
+        $('m2Step1Summary').classList.add('hidden');
+        states[1] = { cls: '', label: 'Your turn' };
+    }
+    $('m2Step1Body').classList.toggle('hidden', s1Done && !m2RedoSteps.has(1));
+
+    // --- Step 2: get the new audio
+    const audioRunning = !!stage.running && (stage.name === 'download-audio' || stage.name === 'upload-audio');
+    const audioStageErr = stageErrorFor(job, ['download-audio', 'upload-audio']);
+    const s2Done = !!m2.audio;
+    if (audioRunning) states[2] = { cls: 'current', label: 'Working…' };
+    else if (m2StepErrors.audio || audioStageErr) states[2] = { cls: 'attention', label: 'Needs attention' };
+    else if (s2Done) states[2] = { cls: 'done', label: 'Done' };
+    else states[2] = { cls: '', label: 'Your turn' };
+    if (s2Done) fillSummary($('m2Step2Summary'), 2, slotSummary(m2.audio));
+    else $('m2Step2Summary').classList.add('hidden');
+    $('m2Step2Body').classList.toggle('hidden', s2Done && !audioRunning && !m2RedoSteps.has(2));
+    $('m2AudioWork').classList.toggle('hidden', !audioRunning);
+    renderStepError($('m2AudioError'),
+        m2StepErrors.audio || (audioStageErr ? { headline: 'Something went wrong getting the audio.', raw: audioStageErr } : null));
+    const player = $('m2AudioPlayer');
+    const playerSig = job.id + ':m2audio:' + (m2.audio ? (m2.audio.videoFile || m2.audio.mp3 || '') : '');
+    if (player.dataset.sig !== playerSig) {
+        player.dataset.sig = playerSig;
+        player.innerHTML = '';
+        if (m2.audio && job.files && job.files.source) {
+            const el = document.createElement('audio');
+            el.controls = true;
+            el.preload = 'none';
+            el.src = 'api/jobs/' + encodeURIComponent(job.id) + '/file/source';
+            player.appendChild(el);
+        }
+    }
+
+    // --- Step 3: where should the timing come from?
+    const timingRunning = !!stage.running && (stage.name === 'download-timing' || stage.name === 'upload-timing');
+    const timingStageErr = stageErrorFor(job, ['download-timing', 'upload-timing']);
+    const s3Done = !!m2.timing;
+    if (timingRunning) states[3] = { cls: 'current', label: 'Working…' };
+    else if (m2StepErrors.timing || timingStageErr) states[3] = { cls: 'attention', label: 'Needs attention' };
+    else if (s3Done) states[3] = { cls: 'done', label: 'Done' };
+    else states[3] = { cls: '', label: 'Your turn' };
+    if (s3Done) {
+        fillSummary($('m2Step3Summary'), 3, m2.timing.linkedFromAudio || m2.sameSource
+            ? 'Timing video: same as the new audio.'
+            : 'Timing video: ' + slotSummary(m2.timing));
+    } else {
+        $('m2Step3Summary').classList.add('hidden');
+    }
+    $('m2Step3Body').classList.toggle('hidden', s3Done && !timingRunning && !m2RedoSteps.has(3));
+    const choice = m2TimingChoice || (m2.sameSource ? 'same' : 'diff');
+    $('m2ChoiceSame').classList.toggle('sel', choice === 'same');
+    $('m2ChoiceDiff').classList.toggle('sel', choice === 'diff');
+    $('m2SameActions').classList.toggle('hidden', choice !== 'same');
+    $('m2TimingFields').classList.toggle('hidden', choice !== 'diff');
+    $('m2TimingNote').classList.toggle('hidden', !(choice === 'diff' && m2.sameSource));
+    $('m2TimingWork').classList.toggle('hidden', !timingRunning);
+    renderStepError($('m2TimingError'),
+        m2StepErrors.timing || (timingStageErr ? { headline: 'Something went wrong getting the video.', raw: timingStageErr } : null));
+
+    // --- Step 4: add the lyrics
+    const savedLines = lyricLineCount(job.lyrics);
+    const s4Done = savedLines > 0 && !dirtyFields.has('jobLyrics');
+    if (s4Done) {
+        fillSummary($('m2Step4Summary'), 4, 'Lyrics saved: ' + savedLines + (savedLines === 1 ? ' line.' : ' lines.'));
+        states[4] = { cls: 'done', label: 'Done' };
+    } else {
+        $('m2Step4Summary').classList.add('hidden');
+        states[4] = { cls: '', label: 'Your turn' };
+    }
+    $('m2Step4Body').classList.toggle('hidden', s4Done && !m2RedoSteps.has(4));
+    $('m2LyricsCount').textContent = lyricLineCount($('jobLyrics').value) + ' lines in the box';
+
+    // --- Step 5: read the timing
+    const ex = job.extractInfo;
+    const extractRunning = !!stage.running && stage.name === 'extract';
+    const extractStageErr = stageErrorFor(job, ['extract']);
+    if (extractRunning) states[5] = { cls: 'current', label: 'Working…' };
+    else if (m2StepErrors.extract || extractStageErr) states[5] = { cls: 'attention', label: 'Needs attention' };
+    else if (stale) states[5] = { cls: 'attention', label: 'Needs a re-run' };
+    else if (ex) states[5] = { cls: 'done', label: 'Done' };
+    else states[5] = { cls: '', label: 'Your turn' };
+    const missing = [];
+    if (!m2.audio) missing.push(['New audio', 'm2Step2']);
+    if (!m2.timing) missing.push(['Timing video', 'm2Step3']);
+    if (!savedLines) missing.push(['Lyrics', 'm2Step4']);
+    const checklist = $('m2Checklist');
+    checklist.innerHTML = '';
+    checklist.appendChild(document.createTextNode('Before it starts it checks: '));
+    const have = [['New audio', !!m2.audio], ['Timing video', !!m2.timing], ['Lyrics', savedLines > 0]];
+    have.forEach(([name, ok], i) => {
+        if (i) checklist.appendChild(document.createTextNode(' · '));
+        const span = document.createElement('span');
+        span.className = ok ? 'ok' : 'miss';
+        span.textContent = name + (ok ? ' ✓' : ' ✗');
+        checklist.appendChild(span);
+    });
+    if (missing.length) {
+        const note = document.createElement('div');
+        note.className = 'miss';
+        note.textContent = 'Missing: ' + missing.map(([name]) => name.toLowerCase()).join(', ') + '. The button stays off until all three are in.';
+        checklist.appendChild(note);
+    }
+    $('m2ExtractBtn').disabled = missing.length > 0 || extractRunning;
+    $('m2Step5Actions').classList.toggle('hidden', !!ex && !extractRunning && !extractStageErr && !stale && !m2RedoSteps.has(5));
+    $('m2RerunRow').classList.toggle('hidden', !ex || extractRunning);
+    const prog = (extractRunning && stage.progress && stage.progress.total) ? stage.progress : null;
+    $('m2Progress').classList.toggle('hidden', !extractRunning);
+    if (extractRunning) {
+        const pct = prog ? Math.min(100, Math.round(100 * prog.done / prog.total)) : 0;
+        $('m2ProgressFill').style.width = pct + '%';
+        let text = 'Reading the words on screen… ' + (prog ? pct + '%' : '');
+        if (stage.startedAt) {
+            const elapsed = Math.max(0, Math.floor((Date.now() - new Date(stage.startedAt).getTime()) / 1000));
+            text += (prog ? ' · ' : '') + Math.floor(elapsed / 60) + ':' + String(elapsed % 60).padStart(2, '0') + ' so far';
+        }
+        $('m2ProgressText').textContent = text;
+    }
+    renderStepError($('m2ExtractError'),
+        m2StepErrors.extract || (extractStageErr ? { headline: 'Reading the timing failed.', raw: extractStageErr } : null));
+    renderExtractInfo(job, stale);
+    const logDetails = $('m2LogDetails');
+    if (stage.log && stage.log.length) {
+        logDetails.classList.remove('hidden');
+        $('m2Log').textContent = stage.log.join('\n');
+    } else {
+        logDetails.classList.add('hidden');
+    }
+
+    // --- Step 6: check it and finish
+    if (job.package) states[6] = { cls: 'done', label: 'Done' };
+    else if (ex && !stale) states[6] = { cls: '', label: 'Your turn' };
+    else states[6] = { cls: '', label: 'Not started' };
+    $('m2EditorBtn').disabled = !ex;
+    $('m2EditorBtn').onclick = () => { location.href = 'editor.html?job=' + encodeURIComponent(job.id); };
+    $('m2TitleCardBtn').classList.toggle('hidden', !ex);
+    $('m2TitleCardBtn').onclick = () => { location.href = 'titlecard.html?job=' + encodeURIComponent(job.id); };
+    $('m2BuildPkgBtn').disabled = !ex || m2BuildBusy;
+    if (job.package && !m2BuildBusy && $('m2PkgStatus').dataset.sig !== (job.package.createdAt || '')) {
+        showStep6Package(job.package);
+    }
+
+    // The first step without a state of its own is the current
+    // one; the rest are simply not started.
+    let currentTaken = false;
+    for (let n = 1; n <= 6; n++) {
+        const st = states[n];
+        if (!st.cls) {
+            if (!currentTaken && st.label === 'Your turn') { st.cls = 'current'; currentTaken = true; }
+            else if (st.label === 'Your turn') st.label = 'Not started';
+        }
+        setStepState($('m2Step' + n), $('m2Step' + n + 'State'), st.cls, st.label);
+    }
+}
+
+function setStepState(stepEl, stateEl, cls, label) {
+    stepEl.classList.remove('done', 'current', 'attention');
+    if (cls) stepEl.classList.add(cls);
+    stateEl.textContent = label;
+}
+
+// Switching the timing to a different video first unlinks the
+// same-source choice: the server's timing download would
+// otherwise just re-link to the audio source.
+async function ensureDifferentTiming() {
+    if (currentJob && currentJob.mode2 && currentJob.mode2.sameSource) {
+        await api('POST', 'api/jobs/' + encodeURIComponent(currentJobId) + '/mode2/same-source', { same: false });
+        m2TimingChoice = 'diff';
     }
 }
 
 async function mode2Upload(slot, fileInput) {
     const file = fileInput.files[0];
     if (!file) return;
-    const form = new FormData();
-    form.append('slot', slot);
-    form.append('file', file);
-    const res = await fetch('api/jobs/' + encodeURIComponent(currentJobId) + '/mode2/upload', { method: 'POST', body: form });
-    if (!res.ok) { const j = await res.json().catch(() => ({})); $('jobNote').textContent = 'Upload failed: ' + (j.error || ('HTTP ' + res.status)); return; }
+    const key = slot === 'audio' ? 'audio' : 'timing';
+    delete m2StepErrors[key];
+    try {
+        if (slot === 'timing') await ensureDifferentTiming();
+        const form = new FormData();
+        form.append('slot', slot);
+        form.append('file', file);
+        const res = await fetch('api/jobs/' + encodeURIComponent(currentJobId) + '/mode2/upload', { method: 'POST', body: form });
+        if (!res.ok) { const j = await res.json().catch(() => ({})); throw new Error(j.error || ('HTTP ' + res.status)); }
+    } catch (e) {
+        setStepError(key, 'That file did not upload.', e.message);
+        return;
+    }
     refreshJob();
 }
 
 $('m2AudioDownloadBtn').onclick = async () => {
-    await api('POST', 'api/jobs/' + encodeURIComponent(currentJobId) + '/mode2/source-url', { slot: 'audio', url: $('m2AudioUrl').value });
+    delete m2StepErrors.audio;
+    try {
+        await api('POST', 'api/jobs/' + encodeURIComponent(currentJobId) + '/mode2/source-url', { slot: 'audio', url: $('m2AudioUrl').value });
+    } catch (e) {
+        setStepError('audio', 'That link did not download. Check the link and try again.', e.message);
+        return;
+    }
     refreshJob();
 };
 $('m2TimingDownloadBtn').onclick = async () => {
-    await api('POST', 'api/jobs/' + encodeURIComponent(currentJobId) + '/mode2/source-url', { slot: 'timing', url: $('m2TimingUrl').value });
+    delete m2StepErrors.timing;
+    try {
+        await ensureDifferentTiming();
+        await api('POST', 'api/jobs/' + encodeURIComponent(currentJobId) + '/mode2/source-url', { slot: 'timing', url: $('m2TimingUrl').value });
+    } catch (e) {
+        setStepError('timing', 'That link did not download. Check the link and try again.', e.message);
+        return;
+    }
     refreshJob();
 };
 $('m2AudioUploadBtn').onclick = () => mode2Upload('audio', $('m2AudioFile'));
 $('m2TimingUploadBtn').onclick = () => mode2Upload('timing', $('m2TimingFile'));
-$('m2SameSource').onchange = async () => {
+$('m2ChoiceSame').onclick = () => {
+    m2TimingChoice = 'same';
+    m2RedoSteps.add(3);
+    if (currentJob) renderMode2(currentJob);
+};
+$('m2ChoiceDiff').onclick = () => {
+    m2TimingChoice = 'diff';
+    m2RedoSteps.add(3);
+    if (currentJob) renderMode2(currentJob);
+};
+$('m2SameBtn').onclick = async () => {
+    delete m2StepErrors.timing;
     try {
-        await api('POST', 'api/jobs/' + encodeURIComponent(currentJobId) + '/mode2/same-source', { same: $('m2SameSource').checked });
+        await api('POST', 'api/jobs/' + encodeURIComponent(currentJobId) + '/mode2/same-source', { same: true });
     } catch (e) {
-        $('jobNote').textContent = 'Error: ' + e.message;
+        setStepError('timing', 'Add the new audio in Step 2 first, then use it for timing.', e.message);
         return;
     }
     refreshJob();
 };
 $('m2ExtractBtn').onclick = async () => {
-    await api('POST', 'api/jobs/' + encodeURIComponent(currentJobId) + '/extract', {});
+    delete m2StepErrors.extract;
+    try {
+        await api('POST', 'api/jobs/' + encodeURIComponent(currentJobId) + '/extract', {});
+    } catch (e) {
+        setStepError('extract', 'Reading the timing did not start.', e.message);
+        return;
+    }
     refreshJob();
 };
+$('m2RerunBtn').onclick = () => {
+    m2RedoSteps.add(5);
+    if (currentJob) renderMode2(currentJob);
+};
+$('m2BuildPkgBtn').onclick = async () => {
+    m2BuildBusy = true;
+    $('m2BuildPkgBtn').disabled = true;
+    $('m2PkgStatus').textContent = 'Rendering and packaging…';
+    try {
+        const pkg = await PkgBuild.buildPackage(currentJobId, api);
+        showStep6Package(pkg);
+        loadJobs();
+    } catch (e) {
+        $('m2PkgStatus').textContent = 'Package failed: ' + e.message;
+    } finally {
+        m2BuildBusy = false;
+        if (currentJob) renderMode2(currentJob);
+    }
+};
+$('jobLyrics').addEventListener('input', () => {
+    $('m2LyricsCount').textContent = lyricLineCount($('jobLyrics').value) + ' lines in the box';
+});
 
 $('jobCloseBtn').onclick = closeJob;
 $('jobDownloadBtn').onclick = async () => {
@@ -344,13 +719,49 @@ $('jobUploadBtn').onclick = async () => {
     if (!res.ok) { const j = await res.json().catch(() => ({})); $('jobNote').textContent = 'Upload failed: ' + (j.error || ('HTTP ' + res.status)); return; }
     refreshJob();
 };
-$('jobSaveLyricsBtn').onclick = async () => {
+// One save for artist / title / lyrics (the single lyrics PUT
+// the page has always made). Mode 1 keeps its bundled button;
+// the Mode 2 wizard splits it into Step 1's "Save and
+// continue" and Step 4's "Save lyrics", same call.
+async function saveJobFields() {
     await api('PUT', 'api/jobs/' + encodeURIComponent(currentJobId) + '/lyrics', {
         artist: $('jobArtist').value, title: $('jobTitle').value, lyrics: $('jobLyrics').value
     });
-    dirtyFields.delete('jobArtist'); dirtyFields.delete('jobTitle'); dirtyFields.delete('jobLyrics');
-    $('jobLyricsNote').textContent = 'Saved.';
-    loadJobs();
+    dirtyFields.delete('jobArtist');
+    dirtyFields.delete('jobTitle');
+    dirtyFields.delete('jobLyrics');
+}
+
+$('jobSaveLyricsBtn').onclick = async () => {
+    try {
+        await saveJobFields();
+        $('jobLyricsNote').textContent = 'Saved.';
+        loadJobs();
+    } catch (e) {
+        $('jobLyricsNote').textContent = e.message;
+    }
+};
+$('m2Step1SaveBtn').onclick = async () => {
+    try {
+        await saveJobFields();
+        $('m2Step1Note').textContent = 'Saved.';
+        m2RedoSteps.delete(1);
+        loadJobs();
+        refreshJob();
+    } catch (e) {
+        $('m2Step1Note').textContent = e.message;
+    }
+};
+$('m2SaveLyricsBtn').onclick = async () => {
+    try {
+        await saveJobFields();
+        $('jobLyricsNote').textContent = 'Saved.';
+        m2RedoSteps.delete(4);
+        loadJobs();
+        refreshJob();
+    } catch (e) {
+        $('jobLyricsNote').textContent = e.message;
+    }
 };
 $('jobFetchLyricsBtn').onclick = async () => {
     $('jobLyricsNote').textContent = 'Looking up…';

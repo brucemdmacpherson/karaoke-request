@@ -25,6 +25,42 @@
     .muted { color: #a1a1aa; font-size: 13px; }
     .error { color: #fca5a5; font-size: 14px; min-height: 18px; }
     .hidden { display: none; }
+    /* Mode 2 wizard (v0.8.13): the Mode 2 panel is six numbered
+       steps. The step wrappers are transparent in Mode 1 (the
+       fields they wrap are the shared ones); the step chrome
+       only appears when the job card carries .mode2. */
+    .m2only { display: none !important; }
+    #jobCard.mode2 .m2only { display: block !important; }
+    #jobCard.mode2 span.m2only, #jobCard.mode2 button.m2only { display: inline-block !important; }
+    #jobCard.mode2 .m1only { display: none !important; }
+    #jobCard.mode2 .m2step { background: #17171f; border: 1px solid #2a2a35; border-radius: 12px; padding: 16px; margin: 14px 0; }
+    .stephead { display: none; }
+    #jobCard.mode2 .stephead { display: flex; align-items: center; gap: 10px; margin-bottom: 6px; }
+    .stepnum { width: 26px; height: 26px; border-radius: 50%; background: #26262e; border: 1px solid #3f3f46; color: #a1a1aa; display: flex; align-items: center; justify-content: center; font-weight: 700; font-size: 14px; flex: none; }
+    .m2step.current .stepnum { background: #7c3aed; border-color: #7c3aed; color: #fff; }
+    .m2step.done .stepnum { background: #16a34a; border-color: #16a34a; color: #fff; }
+    .m2step.attention .stepnum { background: #dc2626; border-color: #dc2626; color: #fff; }
+    .steptitle { font-weight: 700; font-size: 15px; }
+    .stepstate { margin-left: auto; font-size: 13px; font-weight: 600; color: #a1a1aa; }
+    .m2step.done .stepstate { color: #4ade80; }
+    .m2step.current .stepstate { color: #a78bfa; }
+    .m2step.attention .stepstate { color: #fca5a5; }
+    .stepframe { color: #a1a1aa; font-size: 13px; margin: 2px 0 8px; }
+    .stepsummary { background: #101016; border: 1px solid #2a2a35; border-radius: 8px; padding: 9px 12px; font-size: 14px; margin-top: 8px; }
+    .stepsummary .ok { color: #4ade80; font-weight: 700; margin-right: 6px; }
+    .linkbtn { background: none; border: 0; color: #a78bfa; padding: 0; font-size: 13px; font-weight: 600; cursor: pointer; text-decoration: underline; }
+    .steperror { color: #fca5a5; font-size: 14px; margin-top: 8px; }
+    .steperror .raw { display: block; color: #a1a1aa; font-size: 12px; margin-top: 2px; }
+    .choicegrid { display: flex; gap: 10px; flex-wrap: wrap; margin-top: 4px; }
+    .choice { flex: 1; min-width: 240px; text-align: left; background: #101016; border: 2px solid #2e2e3a; border-radius: 10px; padding: 12px 14px; color: #f4f4f5; cursor: pointer; }
+    .choice.sel { border-color: #7c3aed; background: #1d1830; }
+    .choice h4 { margin: 0 0 4px; font-size: 14px; }
+    .choice p { margin: 0; color: #a1a1aa; font-size: 13px; font-weight: 400; }
+    .choice .badge { float: right; background: #7c3aed; color: #fff; border-radius: 10px; padding: 1px 8px; font-size: 11px; font-weight: 700; }
+    .checklist { font-size: 14px; margin: 8px 0; }
+    .checklist .ok { color: #4ade80; }
+    .checklist .miss { color: #fca5a5; }
+    .checklist a { color: #a78bfa; }
 </style>
 </head>
 <body>
@@ -51,7 +87,7 @@
                 <div class="row">
                     <select id="newJobMode" style="width:auto">
                         <option value="1">Mode 1: single source</option>
-                        <option value="2">Mode 2: audio swap / rebrand</option>
+                        <option value="2">Mode 2: put new audio on an existing karaoke video</option>
                     </select>
                     <button id="newJobBtn">New job</button>
                     <button id="logoutBtn" class="secondary">Log out</button>
@@ -64,9 +100,22 @@
                 <b id="jobHeading">Job</b>
                 <button id="jobCloseBtn" class="secondary">Close</button>
             </div>
-            <div class="row" style="margin-top:10px">
-                <div style="flex:1;min-width:180px"><label>Artist</label><input id="jobArtist" type="text"></div>
-                <div style="flex:1;min-width:180px"><label>Title</label><input id="jobTitle" type="text"></div>
+            <div class="m2step" id="m2Step1">
+                <div class="stephead"><span class="stepnum">1</span><span class="steptitle">Name the song</span><span class="stepstate" id="m2Step1State"></span></div>
+                <div id="m2Step1Summary" class="stepsummary hidden"></div>
+                <div id="m2Step1Body">
+                    <div class="row" style="margin-top:10px">
+                        <div style="flex:1;min-width:180px"><label>Artist</label><input id="jobArtist" type="text"></div>
+                        <div style="flex:1;min-width:180px"><label>Song title</label><input id="jobTitle" type="text"></div>
+                    </div>
+                    <div class="m2only" style="margin-top:10px">
+                        <div class="stepframe">Filled in from the video when you get the audio in Step 2. Fix it here if it is wrong.</div>
+                        <div class="row">
+                            <button id="m2Step1SaveBtn">Save and continue</button>
+                            <span id="m2Step1Note" class="muted"></span>
+                        </div>
+                    </div>
+                </div>
             </div>
             <div id="mode1PanelA">
             <label>Source: YouTube link</label>
@@ -80,43 +129,58 @@
                 <button id="jobUploadBtn">Upload</button>
             </div>
             </div>
-            <div id="mode2Panel" class="hidden">
-                <label>Audio source (the audio the package will carry): YouTube link</label>
-                <div class="row">
-                    <input id="m2AudioUrl" type="text" placeholder="https://www.youtube.com/watch?v=..." style="flex:1;min-width:220px">
-                    <button id="m2AudioDownloadBtn">Download</button>
-                </div>
-                <label>…or upload the audio source file</label>
-                <div class="row">
-                    <input id="m2AudioFile" type="file" style="flex:1;min-width:220px">
-                    <button id="m2AudioUploadBtn">Upload</button>
-                </div>
-                <div id="m2AudioStatus" class="muted" style="margin-top:4px"></div>
-                <label>Timing source (the karaoke video whose on-screen lyrics are already synced)</label>
-                <div class="row">
-                    <input id="m2SameSource" type="checkbox" style="width:auto">
-                    <span>Same as the audio source (pure rebrand)</span>
-                </div>
-                <div id="m2TimingFields">
-                    <label>YouTube link</label>
-                    <div class="row">
-                        <input id="m2TimingUrl" type="text" placeholder="https://www.youtube.com/watch?v=..." style="flex:1;min-width:220px">
-                        <button id="m2TimingDownloadBtn">Download</button>
+            <div id="mode2PanelA" class="hidden">
+                <div class="m2step" id="m2Step2">
+                    <div class="stephead"><span class="stepnum">2</span><span class="steptitle">Get the new audio</span><span class="stepstate" id="m2Step2State"></span></div>
+                    <div class="stepframe">This is the singing the finished package will use. Paste a YouTube link or upload a file.</div>
+                    <div id="m2Step2Summary" class="stepsummary hidden"></div>
+                    <div id="m2Step2Body">
+                        <label>Paste a YouTube link</label>
+                        <div class="row">
+                            <input id="m2AudioUrl" type="text" placeholder="https://www.youtube.com/watch?v=..." style="flex:1;min-width:220px">
+                            <button id="m2AudioDownloadBtn">Get the audio</button>
+                        </div>
+                        <label>or use a file you already have</label>
+                        <div class="row">
+                            <input id="m2AudioFile" type="file" style="flex:1;min-width:220px">
+                            <button id="m2AudioUploadBtn">Use this file</button>
+                        </div>
                     </div>
-                    <label>…or upload the timing source video</label>
-                    <div class="row">
-                        <input id="m2TimingFile" type="file" style="flex:1;min-width:220px">
-                        <button id="m2TimingUploadBtn">Upload</button>
+                    <div id="m2AudioPlayer" style="margin-top:8px"></div>
+                    <div id="m2AudioWork" class="muted hidden" style="margin-top:6px">Getting the audio…</div>
+                    <div id="m2AudioError" class="steperror hidden"></div>
+                </div>
+                <div class="m2step" id="m2Step3">
+                    <div class="stephead"><span class="stepnum">3</span><span class="steptitle">Where should the timing come from?</span><span class="stepstate" id="m2Step3State"></span></div>
+                    <div class="stepframe">The timing is read off a karaoke video whose words light up in time with the singing.</div>
+                    <div id="m2Step3Summary" class="stepsummary hidden"></div>
+                    <div id="m2Step3Body">
+                        <div class="choicegrid">
+                            <button type="button" class="choice" id="m2ChoiceSame"><span class="badge">MOST COMMON</span><h4>Same video as the audio</h4><p>Pure rebrand. The link from Step 2 is also the timing video. Nothing more to paste.</p></button>
+                            <button type="button" class="choice" id="m2ChoiceDiff"><h4>A different karaoke video</h4><p>Paste the karaoke version's YouTube link, or upload the video file. Its on-screen words set the timing.</p></button>
+                        </div>
+                        <div id="m2SameActions" class="row hidden" style="margin-top:10px">
+                            <button id="m2SameBtn">Use this video for timing</button>
+                        </div>
+                        <div id="m2TimingFields" class="hidden">
+                            <div id="m2TimingNote" class="stepframe hidden">The timing video is currently set to the same video as the audio. Getting a different video replaces that.</div>
+                            <label>Paste the karaoke video link</label>
+                            <div class="row">
+                                <input id="m2TimingUrl" type="text" placeholder="https://www.youtube.com/watch?v=..." style="flex:1;min-width:220px">
+                                <button id="m2TimingDownloadBtn">Get the video</button>
+                            </div>
+                            <label>or use a file you already have</label>
+                            <div class="row">
+                                <input id="m2TimingFile" type="file" style="flex:1;min-width:220px">
+                                <button id="m2TimingUploadBtn">Use this file</button>
+                            </div>
+                        </div>
                     </div>
+                    <div id="m2TimingWork" class="muted hidden" style="margin-top:6px">Getting the video…</div>
+                    <div id="m2TimingError" class="steperror hidden"></div>
                 </div>
-                <div id="m2TimingStatus" class="muted" style="margin-top:4px"></div>
-                <label>Timing extraction (reads the on-screen lyrics, sweep included; no separation in this mode)</label>
-                <div class="row">
-                    <button id="m2ExtractBtn">Extract timing</button>
-                    <button id="m2EditorBtn" class="secondary">Open sync editor</button>
-                </div>
-                <div id="m2ExtractInfo" style="margin-top:8px"></div>
             </div>
+            <div id="sharedFeedback">
             <div id="jobStage" class="muted" style="margin-top:10px"></div>
             <div id="jobNote" style="margin-top:6px;color:#f59e0b"></div>
             <div id="jobProgress" class="hidden" style="margin-top:8px">
@@ -127,12 +191,60 @@
             </div>
             <pre id="jobLog" class="hidden" style="white-space:pre-wrap;background:#0d0d13;border:1px solid #2a2a35;border-radius:8px;padding:10px;font-size:12px;max-height:200px;overflow:auto"></pre>
             <div id="jobAudio" class="row" style="margin-top:6px"></div>
-            <label>Lyrics (paste or type; a line of dashes is a count-in line, each "-" is one pip)</label>
-            <textarea id="jobLyrics" rows="9" style="width:100%;box-sizing:border-box;padding:9px 10px;border-radius:8px;border:1px solid #2e2e3a;background:#101016;color:#f4f4f5;font-size:14px"></textarea>
-            <div class="row" style="margin-top:8px">
-                <button id="jobSaveLyricsBtn">Save artist / title / lyrics</button>
-                <button id="jobFetchLyricsBtn" class="secondary">Look up lyrics</button>
-                <span id="jobLyricsNote" class="muted"></span>
+            </div>
+            <div class="m2step" id="m2Step4">
+                <div class="stephead"><span class="stepnum">4</span><span class="steptitle">Add the lyrics</span><span class="stepstate" id="m2Step4State"></span></div>
+                <div class="stepframe m2only">Timing only works on known lines, so the words go in here, one line per line of the song. Look them up or type them. They are saved in ALL CAPS.</div>
+                <div id="m2Step4Summary" class="stepsummary hidden"></div>
+                <div id="m2Step4Body">
+                    <label>Lyrics (paste or type; a line of dashes is a count-in, each "-" lights up as one pip)</label>
+                    <textarea id="jobLyrics" rows="9" style="width:100%;box-sizing:border-box;padding:9px 10px;border-radius:8px;border:1px solid #2e2e3a;background:#101016;color:#f4f4f5;font-size:14px"></textarea>
+                    <div class="row" style="margin-top:8px">
+                        <button id="jobSaveLyricsBtn" class="m1only">Save artist / title / lyrics</button>
+                        <button id="m2SaveLyricsBtn" class="m2only">Save lyrics</button>
+                        <button id="jobFetchLyricsBtn" class="secondary">Look up lyrics</button>
+                        <span id="jobLyricsNote" class="muted"></span>
+                        <span id="m2LyricsCount" class="muted m2only"></span>
+                    </div>
+                </div>
+            </div>
+            <div id="mode2PanelB" class="hidden">
+                <div class="m2step" id="m2Step5">
+                    <div class="stephead"><span class="stepnum">5</span><span class="steptitle">Read the timing</span><span class="stepstate" id="m2Step5State"></span></div>
+                    <div class="stepframe">The Creator watches the timing video and notes when each line lights up. Takes a few minutes.</div>
+                    <div id="m2Step5Actions">
+                        <div id="m2Checklist" class="checklist"></div>
+                        <div class="row">
+                            <button id="m2ExtractBtn">Read the timing</button>
+                        </div>
+                    </div>
+                    <div id="m2Progress" class="hidden" style="margin-top:8px">
+                        <div style="background:#101016;border:1px solid #2a2a35;border-radius:8px;height:14px;overflow:hidden">
+                            <div id="m2ProgressFill" style="background:#22c55e;height:100%;width:0%"></div>
+                        </div>
+                        <div id="m2ProgressText" class="muted" style="margin-top:4px"></div>
+                    </div>
+                    <div id="m2ExtractError" class="steperror hidden"></div>
+                    <div id="m2ExtractInfo" style="margin-top:8px"></div>
+                    <div id="m2RerunRow" class="hidden" style="margin-top:6px">
+                        <button type="button" class="linkbtn" id="m2RerunBtn">Read the timing again</button>
+                    </div>
+                    <details id="m2LogDetails" class="hidden" style="margin-top:8px">
+                        <summary class="muted" style="cursor:pointer">Show details</summary>
+                        <pre id="m2Log" style="white-space:pre-wrap;background:#0d0d13;border:1px solid #2a2a35;border-radius:8px;padding:10px;font-size:12px;max-height:200px;overflow:auto"></pre>
+                    </details>
+                </div>
+                <div class="m2step" id="m2Step6">
+                    <div class="stephead"><span class="stepnum">6</span><span class="steptitle">Check it and finish</span><span class="stepstate" id="m2Step6State"></span></div>
+                    <div class="stepframe">Open the sync editor to spot-check the lines it flagged, fix the start offset if the new audio begins at a different point, then set the title card and build the package.</div>
+                    <div class="row" style="margin-top:8px">
+                        <button id="m2EditorBtn">Open the sync editor</button>
+                        <button id="m2TitleCardBtn" class="secondary">Title card</button>
+                        <button id="m2BuildPkgBtn" class="secondary">Build package</button>
+                        <a id="m2PkgDownload" class="hidden" href="#"><button class="secondary" type="button">Download package</button></a>
+                    </div>
+                    <div id="m2PkgStatus" class="muted" style="margin-top:6px"></div>
+                </div>
             </div>
             <div id="mode1PanelB">
             <label>Separation</label>
@@ -167,11 +279,13 @@
         </div>
         <div class="card muted">
             The full creation flow (download or upload, separation, AI sync,
-            the sync editor, Mode 2 audio swaps and rebrands) lives here;
-            title cards land in a later step.
+            the sync editor, Mode 2 audio swaps and rebrands, title cards
+            and packaging) lives here.
         </div>
     </div>
 </main>
+<script src="cdgrender-lib.js"></script>
+<script src="pkgbuild.js"></script>
 <script src="app.js"></script>
 </body>
 </html>
