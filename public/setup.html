@@ -7,6 +7,8 @@
     <!-- v3.8 (M4): Tailwind + QR libraries are vendored locally now (public/vendor/), no CDN loads. -->
     <script src="/vendor/tailwind.js"></script>
     <script src="/vendor/qrcode.min.js"></script>
+    <script src="/player/lib/escapehtml.js"></script>
+    <script src="/player/lib/qrprint.js"></script>
 </head>
 <body class="bg-gray-100 min-h-screen py-8 px-4">
 <div class="max-w-2xl mx-auto">
@@ -245,8 +247,8 @@ function renderVenueStep() {
         list.innerHTML = status.venues.map(v => `
             <div class="flex items-center gap-3 p-3 border border-gray-200 rounded-lg">
                 <div class="w-5 h-5 rounded-full shrink-0" style="background-color: ${v.color}"></div>
-                <span class="font-bold text-gray-800 flex-1">${escapeHtml(v.name)}</span>
-                <span class="text-xs font-bold tracking-widest bg-blue-100 text-blue-800 px-2 py-1 rounded-full">${escapeHtml(v.code || '')}</span>
+                <span class="font-bold text-gray-800 flex-1">${escapeHTML(v.name)}</span>
+                <span class="text-xs font-bold tracking-widest bg-blue-100 text-blue-800 px-2 py-1 rounded-full">${escapeHTML(v.code || '')}</span>
             </div>`).join('');
     } else {
         wrap.classList.add('hidden');
@@ -261,9 +263,10 @@ function pickColor(c) {
         b.classList.toggle('border-transparent', b.dataset.color !== c);
     });
 }
-function escapeHtml(s) {
-    return String(s || '').replace(/[&<>"']/g, m => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[m]));
-}
+// escapeHTML is the shared lib (player/lib/escapehtml.js,
+// loaded in the head): one null-safe copy for every page since
+// the Dec 14, 2026 consolidation. This page used to carry the
+// same shape under the name escapeHtml.
 
 async function createOwner() {
     hideError();
@@ -379,29 +382,14 @@ function currentAccessVenue() {
     const id = sel.value;
     return (status.venues || []).find(v => String(v.id) === String(id)) || (status.venues || [])[0];
 }
-// QR with a 5px white quiet-zone border, baked into the image
-// itself (v3.8). The border is part of the canvas, so it survives
-// download and print. Returns the bordered canvas, or null when
-// the QR library didn't load.
-const QR_BORDER_PX = 5;
+// The bordered QR canvas and the QR print page are the
+// shared lib's (player/lib/qrprint.js, loaded in the
+// head): the setup page and the dashboard each carried
+// a copy until the Dec 14, 2026 consolidation.
 let accessQrCanvas = null; // bordered QR canvas, for Print and Save
-function borderedQrCanvas(url, size) {
-    const tmp = document.createElement('div');
-    new QRCode(tmp, { text: url, width: size, height: size, correctLevel: QRCode.CorrectLevel.M });
-    const src = tmp.querySelector('canvas') || tmp.querySelector('img');
-    if (!src) return null;
-    const c = document.createElement('canvas');
-    c.width = size + QR_BORDER_PX * 2;
-    c.height = size + QR_BORDER_PX * 2;
-    const ctx = c.getContext('2d');
-    ctx.fillStyle = '#ffffff';
-    ctx.fillRect(0, 0, c.width, c.height);
-    ctx.drawImage(src, QR_BORDER_PX, QR_BORDER_PX, size, size);
-    return c;
-}
 function renderAccess() {
     const sel = document.getElementById('accessVenueSelect');
-    sel.innerHTML = (status.venues || []).map(v => `<option value="${v.id}">${escapeHtml(v.name)}</option>`).join('');
+    sel.innerHTML = (status.venues || []).map(v => `<option value="${v.id}">${escapeHTML(v.name)}</option>`).join('');
     const v = currentAccessVenue();
     if (!v) { document.getElementById('accessCode').innerText = ''; document.getElementById('accessLink').innerText = 'No venue yet. Go back and create one.'; return; }
     const url = window.location.origin + '/?code=' + encodeURIComponent(v.code || '');
@@ -411,7 +399,7 @@ function renderAccess() {
     box.innerHTML = '';
     accessQrCanvas = null;
     if (typeof QRCode !== 'undefined') {
-        accessQrCanvas = borderedQrCanvas(url, 220);
+        accessQrCanvas = window.KaraokeQrPrint.borderedQrCanvas(url, 220);
         if (accessQrCanvas) box.appendChild(accessQrCanvas);
         else box.innerHTML = '<p class="text-red-600 text-sm font-semibold">Could not render the QR code.</p>';
     }
@@ -438,10 +426,9 @@ function printAccessQr() {
     const canvas = accessQrCanvas || document.querySelector('#accessQrBox canvas');
     const img = document.querySelector('#accessQrBox img');
     const dataUrl = canvas ? canvas.toDataURL('image/png') : (img ? img.src : '');
-    const w = window.open('', '_blank', 'width=520,height=680');
-    if (!w) return showError('Popup blocked. Allow popups to print.');
-    w.document.write(`<!DOCTYPE html><html><head><title>${escapeHtml(v.name)} - Karaoke QR</title><style>body{font-family:sans-serif;text-align:center;padding:40px}h1{font-size:28px;margin-bottom:4px}.code{font-size:56px;font-weight:bold;letter-spacing:10px;margin:20px 0}p{color:#555}</style></head><body><h1>${escapeHtml(v.name)}</h1><p>Scan to request songs</p>${dataUrl ? `<img src="${dataUrl}" style="width:280px;height:280px">` : ''}<div class="code">${escapeHtml(v.code || '')}</div><p>Or enter the code at ${escapeHtml(window.location.origin)}</p><script>window.onload=function(){window.print()}<\/script></body></html>`);
-    w.document.close();
+    if (!window.KaraokeQrPrint.printQr({ name: v.name, code: v.code || '', siteRoot: window.location.origin, dataUrl }, escapeHTML)) {
+        return showError('Popup blocked. Allow popups to print.');
+    }
 }
 
 // --- Email (v3.1: server SMTP + your notification address) ---

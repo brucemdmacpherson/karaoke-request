@@ -51,16 +51,9 @@ const instAudio = $('instAudio');
 const vocAudio = $('vocAudio');
 let master = instAudio;
 
-async function api(method, path, body) {
-    const res = await fetch(path, {
-        method,
-        headers: body === undefined ? {} : { 'Content-Type': 'application/json' },
-        body: body === undefined ? undefined : JSON.stringify(body)
-    });
-    const json = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(json.error || ('HTTP ' + res.status));
-    return json;
-}
+// api() is the shared helper (public/api.js, loaded before
+// this script): one copy for all three Creator pages since
+// the Dec 14, 2026 consolidation.
 
 function fmt(t) {
     // Plain seconds everywhere in this editor (Bruce, Dec 9,

@@ -139,23 +139,24 @@ test('keyList: the selectable key list carries every major and every minor, Gm i
     }
 });
 
-test('dashboard mirror: admin.html picker tables carry the same minors, Gm included', () => {
+test('dashboard: admin.html loads lib/keyname.js and its picker helpers delegate to it, Gm included', () => {
+    // Dec 14, 2026 consolidation: the dashboard used to carry
+    // copied PICKER_KEY_NAMES / PICKER_KEY_MINOR_NAMES tables
+    // ("keep the two in sync"); it now loads the lib and the
+    // picker helpers delegate, so there is nothing to drift.
     const fs = require('node:fs');
     const path = require('node:path');
     const vm = require('node:vm');
     const html = fs.readFileSync(path.join(__dirname, '..', 'public', 'admin.html'), 'utf8');
-    const grab = (name) => {
-        const m = html.match(new RegExp('const ' + name + ' = \\{[^}]*\\};'));
-        assert.ok(m, name + ' present in admin.html');
-        return m[0];
-    };
+    assert.ok(html.includes('/player/lib/keyname.js'), 'admin.html loads lib/keyname.js');
+    assert.ok(!html.includes('PICKER_KEY_NAMES'), 'the copied tables are gone');
     const fn = html.match(/function pickerKeyName\(value, mode\) \{[\s\S]*?\n        \}/);
     assert.ok(fn, 'pickerKeyName(value, mode) present in admin.html');
     const listFn = html.match(/function pickerKeyList\(\) \{[\s\S]*?\n        \}/);
     assert.ok(listFn, 'pickerKeyList() present in admin.html');
-    const sandbox = {};
+    const sandbox = { window: { KaraokeKeyName: KeyName } };
     vm.createContext(sandbox);
-    vm.runInContext([grab('PICKER_KEY_NAMES'), grab('PICKER_KEY_MINOR_NAMES'), fn[0], listFn[0],
+    vm.runInContext([fn[0], listFn[0],
         'this.__name = pickerKeyName; this.__list = pickerKeyList;'].join('\n'), sandbox);
     assert.strictEqual(sandbox.__name(11, 'minor'), 'Gm');
     assert.strictEqual(sandbox.__name(11), 'G');

@@ -49,8 +49,12 @@ test('the extraction progress bar is wired to the stage progress', () => {
     assert.ok(html.includes('id="jobProgressFill"'), 'progress fill exists in the page');
     assert.ok(html.includes('id="jobProgressText"'), 'progress label exists in the page');
     assert.ok(APP.includes("stage.running && stage.progress && stage.progress.total && (stage.name === 'extract' || stage.name === 'align')"), 'the bar shows for a running stage with progress (extract or align)');
-    assert.ok(APP.includes("$('jobProgressFill').style.width = pct + '%'"), 'the fill width is set from the percent');
-    assert.ok(APP.includes("$('jobProgressText').textContent"), 'the label is set from done/total');
+    // Dec 14, 2026 consolidation: both bars on the page render
+    // through the one renderProgress helper; the fill/label
+    // writes live there, keyed by element prefix.
+    assert.ok(APP.includes("renderProgress('job', !!prog, pct,"), 'the stage bar renders through the shared helper');
+    assert.ok(APP.includes("$(prefix + 'ProgressFill').style.width = pct + '%'"), 'the helper sets the fill width from the percent');
+    assert.ok(APP.includes("$(prefix + 'ProgressText').textContent = text"), 'the helper sets the label');
     assert.ok(APP.includes("'Reading the words on screen… ' + pct + '%'"), 'the extraction label speaks in percent (v0.8.13 wizard wording)');
     assert.ok(!APP.includes("'Extracting: frame '"), 'the frame-count wording is gone from the progress label');
     assert.ok(APP.includes("'Aligning: chunk ' + prog.done + ' of ' + prog.total"), 'the alignment label names its chunk unit');

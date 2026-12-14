@@ -1,6 +1,6 @@
 // Sync Editor model layer (Creator rebuild step 5).
 //
-// Pure, dependency-free logic for the editor that corrects a
+// Pure logic for the editor that corrects a
 // job's draft word timings (the lib/creator.js word model:
 // lines of words { text, start, end }, enhanced LRC as its file
 // form). Everything the editor page does to a session lives
@@ -8,7 +8,11 @@
 // page (public/editor.js, which loads this file as a browser
 // script) and the tests drive exactly the same code. UMD, like
 // lib/creator.js: the service requires it, the browser takes
-// root.CreatorEditor.
+// root.CreatorEditor. Its one shared helper, roundCentis, is
+// lib/creator.js's own — the two modules each carried a copy
+// until the Dec 14, 2026 consolidation, so the factory takes
+// the Creator module as its dependency (the editor page loads
+// creator-lib.js before editor-lib.js).
 //
 // What lives here: session normalization, shift-all, per-line
 // edits (split / set start / edit text / reset / delete / add),
@@ -19,12 +23,12 @@
 // windows and marker times, waveform peak reduction, and the
 // block list the waveform + minimap draw.
 (function (root, factory) {
-    if (typeof module !== 'undefined' && module.exports) module.exports = factory();
-    else root.CreatorEditor = factory();
-})(typeof self !== 'undefined' ? self : this, function () {
+    if (typeof module !== 'undefined' && module.exports) module.exports = factory(require('./creator.js'));
+    else root.CreatorEditor = factory(root.Creator);
+})(typeof self !== 'undefined' ? self : this, function (Creator) {
     'use strict';
 
-    function roundCentis(t) { return Math.round((Number(t) || 0) * 100) / 100; }
+    var roundCentis = Creator.roundCentis;
 
     function cloneSession(session) {
         return JSON.parse(JSON.stringify(session || { lines: [] }));

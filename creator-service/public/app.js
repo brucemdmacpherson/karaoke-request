@@ -5,15 +5,27 @@
 
 const $ = (id) => document.getElementById(id);
 
-async function api(method, path, body) {
-    const res = await fetch(path, {
-        method,
-        headers: body === undefined ? {} : { 'Content-Type': 'application/json' },
-        body: body === undefined ? undefined : JSON.stringify(body)
-    });
-    const json = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(json.error || ('HTTP ' + res.status));
-    return json;
+// api() is the shared helper (public/api.js, loaded before
+// this script): one copy for all three Creator pages since
+// the Dec 14, 2026 consolidation.
+
+// One progress-bar renderer for this page's two bars (the
+// shared stage bar, element prefix 'job', and the Mode 2
+// Step 5 bar, prefix 'm2'): show or hide the wrap, set the
+// fill width and the label. The callers compute the label,
+// because the stages speak differently — alignment counts
+// the aligner's chunks, extraction reports a percentage
+// (plus elapsed time in Step 5). The two bars used to be
+// rendered by two hand copies of this logic.
+function progressPct(progress) {
+    if (!progress || !progress.total) return 0;
+    return Math.min(100, Math.round(100 * progress.done / progress.total));
+}
+function renderProgress(prefix, show, pct, text) {
+    $(prefix + 'Progress').classList.toggle('hidden', !show);
+    if (!show) return;
+    $(prefix + 'ProgressFill').style.width = pct + '%';
+    $(prefix + 'ProgressText').textContent = text;
 }
 
 function showLogin() {
@@ -194,20 +206,18 @@ async function refreshJob() {
         ? 'Stage: ' + stage.name + (stage.running ? ' — running…' : stage.error ? ' — failed: ' + stage.error : ' — done')
         : '';
     const prog = (stage.running && stage.progress && stage.progress.total && (stage.name === 'extract' || stage.name === 'align')) ? stage.progress : null;
-    $('jobProgress').classList.toggle('hidden', !prog);
-    if (prog) {
-        const pct = Math.min(100, Math.round(100 * prog.done / prog.total));
-        $('jobProgressFill').style.width = pct + '%';
-        // The label names the stage's own unit: alignment
-        // counts the aligner's chunks (the runner aligns the
-        // song chunk by chunk and reports each finished chunk —
-        // see align_runner.py); extraction speaks in percent
-        // (v0.8.13 — the frame count is an OCR sampling unit,
-        // it stays in the stage log).
-        $('jobProgressText').textContent = stage.name === 'align'
+    const pct = progressPct(prog);
+    // The label names the stage's own unit: alignment
+    // counts the aligner's chunks (the runner aligns the
+    // song chunk by chunk and reports each finished chunk —
+    // see align_runner.py); extraction speaks in percent
+    // (v0.8.13 — the frame count is an OCR sampling unit,
+    // it stays in the stage log).
+    renderProgress('job', !!prog, pct, prog
+        ? (stage.name === 'align'
             ? 'Aligning: chunk ' + prog.done + ' of ' + prog.total + ' (' + pct + '%)'
-            : 'Reading the words on screen… ' + pct + '%';
-    }
+            : 'Reading the words on screen… ' + pct + '%')
+        : '');
     const log = $('jobLog');
     if (stage.log && stage.log.length) {
         log.classList.remove('hidden');
@@ -546,17 +556,16 @@ function renderMode2(job) {
     $('m2Step5Actions').classList.toggle('hidden', !!ex && !extractRunning && !extractStageErr && !stale && !m2RedoSteps.has(5));
     $('m2RerunRow').classList.toggle('hidden', !ex || extractRunning);
     const prog = (extractRunning && stage.progress && stage.progress.total) ? stage.progress : null;
-    $('m2Progress').classList.toggle('hidden', !extractRunning);
+    const pct = progressPct(prog);
+    let progressText = '';
     if (extractRunning) {
-        const pct = prog ? Math.min(100, Math.round(100 * prog.done / prog.total)) : 0;
-        $('m2ProgressFill').style.width = pct + '%';
-        let text = 'Reading the words on screen… ' + (prog ? pct + '%' : '');
+        progressText = 'Reading the words on screen… ' + (prog ? pct + '%' : '');
         if (stage.startedAt) {
             const elapsed = Math.max(0, Math.floor((Date.now() - new Date(stage.startedAt).getTime()) / 1000));
-            text += (prog ? ' · ' : '') + Math.floor(elapsed / 60) + ':' + String(elapsed % 60).padStart(2, '0') + ' so far';
+            progressText += (prog ? ' · ' : '') + Math.floor(elapsed / 60) + ':' + String(elapsed % 60).padStart(2, '0') + ' so far';
         }
-        $('m2ProgressText').textContent = text;
     }
+    renderProgress('m2', extractRunning, pct, progressText);
     renderStepError($('m2ExtractError'),
         m2StepErrors.extract || (extractStageErr ? { headline: 'Reading the timing failed.', raw: extractStageErr } : null));
     renderExtractInfo(job, stale);
