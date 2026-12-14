@@ -27,6 +27,7 @@ const { parseMultipart } = require('./lib/multipart.js');
 const Creator = require('./lib/creator.js');
 const Editor = require('./lib/editor.js');
 const { Packager } = require('./lib/package.js');
+const { atomicWriteJson } = require('./lib/atomic.js');
 const { spawn } = require('node:child_process');
 const stream = require('node:stream');
 
@@ -312,11 +313,9 @@ function createCreatorServer(config) {
             peaks: Editor.peaksFromSamples(samples, 2000)
         };
         try {
-            // Atomic publish (tmp + rename): a reader must
-            // never see a half-written cache file.
-            const tmp = cachePath + '.tmp-' + crypto.randomBytes(4).toString('hex');
-            fs.writeFileSync(tmp, JSON.stringify(result));
-            fs.renameSync(tmp, cachePath);
+            // Atomic publish (the service's one, lib/atomic.js):
+            // a reader must never see a half-written cache file.
+            atomicWriteJson(cachePath, result);
         } catch (e) { /* cache is a nicety */ }
         return result;
     }
@@ -379,6 +378,11 @@ function createCreatorServer(config) {
             }
             if (p === '/api.js') {
                 const js = fs.readFileSync(path.join(SERVICE_DIR, 'public', 'api.js'), 'utf8');
+                res.writeHead(200, { 'Content-Type': 'text/javascript; charset=utf-8' });
+                return res.end(js);
+            }
+            if (p === '/timefmt.js') {
+                const js = fs.readFileSync(path.join(SERVICE_DIR, 'public', 'timefmt.js'), 'utf8');
                 res.writeHead(200, { 'Content-Type': 'text/javascript; charset=utf-8' });
                 return res.end(js);
             }

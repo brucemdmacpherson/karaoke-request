@@ -8,6 +8,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
+const { atomicWriteJson } = require('./atomic.js');
 
 function newJobId() {
     return 'cj-' + Date.now().toString(36) + '-' + crypto.randomBytes(3).toString('hex');
@@ -44,10 +45,10 @@ class JobStore {
         // Unique temp name per save (v0.8.12, review 2.4): a
         // fixed job.json.tmp let two concurrent saves of the
         // same job race on one temp file (one rename could
-        // publish the other's half-written content).
-        const tmp = file + '.tmp-' + process.pid + '-' + crypto.randomBytes(4).toString('hex');
-        fs.writeFileSync(tmp, JSON.stringify(job, null, 2));
-        fs.renameSync(tmp, file);
+        // publish the other's half-written content). The
+        // write itself is the service's one atomic publish
+        // (lib/atomic.js, Dec 14, 2026 consolidation).
+        atomicWriteJson(file, job, true);
         return job;
     }
 

@@ -18,10 +18,17 @@
 'use strict';
 const fs = require('node:fs');
 const path = require('node:path');
-const { spawn } = require('node:child_process');
 const Creator = require('./creator.js');
 const Editor = require('./editor.js');
 const CdgRender = require('./cdgrender.js');
+// Process spawning is the pipeline's spawnCapture (Dec 14,
+// 2026 consolidation, Phase 2): this module used to carry a
+// stripped copy with NO timeout, so a hung ffmpeg in a
+// package build was never killed; the pipeline version
+// times out (30 min by default), caps the captured output
+// and reports the tail on failure.
+const { spawnCapture } = require('./pipeline.js');
+const { atomicWriteJson } = require('./atomic.js');
 
 const DEFAULT_CARD = {
     title: '', artist: '', extraLine: '',
@@ -67,18 +74,6 @@ function firstTimedStart(session) {
     return first;
 }
 
-function spawnCapture(bin, argv) {
-    return new Promise((resolve, reject) => {
-        const child = spawn(bin, argv, { windowsHide: true });
-        let stderr = '';
-        child.stderr.on('data', (c) => { stderr = (stderr + c.toString()).slice(-2000); });
-        child.on('error', reject);
-        child.on('close', (code) => {
-            if (code === 0) resolve();
-            else reject(new Error(bin + ' exited with code ' + code + (stderr ? ': ' + stderr.trim().split('\n').pop() : '')));
-        });
-    });
-}
 
 class Packager {
     constructor({ store, dataDir, bridge, venueId, ffmpegBin, ffmpegRunner }) {
@@ -98,10 +93,10 @@ class Packager {
     }
 
     saveSettings() {
-        fs.mkdirSync(path.dirname(this.settingsPath), { recursive: true });
-        const tmp = this.settingsPath + '.tmp';
-        fs.writeFileSync(tmp, JSON.stringify(this.settings, null, 2));
-        fs.renameSync(tmp, this.settingsPath);
+        // The service's one atomic publish (lib/atomic.js):
+        // a unique temp name, not the fixed '.tmp' this used
+        // to race on.
+        atomicWriteJson(this.settingsPath, this.settings, true);
     }
 
     getPreset() {

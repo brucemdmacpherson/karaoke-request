@@ -285,10 +285,15 @@ const m2StepErrors = {};     // step key -> { headline, raw }
 const m2SummarySigs = {};    // step key -> last summary text rendered
 let m2BuildBusy = false;
 
+// The shared formatter (public/timefmt.js, the Creator-side
+// equivalent of the player's lib/timefmt.js; Dec 14, 2026
+// consolidation). This copy used to round where every other
+// surface floors, so the same duration could read a second
+// higher here; it now floors like the rest. The '' for a
+// missing duration stays (callers render it as no duration).
 function fmtDuration(sec) {
     if (!sec || !isFinite(sec)) return '';
-    const s = Math.round(sec);
-    return Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0');
+    return window.KaraokeTimefmt.formatTime(sec);
 }
 
 function lyricLineCount(text) {
@@ -577,7 +582,7 @@ function renderMode2(job) {
         progressText = 'Reading the words on screen… ' + (prog ? pct + '%' : '');
         if (stage.startedAt) {
             const elapsed = Math.max(0, Math.floor((Date.now() - new Date(stage.startedAt).getTime()) / 1000));
-            progressText += (prog ? ' · ' : '') + Math.floor(elapsed / 60) + ':' + String(elapsed % 60).padStart(2, '0') + ' so far';
+            progressText += (prog ? ' · ' : '') + window.KaraokeTimefmt.formatTime(elapsed) + ' so far';
         }
     }
     renderProgress('m2', extractRunning, pct, progressText);

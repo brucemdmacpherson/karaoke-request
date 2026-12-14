@@ -28,7 +28,6 @@
 // ============================================================
 const express = require('express');
 const multer = require('multer');
-const csv = require('csv-parser');
 const stream = require('stream');
 const path = require('path');
 const fs = require('fs');
@@ -53,6 +52,20 @@ const UpdateCheck = require('./public/player/lib/updatecheck.js');
 // update-status.json file the host-side scripts/auto-update.sh
 // reads (session activity counting, payload shape, atomic write).
 const UpdateStatus = require('./public/player/lib/updatestatus.js');
+// The one text fold (Dec 14, 2026 consolidation, Phase 2):
+// server, picker, songbook and local search all fold through
+// KaraokeFold.foldText (public/player/lib/fold.js), so the
+// copies that used to live in this file (normalizeText below
+// and the library-import foldText) cannot drift again.
+const KaraokeFold = require('./public/player/lib/fold.js');
+// Pitch / singer-count parsing and clamping (lib/pitch.js):
+// the ranges were agreed everywhere (-5..+5, 1..4) but the
+// parsing was open-coded at ~17 sites in this file and had
+// drifted (some kept a numeric pitch as-is, others ran it
+// through parseInt). The rule lives in KaraokePitch now.
+const KaraokePitch = require('./public/player/lib/pitch.js');
+const KaraokeLevenshtein = require('./public/player/lib/levenshtein.js');
+const KaraokeCsvRows = require('./public/player/lib/csvrows.js');
 
 const app = express();
 const port = Number(process.env.KARAOKE_PORT || 12345);
@@ -193,7 +206,12 @@ function backupDataFile(file, force) {
 function saveJson(file, data) {
     // v3.8 (M3): back up the current file before overwriting it.
     backupDataFile(file, false);
-    const tmp = file + '.tmp';
+    // Unique temp name per save (Dec 14, 2026 consolidation,
+    // Phase 2, aligning on the Creator jobs store's pattern):
+    // a fixed file + '.tmp' let two saves of the same file
+    // race on one temp name. The publish stays tmp + rename,
+    // so a reader never sees a half-written file.
+    const tmp = file + '.tmp-' + process.pid + '-' + crypto.randomBytes(4).toString('hex');
     fs.mkdirSync(path.dirname(file), { recursive: true });
     fs.writeFileSync(tmp, JSON.stringify(data));
     fs.renameSync(tmp, file);
@@ -1120,16 +1138,16 @@ app.use(express.static(path.join(__dirname, 'public'), {
 }));
 
 // --- SHARED HELPERS ---
-const normalizeText = (text) => {
-    if (!text) return "";
-    // Dec 7, 2026: accents fold away (NFD + strip combining
-    // marks), the way foldText already did for history. Singer
-    // search over the songbook used to run through the player
-    // catalog's accent-insensitive text; with the songbook
-    // unified into this store, the same queries ("celine" for
-    // "Céline") must keep matching here.
-    return text.normalize('NFD').replace(/[\u0300-\u036f]/g, "").toLowerCase().replace(/[.,/#!$%^&*;:{}=\-_`~()'"\\]/g, "").trim();
-};
+// Dec 7, 2026: accents fold away (NFD + strip combining
+// marks), the way foldText already did for history. Singer
+// search over the songbook used to run through the player
+// catalog's accent-insensitive text; with the songbook
+// unified into this store, the same queries ("celine" for
+// "Céline") must keep matching here. The implementation is
+// the shared fold (lib/fold.js) since the Dec 14, 2026
+// consolidation; this name stays for the singer-search
+// call sites.
+const normalizeText = KaraokeFold.foldText;
 // Singer identity and the rotation rules live in the player's
 // queue module (public/player/lib/queue.js), the single owner
 // since the Dec 14, 2026 consolidation: this server used to keep
@@ -1268,7 +1286,7 @@ function recordAttachedHistory(h, ev, venue) {
         artist: String(ev.artist || '').slice(0, 200),
         title: String(ev.title || '').slice(0, 200),
         pitch: ev.pitch || '0',
-        singers: Math.max(1, Math.min(4, parseInt(ev.singers, 10) || 1)),
+        singers: KaraokePitch.clampSingers(ev.singers),
         venueId: venue.id,
         venueName: venue.name,
         sungAt: new Date().toISOString(),
@@ -2788,14 +2806,14 @@ function cleanPlayerQueue(list) {
         // must not drop it; see the player-sync handler). A
         // sync that DOES carry the row is the player having
         // adopted it, so the flag clears there.
-        singers: Math.max(1, Math.min(4, parseInt(q.singers, 10) || 1)),
+        singers: KaraokePitch.clampSingers(q.singers),
         ...(q.note ? { note: String(q.note).slice(0, 200) } : {}),
         ...(q.attachError ? { attachError: String(q.attachError).slice(0, 600) } : {}),
         ...(q.directInsert ? { directInsert: true } : {}),
         ...(q.addedAt ? { addedAt: String(q.addedAt).slice(0, 100) } : {}),
         // v3.9.17: the per-song pitch, so the dashboard mirror
         // shows it (the player sets it when a request is added).
-        pitch: (q.pitch === undefined || q.pitch === null) ? 0 : (isNaN(parseInt(q.pitch, 10)) ? 0 : Math.max(-5, Math.min(5, parseInt(q.pitch, 10))))
+        pitch: KaraokePitch.clampPitch(q.pitch)
     }));
 }
 function cleanPlayerSung(list) {
@@ -2806,7 +2824,6 @@ function cleanPlayerSung(list) {
             // v3.9.11: the file the song was sung from (filePath)
             // and the singer's pitch travel with the sung entry,
             // so the sync can record them into singer history.
-            const pitchNum = (typeof x.pitch === 'number' && !isNaN(x.pitch)) ? x.pitch : parseInt(x.pitch, 10);
             return {
                 queueId: String(x.queueId ?? '').slice(0, 100),
                 trackId: (x.trackId === undefined || x.trackId === null) ? null : String(x.trackId).slice(0, 100),
@@ -2818,7 +2835,7 @@ function cleanPlayerSung(list) {
                 // derive them from the name either.
                 initials: String(x.initials || '').slice(0, 20),
                 filePath: (x.filePath === undefined || x.filePath === null) ? '' : String(x.filePath).slice(0, 500),
-                pitch: !isNaN(pitchNum) ? Math.max(-5, Math.min(5, pitchNum)) : null,
+                pitch: KaraokePitch.clampPitch(x.pitch, null),
                 // v3.9.38: the time the player marked it sung,
                 // so the dashboard's Sung Tonight list can show
                 // it (and the merge in /api/sung below can sort
@@ -3026,8 +3043,8 @@ app.post('/api/admin/venues/:id/player-sync', requireAdmin, (req, res) => {
         }
     }
     state.nowPlaying = (body.nowPlaying === null || body.nowPlaying === undefined) ? null : String(body.nowPlaying).slice(0, 100);
-    const pitch = parseInt(body.pitch);
-    if (!isNaN(pitch)) state.pitch = Math.max(-5, Math.min(5, pitch));
+    const pitch = KaraokePitch.pitchNum(body.pitch);
+    if (!isNaN(pitch)) state.pitch = KaraokePitch.clampPitch(pitch);
     const rot = parseInt(body.currentRotation);
     // While a rotation-next (which advanced it) or a
     // queue-clear (which reset it to 1) is still un-acked, the
@@ -4363,9 +4380,8 @@ function directInsertPlayerQueue(h, venue, item) {
         title: track ? String(track.title || item.title) : item.title,
         kind: track ? String(track.kind || '') : ''
     }, String(item.name || ''), String(item.initials || '').slice(0, 20));
-    const pitchNum = parseInt(item.pitch, 10);
-    added.pitch = isNaN(pitchNum) ? 0 : Math.max(-5, Math.min(5, pitchNum));
-    added.singers = Math.max(1, Math.min(4, parseInt(item.singers, 10) || 1));
+    added.pitch = KaraokePitch.clampPitch(item.pitch);
+    added.singers = KaraokePitch.clampSingers(item.singers);
     added.directInsert = true;
     if (item.note) added.note = String(item.note).slice(0, 200);
     if (!attach.trackId && attach.attachFailure) {
@@ -4410,7 +4426,7 @@ function insertLocalQueue(h, venue, item) {
         id: st.queueIdCounter++,
         name: item.name,
         initials: item.initials,
-        singers: Math.max(1, Math.min(4, parseInt(item.singers, 10) || 1)),
+        singers: KaraokePitch.clampSingers(item.singers),
         pitch: String(item.pitch || '0'),
         artist: track ? String(track.artist || item.artist) : item.artist,
         title: track ? String(track.title || item.title) : item.title,
@@ -4515,7 +4531,7 @@ app.post('/api/admin/venues/:id/player-command', requireAdmin, (req, res) => {
     }
     const command = { id: 'cmd-' + Date.now().toString(36) + crypto.randomBytes(4).toString('hex'), type };
     if (type === 'set-pitch') {
-        command.semitones = Math.max(-5, Math.min(5, parseInt(body.semitones) || 0));
+        command.semitones = KaraokePitch.clampPitch(body.semitones);
     } else if (type === 'pause-singer') {
         const queueId = String(body.queueId || '').trim().slice(0, 100);
         if (!queueId || typeof body.paused !== 'boolean') {
@@ -4661,7 +4677,6 @@ app.post('/api/admin/venues/:id/player-command', requireAdmin, (req, res) => {
         const singer = String(body.singer || '').trim().slice(0, 60);
         const artist = String(body.artist || '').trim().slice(0, 200);
         const title = String(body.title || '').trim().slice(0, 200);
-        const pitchNum = parseInt(body.pitch, 10);
         if (!queueId || !singer || !artist || !title) {
             return res.status(400).json({ error: 'queue-edit needs a queueId, a singer, an artist, and a title.' });
         }
@@ -4669,7 +4684,7 @@ app.post('/api/admin/venues/:id/player-command', requireAdmin, (req, res) => {
         command.singer = singer;
         command.artist = artist;
         command.title = title;
-        command.pitch = !isNaN(pitchNum) ? Math.max(-5, Math.min(5, pitchNum)) : 0;
+        command.pitch = KaraokePitch.clampPitch(body.pitch);
     } else if (type === 'queue-clear') {
         // Clear the whole player queue (the dashboard's Clear
         // Rotation button, v3.9.17 queue mirror). The inbox is
@@ -5042,8 +5057,7 @@ app.post('/api/admin/venues/:id/player-history', requireAdmin, (req, res) => {
             ps.deletedQueueIds = ps.deletedQueueIds.filter(d => !(d && String(d.queueId) === queueId));
             savePlayerState(ps);
         }
-        const pitchNum = (typeof body.pitch === 'number' && !isNaN(body.pitch)) ? body.pitch : parseInt(body.pitch, 10);
-        const clamped = !isNaN(pitchNum) ? Math.max(-5, Math.min(5, pitchNum)) : 0;
+        const clamped = KaraokePitch.clampPitch(body.pitch);
         const entry = recordAttachedHistory(h, {
             queueId,
             type,
@@ -5070,8 +5084,7 @@ app.post('/api/admin/venues/:id/player-history', requireAdmin, (req, res) => {
         if (manualDeleteTombstones(ps).some(d => String(d.queueId) === queueId)) {
             return res.json({ success: true, recorded: false });
         }
-        const pitchNum = (typeof body.pitch === 'number' && !isNaN(body.pitch)) ? body.pitch : parseInt(body.pitch, 10);
-        const clamped = !isNaN(pitchNum) ? Math.max(-5, Math.min(5, pitchNum)) : 0;
+        const clamped = KaraokePitch.clampPitch(body.pitch);
         const entry = recordPerformance(h, {
             queueId,
             name: body.name,
@@ -5590,8 +5603,8 @@ app.post('/api/request', publicLimiter, (req, res) => {
     if (mine.some(isDup) || playerMine.some(isDup)) {
         return res.status(400).json({ error: "You already have that song in the queue." });
     }
-    const singerCount = Math.min(4, Math.max(1, parseInt(singers) || 1));
-    const pitchVal = Math.min(5, Math.max(-5, parseInt(pitch) || 0));
+    const singerCount = KaraokePitch.clampSingers(singers);
+    const pitchVal = KaraokePitch.clampPitch(pitch);
     const pitchStr = pitchVal > 0 ? `+${pitchVal}` : `${pitchVal}`;
     // v3.7: the singer page sends trackId when the song came from
     // a player catalog result; it is the first candidate in the
@@ -5887,8 +5900,8 @@ app.post('/api/queue/add-from-history', requireAdmin, (req, res) => {
     const cleanInitials = String(initials).trim().slice(0, 3).toUpperCase();
     const cleanArtist = String(artist).trim().slice(0, 120);
     const cleanTitle = String(title).trim().slice(0, 120);
-    const cleanPitch = Math.max(-5, Math.min(5, parseInt(pitch) || 0));
-    const cleanSingers = Math.max(1, Math.min(4, parseInt(singers) || 1));
+    const cleanPitch = KaraokePitch.clampPitch(pitch);
+    const cleanSingers = KaraokePitch.clampSingers(singers);
     const cleanTrackId = (trackId === undefined || trackId === null || String(trackId) === '')
         ? null : String(trackId).slice(0, 100);
 
@@ -5991,7 +6004,7 @@ app.post('/api/queue/:id/send-to-player', requireAdmin, (req, res) => {
         ? null : String(body.trackId).slice(0, 100);
     const result = directInsertPlayerQueue(h, venue, {
         name: item.name, initials: item.initials,
-        singers: Math.max(1, Math.min(4, parseInt(item.singers) || 1)),
+        singers: KaraokePitch.clampSingers(item.singers),
         pitch: String(item.pitch || '0'),
         artist: item.artist, title: item.title,
         trackId: explicitTrackId || item.trackId || null
@@ -6106,10 +6119,10 @@ app.post('/api/queue/:id/edit', requireAdmin, (req, res) => {
     if (initials !== undefined) item.initials = String(initials).trim().slice(0, 3).toUpperCase();
     if (artist !== undefined) item.artist = String(artist).trim().slice(0, 120);
     if (title !== undefined) item.title = String(title).trim().slice(0, 120);
-    if (singers !== undefined) item.singers = Math.max(1, Math.min(4, parseInt(singers) || 1));
+    if (singers !== undefined) item.singers = KaraokePitch.clampSingers(singers);
     if (pitch !== undefined) {
         // Same -5..+5 range and "+2"/"0" format as /api/request.
-        const p = Math.max(-5, Math.min(5, parseInt(pitch) || 0));
+        const p = KaraokePitch.clampPitch(pitch);
         item.pitch = p > 0 ? `+${p}` : `${p}`;
     }
     saveHost(h.accountId);
@@ -6600,33 +6613,38 @@ app.get('/api/songs/export', requireAdmin, requireOwner, (req, res) => {
 // never leaves the request hanging: every stream error and the
 // over-limit case both reach the callback exactly once.
 function parseSongsCsv(buffer, maxRows, cb) {
-    const rows = [];
+    // Row splitting is the shared CSV parser (lib/csvrows.js,
+    // Dec 14, 2026 consolidation, Phase 2); the policy that
+    // used to ride the csv-parser stream lives here unchanged:
+    // keep a row when both fields are present and the artist
+    // is not the literal header, trim and cap each field at
+    // 200 chars, and fail with the split-the-file message once
+    // the accepted rows pass the cap. The callback fires
+    // exactly once.
     let done = false;
     const finish = (err, result) => {
         if (done) return;
         done = true;
         cb(err, result);
     };
-    const src = new stream.PassThrough();
-    src.end(buffer);
-    const parser = csv(['artist', 'title']);
-    src.on('error', (err) => finish(err));
-    parser.on('error', (err) => finish(err));
-    parser.on('data', (data) => {
-        if (done) return;
-        if (data.artist && data.title && String(data.artist).toLowerCase() !== 'artist') {
+    let rawRows;
+    try { rawRows = KaraokeCsvRows.parseCsvRows(buffer.toString('utf8')); }
+    catch (e) { return finish(e); }
+    const rows = [];
+    for (const row of rawRows) {
+        const artistRaw = row && row.length > 0 ? String(row[0]) : '';
+        const titleRaw = row && row.length > 1 ? String(row[1]) : '';
+        if (artistRaw && titleRaw && artistRaw.toLowerCase() !== 'artist') {
             rows.push({
-                artist: String(data.artist).trim().slice(0, 200),
-                title: String(data.title).trim().slice(0, 200)
+                artist: artistRaw.trim().slice(0, 200),
+                title: titleRaw.trim().slice(0, 200)
             });
         }
         if (rows.length > maxRows) {
-            src.destroy();
-            finish(new Error(`File has more than ${maxRows.toLocaleString()} songs. Split it into smaller files.`));
+            return finish(new Error(`File has more than ${maxRows.toLocaleString()} songs. Split it into smaller files.`));
         }
-    });
-    parser.on('end', () => finish(null, rows));
-    src.pipe(parser);
+    }
+    finish(null, rows);
 }
 
 app.post('/api/upload', requireAdmin, requireOwner, uploadCSV.single('file'), (req, res) => {
@@ -6654,10 +6672,9 @@ app.post('/api/upload', requireAdmin, requireOwner, uploadCSV.single('file'), (r
 // the three cases that actually show up in monthly updates:
 // same title by a different artist, same artist with a near-identical
 // title (typo or version), and swapped artist/title.
-function foldText(t) {
-    return (t || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase()
-        .replace(/[.,/#!$%^&*;:{}=\-_`~()'"\\]/g, '').trim();
-}
+// The shared fold itself (lib/fold.js); the name stays for
+// the library-import call sites below.
+const foldText = KaraokeFold.foldText;
 
 // Two titles are the same song when they match after folding,
 // ignoring trailing parenthetical version tags ("Title (Remix)"
@@ -6680,20 +6697,9 @@ function sameSongTitle(a, b) {
     const fb = foldText(strip(b));
     return fa !== '' && fa === fb;
 }
-function levenshtein(a, b, max) {
-    if (Math.abs(a.length - b.length) > max) return max + 1;
-    const dp = Array.from({ length: b.length + 1 }, (_, i) => i);
-    for (let i = 1; i <= a.length; i++) {
-        let prev = dp[0];
-        dp[0] = i;
-        for (let j = 1; j <= b.length; j++) {
-            const tmp = dp[j];
-            dp[j] = Math.min(dp[j] + 1, dp[j - 1] + 1, prev + (a[i - 1] === b[j - 1] ? 0 : 1));
-            prev = tmp;
-        }
-    }
-    return dp[b.length];
-}
+// The shared edit distance (lib/levenshtein.js); the name
+// stays for titlesClose below.
+const levenshtein = KaraokeLevenshtein.levenshtein;
 function titlesClose(a, b) {
     if (a === b) return true;
     if (levenshtein(a, b, 2) <= 2) return true;

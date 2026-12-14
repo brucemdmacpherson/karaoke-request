@@ -58,6 +58,16 @@
 })(typeof self !== 'undefined' ? self : this, function () {
     'use strict';
 
+    // Buffer access is the shared lib/audioutil.js (Dec 14,
+    // 2026 consolidation, Phase 2); the local names below
+    // delegate so this module's call sites are unchanged.
+    var AudioUtil = null;
+    try { AudioUtil = (typeof globalThis !== 'undefined' ? globalThis : self).KaraokeAudioUtil || null; } catch (e) { AudioUtil = null; }
+    if (!AudioUtil && typeof require === 'function') {
+        try { AudioUtil = require('./audioutil.js'); } catch (e) { AudioUtil = null; }
+    }
+    if (!AudioUtil) throw new Error('KaraokeAudioUtil (lib/audioutil.js) must load before this module');
+
     var THRESHOLD_DB = -50;
     var THRESHOLD = Math.pow(10, THRESHOLD_DB / 20); // ~0.003162 peak
     var WINDOW_MS = 50;
@@ -102,34 +112,14 @@
 
     // Channel data from a real AudioBuffer (getChannelData) or
     // from a plain test double ({ channelData: [...] } or
-    // { channels: [...] }). Mirrors lib/waveform.js.
-    function channelData(buffer, ch) {
-        if (!buffer) return null;
-        if (typeof buffer.getChannelData === 'function') {
-            try { return buffer.getChannelData(ch); } catch (e) { return null; }
-        }
-        var sets = buffer.channelData || buffer.channels || null;
-        return sets ? (sets[ch] || null) : null;
-    }
+    // { channels: [...] }): the shared lib/audioutil.js.
+    function channelData() { return AudioUtil.channelData.apply(null, arguments); }
 
-    function channelCount(buffer) {
-        if (!buffer) return 0;
-        if (typeof buffer.numberOfChannels === 'number') return buffer.numberOfChannels;
-        var sets = buffer.channelData || buffer.channels || null;
-        return sets ? sets.length : 0;
-    }
+    function channelCount() { return AudioUtil.channelCount.apply(null, arguments); }
 
-    function sampleLength(buffer) {
-        if (!buffer) return 0;
-        if (typeof buffer.length === 'number') return buffer.length;
-        var d = channelData(buffer, 0);
-        return d ? d.length : 0;
-    }
+    function sampleLength() { return AudioUtil.sampleLength.apply(null, arguments); }
 
-    function sampleRate(buffer) {
-        var sr = buffer ? Number(buffer.sampleRate) : NaN;
-        return isFinite(sr) && sr > 0 ? sr : 0;
-    }
+    function sampleRate() { return AudioUtil.sampleRate.apply(null, arguments); }
 
     // Peak (max absolute sample, every channel) over the
     // sample range [start, end).

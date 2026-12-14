@@ -132,6 +132,12 @@
         return t.toLowerCase().replace(/[^a-z0-9 ]+/g, ' ').replace(/\s+/g, ' ').trim();
     }
 
+    // The Creator-side copy of the shared edit distance
+    // (the karaoke side's one implementation is
+    // public/player/lib/levenshtein.js, whose bounded form
+    // is a superset of this unbounded one; a separate
+    // service cannot load that file, so the parity tests
+    // pin the two to identical distances).
     function levenshtein(a, b) {
         var m = a.length, n = b.length;
         if (!m) return n;
@@ -626,30 +632,13 @@
     }
 
     // --- Tool Dependencies -------------------------------------------------
-    // The toolchain is NEVER installed automatically and never
-    // folded into the app image (Creator spec, Dec 7 2026). The
-    // studio's Tool Dependencies panel shows the minimum
-    // requirements check FIRST (floor: 4 GB RAM, 2 CPU cores,
-    // 5 GB free disk, measured against the actual machine) and
-    // only proceeds when the machine clears it. Machines below
-    // the floor lose the Creator nav button; the Creator then
-    // lives in Owner Settings (placement 'owner-settings').
-    var CREATOR_MINIMUMS = { ramBytes: 4 * 1024 * 1024 * 1024, cpus: 2, diskFreeBytes: 5 * 1024 * 1024 * 1024 };
-
-    function checkRequirements(system) {
-        var s = system || {};
-        var checks = [
-            { key: 'ram', label: 'RAM', need: CREATOR_MINIMUMS.ramBytes, have: typeof s.totalMemBytes === 'number' ? s.totalMemBytes : null, unit: 'bytes' },
-            { key: 'cpus', label: 'CPU cores', need: CREATOR_MINIMUMS.cpus, have: typeof s.cpuCount === 'number' ? s.cpuCount : null, unit: 'count' },
-            { key: 'disk', label: 'Free disk', need: CREATOR_MINIMUMS.diskFreeBytes, have: typeof s.diskFreeBytes === 'number' ? s.diskFreeBytes : null, unit: 'bytes' }
-        ];
-        checks.forEach(function (c) { c.ok = c.have !== null && c.have >= c.need; });
-        return {
-            checks: checks,
-            meetsMinimums: checks.every(function (c) { return c.ok; }),
-            known: checks.every(function (c) { return c.have !== null; })
-        };
-    }
+    // The requirements check that used to live here (a second
+    // checkRequirements, over byte-shaped system info) had no
+    // caller: the service's panel runs lib/tools.js
+    // checkRequirements, the one implementation since the
+    // Dec 14, 2026 consolidation (Phase 2). The toolchain is
+    // NEVER installed automatically and never folded into the
+    // app image (Creator spec, Dec 7 2026).
 
     return {
         parseYouTubeId: parseYouTubeId,
@@ -682,7 +671,5 @@
         roundCentis: roundCentis,
         crc32: crc32,
         buildZipStore: buildZipStore,
-        CREATOR_MINIMUMS: CREATOR_MINIMUMS,
-        checkRequirements: checkRequirements,
     };
 });

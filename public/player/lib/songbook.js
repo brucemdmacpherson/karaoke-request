@@ -14,15 +14,31 @@
 })(typeof self !== 'undefined' ? self : this, function () {
     'use strict';
 
-    // Accent-insensitive fold, the same rule as foldPlayerText in
-    // app.js and foldText on the server (NFD, strip combining
-    // diacritics, lowercase, strip punctuation). The songbook is
-    // ASCII (accents stripped when Bruce cleaned it) while library
-    // tracks may carry them, so the fold is what lets a songbook
-    // row match its library track.
+    // The one fold (lib/fold.js, Dec 14, 2026 consolidation):
+    // KaraokeFold.foldText, the same rule the server and the
+    // picker fold with. The songbook is ASCII (accents stripped
+    // when Bruce cleaned it) while library tracks may carry
+    // them, so the fold is what lets a songbook row match its
+    // library track.
+    var Fold = null;
+    try { Fold = (typeof globalThis !== 'undefined' ? globalThis : self).KaraokeFold || null; } catch (e) { Fold = null; }
+    if (!Fold && typeof require === 'function') {
+        try { Fold = require('./fold.js'); } catch (e) { Fold = null; }
+    }
+    if (!Fold) throw new Error('KaraokeFold (lib/fold.js) must load before lib/songbook.js');
+
+    // Row splitting is the shared CSV parser (lib/csvrows.js,
+    // Dec 14, 2026 consolidation, Phase 2); only the songbook
+    // policy (header skip, dedupe, counts) lives here.
+    var CsvRows = null;
+    try { CsvRows = (typeof globalThis !== 'undefined' ? globalThis : self).KaraokeCsvRows || null; } catch (e) { CsvRows = null; }
+    if (!CsvRows && typeof require === 'function') {
+        try { CsvRows = require('./csvrows.js'); } catch (e) { CsvRows = null; }
+    }
+    if (!CsvRows) throw new Error('KaraokeCsvRows (lib/csvrows.js) must load before lib/songbook.js');
+
     function foldSongbookText(t) {
-        return String(t || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase()
-            .replace(/[.,/#!$%^&*;:{}=\-_`~()'"\\]/g, '').trim();
+        return Fold.foldText(t);
     }
 
     // FNV-1a 32-bit hash, as 8 hex chars. Deterministic across
@@ -55,46 +71,38 @@
     // a 96k-row file does not freeze the player tab while it
     // parses. Returns { songs, rows, skipped }.
     async function parseSongbookCsv(text, onProgress) {
-        if (text.charCodeAt(0) === 0xFEFF) text = text.slice(1);
+        var scanner = new CsvRows.CsvRowScanner();
         var songs = [];
         var seen = Object.create(null);
         var rows = 0, skipped = 0;
-        var fields = [], field = '', inQuotes = false;
-        var i = 0, n = text.length;
-        function flushField() { fields.push(field); field = ''; }
-        async function flushRow() {
-            flushField();
+        function takeRow(fields) {
             rows++;
             var artist = (fields[0] || '').trim();
             var title = (fields[1] || '').trim();
-            fields = [];
             if (foldSongbookText(artist) === 'artist' && foldSongbookText(title) === 'title') { skipped++; return; }
             if (!artist || !title) { skipped++; return; }
             var id = songbookId(artist, title);
             if (seen[id]) { skipped++; return; }
             seen[id] = true;
             songs.push({ id: id, artist: artist, title: title });
-            if (rows % 5000 === 0) {
+        }
+        // Feed the text in slices so a 96k-row file does not
+        // freeze the player tab: every 5000 rows the progress
+        // callback fires and the loop yields, as the hand
+        // parser here used to.
+        var SLICE = 65536;
+        var lastYield = 0;
+        for (var off = 0; off < text.length; off += SLICE) {
+            var doneRows = scanner.feed(text.slice(off, off + SLICE));
+            for (var r = 0; r < doneRows.length; r++) takeRow(doneRows[r]);
+            if (rows - lastYield >= 5000) {
+                lastYield = rows;
                 if (onProgress) onProgress({ rows: rows, songs: songs.length });
-                await new Promise(function (r) { setTimeout(r, 0); });
+                await new Promise(function (res) { setTimeout(res, 0); });
             }
         }
-        while (i < n) {
-            var c = text[i];
-            if (inQuotes) {
-                if (c === '"') {
-                    if (text[i + 1] === '"') { field += '"'; i += 2; continue; }
-                    inQuotes = false; i++; continue;
-                }
-                field += c; i++; continue;
-            }
-            if (c === '"') { inQuotes = true; i++; continue; }
-            if (c === ',') { flushField(); i++; continue; }
-            if (c === '\r') { i++; continue; }
-            if (c === '\n') { await flushRow(); i++; continue; }
-            field += c; i++;
-        }
-        if (field.length || fields.length) await flushRow();
+        var tail = scanner.finish();
+        for (var t = 0; t < tail.length; t++) takeRow(tail[t]);
         return { songs: songs, rows: rows, skipped: skipped };
     }
 

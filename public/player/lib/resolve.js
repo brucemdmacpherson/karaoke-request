@@ -29,6 +29,13 @@
     }
     if (!Files) throw new Error('KaraokeFiles (lib/files.js) must load before lib/resolve.js');
 
+    var Fold = null;
+    try { Fold = (typeof globalThis !== 'undefined' ? globalThis : self).KaraokeFold || null; } catch (e) { Fold = null; }
+    if (!Fold && typeof require === 'function') {
+        try { Fold = require('./fold.js'); } catch (e) { Fold = null; }
+    }
+    if (!Fold) throw new Error('KaraokeFold (lib/fold.js) must load before lib/resolve.js');
+
     // Yield to the event loop so a long walk does not freeze the
     // page. Called every N entries.
     function tick() {
@@ -200,12 +207,14 @@
         return null;
     }
 
-    // Fold a name for comparison: lowercase, accents stripped,
-    // punctuation collapsed to single spaces.
-    function foldName(s) {
-        return String(s || '').toLowerCase().normalize('NFD')
-            .replace(/[\u0300-\u036f]/g, '').replace(/[^a-z0-9]+/g, ' ').trim();
-    }
+    // The filename fold (lib/fold.js, Dec 14, 2026
+    // consolidation): KaraokeFold.foldToWords -- lowercase,
+    // accents stripped, punctuation collapsed to single spaces.
+    // It was this module's local foldName until the fold
+    // unification named the semantics explicitly: unlike
+    // foldText it keeps word boundaries ("Don't" -> "don t",
+    // not "dont"), which is what file-stem comparison needs.
+    var foldToWords = Fold.foldToWords;
 
     // Score how well a zip entry name belongs to a track: 3 when
     // the mp3 stem matches the artist + title, 2 for the title
@@ -215,11 +224,11 @@
     // ("songB") where the title has a space ("Song B").
     function scoreZipPair(audioEntryName, track) {
         track = track || {};
-        var stem = foldName(String(audioEntryName || '').replace(/\.mp3$/i, '').split('/').pop());
+        var stem = foldToWords(String(audioEntryName || '').replace(/\.mp3$/i, '').split('/').pop());
         if (!stem) return 0;
-        var want = foldName((track.artist ? track.artist + ' ' : '') + (track.title || ''));
-        var wantTitle = foldName(track.title || '');
-        var zipStem = foldName(String(track.lyrxPath || '').split('/').pop().replace(/\.zip$/i, ''));
+        var want = foldToWords((track.artist ? track.artist + ' ' : '') + (track.title || ''));
+        var wantTitle = foldToWords(track.title || '');
+        var zipStem = foldToWords(String(track.lyrxPath || '').split('/').pop().replace(/\.zip$/i, ''));
         // True when the two names are the same, or one contains the
         // other (at least 4 characters, so a short stem like "song"
         // does not match everything).
@@ -346,5 +355,135 @@
         return track;
     };
 
-    return { FileResolver: FileResolver, findZipPair: findZipPair, findZipPairForTrack: findZipPairForTrack, zipPairMatchesTrack: zipPairMatchesTrack };
+    // --- Playback file access ---------------------------------------------
+    // createFileAccess({ resolver, timeoutMs, nameFor, onTimeout })
+    // is the playback-side read path: fileForTrack / siblingFile
+    // over a FileResolver, with the player's drive-timeout guard
+    // (Dec 14, 2026 consolidation, Phase 2). The player page's
+    // own copies in app.js predate this factory and are pinned
+    // verbatim by its test harnesses, so they stay; this is the
+    // same algorithm for every other consumer (the CDG tester
+    // adopts it, gaining the handle caches and the timeout
+    // guard its hand copies lacked):
+    //
+    // - Every drive read races a bound (default 15 s, the
+    //   player's DRIVE_READ_TIMEOUT_MS): a drive that stopped
+    //   answering fails with an error flagged driveReadTimeout
+    //   instead of hanging the load forever. A timeout is never
+    //   treated as a stale handle and never retried inline.
+    // - fileForTrack caches the resolved handle per track id;
+    //   a cached handle that fails (not by timeout) is dropped
+    //   and the path re-resolved once.
+    // - siblingFile finds a track's sibling by stored name,
+    //   else derives it from the track's own file (same folder,
+    //   same stem, wanted extension), else scans the folder
+    //   listing for a stem match (the stored name can be stale
+    //   as well as missing). Sibling handles cache per
+    //   track id + wanted name.
+    var DEFAULT_READ_TIMEOUT_MS = 15000;
+
+    function createFileAccess(deps) {
+        var d = deps || {};
+        var resolver = d.resolver || null;
+        var timeoutMs = (typeof d.timeoutMs === 'number' && d.timeoutMs > 0) ? d.timeoutMs : DEFAULT_READ_TIMEOUT_MS;
+        var nameFor = d.nameFor || function (track) { return (track && (track.title || track.id)) || 'the track'; };
+        var onTimeout = d.onTimeout || null;
+        var trackHandleCache = new Map();
+        var siblingHandleCache = new Map();
+
+        function raceReadTimeout(promise, what, ms) {
+            var bound = (typeof ms === 'number' && ms > 0) ? ms : timeoutMs;
+            return new Promise(function (resolve, reject) {
+                var settled = false;
+                var timer = setTimeout(function () {
+                    if (settled) return;
+                    settled = true;
+                    if (onTimeout) {
+                        try { onTimeout(what, bound); } catch (e) {}
+                    }
+                    var err = new Error('The drive stopped answering while ' + what +
+                        ' (no answer within ' + Math.round(bound / 1000) +
+                        ' seconds). Check the drive is connected and awake, then try again.');
+                    err.driveReadTimeout = true;
+                    reject(err);
+                }, bound);
+                Promise.resolve(promise).then(
+                    function (value) { if (!settled) { settled = true; clearTimeout(timer); resolve(value); } },
+                    function (err) { if (!settled) { settled = true; clearTimeout(timer); reject(err); } }
+                );
+            });
+        }
+
+        async function fileForTrack(track) {
+            if (!resolver || !track || !track._rel) return null;
+            var cached = trackHandleCache.get(track.id);
+            if (cached) {
+                try {
+                    return await raceReadTimeout(cached.getFile(), 'opening the file for ' + nameFor(track));
+                } catch (e) {
+                    trackHandleCache.delete(track.id);
+                    if (e && e.driveReadTimeout) throw e;
+                }
+            }
+            var resolved = await raceReadTimeout((async function () {
+                var hit = await resolver.resolveSegments(track._rel);
+                if (!hit) return null;
+                var file = await hit.handle.getFile();
+                return { handle: hit.handle, file: file };
+            })(), 'resolving ' + nameFor(track) + ' on the drive');
+            if (!resolved) return null;
+            trackHandleCache.set(track.id, resolved.handle);
+            return resolved.file;
+        }
+
+        async function siblingFile(track, fileName) {
+            if (!resolver || !track || !track._rel) return null;
+            var mp3Name = String(track._rel[track._rel.length - 1] || '');
+            var want = String(fileName || '').trim()
+                ? String(fileName)
+                : mp3Name.replace(/\.[^.]+$/, '.cdg');
+            var key = track.id + '|' + want.toLowerCase();
+            var cached = siblingHandleCache.get(key);
+            if (cached) {
+                try {
+                    return await raceReadTimeout(cached.getFile(), 'opening the file for ' + want);
+                } catch (e) {
+                    siblingHandleCache.delete(key);
+                    if (e && e.driveReadTimeout) throw e;
+                }
+            }
+            var parent = await raceReadTimeout(
+                resolver.listDir(track._rel.slice(0, -1)),
+                'listing the folder for ' + mp3Name);
+            if (!parent) return null;
+            var entry = parent.get(want.toLowerCase());
+            if (!entry || entry.kind !== 'file') {
+                var dot = want.lastIndexOf('.');
+                var ext = dot > 0 ? want.slice(dot).toLowerCase() : '.cdg';
+                var stem = mp3Name.replace(/\.[^.]+$/, '').toLowerCase();
+                entry = null;
+                if (stem) {
+                    for (var candidate of parent.values()) {
+                        if (!candidate || candidate.kind !== 'file') continue;
+                        var cName = String(candidate.name || '');
+                        if (!cName.toLowerCase().endsWith(ext)) continue;
+                        if (cName.replace(/\.[^.]+$/, '').toLowerCase() === stem) { entry = candidate; break; }
+                    }
+                }
+            }
+            if (!entry || entry.kind !== 'file') return null;
+            siblingHandleCache.set(key, entry.handle);
+            return raceReadTimeout(entry.handle.getFile(), 'opening the file for ' + entry.name);
+        }
+
+        return {
+            fileForTrack: fileForTrack,
+            siblingFile: siblingFile,
+            raceReadTimeout: raceReadTimeout,
+            setResolver: function (r) { resolver = r; },
+            getResolver: function () { return resolver; }
+        };
+    }
+
+    return { FileResolver: FileResolver, findZipPair: findZipPair, findZipPairForTrack: findZipPairForTrack, zipPairMatchesTrack: zipPairMatchesTrack, createFileAccess: createFileAccess };
 });

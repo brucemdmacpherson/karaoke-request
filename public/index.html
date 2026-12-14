@@ -12,6 +12,7 @@
     <script src="/vendor/tailwind.js"></script>
     <script src="/player/lib/escapehtml.js"></script>
     <script src="/player/lib/notice.js"></script>
+    <script src="/player/lib/apiclient.js"></script>
     <script src="/player/lib/singershell.js"></script>
     <!-- The marquee CSS, the venue banners, the join / suggestion /
          comment modals and the toast are the shared singer shell
@@ -239,8 +240,8 @@
             if (!input) return;
             let data = { found: false };
             try {
-                const res = await fetch(`/api/venue-by-code?code=${encodeURIComponent(input)}`);
-                data = await res.json().catch(() => ({ found: false }));
+                const out = await KaraokeApi.publicApi(`/api/venue-by-code?code=${encodeURIComponent(input)}`);
+                data = out.data || { found: false };
             } catch (e) { /* lookup failed: fall through to the error */ }
             if (data.found) {
                 // Land on the same URL the QR code produces for a
@@ -287,13 +288,13 @@
                 return;
             }
 
-            const res = await fetch('/api/polls/vote', {
+            const out = await KaraokeApi.publicApi('/api/polls/vote', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ venueId: currentConfig.id, optionId: selectedPollOptionId })
             });
 
-            if (res.ok) {
+            if (out.status >= 200 && out.status < 300) {
                 const pollKey = `voted_poll_${currentConfig.id}_${currentConfig.activePoll.targetMonthYear}`;
                 localStorage.setItem(pollKey, 'true');
                 document.getElementById('pollContainer').classList.add('hidden');
@@ -343,8 +344,8 @@
 
             // v3.7: pass the venue so a linked player's catalog is
             // searched instead of the shared library.
-            const res = await fetch(`/api/songs?q=${encodeURIComponent(query)}${venueParam ? '&venueId=' + encodeURIComponent(venueParam) : ''}`);
-            const data = await res.json();
+            const out = await KaraokeApi.publicApi(`/api/songs?q=${encodeURIComponent(query)}${venueParam ? '&venueId=' + encodeURIComponent(venueParam) : ''}`);
+            const data = out.data;
             const songs = data.items;
             const totalCount = data.total.toLocaleString();
 
@@ -401,8 +402,8 @@
             }
             list.innerHTML = '<div class="p-4 text-center text-gray-400 text-sm">Looking up your history...</div>';
             try {
-                const res = await fetch(`/api/my-history?name=${encodeURIComponent(name)}&initials=${encodeURIComponent(initials)}${venueParam ? '&venueId=' + encodeURIComponent(venueParam) : ''}`);
-                const data = await res.json();
+                const out = await KaraokeApi.publicApi(`/api/my-history?name=${encodeURIComponent(name)}&initials=${encodeURIComponent(initials)}${venueParam ? '&venueId=' + encodeURIComponent(venueParam) : ''}`);
+                const data = out.data;
                 if (!data.found || !data.songs.length) {
                     list.innerHTML = '<div class="p-4 text-center text-gray-500 text-sm">No songs found for that name. Check the spelling, or sing something first!</div>';
                     return;
@@ -491,10 +492,10 @@
             localStorage.setItem('k_name', payload.name);
             localStorage.setItem('k_initials', payload.initials);
 
-            const res = await fetch('/api/request', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
-            const data = await res.json();
+            const out = await KaraokeApi.publicApi('/api/request', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
+            const data = out.data || {};
             
-            if (res.ok) {
+            if (out.status >= 200 && out.status < 300) {
                 closeModal();
                 showToast(data.status === 'queued'
                     ? "You're in the queue! Check your spot on the View Queue page."

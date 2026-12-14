@@ -147,7 +147,12 @@ let lastSpotifyFillerTrackUri = '';
 
 const SESSION_QUEUE_KEY = 'karaoke-browser-player-queue-v1';
 
+// The shared formatter (lib/timefmt.js, Dec 14, 2026
+// consolidation); the inline body stays as the fallback for
+// the Node test harnesses that extract this page's functions
+// without the lib loaded.
 function fmtTime(s) {
+    if (window.KaraokeTimefmt) return window.KaraokeTimefmt.formatTime(s);
     if (!isFinite(s) || s < 0) s = 0;
     const m = Math.floor(s / 60), sec = Math.floor(s % 60);
     return m + ':' + String(sec).padStart(2, '0');
@@ -9260,7 +9265,7 @@ async function restoreHistoryOutbox() {
 
 function sendHistoryEvent(type, item, track) {
     if (!item || !item.queueId) return;
-    const p = (typeof item.pitch === 'number' && !isNaN(item.pitch)) ? Math.max(-5, Math.min(5, item.pitch)) : 0;
+    const p = window.KaraokePitch ? window.KaraokePitch.clampPitch(item.pitch) : ((typeof item.pitch === 'number' && !isNaN(item.pitch)) ? Math.max(-5, Math.min(5, item.pitch)) : 0);
     const body = {
         type,
         queueId: item.queueId,
@@ -10302,32 +10307,26 @@ async function linkSpotify() {
         spotifySetStatus('Enter your Spotify Client ID first (from your Spotify developer app).');
         return;
     }
-    // The redirect URI is server instance config (SPOTIFY_REDIRECT_URI
-    // in the server .env), fetched with /api/config. Without it the
-    // login cannot work, so say so here instead of sending the
-    // browser to Spotify with a missing or wrong URI.
-    if (window.KaraokeSpotify && !window.KaraokeSpotify.getRedirectUri() && !serverConfig) {
-        await fetchServerVersion();
-    }
-    const redirectUri = window.KaraokeSpotify ? window.KaraokeSpotify.getRedirectUri() : '';
-    if (!redirectUri) {
+    // The flow itself is the shared one (KaraokeSpotify.beginLinkFlow,
+    // Dec 14, 2026 consolidation): validate, mint the PKCE pair,
+    // stash it, navigate. This page keeps its status wording and
+    // its config pre-fetch: the redirect URI is server instance
+    // config (SPOTIFY_REDIRECT_URI in the server .env), fetched
+    // with /api/config, and without it the login cannot work.
+    const res = await window.KaraokeSpotify.beginLinkFlow({
+        clientId,
+        ensureConfig: async () => {
+            if (window.KaraokeSpotify && !window.KaraokeSpotify.getRedirectUri() && !serverConfig) {
+                await fetchServerVersion();
+            }
+        }
+    });
+    if (res.ok) return;
+    if (res.reason === 'no-redirect-uri') {
         spotifySetStatus('Spotify is not configured on this server. This installation\u2019s redirect URI should be ' + window.location.origin + '/player/' + ': register it in your Spotify developer app and set SPOTIFY_REDIRECT_URI in the server .env (or set SITE_URL to this address) to match, then reload this page.');
-        return;
+    } else if (res.reason === 'no-crypto') {
+        spotifySetStatus('Spotify login needs a secure (HTTPS) page: ' + (res.error && res.error.message ? res.error.message : res.error));
     }
-    const verifier = window.KaraokeSpotify.generateVerifier();
-    const stateParam = window.KaraokeSpotify.generateState();
-    let challenge;
-    try {
-        challenge = await window.KaraokeSpotify.challengeFor(verifier);
-    } catch (e) {
-        spotifySetStatus('Spotify login needs a secure (HTTPS) page: ' + (e && e.message ? e.message : e));
-        return;
-    }
-    try {
-        sessionStorage.setItem('spotify-pkce-verifier', verifier);
-        sessionStorage.setItem('spotify-oauth-state', stateParam);
-    } catch (e) {}
-    location.href = window.KaraokeSpotify.buildAuthUrl({ clientId, state: stateParam, challenge, redirectUri });
 }
 
 async function handleSpotifyCallback() {
@@ -11765,7 +11764,7 @@ function setPitchDisplay(n) {
 }
 
 function applyPitch(n) {
-    n = Math.max(-5, Math.min(5, Math.round(n)));
+    n = window.KaraokePitch ? window.KaraokePitch.clampPitch(Math.round(n)) : Math.max(-5, Math.min(5, Math.round(n)));
     const changed = n !== state.pitch;
     setPitchDisplay(n);
     if (!changed) return;

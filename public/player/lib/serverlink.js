@@ -29,6 +29,15 @@
 })(typeof self !== 'undefined' ? self : this, function () {
     'use strict';
 
+    // The admin fetch contract is the shared one
+    // (lib/apiclient.js, Dec 14, 2026 consolidation, Phase 2).
+    var ApiClient = null;
+    try { ApiClient = (typeof globalThis !== 'undefined' ? globalThis : self).KaraokeApi || null; } catch (e) { ApiClient = null; }
+    if (!ApiClient && typeof require === 'function') {
+        try { ApiClient = require('./apiclient.js'); } catch (e) { ApiClient = null; }
+    }
+    if (!ApiClient) throw new Error('KaraokeApi (lib/apiclient.js) must load before lib/serverlink.js');
+
     var POLL_MS = 2000;
     var CHUNK_RECORDS = 5000;
     var CHUNK_BYTES = 1500000;
@@ -163,31 +172,12 @@
         // is set, the hook yields nothing new, or the retry is
         // also refused does the 401 surface and the player is
         // told to show its login form, as before.
-        async function adminFetch(path, init, retried) {
-            var token = getToken();
-            var headers = { 'Content-Type': 'application/json' };
-            if (token) headers['Authorization'] = 'Bearer ' + token;
-            var res;
-            try {
-                res = await fetch(path, Object.assign({}, init || {}, { headers: headers }));
-            } catch (e) {
-                return { status: 0, data: null, error: e && e.message ? e.message : String(e) };
-            }
-            var data = null;
-            try { data = await res.json(); } catch (e) { /* non-JSON body */ }
-            if (res.status === 401) {
-                if (!retried && refreshToken) {
-                    var fresh = null;
-                    try { fresh = await refreshToken(token); } catch (e) { fresh = null; }
-                    if (fresh && String(fresh) !== String(token || '')) {
-                        setToken(String(fresh));
-                        return adminFetch(path, init, true);
-                    }
-                }
-                onUnauthorized();
-            }
-            return { status: res.status, data: data };
-        }
+        var adminFetch = ApiClient.createAdminFetch({
+            getToken: getToken,
+            setToken: setToken,
+            refreshToken: refreshToken,
+            onUnauthorized: onUnauthorized
+        });
 
         // Log in as a host/owner (same endpoint as the dashboard
         // login). Returns the token, or throws with the server's

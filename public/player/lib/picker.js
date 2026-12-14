@@ -41,12 +41,25 @@
 
     var LIMIT = 50;
 
-    // The server's foldText (server.js), character for
-    // character: NFD, strip combining marks, lowercase, strip
-    // the punctuation set, trim.
+    // The one fold (lib/fold.js, Dec 14, 2026 consolidation):
+    // the server, this module and the songbook all fold through
+    // KaraokeFold.foldText, so the copies cannot drift again.
+    var Fold = null;
+    try { Fold = (typeof globalThis !== 'undefined' ? globalThis : self).KaraokeFold || null; } catch (e) { Fold = null; }
+    if (!Fold && typeof require === 'function') {
+        try { Fold = require('./fold.js'); } catch (e) { Fold = null; }
+    }
+    if (!Fold) throw new Error('KaraokeFold (lib/fold.js) must load before lib/picker.js');
+
+    var Timefmt = null;
+    try { Timefmt = (typeof globalThis !== 'undefined' ? globalThis : self).KaraokeTimefmt || null; } catch (e) { Timefmt = null; }
+    if (!Timefmt && typeof require === 'function') {
+        try { Timefmt = require('./timefmt.js'); } catch (e) { Timefmt = null; }
+    }
+    if (!Timefmt) throw new Error('KaraokeTimefmt (lib/timefmt.js) must load before lib/picker.js');
+
     function foldText(t) {
-        return (t || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase()
-            .replace(/[.,/#!$%^&*;:{}=\-_`~()'\"\\]/g, '').trim();
+        return Fold.foldText(t);
     }
 
     function playable(t) {
@@ -223,11 +236,9 @@
     // The dashboard picker's time cell (fmtPickerTime in
     // admin.html): milliseconds rounded to the nearest second,
     // m:ss; blank when the time is missing or not positive.
+    // The implementation is the shared one (lib/timefmt.js).
     function fmtTimeMs(timeMs) {
-        var ms = parseInt(timeMs, 10);
-        if (isNaN(ms) || ms <= 0) return '';
-        var s = Math.round(ms / 1000);
-        return Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0');
+        return Timefmt.formatMsRounded(timeMs);
     }
 
     return {
