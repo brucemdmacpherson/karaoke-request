@@ -13,6 +13,7 @@
     <script src="/vendor/tailwind.js"></script>
     <script src="/player/lib/escapehtml.js"></script>
     <script src="/player/lib/notice.js"></script>
+    <script src="/player/lib/apiclient.js"></script>
     <script src="/player/lib/singershell.js"></script>
     <!-- The marquee CSS, the venue banners, the join / suggestion /
          comment modals and the toast are the shared singer shell
@@ -93,9 +94,9 @@
         // a first name, both spots highlight for both of them.
         async function fetchRotation() {
             try {
-                const res = await fetch('/api/rotation' + venueQuery);
-                if (!res.ok) return;
-                const rotation = await res.json();
+                const out = await KaraokeApi.publicApi('/api/rotation' + venueQuery);
+                if (!(out.status >= 200 && out.status < 300) || !out.data) return;
+                const rotation = out.data;
 
                 const myName = (localStorage.getItem('k_name') || '').toLowerCase();
                 const myInitials = (localStorage.getItem('k_initials') || '').toLowerCase();

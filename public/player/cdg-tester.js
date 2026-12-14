@@ -342,42 +342,27 @@
         $('folderStatus').textContent = 'Folder: ' + (stored.name || stored.handle.name || '') + ' (connected)';
         return resolver;
     }
+    // Playback file access is the shared factory
+    // (lib/resolve.js createFileAccess, Dec 14, 2026
+    // consolidation, Phase 2): the same algorithm as the
+    // player's fileForTrack / siblingFile, including the
+    // handle caches and the 15 s drive-timeout guard this
+    // page's hand copies lacked (a stalled drive hung a
+    // tester load forever). The resolver is handed over on
+    // each call because ensureResolver (re)creates it.
+    var fileAccess = window.KaraokeResolve.createFileAccess({
+        nameFor: function (track) { return (track.artist ? track.artist + ' - ' : '') + (track.title || track.id || 'the track'); },
+        onTimeout: function (what, bound) { log('Drive read timeout: ' + what + ' did not answer within ' + Math.round(bound / 1000) + ' s.'); }
+    });
     async function fileForTrack(track) {
         if (!resolver || !track._rel) return null;
-        var hit = await resolver.resolveSegments(track._rel);
-        if (!hit) return null;
-        return hit.handle.getFile();
+        fileAccess.setResolver(resolver);
+        return fileAccess.fileForTrack(track);
     }
     async function siblingFile(track, fileName) {
         if (!resolver || !track._rel) return null;
-        var parent = await resolver.listDir(track._rel.slice(0, -1));
-        if (!parent) return null;
-        // Same resolution as the player's siblingFile: the
-        // stored name first, then the sibling derived from the
-        // track's own mp3 (same folder, same stem, wanted
-        // extension, case-insensitive), so a record whose stored
-        // graphicsPath was lost still finds its .cdg here too.
-        var mp3Name = String(track._rel[track._rel.length - 1] || '');
-        var want = String(fileName || '').trim()
-            ? String(fileName)
-            : mp3Name.replace(/\.[^.]+$/, '.cdg');
-        var entry = parent.get(want.toLowerCase());
-        if (!entry || entry.kind !== 'file') {
-            var dot = want.lastIndexOf('.');
-            var ext = dot > 0 ? want.slice(dot).toLowerCase() : '.cdg';
-            var stem = mp3Name.replace(/\.[^.]+$/, '').toLowerCase();
-            entry = null;
-            if (stem) {
-                for (var candidate of parent.values()) {
-                    if (!candidate || candidate.kind !== 'file') continue;
-                    var cName = String(candidate.name || '');
-                    if (!cName.toLowerCase().endsWith(ext)) continue;
-                    if (cName.replace(/\.[^.]+$/, '').toLowerCase() === stem) { entry = candidate; break; }
-                }
-            }
-        }
-        if (!entry || entry.kind !== 'file') return null;
-        return entry.handle.getFile();
+        fileAccess.setResolver(resolver);
+        return fileAccess.siblingFile(track, fileName);
     }
     async function loadLibraryTrack(track) {
         var label = (track.artist ? track.artist + ' - ' : '') + track.title;

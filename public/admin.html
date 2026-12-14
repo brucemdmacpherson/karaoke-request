@@ -19,6 +19,8 @@
     <script src="/player/lib/notice.js"></script>
     <script src="/player/lib/confirm.js"></script>
     <script src="/player/lib/keyname.js"></script>
+    <script src="/player/lib/timefmt.js"></script>
+    <script src="/player/lib/apiclient.js"></script>
     <style>
         .hidden { display: none !important; }
         /* Dashboard layout (v3.0): the page never squeezes below 900px.
@@ -1133,11 +1135,17 @@
 
         // v2.0: the server issues a token at login; every admin call must
         // carry it. A 401 means the token is gone (server restarted), so
-        // drop back to the login screen.
-        async function adminFetch(url, opts = {}) {
-            opts.headers = { ...(opts.headers || {}), 'Authorization': 'Bearer ' + (sessionStorage.getItem('adminToken') || '') };
-            const res = await fetch(url, opts);
-            if (res.status === 401) {
+        // drop back to the login screen. The fetch itself is the shared
+        // session contract (player/lib/apiclient.js, Dec 14, 2026
+        // consolidation, Phase 2): it resolves to the raw Response the
+        // call sites read (res.ok / res.json() / res.status), adds the
+        // Bearer header, and runs this page's 401 side effect below.
+        // (The player's server link uses the OTHER shared contract,
+        // createAdminFetch's { status, data }; the two shapes are
+        // defined once in the lib, under different names.)
+        const adminFetch = KaraokeApi.createSessionFetch({
+            getToken: () => sessionStorage.getItem('adminToken') || '',
+            onUnauthorized: () => {
                 sessionStorage.removeItem('adminToken');
                 sessionStorage.removeItem('adminAuth');
                 document.getElementById('mainDashboard').classList.add('hidden');
@@ -1146,8 +1154,7 @@
                 if (pollInterval) clearInterval(pollInterval);
                 if (playerPanelInterval) clearInterval(playerPanelInterval);
             }
-            return res;
-        }
+        });
 
         // v3.0: username + password login. The server returns the
         // account (role included); the token scopes every admin call
@@ -3784,11 +3791,12 @@
         // response for the previous request can never render
         // under the request now on screen.
         let trackPickerGen = 0;
+        // The shared formatter (player lib/timefmt.js, loaded
+        // in the head; Dec 14, 2026 consolidation): the picker
+        // lib's fmtTimeMs is the same delegate, so the two
+        // picker surfaces cannot drift apart again.
         function fmtPickerTime(timeMs) {
-            const ms = parseInt(timeMs, 10);
-            if (isNaN(ms) || ms <= 0) return '';
-            const s = Math.round(ms / 1000);
-            return Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0');
+            return window.KaraokeTimefmt.formatMsRounded(timeMs);
         }
         // v3.9.52: the Key column shows note names, not the raw
         // stored pitch_key number. The mapping itself (Bruce's

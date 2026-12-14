@@ -74,6 +74,9 @@ function makePickerEnv() {
         // lib the page loads (lib/keyname.js); the harness
         // supplies the real module the same way.
         KaraokeKeyName: require(path.join(ROOT, 'public', 'player', 'lib', 'keyname.js')),
+        // Same pattern: fmtPickerTime delegates to the shared
+        // lib/timefmt.js the page loads in its head.
+        KaraokeTimefmt: require(path.join(ROOT, 'public', 'player', 'lib', 'timefmt.js')),
         escapeHTML: (s) => String(s == null ? '' : s),
         URLSearchParams,
         adminFetch: async (url) => {

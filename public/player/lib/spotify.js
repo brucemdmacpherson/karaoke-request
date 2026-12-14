@@ -123,6 +123,58 @@
         return AUTH_URL + '?' + q.toString();
     }
 
+    // Begin the PKCE link flow: the shared core of the
+    // player's and the Spotify tester's Link buttons (Dec 14,
+    // 2026 consolidation, Phase 2). Both pages used to run the
+    // same steps by hand: validate the client ID, make sure a
+    // redirect URI is configured, mint the verifier + state,
+    // stash them in sessionStorage, and navigate to the auth
+    // URL. The pages keep only their own status wording and
+    // extras:
+    //   opts.clientId      the developer-app client ID
+    //   opts.ensureConfig  optional async hook run before the
+    //                      redirect check (the player fetches
+    //                      the server config when it has not
+    //                      landed yet; the URI comes from it)
+    //   opts.extraSession  extra sessionStorage entries to
+    //                      stash with the PKCE pair (the
+    //                      tester sets its return flag)
+    //   opts.storage       sessionStorage stand-in (tests)
+    //   opts.navigate      navigation stand-in (tests)
+    // Resolves { ok: true } once navigation starts, or
+    // { ok: false, reason } with reason 'no-client-id',
+    // 'no-redirect-uri' or 'no-crypto' (with .error).
+    async function beginLinkFlow(opts) {
+        var o = opts || {};
+        var clientId = String(o.clientId || '').trim();
+        if (!clientId) return { ok: false, reason: 'no-client-id' };
+        if (o.ensureConfig) { try { await o.ensureConfig(); } catch (e) {} }
+        var redirectUri = getRedirectUri();
+        if (!redirectUri) return { ok: false, reason: 'no-redirect-uri' };
+        var verifier = generateVerifier();
+        var stateParam = generateState();
+        var challenge;
+        try {
+            challenge = await challengeFor(verifier);
+        } catch (e) {
+            return { ok: false, reason: 'no-crypto', error: e };
+        }
+        var store = o.storage || (typeof sessionStorage !== 'undefined' ? sessionStorage : null);
+        if (store) {
+            try {
+                store.setItem('spotify-pkce-verifier', verifier);
+                store.setItem('spotify-oauth-state', stateParam);
+                if (o.extraSession) {
+                    for (var k in o.extraSession) store.setItem(k, o.extraSession[k]);
+                }
+            } catch (e) {}
+        }
+        var url = buildAuthUrl({ clientId: clientId, state: stateParam, challenge: challenge, redirectUri: redirectUri });
+        if (o.navigate) o.navigate(url);
+        else if (typeof location !== 'undefined') location.href = url;
+        return { ok: true };
+    }
+
     async function postToken(params, fetchFn) {
         var f = fetchFn || defaultFetch();
         var res = await f(TOKEN_URL, {
@@ -684,6 +736,7 @@
         generateState: generateState,
         challengeFor: challengeFor,
         buildAuthUrl: buildAuthUrl,
+        beginLinkFlow: beginLinkFlow,
         exchangeCode: exchangeCode,
         refreshTokens: refreshTokens,
         tokensFromExchange: tokensFromExchange,

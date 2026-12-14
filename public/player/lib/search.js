@@ -1,29 +1,49 @@
-// Library search. Pure JS, no dependencies.
+// Library search. Pure JS; folds through lib/fold.js.
 // Works in the browser (window.KaraokeSearch) and in Node (require).
 // The matching rule is the same one the singers' songbook and the
-// Node player's /api/library use: the query is lowercased and split
-// into terms, and EVERY term must appear in the artist, title,
-// genre, or notes, in any order. A single word and a multi-word
-// query like "queen bohemian" both work; a phrase that never occurs
-// contiguously still matches when each word is present.
+// Node player's /api/library use: the query is folded (accents
+// stripped, lowercased, punctuation removed -- KaraokeFold.foldText,
+// the one fold every surface shares since the Dec 14, 2026
+// consolidation) and split into terms, and EVERY term must appear
+// in the folded artist, title, album, genre, or notes, in any
+// order. A single word and a multi-word query like "queen
+// bohemian" both work; a phrase that never occurs contiguously
+// still matches when each word is present. Before the fold, this
+// module only lowercased, so a local search missed "celine" for
+// "Céline" where the server search hit it.
 (function (root, factory) {
     if (typeof module !== 'undefined' && module.exports) module.exports = factory();
     else root.KaraokeSearch = factory();
 })(typeof self !== 'undefined' ? self : this, function () {
     'use strict';
 
-    // The searchable text for one track, lowercased. Computed once
+    var Fold = null;
+    try { Fold = (typeof globalThis !== 'undefined' ? globalThis : self).KaraokeFold || null; } catch (e) { Fold = null; }
+    if (!Fold && typeof require === 'function') {
+        try { Fold = require('./fold.js'); } catch (e) { Fold = null; }
+    }
+    if (!Fold) throw new Error('KaraokeFold (lib/fold.js) must load before lib/search.js');
+
+    // The searchable text for one track, folded. Computed once
     // at import and kept on the in-memory record as _hay so a search
     // over a large library does not rebuild strings per keystroke.
     function haystack(track) {
-        return ((track.artist || '') + ' ' + (track.title || '') +
-            ' ' + (track.lyrxAlbum || '') + ' ' + (track.genre || '') + ' ' + (track.notes || '')).toLowerCase();
+        return Fold.foldText((track.artist || '') + ' ' + (track.title || '') +
+            ' ' + (track.lyrxAlbum || '') + ' ' + (track.genre || '') + ' ' + (track.notes || ''));
     }
 
     function termsFor(query) {
-        var q = String(query || '').trim().toLowerCase();
+        var q = Fold.foldText(query);
         if (!q) return [];
         return q.split(/\s+/).filter(Boolean);
+    }
+
+    // An empty RAW query lists the library (the no-terms branch
+    // of the searches below); a query that folds away to nothing
+    // (pure punctuation) matches nothing, as it did before the
+    // fold, when its terms simply never appeared in a haystack.
+    function rawQueryEmpty(query) {
+        return !String(query || '').trim();
     }
 
     function matches(track, terms) {
@@ -40,7 +60,7 @@
     function searchTracks(tracks, query, limit) {
         var terms = termsFor(query);
         var cap = (limit === undefined) ? 100 : limit;
-        if (!terms.length) return tracks.slice(0, cap);
+        if (!terms.length) return rawQueryEmpty(query) ? tracks.slice(0, cap) : [];
         var out = [];
         for (var i = 0; i < tracks.length; i++) {
             if (matches(tracks[i], terms)) {
@@ -72,7 +92,7 @@
         var yieldFn = (typeof opts.yieldFn === 'function') ? opts.yieldFn
             : function () { return new Promise(function (res) { setTimeout(res, 0); }); };
         var isCancelled = (typeof opts.isCancelled === 'function') ? opts.isCancelled : null;
-        if (!terms.length) return Promise.resolve(tracks.slice(0, cap));
+        if (!terms.length) return Promise.resolve(rawQueryEmpty(query) ? tracks.slice(0, cap) : []);
         var out = [];
         var i = 0;
         function step() {

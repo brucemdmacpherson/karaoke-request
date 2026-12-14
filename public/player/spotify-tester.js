@@ -46,10 +46,10 @@
         if (cls) n.className = cls;
         return n;
     }
+    // The shared formatter (lib/timefmt.js, loaded before
+    // this script; Dec 14, 2026 consolidation).
     function fmtClock(ms) {
-        if (ms === null || ms === undefined || isNaN(ms)) return '-';
-        var total = Math.floor(ms / 1000);
-        return Math.floor(total / 60) + ':' + String(total % 60).padStart(2, '0');
+        return window.KaraokeTimefmt.formatClockMs(ms);
     }
     function fmtTime(ts) {
         if (!ts) return '-';
@@ -246,31 +246,25 @@
             setLinkStatus('Enter your Spotify Client ID in the player settings first (player page, Spotify section).');
             return;
         }
-        // The redirect URI is server instance config (see the
-        // player's link flow); init() loads it into the lib. With
-        // none configured the login cannot work, so say so here.
-        if (!Spotify.getRedirectUri()) {
+        // The flow itself is the shared one
+        // (KaraokeSpotify.beginLinkFlow, Dec 14, 2026
+        // consolidation): the redirect URI is server instance
+        // config, loaded into the lib by init(); with none
+        // configured the login cannot work, so say so here.
+        // The tester adds its return flag: the player page
+        // completes the OAuth callback (the redirect URI is
+        // fixed to the player page) and sends the tab back
+        // here when the flag is set (v3.9.33).
+        var res = await Spotify.beginLinkFlow({
+            clientId: clientId,
+            extraSession: { 'spotify-tester-return': '1' }
+        });
+        if (res.ok) return;
+        if (res.reason === 'no-redirect-uri') {
             setLinkStatus('Spotify is not configured on this server. This installation\u2019s redirect URI should be ' + window.location.origin + '/player/' + ': register it in your Spotify developer app and set SPOTIFY_REDIRECT_URI in the server .env (or set SITE_URL to this address) to match, then reload this page.');
-            return;
+        } else if (res.reason === 'no-crypto') {
+            setLinkStatus('Spotify login needs a secure (HTTPS) page: ' + (res.error && res.error.message ? res.error.message : res.error));
         }
-        var verifier = Spotify.generateVerifier();
-        var stateParam = Spotify.generateState();
-        var challenge;
-        try {
-            challenge = await Spotify.challengeFor(verifier);
-        } catch (e) {
-            setLinkStatus('Spotify login needs a secure (HTTPS) page: ' + (e && e.message ? e.message : e));
-            return;
-        }
-        try {
-            sessionStorage.setItem('spotify-pkce-verifier', verifier);
-            sessionStorage.setItem('spotify-oauth-state', stateParam);
-            // v3.9.33: the player page completes the OAuth callback
-            // (the redirect URI is fixed to the player page) and
-            // sends the tab back here when this flag is set.
-            sessionStorage.setItem('spotify-tester-return', '1');
-        } catch (e) {}
-        location.href = Spotify.buildAuthUrl({ clientId: clientId, state: stateParam, challenge: challenge });
     }
 
     async function unlinkSpotify() {

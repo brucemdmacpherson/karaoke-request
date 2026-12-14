@@ -9,6 +9,7 @@
     <script src="/vendor/qrcode.min.js"></script>
     <script src="/player/lib/escapehtml.js"></script>
     <script src="/player/lib/qrprint.js"></script>
+    <script src="/player/lib/apiclient.js"></script>
 </head>
 <body class="bg-gray-100 min-h-screen py-8 px-4">
 <div class="max-w-2xl mx-auto">
@@ -193,9 +194,18 @@ function hideError() { document.getElementById('errorBox').classList.add('hidden
 function authHeaders(extra) {
     return { ...(extra || {}), 'Authorization': 'Bearer ' + (sessionStorage.getItem('adminToken') || '') };
 }
+// The fetch is the shared session contract (player/lib/apiclient.js,
+// Dec 14, 2026 consolidation, Phase 2): raw Response out, Bearer
+// header added, and this page's 401 side effect (back to step 1 with
+// the owner login showing) run by the lib; the throw stays here,
+// where the wizard's error handling expects it.
+const sessionApiFetch = KaraokeApi.createSessionFetch({
+    getToken: () => sessionStorage.getItem('adminToken') || '',
+    onUnauthorized: () => { showStep(1); document.getElementById('ownerLoginWrap').classList.remove('hidden'); document.getElementById('ownerCreateWrap').classList.add('hidden'); }
+});
 async function api(path, opts) {
-    const res = await fetch(path, { ...(opts || {}), headers: authHeaders((opts && opts.headers) || {}) });
-    if (res.status === 401) { showStep(1); document.getElementById('ownerLoginWrap').classList.remove('hidden'); document.getElementById('ownerCreateWrap').classList.add('hidden'); throw new Error('Please log in first.'); }
+    const res = await sessionApiFetch(path, opts || {});
+    if (res.status === 401) { throw new Error('Please log in first.'); }
     return res;
 }
 

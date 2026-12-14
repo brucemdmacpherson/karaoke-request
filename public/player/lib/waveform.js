@@ -36,31 +36,34 @@
 
     var DEFAULT_BUCKETS = 800;
 
+    // The m:ss formatters are the shared lib/timefmt.js ones
+    // (Dec 14, 2026 consolidation, Phase 2); this module keeps
+    // the names for its existing callers.
+    var Timefmt = null;
+    try { Timefmt = (typeof globalThis !== 'undefined' ? globalThis : self).KaraokeTimefmt || null; } catch (e) { Timefmt = null; }
+    if (!Timefmt && typeof require === 'function') {
+        try { Timefmt = require('./timefmt.js'); } catch (e) { Timefmt = null; }
+    }
+    if (!Timefmt) throw new Error('KaraokeTimefmt (lib/timefmt.js) must load before lib/waveform.js');
+
+    // Buffer access is the shared lib/audioutil.js (Dec 14,
+    // 2026 consolidation, Phase 2); the local names below
+    // delegate so this module's call sites are unchanged.
+    var AudioUtil = null;
+    try { AudioUtil = (typeof globalThis !== 'undefined' ? globalThis : self).KaraokeAudioUtil || null; } catch (e) { AudioUtil = null; }
+    if (!AudioUtil && typeof require === 'function') {
+        try { AudioUtil = require('./audioutil.js'); } catch (e) { AudioUtil = null; }
+    }
+    if (!AudioUtil) throw new Error('KaraokeAudioUtil (lib/audioutil.js) must load before lib/waveform.js');
+
     // Channel data from a real AudioBuffer (getChannelData) or
     // from a plain test double ({ channelData: [Float32Array] }
-    // or { channels: [...] }).
-    function channelData(buffer, ch) {
-        if (!buffer) return null;
-        if (typeof buffer.getChannelData === 'function') {
-            try { return buffer.getChannelData(ch); } catch (e) { return null; }
-        }
-        var sets = buffer.channelData || buffer.channels || null;
-        return sets ? (sets[ch] || null) : null;
-    }
+    // or { channels: [...] }): the shared lib/audioutil.js.
+    function channelData() { return AudioUtil.channelData.apply(null, arguments); }
 
-    function channelCount(buffer) {
-        if (!buffer) return 0;
-        if (typeof buffer.numberOfChannels === 'number') return buffer.numberOfChannels;
-        var sets = buffer.channelData || buffer.channels || null;
-        return sets ? sets.length : 0;
-    }
+    function channelCount() { return AudioUtil.channelCount.apply(null, arguments); }
 
-    function sampleLength(buffer) {
-        if (!buffer) return 0;
-        if (typeof buffer.length === 'number') return buffer.length;
-        var d = channelData(buffer, 0);
-        return d ? d.length : 0;
-    }
+    function sampleLength() { return AudioUtil.sampleLength.apply(null, arguments); }
 
     // Peaks for `buffer`: a Float32Array of `bucketCount`
     // values in 0..1 (max absolute sample per bucket, across
@@ -198,13 +201,10 @@
     // drop the tenths; 240.31s reads "4:00"). Minutes are not
     // capped at 59; karaoke tracks are a few minutes long.
     // Display only: the position/duration values themselves
-    // keep their full precision.
+    // keep their full precision. The implementation is the
+    // shared one (lib/timefmt.js).
     function formatTime(sec) {
-        var s = Number(sec);
-        if (!isFinite(s) || s < 0) s = 0;
-        var m = Math.floor(s / 60);
-        var whole = Math.floor(s - m * 60);
-        return String(m) + ':' + String(whole).padStart(2, '0');
+        return Timefmt.formatTime(sec);
     }
 
     // Parse a host-typed time for the END readout edit: the
@@ -237,14 +237,9 @@
     // milliseconds, so the field shows m:ss.mmm for the drag's
     // duration and sub-second movement stays visible. Idle the
     // readout is formatTime's whole-second m:ss, like TIME.
+    // The implementation is the shared one (lib/timefmt.js).
     function formatTimeMs(sec) {
-        var s = Number(sec);
-        if (!isFinite(s) || s < 0) s = 0;
-        var totalMs = Math.round(s * 1000);
-        var m = Math.floor(totalMs / 60000);
-        var whole = Math.floor((totalMs - m * 60000) / 1000);
-        var ms = totalMs - m * 60000 - whole * 1000;
-        return String(m) + ':' + String(whole).padStart(2, '0') + '.' + String(ms).padStart(3, '0');
+        return Timefmt.formatTimeMs(sec);
     }
 
     // END drag math (Bruce, Dec 6, 2026): dragging the END

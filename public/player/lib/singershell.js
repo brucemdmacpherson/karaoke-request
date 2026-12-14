@@ -141,9 +141,9 @@
         async function resolveVenueCode() {
             if (!state.codeParam) return true;
             try {
-                const res = await fetch('/api/venue-by-code?code=' + encodeURIComponent(state.codeParam));
-                const data = await res.json();
-                if (data.found) {
+                const out = await KaraokeApi.publicApi('/api/venue-by-code?code=' + encodeURIComponent(state.codeParam));
+                const data = out.data;
+                if (data && data.found) {
                     state.venueParam = data.venueId;
                     state.venueQuery = '?venueId=' + encodeURIComponent(state.venueParam);
                     window.venueParam = state.venueParam;
@@ -162,8 +162,8 @@
         async function submitJoinCode() {
             const code = $('joinCodeInput').value.trim().toUpperCase();
             if (!code) return;
-            const res = await fetch('/api/venue-by-code?code=' + encodeURIComponent(code));
-            const data = await res.json().catch(() => ({ found: false }));
+            const out = await KaraokeApi.publicApi('/api/venue-by-code?code=' + encodeURIComponent(code));
+            const data = out.data || { found: false };
             if (data.found) {
                 // Keep the code in the URL so a refresh stays on
                 // this venue (and on this page).
@@ -196,9 +196,9 @@
                 url: $('suggUrl').value.trim(),
                 venueId: state.venueParam || undefined
             };
-            const res = await fetch('/api/suggestions', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
-            const data = await res.json();
-            if (res.ok) {
+            const out = await KaraokeApi.publicApi('/api/suggestions', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
+            const data = out.data || {};
+            if (out.status >= 200 && out.status < 300) {
                 closeSuggestModal();
                 $('suggestForm').reset();
                 showToast('Suggestion sent! The host will take a look.');
@@ -216,9 +216,9 @@
                 text: $('commentText').value.trim(),
                 venueId: state.venueParam || undefined
             };
-            const res = await fetch('/api/comments', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
-            const data = await res.json();
-            if (res.ok) {
+            const out = await KaraokeApi.publicApi('/api/comments', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
+            const data = out.data || {};
+            if (out.status >= 200 && out.status < 300) {
                 closeCommentModal();
                 $('commentForm').reset();
                 showToast('Comment sent! Thanks for the feedback.');
@@ -230,10 +230,10 @@
         // --- Config loader: theme, logo, sub-header, ticker ---
         async function loadThemeAndConfig() {
             try {
-                const res = await fetch('/api/config' + state.venueQuery);
-                if (!res.ok) return;
+                const out = await KaraokeApi.publicApi('/api/config' + state.venueQuery);
+                if (!(out.status >= 200 && out.status < 300) || !out.data) return;
                 const prev = state.config;
-                state.config = await res.json();
+                state.config = out.data;
                 window.currentConfig = state.config;
                 const cfg = state.config;
 
@@ -281,9 +281,9 @@
         // --- Settings loader: tip button + footer toggles ---
         async function loadHostSettings() {
             try {
-                const res = await fetch('/api/settings' + state.venueQuery);
-                if (!res.ok) return;
-                const s = await res.json();
+                const out = await KaraokeApi.publicApi('/api/settings' + state.venueQuery);
+                if (!(out.status >= 200 && out.status < 300) || !out.data) return;
+                const s = out.data;
                 // v3.2: owner footer toggles are a master switch.
                 // The host's own settings still apply underneath.
                 const footer = s.footer || {};
