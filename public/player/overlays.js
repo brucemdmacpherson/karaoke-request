@@ -43,50 +43,22 @@
     // anywhere in the app (they block the renderer thread the
     // karaoke audio path shares). The editor's three questions
     // (remove all overlays, replace overlays with a preset,
-    // name a new preset) go through this small modal in
-    // index.html instead.
-    var editorConfirmResolve = null;
-    var editorConfirmWired = false;
-    function settleEditorConfirm(value) {
-        var modal = $('editorConfirmModal');
-        if (modal) modal.style.display = 'none';
-        var resolve = editorConfirmResolve;
-        editorConfirmResolve = null;
-        if (resolve) resolve(value);
-    }
+    // name a new preset) go through the shared lib/confirm.js
+    // dialog — the same single instance the player itself uses
+    // (KaraokeConfirm.shared), not a second stacked copy. The
+    // module moves its element inside this editor's open
+    // <dialog> when asking, so the question paints above the
+    // dialog's top layer.
+    var editorDialog = window.KaraokeConfirm
+        ? window.KaraokeConfirm.shared({ theme: 'plain', zIndex: 230 })
+        : null;
     function askEditorConfirm(message) {
-        return new Promise(function (resolve) {
-            if (!editorConfirmWired) {
-                editorConfirmWired = true;
-                $('editorConfirmOk').addEventListener('click', function () { settleEditorConfirm(true); });
-                $('editorConfirmCancel').addEventListener('click', function () { settleEditorConfirm(false); });
-            }
-            if (editorConfirmResolve) settleEditorConfirm(false);
-            editorConfirmResolve = resolve;
-            $('editorConfirmText').textContent = message;
-            $('editorConfirmInputWrap').style.display = 'none';
-            $('editorConfirmOk').textContent = 'OK';
-            $('editorConfirmModal').style.display = 'flex';
-        });
+        if (!editorDialog) return Promise.resolve(false);
+        return editorDialog.askConfirm(message);
     }
     function askEditorName(message) {
-        return new Promise(function (resolve) {
-            if (!editorConfirmWired) {
-                editorConfirmWired = true;
-                $('editorConfirmOk').addEventListener('click', function () { settleEditorConfirm(true); });
-                $('editorConfirmCancel').addEventListener('click', function () { settleEditorConfirm(false); });
-            }
-            if (editorConfirmResolve) settleEditorConfirm(false);
-            editorConfirmResolve = function (ok) {
-                resolve(ok ? $('editorConfirmInput').value : null);
-            };
-            $('editorConfirmText').textContent = message;
-            $('editorConfirmInput').value = '';
-            $('editorConfirmInputWrap').style.display = 'block';
-            $('editorConfirmOk').textContent = 'Save';
-            $('editorConfirmModal').style.display = 'flex';
-            setTimeout(function () { try { $('editorConfirmInput').focus(); } catch (e) {} }, 50);
-        });
+        if (!editorDialog) return Promise.resolve(null);
+        return editorDialog.askInput(message, { okLabel: 'Save' });
     }
 
     function selected() {

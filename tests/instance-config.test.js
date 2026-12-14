@@ -111,16 +111,18 @@ test('tip button starts hidden with a placeholder href on both singer pages', ()
 });
 
 test('singer pages show the tip button only from the configured tip link', () => {
-    const index = read('public/index.html');
-    assert.ok(index.includes('hostSettings.tipEnabled && hostSettings.tipUrl'),
-        'song book page gates the tip button on a configured tip link');
-    assert.ok(index.includes("document.getElementById('tipLink').href = hostSettings.tipUrl"),
-        'song book page sets the tip href from settings, never a default');
-    const queue = read('public/queue.html');
-    assert.ok(queue.includes('s.tipEnabled && s.tipUrl'),
-        'queue page gates the tip button on a configured tip link');
-    assert.ok(queue.includes("document.getElementById('tipLink').href = s.tipUrl"),
-        'queue page sets the tip href from settings, never a default');
+    // Since the Dec 14, 2026 consolidation (Phase 1) the tip
+    // gating lives once in the shared singer shell both pages
+    // load (player/lib/singershell.js), not as a copy per page.
+    const shell = read('public/player/lib/singershell.js');
+    assert.ok(shell.includes('s.tipEnabled && s.tipUrl'),
+        'the shared shell gates the tip button on a configured tip link');
+    assert.ok(shell.includes("$('tipLink').href = s.tipUrl"),
+        'the shared shell sets the tip href from settings, never a default');
+    for (const rel of ['public/index.html', 'public/queue.html']) {
+        assert.ok(read(rel).includes('/player/lib/singershell.js'),
+            rel + ' loads the shared shell that gates the tip button');
+    }
 });
 
 // --- the rule itself --------------------------------------------------
