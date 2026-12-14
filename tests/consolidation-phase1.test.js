@@ -281,9 +281,9 @@ test('singer shell: the shell owns the shared pieces, parameterised by page', ()
     assert.ok(shell.includes('@keyframes marquee'), 'the shell injects the marquee CSS');
     assert.ok(shell.includes('KaraokeNotice.create'), 'the shell toast is the shared notice component');
     assert.ok(shell.includes("page === 'queue' ? '/queue' : '/'"), 'the join redirect is parameterised by page');
-    assert.ok(shell.includes("fetch('/api/suggestions'"), 'the shell submits suggestions as before');
-    assert.ok(shell.includes("fetch('/api/comments'"), 'the shell submits comments as before');
-    assert.ok(shell.includes("fetch('/api/venue-by-code?code='"), 'the shell resolves venue codes as before');
+    assert.ok(shell.includes("KaraokeApi.publicApi('/api/suggestions'"), 'the shell submits suggestions as before (through the shared publicApi since Phase 2)');
+    assert.ok(shell.includes("KaraokeApi.publicApi('/api/comments'"), 'the shell submits comments as before (through the shared publicApi since Phase 2)');
+    assert.ok(shell.includes("KaraokeApi.publicApi('/api/venue-by-code?code='"), 'the shell resolves venue codes as before (through the shared publicApi since Phase 2)');
     assert.ok(shell.includes('opts.onConfig') && shell.includes('opts.onSettings'), 'page extras hook the shared loaders');
 });
 
