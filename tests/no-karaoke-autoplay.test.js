@@ -180,6 +180,12 @@ function makeStageEngine() {
         noteAudioEnd: () => {},
         noteAudioStart: () => {},
         checkAudioStartLyrics: () => {},
+        // Dec 14, 2026: finishLoad stands the cued track at
+        // its playback start point (onset - 2 s) and logs it;
+        // this harness's tracks carry no onset, so the point
+        // is 0 exactly as the stub returns.
+        trackStartPosition: () => 0,
+        logPlaybackStartPoint: () => {},
         setNowSubLine: () => {},
         prepareWaveform: () => {},
         updateProgress: () => {},

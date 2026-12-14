@@ -45,6 +45,13 @@
 // is all header until one last hit). The marker is refined
 // to the first sample above the threshold inside the
 // candidate window, exactly as the end refines to the last.
+//
+// The marker's second job (Dec 14, 2026): playbackStartSec
+// turns it into the position a loaded track starts from,
+// START_LEAD_S before the onset, so a track's silent header
+// is skipped over rather than played out in the room. Bruce:
+// "detect the beginning of the audio and set the start point
+// to 2 seconds before audio starts."
 (function (root, factory) {
     if (typeof module !== 'undefined' && module.exports) module.exports = factory();
     else root.KaraokeAudioEnd = factory();
@@ -77,6 +84,15 @@
     // audible length is under this has no room to stage and
     // skips the pre-load.
     var PRELOAD_LEAD_S = 10.0;
+    // The playback start lead (Bruce, Dec 14, 2026): a loaded
+    // track starts this long BEFORE its detected audio start,
+    // so the file's silent header does not play out in full
+    // before the music, while the music itself still begins
+    // on its own moment of the track timeline (the start is
+    // an ordinary offset into that timeline, exactly a seek,
+    // so lyric and CDG sync do not shift). A start that would
+    // land before 0 clamps to 0.
+    var START_LEAD_S = 2.0;
     // Head detection only (computeAudioStart): a candidate
     // first window is the music start only when the sound is
     // sustained, meaning another audible window starts within
@@ -255,6 +271,20 @@
         return null; // no audible audio anywhere in the buffer
     }
 
+    // The position playback of a track starts from, given
+    // its detected audio start (computeAudioStart's
+    // audioStartSec): START_LEAD_S before the onset, clamped
+    // to 0 when the onset sits inside the lead. An
+    // undetermined onset (null, undefined, non-finite, or
+    // negative input: an all-quiet buffer, unreadable
+    // samples, a detection error) returns 0, which is the
+    // start the player has always used.
+    function playbackStartSec(audioStartSec) {
+        var s = Number(audioStartSec);
+        if (!isFinite(s) || s < 0) return 0;
+        return Math.max(0, s - START_LEAD_S);
+    }
+
     // Has playback reached the onset FIRE point (the audio
     // end minus FIRE_LEAD_S), and is the tail long enough for
     // the onset transition to replace the natural ending?
@@ -277,9 +307,11 @@
         MIN_TAIL_S: MIN_TAIL_S,
         FIRE_LEAD_S: FIRE_LEAD_S,
         PRELOAD_LEAD_S: PRELOAD_LEAD_S,
+        START_LEAD_S: START_LEAD_S,
         SUSTAIN_MS: SUSTAIN_MS,
         computeAudioEnd: computeAudioEnd,
         computeAudioStart: computeAudioStart,
+        playbackStartSec: playbackStartSec,
         onsetReached: onsetReached
     };
 });

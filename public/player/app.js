@@ -1295,6 +1295,7 @@ function trackStoredAudioStartSec(track) {
 function persistDetectedAudioStart(track, audioStartSec) {
     if (!track) return;
     track.audioStartMs = Math.round(audioStartSec * 1000);
+    track.audioStartManual = false;
     try {
         const p = DB.putTrack(sanitiseTrack(track));
         if (p && typeof p.catch === 'function') p.catch(() => {});
@@ -1305,28 +1306,52 @@ function persistDetectedAudioStart(track, audioStartSec) {
 
 // Resolve a load's (or a warm cache entry's) audio start
 // onto the holder object as audioStartSec / audioHeadSec,
-// the head's mirror of noteAudioEnd: the value already on
-// the holder (computed by the prefetch that decoded this
-// same buffer) wins, then a STORED detection on the record
-// (applied as-is, logged as 'audio start from library'),
-// then a fresh detection from the decoded buffer (logged
-// as 'audio start detected' and saved onto the record for
-// every later load). There is no manual override: no host
-// control sets the start. Undetermined (unreadable samples,
-// or no audible audio in the buffer) leaves the fields
-// unset, and stall classification then treats every stall
-// as a stutter candidate, exactly as before this marker
-// existed. A stored value that overruns this buffer's
-// duration is stale (the file under the record changed) and
-// falls through to detection.
+// the head's mirror of noteAudioEnd, from the first of
+// these that answers:
+//   1. a MANUAL value on the track record (the host's START
+//      readout drag): it wins over everything, including a
+//      value this session already computed, so an edit made
+//      while the track sat in the warm cache is the number
+//      playback uses;
+//   2. the value already on the holder (computed by the
+//      prefetch that decoded this same buffer);
+//   3. a STORED detection on the record: applied as-is, no
+//      new scan of the buffer, logged as 'audio start from
+//      library' so the log shows the detection was skipped;
+//   4. a fresh detection from the decoded buffer, logged
+//      as 'audio start detected' and then saved onto the
+//      record (persistDetectedAudioStart) for every later
+//      load.
+// Undetermined (unreadable samples, or no audible audio in
+// the buffer) leaves the fields unset, and stall
+// classification then treats every stall as a stutter
+// candidate, exactly as before this marker existed. A
+// stored value that overruns this buffer's duration is
+// stale (the file under the record changed) and falls
+// through to detection; a manual value is applied as-is,
+// like the manual audio end.
 function noteAudioStart(holder, label) {
     if (!holder || !holder.audioBuffer || !AudioEndLib || !AudioEndLib.computeAudioStart) return;
-    if (typeof holder.audioStartSec === 'number') return;
     const holderIsFiller = !!(holder.item &&
         String(holder.item.queueId || '').indexOf('filler-') === 0);
     const track = (!holderIsFiller && holder.trackId && state.libraryById)
         ? state.libraryById.get(holder.trackId) : null;
     const durationSec = holder.audioBuffer.duration;
+    if (track && track.audioStartManual) {
+        const manualSec = trackStoredAudioStartSec(track);
+        if (manualSec !== null) {
+            if (holder.audioStartSec !== manualSec) {
+                holder.audioStartSec = manualSec;
+                holder.audioHeadSec = manualSec;
+                loadLog('audio start from library',
+                    'audioStart=' + fmtTime(manualSec) + ' (' + manualSec.toFixed(2) + 's); duration=' + durationSec.toFixed(2) +
+                    's; source=manual (host-set in the START field); detection does not run' +
+                    (label ? '; track=' + label : ''));
+            }
+            return;
+        }
+    }
+    if (typeof holder.audioStartSec === 'number') return;
     if (track) {
         const storedSec = trackStoredAudioStartSec(track);
         if (storedSec !== null && storedSec <= durationSec + 0.05) {
@@ -1349,6 +1374,58 @@ function noteAudioStart(holder, label) {
         's; head=' + info.headSec.toFixed(2) + 's of silence before the music starts' +
         (label ? '; track=' + label : ''));
     if (track) persistDetectedAudioStart(track, info.audioStartSec);
+}
+
+// The position a loaded track starts from (Bruce, Dec 14,
+// 2026: "detect the beginning of the audio and set the
+// start point to 2 seconds before audio starts"). The
+// onset is the load's own audio start marker (noteAudioStart
+// above: the record's manual value, its stored detection,
+// or a fresh detection from the decoded buffer at the
+// detector's -50 dBFS threshold, persisted back to the
+// record as audioStartMs). The 2 s lead and the clamp to 0
+// live in AudioEndLib.playbackStartSec beside that detector
+// and are applied HERE, at playback time only: the stored
+// marker always stays the true audio start, never the
+// lead-adjusted point. An undetermined onset (all-quiet
+// buffer, unreadable samples, a detection error) yields 0,
+// the start the player has always used. The value is a
+// property of the track's audio timeline, so it holds at
+// every pitch: the pitch-0 path plays the decoded buffer
+// and a shifted track plays its full pre-render, both from
+// base 0, and startAt(offset) maps the offset onto the
+// timeline exactly as a seek to that position would (the
+// CDG, lyric and video clocks all read the same position),
+// so lyric sync does not shift. finishLoad stands a fresh
+// track at this position, which is what every first start
+// uses (an autoplay start and the host's Play alike;
+// resumePlayback starts at state.position), and
+// stopPlayback resets to it, so a restart after Stop begins
+// at the same point. The filler paths never read it: this
+// is the karaoke track only.
+function trackStartPosition(holder) {
+    if (!holder || !AudioEndLib || !AudioEndLib.playbackStartSec) return 0;
+    return AudioEndLib.playbackStartSec(holder.audioStartSec);
+}
+
+// The load log's evidence for the start point (finishLoad
+// calls this once the position stands): the detected (or
+// manual, or stored) onset and the position playback will
+// actually start from, so a live test can verify the lead
+// against the track it played. Silent when no onset was
+// determined: there is no point to report, and the track
+// starts at 0 as it always has.
+function logPlaybackStartPoint(current) {
+    if (!current || typeof current.audioStartSec !== 'number' || !isFinite(current.audioStartSec)) return;
+    const startSec = trackStartPosition(current);
+    loadLog('playback start point',
+        'audioStart=' + fmtTime(current.audioStartSec) + ' (' + current.audioStartSec.toFixed(2) + 's)' +
+        '; start=' + fmtTime(startSec) + ' (' + startSec.toFixed(2) + 's)' +
+        '; the track starts ' + (AudioEndLib ? AudioEndLib.START_LEAD_S : 2).toFixed(2) +
+        's before the audio start' +
+        (startSec === 0 && current.audioStartSec > 0
+            ? ' (clamped to 0: the audio starts inside the lead)' : '') +
+        '; track=' + ((current.artist ? current.artist + ' - ' : '') + current.title));
 }
 
 // The first timed lyric of a loaded track, in seconds: the
@@ -3381,10 +3458,15 @@ async function importXml() {
             }
             // The stored audio start carries the same way
             // (the XML has no audio-start field either); zero
-            // is a real detected value here, so >= 0.
+            // is a real detected value here, so >= 0. The
+            // manual mark carries with it, like the audio
+            // end's: a host-dragged start the import dropped
+            // the mark from would be silently re-detected
+            // over on the next load.
             const prevStartMs = Number(prevAny.audioStartMs);
             if (isFinite(prevStartMs) && prevStartMs >= 0) {
                 rec.audioStartMs = Math.round(prevStartMs);
+                rec.audioStartManual = !!prevAny.audioStartManual;
             }
             // The per-track volume trim carries the same way:
             // the XML has no volume field, so the host's saved
@@ -3675,12 +3757,21 @@ function sanitiseTrack(rec) {
     // starts with the file), so the keep test is >= 0; an
     // absent field means never detected, and dropping it
     // here would send the track back through detection on
-    // every restore.
+    // every restore. audioStartManual marks a value the host
+    // set with the START readout, the audio start's mirror
+    // of audioEndManual: detection never replaces it, and
+    // the re-import merge carries it because the XML has no
+    // audio-start field at all. Like the end's mark, the
+    // mark only rides a record that actually carries a
+    // value; a mark with no value is dropped here so it can
+    // never block a fresh detection.
     const audioStartVal = Number(rec ? rec.audioStartMs : NaN);
     if (isFinite(audioStartVal) && audioStartVal >= 0) {
         out.audioStartMs = Math.round(audioStartVal);
+        out.audioStartManual = !!(rec && rec.audioStartManual);
     } else {
         delete out.audioStartMs;
+        delete out.audioStartManual;
     }
     // Custom title card (Karaoke Creator): the host's own
     // text for the singer display's song-title line, set when
@@ -3891,7 +3982,7 @@ let trackEnding = false;
 
 // v3.9.52: Stop is not Pause. Pause keeps the lyrics on the
 // singer display (the song is mid-performance, just held); Stop
-// ends the song and resets it to 0, so the lyrics come down.
+// ends the song and resets it to its start point, so the lyrics come down.
 // state.playing cannot tell the two apart (both are "not
 // playing, position kept / reset"), so stopPlayback raises this
 // flag and broadcastState carries it: the singer display wipes
@@ -4242,7 +4333,7 @@ function runStopFade(c) {
 }
 
 // The plain host Stop: fade, then stopPlayback exactly as
-// it ran before (the track stays loaded, reset to 0, stage
+// it ran before (the track stays loaded, reset to its start point, stage
 // cleared), with the karaoke gain handed back at full for
 // the next Play. A second Stop during the fade joins the
 // in-flight one (stopFadeTeardownPromise) instead of
@@ -4278,7 +4369,12 @@ function stopPlayback() {
     // about to fire).
     if (!trackEnding) cancelFillerPreload('stopped');
     pausePlayback();
-    state.position = 0;
+    // Reset to the track's start point (Dec 14, 2026: 2 s
+    // before the detected audio start, or 0 when none was
+    // determined), not unconditionally to 0: Play after a
+    // Stop restarts the song from its beginning, and the
+    // beginning is the start point.
+    state.position = trackStartPosition(state.current);
     // v3.9.52: Stop ends the song (Pause does not): tell the
     // singer display to clear the lyrics, via the stopped flag
     // on the state broadcast below. The track stays loaded, so
@@ -4287,7 +4383,7 @@ function stopPlayback() {
     decoder.reset();
     lastCdgPacket = 0;
     decoder.render(cdgCtx);
-    if (state.current && state.current.kind === 'video') videoEl.currentTime = 0;
+    if (state.current && state.current.kind === 'video') videoEl.currentTime = state.position;
     updateProgress();
     updateLyricsDisplay();
     broadcastState();
@@ -6536,6 +6632,30 @@ function applyAudioEndToCurrent(track) {
     drawWaveform();
 }
 
+// Re-resolve the loaded track's audio start from its record
+// after a START edit (set or clear): playback and the
+// waveform marker read the current holder's audioStartSec,
+// so the edit must land there too, not just on the record,
+// or the staged track would keep starting from the old
+// point. noteAudioStart re-applies the record's value
+// (manual, stored, or a fresh detection of the buffer
+// already decoded). A track still cued at its old start
+// point (not playing, position standing on it) is re-stood
+// at the new one; a track paused or playing mid-song keeps
+// its position, and the new point governs its next start.
+function applyAudioStartToCurrent(track) {
+    const c = state.current;
+    if (!c || !track || c.trackId !== track.id) return;
+    const cuedAtStart = !state.playing &&
+        Math.abs(state.position - trackStartPosition(c)) < 0.0015;
+    delete c.audioStartSec;
+    delete c.audioHeadSec;
+    if (c.audioBuffer) noteAudioStart(c, (c.artist ? c.artist + ' - ' : '') + c.title);
+    if (cuedAtStart) state.position = trackStartPosition(c);
+    waveformDrawnSig = '';
+    drawWaveform();
+}
+
 // The host's own audio end for a track (the END readout):
 // where the detector got it wrong, saved as audioEndMs and
 // marked audioEndManual so detection (and the stored value)
@@ -6596,6 +6716,73 @@ async function clearManualAudioEnd(trackId) {
     return setManualAudioEnd(trackId, '');
 }
 
+// The host's own audio start for a track (the START
+// readout): where the detector got it wrong (a quiet vocal
+// pickup under the -50 dBFS threshold scans as silence, so
+// the singing can begin before the detected start), saved
+// as audioStartMs and marked audioStartManual so detection
+// (and the stored detection) never replaces it: the head's
+// mirror of setManualAudioEnd. The input is either a typed
+// 'm:ss' / plain-seconds string (the programmatic path) or
+// a NUMBER of seconds from the START readout's
+// click-and-drag control (wireStartDrag), already clamped
+// to the track by the drag math. An EMPTY input clears
+// instead: the stored value and the mark come off the
+// record, and the track returns to stored / detected
+// behavior (the live holder re-detects from its decoded
+// buffer on the spot). Unlike the end, ZERO is a real start
+// here (the music begins with the file), so a numeric 0 and
+// a typed zero both set, where the end's parser refuses 0.
+// A value past the track's known duration is refused, as
+// is text the time parser cannot read; both return false,
+// which the caller surfaces.
+async function setManualAudioStart(trackId, input) {
+    const track = state.libraryById ? state.libraryById.get(trackId) : null;
+    if (!track) return false;
+    const label = (track.artist ? track.artist + ' - ' : '') + track.title;
+    const raw = (input === null || input === undefined) ? '' : String(input).trim();
+    if (raw === '' && typeof input !== 'number') {
+        if (track.audioStartMs === undefined && !track.audioStartManual) return true;
+        delete track.audioStartMs;
+        delete track.audioStartManual;
+        try { await DB.putTrack(sanitiseTrack(track)); } catch (e) {}
+        pushTrackToServer(track);
+        markBackupDirty();
+        loadLog('audio start cleared', 'the stored audio start was removed; detection decides again; track=' + label);
+        applyAudioStartToCurrent(track);
+        return true;
+    }
+    const sec = (typeof input === 'number')
+        ? ((isFinite(input) && input >= 0) ? input : null)
+        : (/^0+(?:\.0+)?$/.test(raw) || /^0:00(?:\.0+)?$/.test(raw) ? 0
+            : ((Waveform && Waveform.parseTimeInput) ? Waveform.parseTimeInput(raw) : null));
+    if (sec === null) return false;
+    let duration = 0;
+    if (state.current && state.current.trackId === trackId) duration = knownTrackDuration();
+    if (!(duration > 0)) {
+        const dms = Number(track.durationMs);
+        if (isFinite(dms) && dms > 0) duration = dms / 1000;
+    }
+    if (duration > 0 && sec > duration) return false;
+    track.audioStartMs = Math.round(sec * 1000);
+    track.audioStartManual = true;
+    try { await DB.putTrack(sanitiseTrack(track)); } catch (e) {}
+    pushTrackToServer(track);
+    markBackupDirty();
+    loadLog('audio start set manually', 'audioStart=' + sec.toFixed(2) + 's; track=' + label);
+    applyAudioStartToCurrent(track);
+    return true;
+}
+
+// Clear the host's manual audio start (the START drag's
+// double-click reset): the stored value and the manual mark
+// come off the record and detection decides again. The clear
+// branch of setManualAudioStart does the work and logs
+// 'audio start cleared'.
+async function clearManualAudioStart(trackId) {
+    return setManualAudioStart(trackId, '');
+}
+
 function finishLoad(current, autoplay) {
     state.loadingQueueId = null;
     stopNode();
@@ -6635,6 +6822,11 @@ function finishLoad(current, autoplay) {
     if (current.audioBuffer) noteAudioStart(current,
         (current.artist ? current.artist + ' - ' : '') + current.title);
     checkAudioStartLyrics(current);
+    // The playback start point (Dec 14, 2026): the track
+    // stands 2 s before the marker above, so every first
+    // start begins there (see trackStartPosition).
+    state.position = trackStartPosition(current);
+    logPlaybackStartPoint(current);
     decoder.reset();
     lastCdgPacket = 0;
     decoder.render(cdgCtx);
@@ -6711,7 +6903,7 @@ function finishLoad(current, autoplay) {
     broadcastQueue();
     if (autoplay) {
         if (current.audioBuffer) {
-            startAt(0);
+            startAt(state.position);
         } else if (current.kind === 'video') {
             videoEl.muted = false;
             videoEl.currentTime = 0;
@@ -11377,7 +11569,12 @@ async function initServerLink() {
 // estimates anything itself: it formats what the record
 // holds, and a record with nothing shows a dash. Clicking
 // the BPM or KEY value edits it (wireMetaEdit); the END
-// value is a click-and-drag control (wireEndDrag).
+// value is a click-and-drag control (wireEndDrag). START
+// is the head's mirror of END: the effective audio start in
+// the same style, from the record's stored detection or the
+// host's own correction, and its value is a click-and-drag
+// control too (wireStartDrag); playback begins 2 s before
+// the point it shows.
 const waveformPeaksCache = new Map(); // trackId -> Float32Array envelope values (RMS per column)
 // Dec 8, 2026: the envelope cache is LRU-bounded at 100
 // entries (was: clear the whole cache past 500, which threw
@@ -11390,6 +11587,7 @@ const WAVEFORM_CACHE_MAX = 100;
 let waveformDrawnSig = '';             // last drawn signature (skip no-change redraws)
 let waveformScrubFraction = null;      // seek drag position, while state.seeking
 let endDrag = null;                    // END readout drag state (wireEndDrag), while dragging
+let startDrag = null;                  // START readout drag state (wireStartDrag), while dragging
 
 function prepareWaveform(current) {
     waveformDrawnSig = '';
@@ -11447,7 +11645,8 @@ function drawWaveform() {
     const sig = (peaks ? (c.trackId || 'local') + ':' + peaks.length : 'none') +
         '|' + Math.round(fraction * 2000) + '|' + Math.round(duration * 10) +
         '|' + w + 'x' + h + '|' + Math.round(pos * 10) +
-        '|' + (karaoke && c && typeof c.audioEndSec === 'number' ? Math.round(c.audioEndSec * 1000) : 'noend');
+        '|' + (karaoke && c && typeof c.audioEndSec === 'number' ? Math.round(c.audioEndSec * 1000) : 'noend') +
+        '|' + (karaoke && c && typeof c.audioStartSec === 'number' ? Math.round(c.audioStartSec * 1000) : 'nostart');
     if (sig === waveformDrawnSig && canvas.width === w && canvas.height === h) return;
     waveformDrawnSig = sig;
     if (canvas.width !== w) canvas.width = w;
@@ -11496,10 +11695,26 @@ function drawWaveform() {
             ctx.fillRect(markerLeft, 0, markerW, h);
         }
     }
-    // TIME / BPM / KEY / END row under the waveform.
+    // The audio-start marker: the end marker's mirror at the
+    // head, a vertical bar where the silent header ends and
+    // the audible audio begins, in its own colour. Display
+    // only, like the end's: it tracks the effective audio
+    // start (manual, stored, or freshly detected: the
+    // current holder's audioStartSec), and the drag that
+    // moves it lives on the START readout below.
+    if (karaoke && c && typeof c.audioStartSec === 'number') {
+        const markerX = Waveform.audioStartMarkerX(c.audioStartSec, duration, w);
+        if (markerX >= 0) {
+            const markerW = Math.max(dpr, Math.round(2 * dpr));
+            const markerLeft = Math.max(0, Math.min(w - markerW, markerX - Math.floor(markerW / 2)));
+            ctx.fillStyle = '#4ade80';
+            ctx.fillRect(markerLeft, 0, markerW, h);
+        }
+    }
+    // TIME / BPM / KEY / START / END row under the waveform.
     const timeText = Waveform.formatTime(pos) + ' / ' + Waveform.formatTime(duration);
     if ($('timeLabel').textContent !== timeText) $('timeLabel').textContent = timeText;
-    let bpmText = '-', keyText = '-', endText = '-';
+    let bpmText = '-', keyText = '-', endText = '-', startText = '-';
     if (karaoke) {
         const track = c.trackId && state.libraryById ? state.libraryById.get(c.trackId) : null;
         const bpm = Waveform.bpmLabel(track || c);
@@ -11514,9 +11729,15 @@ function drawWaveform() {
         if (typeof c.audioEndSec === 'number') {
             endText = endDrag ? Waveform.formatTimeMs(c.audioEndSec) : Waveform.formatTime(c.audioEndSec);
         }
+        // The START readout reads the same way: the precise
+        // form while its own drag runs, whole seconds idle.
+        if (typeof c.audioStartSec === 'number') {
+            startText = startDrag ? Waveform.formatTimeMs(c.audioStartSec) : Waveform.formatTime(c.audioStartSec);
+        }
     }
     if ($('bpmLabel').textContent !== bpmText) $('bpmLabel').textContent = bpmText;
     if ($('keyLabel').textContent !== keyText) $('keyLabel').textContent = keyText;
+    if ($('startLabel').textContent !== startText) $('startLabel').textContent = startText;
     if ($('endLabel').textContent !== endText) $('endLabel').textContent = endText;
 }
 
@@ -11806,10 +12027,108 @@ function wireEndDrag() {
     });
 }
 
+// The START readout drag (Bruce, Dec 14, 2026): the END
+// drag's mirror at the head of the track, for the tracks
+// where the detector puts the start after the singing has
+// already begun (a quiet vocal pickup under the -50 dBFS
+// threshold scans as silence). Press on the START value and
+// drag left/right; the audio start moves in milliseconds
+// behind the scenes (10 ms per pixel, 1 ms per pixel with
+// Shift) while the readout shows the precise m:ss.mmm and
+// the waveform's start marker tracks the drag live, so the
+// host places the start by watching the marker. On release
+// the value commits ONCE through setManualAudioStart (the
+// manual mark, IndexedDB, the server write-through), and
+// detection never overwrites it; a drag that ends where it
+// started writes nothing. Double-click resets to detection
+// (clearManualAudioStart). The waveform itself is untouched
+// by this, exactly as with END: waveform clicks and drags
+// are seek only, and the marker on it is a visual
+// representation only, never draggable. Only a loaded
+// karaoke track can be dragged; with nothing (or the
+// filler) loaded the press is refused in the log, never
+// silently.
+function wireStartDrag() {
+    const label = $('startLabel');
+    if (!label || !Waveform || !Waveform.dragAudioStartSec) return;
+    label.addEventListener('pointerdown', (e) => {
+        const c = state.current;
+        if (!c || !c.trackId || isFillerCurrent()) {
+            loadLog('START edit unavailable', !c || !c.trackId
+                ? 'no karaoke track is loaded'
+                : 'the filler is on stage, not a karaoke track');
+            return;
+        }
+        const duration = knownTrackDuration();
+        if (!(duration > 0)) {
+            loadLog('START edit unavailable', 'the loaded track has no known duration to drag against');
+            return;
+        }
+        // Start from the current effective start: the
+        // holder's resolved value when there is one (manual,
+        // stored or freshly detected), else the head of the
+        // track itself.
+        const startSec = (typeof c.audioStartSec === 'number' && isFinite(c.audioStartSec))
+            ? c.audioStartSec : 0;
+        startDrag = {
+            trackId: c.trackId, startX: (e && isFinite(e.clientX)) ? e.clientX : 0,
+            startSec: startSec, valueSec: startSec, duration: duration
+        };
+        try { label.setPointerCapture(e.pointerId); } catch (err) {}
+        if (e && e.preventDefault) e.preventDefault();
+        waveformDrawnSig = '';
+        drawWaveform(); // the readout switches to m:ss.mmm for the drag
+    });
+    label.addEventListener('pointermove', (e) => {
+        if (!startDrag) return;
+        const c = state.current;
+        if (!c || c.trackId !== startDrag.trackId) return;
+        const x = (e && isFinite(e.clientX)) ? e.clientX : startDrag.startX;
+        const sec = Waveform.dragAudioStartSec(startDrag.startSec, x - startDrag.startX,
+            startDrag.duration, !!(e && e.shiftKey));
+        startDrag.valueSec = sec;
+        // Live only: the holder (which playback's start
+        // point reads) and the marker move with the drag;
+        // nothing persists until release.
+        c.audioStartSec = sec;
+        c.audioHeadSec = sec;
+        drawWaveform();
+    });
+    const finishStartDrag = async (commitIt) => {
+        if (!startDrag) return;
+        const drag = startDrag;
+        startDrag = null;
+        const track = state.libraryById ? state.libraryById.get(drag.trackId) : null;
+        if (commitIt && Math.round(drag.valueSec * 1000) !== Math.round(drag.startSec * 1000)) {
+            const savedOk = await setManualAudioStart(drag.trackId, drag.valueSec);
+            if (!savedOk) {
+                loadLog('START drag rejected', 'audioStart=' + drag.valueSec.toFixed(3) +
+                    's; track=' + (track ? ((track.artist ? track.artist + ' - ' : '') + track.title) : drag.trackId));
+                setStatus('That start position cannot be saved. The start has to be no earlier than the beginning of the track and no later than its end.');
+                if (track) applyAudioStartToCurrent(track); // the holder returns to the saved value
+            }
+        } else if (track) {
+            applyAudioStartToCurrent(track); // no net move (or a cancel): the holder returns to the record's value
+        }
+        waveformDrawnSig = '';
+        drawWaveform(); // the readout settles back to m:ss
+    };
+    label.addEventListener('pointerup', () => { finishStartDrag(true); });
+    label.addEventListener('pointercancel', () => { finishStartDrag(false); });
+    label.addEventListener('dblclick', async () => {
+        const c = state.current;
+        if (!c || !c.trackId || isFillerCurrent()) return;
+        await clearManualAudioStart(c.trackId);
+        waveformDrawnSig = '';
+        drawWaveform();
+    });
+}
+
 function wireUI() {
     wireMetaEdit('bpmLabel', 'bpmEdit', (trackId, v) => setManualBpm(trackId, v), 'BPM');
     wireMetaEdit('keyLabel', 'keyEdit', (trackId, v) => setManualKey(trackId, v), 'KEY');
     wireEndDrag();
+    wireStartDrag();
     $('pickFolderBtn').addEventListener('click', async () => {
         if (await pickFolder()) {
             await restoreXmlHandle();
@@ -12957,7 +13276,7 @@ async function init() {
             deviceListLocked
         },
         // Tempo + key auto-detection (lib/analysis.js).
-        analysis: { analyse: (buf) => AnalysisLib ? AnalysisLib.analyse(buf) : null, maybeAnalyseTrack, setManualBpm, setManualKey, setManualAudioEnd, clearManualAudioEnd, trackHasBpm, trackHasKey },
+        analysis: { analyse: (buf) => AnalysisLib ? AnalysisLib.analyse(buf) : null, maybeAnalyseTrack, setManualBpm, setManualKey, setManualAudioEnd, clearManualAudioEnd, setManualAudioStart, clearManualAudioStart, trackHasBpm, trackHasKey },
         isFillerCurrent, onTrackEnded, karaokeSongPlaying,
         // Playback stutter hardening (Dec 6, 2026): the upsert
         // deferral and the stall watch, so tests can drive a
