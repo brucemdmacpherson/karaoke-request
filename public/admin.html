@@ -16,6 +16,8 @@
     <script src="/player/lib/cdgwrite.js"></script>
     <script src="/player/lib/escapehtml.js"></script>
     <script src="/player/lib/qrprint.js"></script>
+    <script src="/player/lib/notice.js"></script>
+    <script src="/player/lib/confirm.js"></script>
     <script src="/player/lib/keyname.js"></script>
     <style>
         .hidden { display: none !important; }
@@ -908,22 +910,12 @@
          the scroll area, and the status, actions and hint stuck
          to the bottom, however long the list runs. The player's
          change-file dialog is laid out the same way. -->
-    <!-- In-page notice + confirmation (Dec 8, 2026): the dashboard
-         never uses the browser's native dialogs. showAdminNotice /
-         askConfirm / askPassword in the script drive these. -->
-    <div id="adminNotice" class="hidden fixed top-4 left-1/2 -translate-x-1/2 z-[90] max-w-lg px-4 py-3 rounded-lg shadow-lg text-sm font-semibold text-white bg-gray-800"></div>
-    <div id="adminConfirmModal" class="fixed inset-0 bg-black bg-opacity-50 hidden flex items-center justify-center p-4 z-[95]">
-        <div class="bg-white rounded-xl shadow-xl w-full max-w-md p-6">
-            <p id="adminConfirmText" class="text-gray-800 font-medium whitespace-pre-line"></p>
-            <div id="adminConfirmInputWrap" class="hidden mt-3">
-                <input id="adminConfirmInput" type="password" class="w-full border rounded-lg px-3 py-2" autocomplete="new-password">
-            </div>
-            <div class="flex justify-end gap-2 mt-6">
-                <button id="adminConfirmCancel" class="px-4 py-2 rounded-lg bg-gray-200 text-gray-800 font-semibold">Cancel</button>
-                <button id="adminConfirmOk" class="px-4 py-2 rounded-lg bg-indigo-600 text-white font-semibold">OK</button>
-            </div>
-        </div>
-    </div>
+    <!-- In-page notice + confirmation (Dec 8, 2026; one shared
+         implementation Dec 14, 2026): the dashboard never uses
+         the browser's native dialogs. The shared lib/notice.js
+         and lib/confirm.js components build the single banner
+         and modal for this page; showAdminNotice / askConfirm /
+         askPassword in the script are thin wrappers over them. -->
     <div id="trackPickerModal" class="fixed inset-0 bg-black bg-opacity-50 hidden flex items-center justify-center p-4 z-50">
         <div class="bg-white rounded-xl shadow-xl w-full max-w-3xl max-h-[90vh] flex flex-col overflow-hidden">
             <div class="px-6 pt-6 shrink-0">
@@ -1087,56 +1079,27 @@
         // in-page modal above, promise-based like the dialog it
         // replaces); the one former text entry (host password
         // reset) is askPassword, the same modal with an input.
-        let adminNoticeTimer = null;
+        // Since the Dec 14, 2026 consolidation the banner and the
+        // modal are the shared lib/notice.js and lib/confirm.js
+        // components (loaded in the head), one instance each for
+        // this page; the helpers below keep the names and
+        // semantics every call site already uses.
+        const adminNotice = window.KaraokeNotice
+            ? window.KaraokeNotice.create({ theme: 'tailwind', position: 'top', id: 'adminNotice', duration: 5000 })
+            : null;
         function showAdminNotice(message, isError) {
-            const el = document.getElementById('adminNotice');
-            if (!el) return;
-            el.textContent = message;
-            el.className = 'fixed top-4 left-1/2 -translate-x-1/2 z-[90] max-w-lg px-4 py-3 rounded-lg shadow-lg text-sm font-semibold text-white ' + (isError ? 'bg-red-600' : 'bg-gray-800');
-            if (adminNoticeTimer) clearTimeout(adminNoticeTimer);
-            adminNoticeTimer = setTimeout(() => { el.classList.add('hidden'); }, 5000);
+            if (adminNotice) adminNotice.show(message, isError);
         }
-        let adminConfirmResolve = null;
-        let adminConfirmWired = false;
-        function wireAdminConfirm() {
-            if (adminConfirmWired) return;
-            adminConfirmWired = true;
-            document.getElementById('adminConfirmOk').addEventListener('click', () => settleAdminConfirm(true));
-            document.getElementById('adminConfirmCancel').addEventListener('click', () => settleAdminConfirm(false));
-        }
-        function settleAdminConfirm(value) {
-            const modal = document.getElementById('adminConfirmModal');
-            if (modal) modal.classList.add('hidden');
-            const resolve = adminConfirmResolve;
-            adminConfirmResolve = null;
-            if (resolve) resolve(value);
-        }
+        const adminDialog = window.KaraokeConfirm
+            ? window.KaraokeConfirm.shared({ theme: 'tailwind', zIndex: 95 })
+            : null;
         function askConfirm(message) {
-            return new Promise((resolve) => {
-                wireAdminConfirm();
-                if (adminConfirmResolve) settleAdminConfirm(false);
-                adminConfirmResolve = resolve;
-                document.getElementById('adminConfirmText').textContent = message;
-                document.getElementById('adminConfirmInputWrap').classList.add('hidden');
-                document.getElementById('adminConfirmOk').textContent = 'OK';
-                document.getElementById('adminConfirmModal').classList.remove('hidden');
-            });
+            if (!adminDialog) return Promise.resolve(false);
+            return adminDialog.askConfirm(message);
         }
         function askPassword(message) {
-            return new Promise((resolve) => {
-                wireAdminConfirm();
-                if (adminConfirmResolve) settleAdminConfirm(false);
-                adminConfirmResolve = (ok) => {
-                    resolve(ok ? document.getElementById('adminConfirmInput').value : null);
-                };
-                document.getElementById('adminConfirmText').textContent = message;
-                const input = document.getElementById('adminConfirmInput');
-                input.value = '';
-                document.getElementById('adminConfirmInputWrap').classList.remove('hidden');
-                document.getElementById('adminConfirmOk').textContent = 'Set password';
-                document.getElementById('adminConfirmModal').classList.remove('hidden');
-                setTimeout(() => { try { input.focus(); } catch (e) {} }, 50);
-            });
+            if (!adminDialog) return Promise.resolve(null);
+            return adminDialog.askInput(message, { okLabel: 'Set password', inputType: 'password' });
         }
 
         document.addEventListener('DOMContentLoaded', () => {

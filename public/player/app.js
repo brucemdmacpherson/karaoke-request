@@ -161,42 +161,28 @@ function setStatus(text) { $('statusLine').textContent = text; }
 // thread the karaoke audio path shares, which is exactly
 // the stutter Bruce isolated to dialog moments on Dec 8.
 // The player's two yes/no questions (restore the library
-// from the server backup, clear the whole queue) now go
-// through askPlayerConfirm, an in-page modal; informational
-// messages use the status line as before, or
-// showPlayerNotice for a transient banner.
-let playerNoticeTimer = null;
-function showPlayerNotice(message) {
-    const el = $('playerNotice');
-    if (!el) { setStatus(message); return; }
-    el.textContent = message;
-    el.style.display = 'block';
-    if (playerNoticeTimer) clearTimeout(playerNoticeTimer);
-    playerNoticeTimer = setTimeout(() => { el.style.display = 'none'; }, 5000);
+// from the server backup, clear the whole queue) go through
+// askPlayerConfirm, an in-page modal; informational messages
+// use the status line as before, or showPlayerNotice for a
+// transient banner. Since the Dec 14, 2026 consolidation the
+// banner and the modal are the shared lib/notice.js and
+// lib/confirm.js components — one instance per page, shared
+// with the overlay editor (overlays.js asks through the same
+// KaraokeConfirm.shared instance) instead of the two stacked
+// copies this page used to carry.
+const playerNotice = window.KaraokeNotice
+    ? window.KaraokeNotice.create({ theme: 'plain', position: 'top', id: 'playerNotice', duration: 5000 })
+    : null;
+function showPlayerNotice(message, isError) {
+    if (!playerNotice) { setStatus(message); return; }
+    playerNotice.show(message, isError);
 }
-let playerConfirmResolve = null;
-let playerConfirmWired = false;
-function settlePlayerConfirm(value) {
-    const modal = $('playerConfirmModal');
-    if (modal) modal.style.display = 'none';
-    const resolve = playerConfirmResolve;
-    playerConfirmResolve = null;
-    if (resolve) resolve(value);
-}
+const playerDialog = window.KaraokeConfirm
+    ? window.KaraokeConfirm.shared({ theme: 'plain', zIndex: 230 })
+    : null;
 function askPlayerConfirm(message) {
-    return new Promise((resolve) => {
-        const modal = $('playerConfirmModal');
-        if (!modal) { resolve(false); return; }
-        if (!playerConfirmWired) {
-            playerConfirmWired = true;
-            $('playerConfirmOk').addEventListener('click', () => settlePlayerConfirm(true));
-            $('playerConfirmCancel').addEventListener('click', () => settlePlayerConfirm(false));
-        }
-        if (playerConfirmResolve) settlePlayerConfirm(false);
-        playerConfirmResolve = resolve;
-        $('playerConfirmText').textContent = message;
-        modal.style.display = 'flex';
-    });
+    if (!playerDialog) return Promise.resolve(false);
+    return playerDialog.askConfirm(message);
 }
 function setFolderStatus(text) { $('folderLine').textContent = text; }
 

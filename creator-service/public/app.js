@@ -9,6 +9,12 @@ const $ = (id) => document.getElementById(id);
 // this script): one copy for all three Creator pages since
 // the Dec 14, 2026 consolidation.
 
+// The one in-page dialog for this page (public/confirm.js,
+// loaded before this script): the Creator-side equivalent of
+// the karaoke app's shared confirm module. Job Delete asks
+// through it (Bruce's explicit yes, Dec 14, 2026).
+const creatorDialog = window.KaraokeConfirm ? window.KaraokeConfirm.shared({ zIndex: 300 }) : null;
+
 // One progress-bar renderer for this page's two bars (the
 // shared stage bar, element prefix 'job', and the Mode 2
 // Step 5 bar, prefix 'm2'): show or hide the wrap, set the
@@ -143,7 +149,16 @@ async function loadJobs() {
         const del = document.createElement('button');
         del.className = 'secondary';
         del.textContent = 'Delete';
-        del.onclick = async () => { await api('DELETE', 'api/jobs/' + encodeURIComponent(job.id)); if (currentJobId === job.id) closeJob(); loadJobs(); };
+        del.onclick = async () => {
+            // Deleting a job asks first (Bruce's explicit yes,
+            // Dec 14, 2026): the shared in-page dialog
+            // (public/confirm.js), never a native popup.
+            if (!creatorDialog) return;
+            if (!(await creatorDialog.askConfirm('Delete "' + name + '"? This cannot be undone.'))) return;
+            await api('DELETE', 'api/jobs/' + encodeURIComponent(job.id));
+            if (currentJobId === job.id) closeJob();
+            loadJobs();
+        };
         actions.appendChild(open);
         actions.appendChild(del);
         row.appendChild(actions);

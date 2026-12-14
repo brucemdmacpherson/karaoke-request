@@ -12,38 +12,20 @@
     <!-- v3.8 (M4): Tailwind is vendored locally now (public/vendor/), no CDN load. -->
     <script src="/vendor/tailwind.js"></script>
     <script src="/player/lib/escapehtml.js"></script>
-    <style>
-        @keyframes marquee {
-            0% { transform: translateX(100%); }
-            100% { transform: translateX(-100%); }
-        }
-        .animate-marquee {
-            display: inline-block;
-            animation: marquee 25s linear infinite;
-        }
-        .animate-marquee:hover {
-            animation-play-state: paused;
-        }
-    </style>
+    <script src="/player/lib/notice.js"></script>
+    <script src="/player/lib/singershell.js"></script>
+    <!-- The marquee CSS, the venue banners, the join / suggestion /
+         comment modals and the toast are the shared singer shell
+         (player/lib/singershell.js), injected by its init() below:
+         one copy for this page and the song book, not one per page. -->
 </head>
 <body class="bg-gray-200 min-h-screen text-gray-800 text-base antialiased">
 
     <div class="max-w-2xl mx-auto p-4 sm:p-6">
 
-        <!-- PROMINENT LOGO AT THE TOP -->
-        <div id="venueLogoContainer" class="w-full sm:w-1/2 mx-auto p-[5px] mb-3 hidden">
-            <img id="venueLogoImg" class="w-full h-auto rounded-2xl shadow-md object-contain" alt="Venue Logo">
-        </div>
-
-        <!-- SUB-HEADER (Host Name / Theme Night) -->
-        <div id="subHeaderBanner" class="hidden text-center mb-3 text-lg sm:text-xl font-bold tracking-tight text-gray-700"></div>
-
-        <!-- SCROLLING TICKER BANNER -->
-        <div id="tickerBanner" class="hidden bg-gray-900 text-white overflow-hidden whitespace-nowrap py-1 px-3 rounded-xl shadow-sm mb-5 border border-gray-800">
-            <div class="animate-marquee">
-                <span id="tickerTextContent" class="text-sm sm:text-base font-semibold tracking-wide"></span>
-            </div>
-        </div>
+        <!-- Venue banners (logo, sub-header, scrolling ticker):
+             the shared singer shell fills this placeholder. -->
+        <div id="singerBanners"></div>
 
         <div class="bg-white p-5 rounded-2xl shadow-sm border border-gray-200 mb-6">
             <h1 class="font-bold text-2xl theme-text mb-1 text-center">🎤 Tonight's Queue</h1>
@@ -83,208 +65,27 @@
         </div>
     </div>
 
-    <!-- VENUE CODE / JOIN MODAL (v3.0) -->
-    <div id="joinModal" class="fixed inset-0 bg-black bg-opacity-60 hidden flex items-center justify-center p-4 z-40">
-        <div class="bg-white rounded-2xl shadow-2xl p-6 sm:p-8 w-full max-w-md">
-            <h2 class="text-xl font-bold mb-1 text-gray-800">🔑 Enter Venue Code</h2>
-            <p class="text-sm text-gray-500 mb-4">The host announces the code at the show, or it's on the QR code poster. 4 letters, like K7X2.</p>
-            <div class="flex gap-2 mb-3">
-                <input id="joinCodeInput" type="text" class="flex-1 px-4 py-3 border border-gray-300 rounded-lg text-center text-xl font-bold tracking-[0.3em] uppercase" placeholder="K7X2" maxlength="10" autocomplete="off" onkeypress="if(event.key === 'Enter') submitJoinCode()">
-                <button onclick="submitJoinCode()" class="px-5 py-3 bg-blue-600 hover:bg-blue-700 text-white rounded-lg font-semibold">Join</button>
-            </div>
-            <p id="joinCodeError" class="text-red-600 text-sm font-semibold text-center hidden">That code wasn't found. Check it and try again.</p>
-            <button onclick="closeJoinModal()" class="w-full py-2.5 mt-3 bg-gray-200 text-gray-800 rounded-lg font-semibold">Cancel</button>
-        </div>
-    </div>
-
-    <!-- SONG SUGGESTION MODAL (v3.0) -->
-    <div id="suggestModal" class="fixed inset-0 bg-black bg-opacity-60 hidden flex items-center justify-center p-4 z-40">
-        <div class="bg-white rounded-2xl shadow-2xl p-6 sm:p-8 w-full max-w-md max-h-[85vh] overflow-y-auto">
-            <h2 class="text-xl font-bold mb-1 text-gray-800">💡 Suggest a Song</h2>
-            <p class="text-sm text-gray-500 mb-4">Can't find a song in the book? Tell the host and they can add it.</p>
-            <form id="suggestForm" class="space-y-4">
-                <div>
-                    <label class="block text-sm font-semibold text-gray-600 mb-1">Your Name *</label>
-                    <input id="suggName" type="text" class="w-full px-3 py-2 border border-gray-300 rounded-lg" placeholder="First name" required>
-                </div>
-                <div class="grid grid-cols-2 gap-3">
-                    <div>
-                        <label class="block text-sm font-semibold text-gray-600 mb-1">Email</label>
-                        <input id="suggEmail" type="email" class="w-full px-3 py-2 border border-gray-300 rounded-lg" placeholder="you@example.com">
-                    </div>
-                    <div>
-                        <label class="block text-sm font-semibold text-gray-600 mb-1">Phone</label>
-                        <input id="suggPhone" type="tel" class="w-full px-3 py-2 border border-gray-300 rounded-lg" placeholder="(555) 123-4567">
-                    </div>
-                </div>
-                <div>
-                    <label class="block text-sm font-semibold text-gray-600 mb-1">Artist *</label>
-                    <input id="suggArtist" type="text" class="w-full px-3 py-2 border border-gray-300 rounded-lg" placeholder="Who sings it?" required>
-                </div>
-                <div>
-                    <label class="block text-sm font-semibold text-gray-600 mb-1">Song Title *</label>
-                    <input id="suggTitle" type="text" class="w-full px-3 py-2 border border-gray-300 rounded-lg" placeholder="Song name" required>
-                </div>
-                <div>
-                    <label class="block text-sm font-semibold text-gray-600 mb-1">Link to the Song (optional)</label>
-                    <input id="suggUrl" type="url" class="w-full px-3 py-2 border border-gray-300 rounded-lg" placeholder="https://youtube.com/... or Spotify link">
-                </div>
-                <button type="submit" class="w-full py-2.5 bg-amber-600 hover:bg-amber-700 text-white rounded-lg font-semibold">Send Suggestion</button>
-            </form>
-            <button onclick="closeSuggestModal()" class="w-full py-2.5 mt-3 bg-gray-200 text-gray-800 rounded-lg font-semibold">Cancel</button>
-        </div>
-    </div>
-
-    <!-- COMMENT MODAL (v3.0) -->
-    <div id="commentModal" class="fixed inset-0 bg-black bg-opacity-60 hidden flex items-center justify-center p-4 z-40">
-        <div class="bg-white rounded-2xl shadow-2xl p-6 sm:p-8 w-full max-w-md max-h-[85vh] overflow-y-auto">
-            <h2 class="text-xl font-bold mb-1 text-gray-800">💬 Leave a Comment</h2>
-            <p class="text-sm text-gray-500 mb-4">Feedback, a thank you, a request, whatever's on your mind.</p>
-            <form id="commentForm" class="space-y-4">
-                <div>
-                    <label class="block text-sm font-semibold text-gray-600 mb-1">Your Name *</label>
-                    <input id="commentName" type="text" class="w-full px-3 py-2 border border-gray-300 rounded-lg" placeholder="First name" required>
-                </div>
-                <div class="grid grid-cols-2 gap-3">
-                    <div>
-                        <label class="block text-sm font-semibold text-gray-600 mb-1">Email</label>
-                        <input id="commentEmail" type="email" class="w-full px-3 py-2 border border-gray-300 rounded-lg" placeholder="you@example.com">
-                    </div>
-                    <div>
-                        <label class="block text-sm font-semibold text-gray-600 mb-1">Phone</label>
-                        <input id="commentPhone" type="tel" class="w-full px-3 py-2 border border-gray-300 rounded-lg" placeholder="(555) 123-4567">
-                    </div>
-                </div>
-                <div>
-                    <label class="block text-sm font-semibold text-gray-600 mb-1">Comment *</label>
-                    <textarea id="commentText" rows="4" class="w-full px-3 py-2 border border-gray-300 rounded-lg" placeholder="Write your comment here..." required></textarea>
-                </div>
-                <button type="submit" class="w-full py-2.5 bg-pink-600 hover:bg-pink-700 text-white rounded-lg font-semibold">Send Comment</button>
-            </form>
-            <button onclick="closeCommentModal()" class="w-full py-2.5 mt-3 bg-gray-200 text-gray-800 rounded-lg font-semibold">Cancel</button>
-        </div>
-    </div>
-
-    <div id="customToast" class="fixed bottom-6 left-1/2 transform -translate-x-1/2 translate-y-32 opacity-0 transition-all duration-300 z-50 w-11/12 max-w-md px-5 py-4 rounded-xl shadow-2xl font-medium text-center text-white text-base"></div>
+    <!-- VENUE CODE / JOIN, SONG SUGGESTION and COMMENT modals,
+         plus the toast: injected by the shared singer shell
+         (player/lib/singershell.js) at init. -->
 
     <script>
         // Poll interval: 15 seconds, as requested.
         const POLL_MS = 15000;
-        let currentConfig = null;
         // v3.0: venue-scoped queue page. ?venue=<id> picks the host's
         // venue; ?code=<CODE> resolves the short venue code first.
         // Without either, the server falls back to the owner's
         // active venue.
-        let venueParam = new URLSearchParams(location.search).get('venue') || '';
-        const codeParam = new URLSearchParams(location.search).get('code') || '';
-        let venueQuery = venueParam ? `?venueId=${encodeURIComponent(venueParam)}` : '';
-
-        // Resolve a ?code= param to a venue ID before anything else loads.
-        async function resolveVenueCode() {
-            if (!codeParam) return true;
-            try {
-                const res = await fetch(`/api/venue-by-code?code=${encodeURIComponent(codeParam)}`);
-                const data = await res.json();
-                if (data.found) {
-                    venueParam = data.venueId;
-                    venueQuery = `?venueId=${encodeURIComponent(venueParam)}`;
-                    return true;
-                }
-            } catch (e) { /* lookup failed: fall through to the error */ }
-            return false;
-        }
-
-        // --- VENUE CODE / JOIN (v3.0) ---
-        function openJoinModal() {
-            document.getElementById('joinCodeError').classList.add('hidden');
-            document.getElementById('joinModal').classList.remove('hidden');
-            setTimeout(() => document.getElementById('joinCodeInput').focus(), 50);
-        }
-        function closeJoinModal() { document.getElementById('joinModal').classList.add('hidden'); }
-
-        async function submitJoinCode() {
-            const code = document.getElementById('joinCodeInput').value.trim().toUpperCase();
-            if (!code) return;
-            const res = await fetch(`/api/venue-by-code?code=${encodeURIComponent(code)}`);
-            const data = await res.json().catch(() => ({ found: false }));
-            if (data.found) {
-                location.href = `/queue?code=${encodeURIComponent(code)}`;
-            } else {
-                document.getElementById('joinCodeError').classList.remove('hidden');
-            }
-        }
-
-        // v3.0: tip button from the host's Settings.
-        async function loadHostSettings() {
-            try {
-                const res = await fetch('/api/settings' + venueQuery);
-                if (!res.ok) return;
-                const s = await res.json();
-                // v3.2: owner footer toggles are a master switch. The
-                // host's own tip settings still apply underneath.
-                const footer = s.footer || {};
-                const tipWrap = document.getElementById('tipButtonWrap');
-                if (footer.showTip !== false && s.tipEnabled && s.tipUrl) {
-                    document.getElementById('tipLink').href = s.tipUrl;
-                    document.getElementById('tipLabel').innerText = s.tipLabel || 'Tip the Host';
-                    tipWrap.classList.remove('hidden');
-                } else {
-                    tipWrap.classList.add('hidden');
-                }
-                // Suggest a Song / Leave a Comment footer links: owner only.
-                const showSuggest = footer.showSuggestions !== false;
-                const showComment = footer.showComments !== false;
-                document.getElementById('suggestFooterWrap').classList.toggle('hidden', !showSuggest);
-                document.getElementById('suggestFooterSep').classList.toggle('hidden', !showSuggest);
-                document.getElementById('commentFooterWrap').classList.toggle('hidden', !showComment);
-                document.getElementById('commentFooterSep').classList.toggle('hidden', !showComment);
-            } catch (e) { /* settings fail = defaults stay in place */ }
-        }
-
-        async function loadThemeAndConfig() {
-            try {
-                const res = await fetch('/api/config' + venueQuery);
-                if (!res.ok) return;
-                currentConfig = await res.json();
-
-                let style = document.getElementById('themeStyle');
-                if (!style) {
-                    style = document.createElement('style');
-                    style.id = 'themeStyle';
-                    document.head.appendChild(style);
-                }
-                style.innerHTML = `
-                    .theme-bg { background-color: ${currentConfig.color} !important; }
-                    .theme-text { color: ${currentConfig.color} !important; }
-                `;
-
-                const logoContainer = document.getElementById('venueLogoContainer');
-                const logoImg = document.getElementById('venueLogoImg');
-                if (currentConfig.logo) {
-                    logoImg.src = currentConfig.logo;
-                    logoContainer.classList.remove('hidden');
-                } else {
-                    logoContainer.classList.add('hidden');
-                }
-
-                const subHeaderBanner = document.getElementById('subHeaderBanner');
-                if (currentConfig.subHeader && currentConfig.subHeader.trim() !== '') {
-                    subHeaderBanner.innerText = currentConfig.subHeader;
-                    subHeaderBanner.classList.remove('hidden');
-                } else {
-                    subHeaderBanner.classList.add('hidden');
-                }
-
-                const tickerBanner = document.getElementById('tickerBanner');
-                const tickerTextContent = document.getElementById('tickerTextContent');
-                if (currentConfig.tickerText && currentConfig.tickerText.trim() !== '') {
-                    tickerTextContent.innerText = currentConfig.tickerText;
-                    tickerBanner.classList.remove('hidden');
-                } else {
-                    tickerBanner.classList.add('hidden');
-                }
-            } catch (e) { /* theme is a bonus; never break the queue for it */ }
-        }
+        //
+        // The venue state, the join flow, the config/settings
+        // loaders, the banners/modals and the toast are the shared
+        // singer shell (player/lib/singershell.js), one copy for
+        // this page and the song book. init() publishes them as
+        // the globals this script has always used (venueParam,
+        // codeParam, venueQuery, currentConfig, resolveVenueCode,
+        // loadThemeAndConfig, loadHostSettings, showToast, the
+        // modal open/close functions).
+        window.KaraokeSingerShell.init({ page: 'queue' });
 
         // Public rotation, names only (no song titles, no initials).
         // Highlights your own spots using the name saved on this phone
@@ -366,68 +167,6 @@
             document.addEventListener('visibilitychange', () => {
                 if (!document.hidden) fetchRotation();
             });
-        });
-
-        // --- SONG SUGGESTION & COMMENT FORMS (v3.0) ---
-        function showToast(msg, isError = false) {
-            const toast = document.getElementById('customToast');
-            toast.innerText = msg;
-            toast.className = `fixed bottom-6 left-1/2 transform -translate-x-1/2 transition-all duration-300 z-50 w-11/12 max-w-md px-5 py-4 rounded-xl shadow-2xl font-medium text-center text-white text-base ${isError ? 'bg-red-500' : 'bg-green-600'}`;
-            setTimeout(() => { toast.classList.add('translate-y-32', 'opacity-0'); }, 4000);
-        }
-
-        function openSuggestModal() {
-            document.getElementById('suggName').value = localStorage.getItem('k_name') || '';
-            document.getElementById('suggestModal').classList.remove('hidden');
-        }
-        function closeSuggestModal() { document.getElementById('suggestModal').classList.add('hidden'); }
-
-        function openCommentModal() {
-            document.getElementById('commentName').value = localStorage.getItem('k_name') || '';
-            document.getElementById('commentModal').classList.remove('hidden');
-        }
-        function closeCommentModal() { document.getElementById('commentModal').classList.add('hidden'); }
-
-        document.getElementById('suggestForm').addEventListener('submit', async (e) => {
-            e.preventDefault();
-            const payload = {
-                name: document.getElementById('suggName').value.trim(),
-                email: document.getElementById('suggEmail').value.trim(),
-                phone: document.getElementById('suggPhone').value.trim(),
-                artist: document.getElementById('suggArtist').value.trim(),
-                title: document.getElementById('suggTitle').value.trim(),
-                url: document.getElementById('suggUrl').value.trim(),
-                venueId: venueParam || undefined
-            };
-            const res = await fetch('/api/suggestions', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
-            const data = await res.json();
-            if (res.ok) {
-                closeSuggestModal();
-                document.getElementById('suggestForm').reset();
-                showToast('Suggestion sent! The host will take a look.');
-            } else {
-                showToast(data.error || 'Failed to send suggestion.', true);
-            }
-        });
-
-        document.getElementById('commentForm').addEventListener('submit', async (e) => {
-            e.preventDefault();
-            const payload = {
-                name: document.getElementById('commentName').value.trim(),
-                email: document.getElementById('commentEmail').value.trim(),
-                phone: document.getElementById('commentPhone').value.trim(),
-                text: document.getElementById('commentText').value.trim(),
-                venueId: venueParam || undefined
-            };
-            const res = await fetch('/api/comments', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
-            const data = await res.json();
-            if (res.ok) {
-                closeCommentModal();
-                document.getElementById('commentForm').reset();
-                showToast('Comment sent! Thanks for the feedback.');
-            } else {
-                showToast(data.error || 'Failed to send comment.', true);
-            }
         });
 
         // escapeHTML is the shared lib (player/lib/escapehtml.js,

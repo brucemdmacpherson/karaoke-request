@@ -61,21 +61,33 @@ test('no shipped client file calls a native dialog', () => {
 });
 
 test('the in-page replacements exist in each surface', () => {
+    // Since the Dec 14, 2026 consolidation (Phase 1) the helpers
+    // are thin wrappers over the shared lib/notice.js and
+    // lib/confirm.js components, which build the one banner and
+    // the one modal per page; the per-surface modal markup the
+    // pages used to hand-copy is gone.
     const admin = fs.readFileSync(path.join(PUBLIC, 'admin.html'), 'utf8');
     assert.ok(admin.includes('function showAdminNotice('), 'dashboard notice helper exists');
     assert.ok(admin.includes('function askConfirm('), 'dashboard confirm helper exists');
     assert.ok(admin.includes('function askPassword('), 'dashboard password-entry helper exists');
-    assert.ok(admin.includes('id="adminConfirmModal"'), 'dashboard confirm modal markup exists');
-    assert.ok(admin.includes('id="adminNotice"'), 'dashboard notice markup exists');
+    assert.ok(admin.includes('/player/lib/notice.js'), 'dashboard loads the shared notice component');
+    assert.ok(admin.includes('/player/lib/confirm.js'), 'dashboard loads the shared confirm module');
+    assert.ok(admin.includes('KaraokeNotice.create'), 'dashboard notice is the shared component');
+    assert.ok(admin.includes('KaraokeConfirm.shared'), 'dashboard dialog is the shared instance');
+    assert.ok(!admin.includes('id="adminConfirmModal"'), 'dashboard hand-copied confirm markup is gone');
     const app = fs.readFileSync(path.join(PUBLIC, 'player', 'app.js'), 'utf8');
     assert.ok(app.includes('function askPlayerConfirm('), 'player confirm helper exists');
     assert.ok(app.includes('function showPlayerNotice('), 'player notice helper exists');
+    assert.ok(app.includes('KaraokeConfirm.shared'), 'player dialog is the shared instance');
     const playerHtml = fs.readFileSync(path.join(PUBLIC, 'player', 'index.html'), 'utf8');
-    assert.ok(playerHtml.includes('id="playerConfirmModal"'), 'player confirm modal markup exists');
-    assert.ok(playerHtml.includes('id="editorConfirmModal"'), 'editor confirm modal markup exists');
+    assert.ok(playerHtml.includes('lib/confirm.js'), 'player page loads the shared confirm module');
+    assert.ok(playerHtml.includes('lib/notice.js'), 'player page loads the shared notice component');
+    assert.ok(!playerHtml.includes('id="playerConfirmModal"'), 'player hand-copied confirm markup is gone');
+    assert.ok(!playerHtml.includes('id="editorConfirmModal"'), 'editor hand-copied confirm markup is gone');
     const editor = fs.readFileSync(path.join(PUBLIC, 'player', 'overlays.js'), 'utf8');
     assert.ok(editor.includes('function askEditorConfirm('), 'editor confirm helper exists');
     assert.ok(editor.includes('function askEditorName('), 'editor name-entry helper exists');
+    assert.ok(editor.includes('KaraokeConfirm.shared'), 'editor asks through the same shared instance as the player');
 });
 
 test('the history-add success popup is gone, not replaced', () => {
