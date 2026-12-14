@@ -1,7 +1,13 @@
 // Queue and rotation rules. Pure JS, no dependencies.
 // Works in the browser (window.KaraokeQueue) and in Node (require).
-// A direct port of the Node player's queue rules (server.js),
-// which mirror the singer request system:
+// This module is the SINGLE owner of the rotation rules: the
+// player runs its live queue through createQueue below, and the
+// server requires this same module for its local queue (it used
+// to keep hand copies of assignRotation / sortQueueByRotation /
+// maybeAdvanceRotation, which drifted — the server matched on
+// singer name + initials while this module matched name only).
+// Singer identity is name + initials (Bruce's rule): the same
+// name with different initials is a different singer.
 // - A singer who is already in the current rotation goes to the
 //   next rotation, so nobody sings twice in one round.
 // - Auto-advance: when every non-paused singer in the current
@@ -27,6 +33,67 @@
 
     function rotOf(item) { return item.rotation || 1; }
 
+    // Canonical singer identity: name + initials, trimmed and
+    // case-folded. The server's history, caps-adjacent identity
+    // checks and this module all key singers by this string.
+    function singerKey(name, initials) {
+        return String(name || '').trim().toLowerCase() + '|' +
+            String(initials || '').trim().toLowerCase();
+    }
+
+    // An item's identity key, whichever shape it carries: the
+    // player's items use `singer`, the server's local-queue rows
+    // use `name`; both carry `initials` alongside.
+    function itemSingerKey(item) {
+        if (!item) return singerKey('', '');
+        var name = (item.singer !== undefined && item.singer !== null) ? item.singer : item.name;
+        return singerKey(name, item.initials);
+    }
+
+    // The rotation a new song for this singer lands in: the next
+    // rotation when the singer (name + initials) already has a
+    // song in the current one, the current rotation otherwise.
+    // Pure over a { queue, currentRotation } state, so the server
+    // runs its local queue through the exact code the player runs.
+    // An unnamed singer has no rotation identity and always
+    // lands in the current rotation.
+    function assignRotationForState(state, name, initials) {
+        if (!state) return 1;
+        var current = state.currentRotation || 1;
+        if (!String(name || '').trim()) return current;
+        var key = singerKey(name, initials);
+        var inCurrent = (state.queue || []).some(function (q) {
+            return rotOf(q) === current && itemSingerKey(q) === key;
+        });
+        return inCurrent ? current + 1 : current;
+    }
+
+    function sortQueueByRotationForState(state) {
+        if (state && Array.isArray(state.queue)) {
+            state.queue.sort(function (a, b) { return rotOf(a) - rotOf(b); });
+        }
+    }
+
+    // Auto-advance: when every non-paused singer in the current
+    // rotation has sung and a later rotation is waiting, move to
+    // the next rotation. Mutates state.currentRotation; returns
+    // true when the rotation advanced.
+    function maybeAdvanceRotationForState(state) {
+        if (!state || !Array.isArray(state.queue)) return false;
+        var current = state.currentRotation || 1;
+        var currentLeft = state.queue.some(function (q) {
+            return rotOf(q) === current && !q.paused;
+        });
+        var hasNext = state.queue.some(function (q) {
+            return rotOf(q) > current && !q.paused;
+        });
+        if (!currentLeft && hasNext) {
+            state.currentRotation = current + 1;
+            return true;
+        }
+        return false;
+    }
+
     function createQueue(options) {
         var opts = options || {};
         var state = {
@@ -41,32 +108,15 @@
         };
 
         function sortQueueByRotation() {
-            state.queue.sort(function (a, b) { return rotOf(a) - rotOf(b); });
+            sortQueueByRotationForState(state);
         }
 
-        function assignRotation(singer) {
-            var name = String(singer || '').trim().toLowerCase();
-            if (!name) return state.currentRotation;
-            var inCurrent = state.queue.some(function (q) {
-                return rotOf(q) === state.currentRotation &&
-                    String(q.singer || '').trim().toLowerCase() === name;
-            });
-            return inCurrent ? state.currentRotation + 1 : state.currentRotation;
+        function assignRotation(singer, initials) {
+            return assignRotationForState(state, singer, initials);
         }
 
         function maybeAdvanceRotation() {
-            var current = state.currentRotation;
-            var currentLeft = state.queue.some(function (q) {
-                return rotOf(q) === current && !q.paused;
-            });
-            var hasNext = state.queue.some(function (q) {
-                return rotOf(q) > current && !q.paused;
-            });
-            if (!currentLeft && hasNext) {
-                state.currentRotation++;
-                return true;
-            }
-            return false;
+            return maybeAdvanceRotationForState(state);
         }
 
         function firstPlayableId() {
@@ -107,11 +157,11 @@
             return q.length;
         }
 
-        function computePlacement(singer) {
+        function computePlacement(singer, initials) {
             var q = state.queue;
             var current = state.currentRotation;
             var placement = state.placement;
-            var repeatInCurrent = assignRotation(singer) === current + 1;
+            var repeatInCurrent = assignRotation(singer, initials) === current + 1;
             if (placement === 'after-full-round') {
                 return { rotation: current + 1, index: endOfBlock(current + 1) };
             }
@@ -151,9 +201,9 @@
             endOfBlock: endOfBlock,
             computePlacement: computePlacement,
 
-            add: function (track, singer) {
+            add: function (track, singer, initials) {
                 var cleanSinger = String(singer || '').trim().slice(0, 60);
-                var spot = computePlacement(cleanSinger);
+                var spot = computePlacement(cleanSinger, initials);
                 var item = {
                     queueId: 'q' + (state.counter++),
                     trackId: track.id,
@@ -165,6 +215,17 @@
                     paused: false,
                     addedAt: new Date().toISOString()
                 };
+                // Initials ride the item when the caller has
+                // them (the server's direct insert passes the
+                // request's initials, so placement above matched
+                // on the full name + initials identity). The
+                // player's own library add flow has no initials
+                // field: the item then carries none, exactly as
+                // before — initials are never derived from the
+                // name.
+                if (initials !== undefined && initials !== null) {
+                    item.initials = String(initials).trim();
+                }
                 state.queue.splice(spot.index, 0, item);
                 sortQueueByRotation();
                 state.lastAddedQueueId = item.queueId;
@@ -413,5 +474,15 @@
         };
     }
 
-    return { createQueue: createQueue };
+    return {
+        createQueue: createQueue,
+        // The shared rotation rules in state form, for the
+        // server's local queue: the server passes its host state
+        // (whose rows carry `name` instead of `singer`) and gets
+        // the identical answers the player's queue would give.
+        singerKey: singerKey,
+        assignRotation: assignRotationForState,
+        sortQueueByRotation: sortQueueByRotationForState,
+        maybeAdvanceRotation: maybeAdvanceRotationForState
+    };
 });

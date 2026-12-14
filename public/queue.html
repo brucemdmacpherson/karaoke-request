@@ -11,6 +11,7 @@
     <title>Tonight's Queue - Karaoke</title>
     <!-- v3.8 (M4): Tailwind is vendored locally now (public/vendor/), no CDN load. -->
     <script src="/vendor/tailwind.js"></script>
+    <script src="/player/lib/escapehtml.js"></script>
     <style>
         @keyframes marquee {
             0% { transform: translateX(100%); }
@@ -429,7 +430,10 @@
             }
         });
 
-        function escapeHTML(str) { return str.replace(/[&<>'"]/g, tag => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', "'": '&#39;', '"': '&quot;' }[tag] || tag)); }
+        // escapeHTML is the shared lib (player/lib/escapehtml.js,
+        // loaded in the head): one null-safe copy for every page
+        // since the Dec 14, 2026 consolidation. This page's old
+        // copy threw on null; the shared one coerces with String().
     </script>
 </body>
 </html>

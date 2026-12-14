@@ -217,6 +217,21 @@ test('rotation placement matches the player queue: a repeat singer goes to the n
     assert.equal(second.rotation, 2, 'already in the current rotation, so the new song lands in the next one');
 });
 
+test('rotation identity is name + initials: a same-name singer with different initials stays in the current rotation', async () => {
+    // Dec 14, 2026: the insert used to hand the queue module
+    // the name alone and patch the initials onto the row
+    // afterwards, so this add placed as a repeat of Uni
+    // Singer/US (rotation 2). Identity is name + initials, so
+    // Uni Singer/ZZ is a different singer and lands in the
+    // current rotation.
+    const r = await addFromHistory({ name: 'Uni Singer', initials: 'ZZ', artist: 'Third Artist', title: 'Third Song' });
+    assert.equal(r.status, 200, 'add-from-history: ' + JSON.stringify(r.data));
+    const row = queueRow('Third Song', 'Uni Singer');
+    assert.ok(row, 'the row is in player-state.json');
+    assert.equal(row.initials, 'ZZ', 'the initials rode in with the add');
+    assert.equal(row.rotation, 1, 'different initials means a different singer: current rotation, not the next one');
+});
+
 test('cap and duplicate are enforced against the shared queue', async () => {
     // Duplicate: Uni Singer already has Unique Song queued.
     let r = await addFromHistory({ name: 'Uni Singer', initials: 'US', artist: 'Unique Artist', title: 'Unique Song' });

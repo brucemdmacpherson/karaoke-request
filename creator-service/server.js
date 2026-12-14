@@ -377,6 +377,11 @@ function createCreatorServer(config) {
                 res.writeHead(200, { 'Content-Type': 'text/javascript; charset=utf-8' });
                 return res.end(js);
             }
+            if (p === '/api.js') {
+                const js = fs.readFileSync(path.join(SERVICE_DIR, 'public', 'api.js'), 'utf8');
+                res.writeHead(200, { 'Content-Type': 'text/javascript; charset=utf-8' });
+                return res.end(js);
+            }
             if (p === '/cdgrender-lib.js') {
                 const js = fs.readFileSync(path.join(SERVICE_DIR, 'lib', 'cdgrender.js'), 'utf8');
                 res.writeHead(200, { 'Content-Type': 'text/javascript; charset=utf-8' });

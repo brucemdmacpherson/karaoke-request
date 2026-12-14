@@ -70,6 +70,10 @@ function makePickerEnv() {
         console,
         document: { getElementById: el },
         currentActiveVenueData: { id: 'v1' },
+        // Dec 14, 2026: pickerKeyName delegates to the shared
+        // lib the page loads (lib/keyname.js); the harness
+        // supplies the real module the same way.
+        KaraokeKeyName: require(path.join(ROOT, 'public', 'player', 'lib', 'keyname.js')),
         escapeHTML: (s) => String(s == null ? '' : s),
         URLSearchParams,
         adminFetch: async (url) => {
@@ -89,7 +93,6 @@ function makePickerEnv() {
         // Dec 8, 2026: the picker's open generation (stale
         // responses are discarded against it).
         'let trackPickerGen = 0;',
-        'const PICKER_KEY_NAMES = { 1: "A", 2: "Bb", 3: "B", 4: "C", 5: "Db", 6: "D", 7: "Eb", 8: "E", 9: "F", 10: "Gb", 11: "G", 12: "Ab" };',
         extract('fmtPickerTime', false),
         extract('pickerKeyName', false),
         extract('renderTrackPickerList', false),

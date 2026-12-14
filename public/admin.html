@@ -14,6 +14,9 @@
     <!-- QR code generator for venue QR codes (v3.0) -->
     <script src="/vendor/qrcode.min.js"></script>
     <script src="/player/lib/cdgwrite.js"></script>
+    <script src="/player/lib/escapehtml.js"></script>
+    <script src="/player/lib/qrprint.js"></script>
+    <script src="/player/lib/keyname.js"></script>
     <style>
         .hidden { display: none !important; }
         /* Dashboard layout (v3.0): the page never squeezes below 900px.
@@ -2557,25 +2560,10 @@
         let qrVenue = null;
         let currentQrCanvas = null; // bordered QR canvas, for Print and Save
 
-        // QR with a 5px white quiet-zone border, baked into the image
-        // itself (v3.8). The border is part of the canvas, so it
-        // survives download and print. Returns the bordered canvas,
-        // or null when the QR library didn't load.
-        const QR_BORDER_PX = 5;
-        function borderedQrCanvas(url, size) {
-            const tmp = document.createElement('div');
-            new QRCode(tmp, { text: url, width: size, height: size, correctLevel: QRCode.CorrectLevel.M });
-            const src = tmp.querySelector('canvas') || tmp.querySelector('img');
-            if (!src) return null;
-            const c = document.createElement('canvas');
-            c.width = size + QR_BORDER_PX * 2;
-            c.height = size + QR_BORDER_PX * 2;
-            const ctx = c.getContext('2d');
-            ctx.fillStyle = '#ffffff';
-            ctx.fillRect(0, 0, c.width, c.height);
-            ctx.drawImage(src, QR_BORDER_PX, QR_BORDER_PX, size, size);
-            return c;
-        }
+        // The bordered QR canvas and the QR print page are the
+        // shared lib's (player/lib/qrprint.js, loaded in the
+        // head): the dashboard and the setup page each carried a
+        // copy until the Dec 14, 2026 consolidation.
 
         function openQrModal(id, name, code) {
             if (!code) {
@@ -2627,7 +2615,7 @@
                 box.innerHTML = '<p class="text-red-600 text-sm font-semibold">QR library failed to load. Check your connection and try again.</p>';
                 return;
             }
-            currentQrCanvas = borderedQrCanvas(url, 220);
+            currentQrCanvas = window.KaraokeQrPrint.borderedQrCanvas(url, 220);
             if (!currentQrCanvas) {
                 box.innerHTML = '<p class="text-red-600 text-sm font-semibold">Could not render the QR code.</p>';
                 return;
@@ -2676,11 +2664,10 @@
             const canvas = currentQrCanvas || document.querySelector('#qrCodeBox canvas');
             const img = document.querySelector('#qrCodeBox img');
             const dataUrl = canvas ? canvas.toDataURL('image/png') : (img ? img.src : '');
-            const w = window.open('', '_blank', 'width=520,height=680');
-            if (!w) { showQrMsg('Popup blocked. Allow popups to print.', true); return; }
             const siteRoot = qrSingerUrl().split('?')[0];
-            w.document.write(`<!DOCTYPE html><html><head><title>${escapeHTML(qrVenue.name)} - Karaoke QR</title><style>body{font-family:sans-serif;text-align:center;padding:40px}h1{font-size:28px;margin-bottom:4px}.code{font-size:56px;font-weight:bold;letter-spacing:10px;margin:20px 0}p{color:#555}</style></head><body><h1>${escapeHTML(qrVenue.name)}</h1><p>Scan to request songs</p>${dataUrl ? `<img src="${dataUrl}" style="width:280px;height:280px">` : ''}<div class="code">${escapeHTML(qrVenue.code)}</div><p>Or enter the code at ${escapeHTML(siteRoot)}</p><script>window.onload=function(){window.print()}<\/script></body></html>`);
-            w.document.close();
+            if (!window.KaraokeQrPrint.printQr({ name: qrVenue.name, code: qrVenue.code, siteRoot, dataUrl }, escapeHTML)) {
+                showQrMsg('Popup blocked. Allow popups to print.', true);
+            }
         }
 
         async function saveQrVenueCode() {
@@ -3841,35 +3828,20 @@
             return Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0');
         }
         // v3.9.52: the Key column shows note names, not the raw
-        // stored pitch_key number. Bruce's flat mapping,
-        // chromatic from A=1 (mirror of the player's
-        // lib/keyname.js; keep the two in sync): 1=A, 2=Bb, 3=B,
-        // 4=C, 5=Db, 6=D, 7=Eb, 8=E, 9=F, 10=Gb, 11=G, 12=Ab.
-        // Stored 0 or anything above 12 is not a key: blank.
-        const PICKER_KEY_NAMES = { 1: 'A', 2: 'Bb', 3: 'B', 4: 'C', 5: 'Db', 6: 'D', 7: 'Eb', 8: 'E', 9: 'F', 10: 'Gb', 11: 'G', 12: 'Ab' };
-        // Key lists carry the minor keys too, in short notation
-        // (Bruce, Dec 7, 2026: "list key minors"): the tonic's
-        // flat name plus 'm', so 11 minor is 'Gm'. Mirror of
-        // MINOR_NAMES in the player's lib/keyname.js.
-        const PICKER_KEY_MINOR_NAMES = { 1: 'Am', 2: 'Bbm', 3: 'Bm', 4: 'Cm', 5: 'Dbm', 6: 'Dm', 7: 'Ebm', 8: 'Em', 9: 'Fm', 10: 'Gbm', 11: 'Gm', 12: 'Abm' };
+        // stored pitch_key number. The mapping itself (Bruce's
+        // flat mapping, chromatic from A=1; minor keys in short
+        // notation, 11 minor = 'Gm') lives in the player's
+        // lib/keyname.js, loaded in the head — this page used to
+        // carry copied tables with a "keep the two in sync"
+        // comment until the Dec 14, 2026 consolidation.
         function pickerKeyName(value, mode) {
-            const n = Number(value);
-            if (!Number.isFinite(n)) return '';
-            const minor = typeof mode === 'string' && ['minor', 'min', 'm'].includes(mode.trim().toLowerCase());
-            return (minor ? PICKER_KEY_MINOR_NAMES[n] : PICKER_KEY_NAMES[n]) || '';
+            return window.KaraokeKeyName.keyName(value, mode);
         }
-        // The full key list for selectors and listings (mirror
-        // of keyList() in lib/keyname.js): every tonic in
-        // chromatic order, major then minor, 24 entries of
-        // { value, mode, label } — G (11, major) and Gm (11,
-        // minor) included.
+        // The full key list for selectors and listings: every
+        // tonic in chromatic order, major then minor, 24 entries
+        // of { value, mode, label }.
         function pickerKeyList() {
-            const out = [];
-            for (let n = 1; n <= 12; n++) {
-                out.push({ value: n, mode: 'major', label: PICKER_KEY_NAMES[n] });
-                out.push({ value: n, mode: 'minor', label: PICKER_KEY_MINOR_NAMES[n] });
-            }
-            return out;
+            return window.KaraokeKeyName.keyList();
         }
         function renderTrackPickerList(items) {
             const list = document.getElementById('trackPickerList');
@@ -4839,7 +4811,9 @@
         // in the data breaks out of the string (stored XSS: a singer's name
         // or a suggested song title can run code in the admin's browser).
         // Pass user data via data-* attributes and this.dataset instead.
-        function escapeHTML(str) { return String(str).replace(/[&<>'"]/g, tag => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', "'": '&#39;', '"': '&quot;' }[tag] || tag)); }
+        // escapeHTML is the shared lib (player/lib/escapehtml.js,
+        // loaded in the head): one null-safe copy for every page
+        // since the Dec 14, 2026 consolidation.
     </script>
 </body>
 </html>

@@ -1130,36 +1130,18 @@ const normalizeText = (text) => {
     // "Céline") must keep matching here.
     return text.normalize('NFD').replace(/[\u0300-\u036f]/g, "").toLowerCase().replace(/[.,/#!$%^&*;:{}=\-_`~()'"\\]/g, "").trim();
 };
-function singerKey(name, initials) {
-    return `${(name || '').trim().toLowerCase()}|${(initials || '').trim().toLowerCase()}`;
-}
-function assignRotation(h, name, initials) {
-    const inCurrent = h.state.queue.some(q =>
-        (q.rotation || 1) === h.state.currentRotation &&
-        q.name.toLowerCase() === name.toLowerCase() &&
-        q.initials.toLowerCase() === initials.toLowerCase()
-    );
-    return inCurrent ? h.state.currentRotation + 1 : h.state.currentRotation;
-}
-function sortQueueByRotation(h) {
-    h.state.queue.sort((a, b) => (a.rotation || 1) - (b.rotation || 1));
-}
-
-// v3.5: auto-advance the rotation. When every non-paused singer in
-// the current rotation has sung and a later rotation is waiting,
-// move to the next rotation. Paused singers do not block the show:
-// they keep their old rotation number and are skipped by this
-// check. Returns true when the rotation advanced.
-function maybeAdvanceRotation(h) {
-    const st = h.state;
-    const currentLeft = st.queue.some(q => (q.rotation || 1) === st.currentRotation && !q.paused);
-    const hasNext = st.queue.some(q => (q.rotation || 1) > st.currentRotation && !q.paused);
-    if (!currentLeft && hasNext) {
-        st.currentRotation++;
-        return true;
-    }
-    return false;
-}
+// Singer identity and the rotation rules live in the player's
+// queue module (public/player/lib/queue.js), the single owner
+// since the Dec 14, 2026 consolidation: this server used to keep
+// hand copies of singerKey / assignRotation / sortQueueByRotation
+// / maybeAdvanceRotation, and the copies had drifted (the local
+// assignRotation matched name + initials while the player's
+// matched name only, so the two engines could place the same
+// singer's next song in different rotations). The local queue
+// now runs through the shared code on h.state directly; its rows
+// carry `name` where the player's carry `singer`, and the shared
+// identity reads either shape.
+const singerKey = KaraokeQueue.singerKey;
 function recordSungHistory(h, item, venue) {
     // v3.9.11: the picked karaoke file travels with the history
     // entry (trackId + file path), so when the same singer
@@ -4371,13 +4353,16 @@ function directInsertPlayerQueue(h, venue, item) {
     const attach = resolveAutoAttach(h, venue, item, item.trackId);
     const track = attach.track;
     const kq = seedMirrorQueue(ps);
+    // The initials go in WITH the add (Dec 14, 2026): placement
+    // matches on the full name + initials identity, so patching
+    // them onto the row afterwards (as this used to do) placed a
+    // same-name stranger's song as if it were a repeat singer's.
     const added = kq.add({
         id: attach.trackId,
         artist: track ? String(track.artist || item.artist) : item.artist,
         title: track ? String(track.title || item.title) : item.title,
         kind: track ? String(track.kind || '') : ''
-    }, String(item.name || ''));
-    added.initials = String(item.initials || '').slice(0, 20);
+    }, String(item.name || ''), String(item.initials || '').slice(0, 20));
     const pitchNum = parseInt(item.pitch, 10);
     added.pitch = isNaN(pitchNum) ? 0 : Math.max(-5, Math.min(5, pitchNum));
     added.singers = Math.max(1, Math.min(4, parseInt(item.singers, 10) || 1));
@@ -4411,7 +4396,7 @@ function directInsertPlayerQueue(h, venue, item) {
 // re-requests (fresh singer submissions park in the local
 // inbox since the holding pen was restored). The row lands
 // in st.queue at once, rotation
-// from the local assignRotation rule, the track silently
+// from the shared assignRotation rule (lib/queue.js), the track silently
 // auto-attached in the same order, and an attached insert
 // records its history entry at once (keyed by the local row
 // id, so a later manual remove can drop exactly it and a
@@ -4429,7 +4414,7 @@ function insertLocalQueue(h, venue, item) {
         pitch: String(item.pitch || '0'),
         artist: track ? String(track.artist || item.artist) : item.artist,
         title: track ? String(track.title || item.title) : item.title,
-        rotation: assignRotation(h, item.name, item.initials),
+        rotation: KaraokeQueue.assignRotation(h.state, item.name, item.initials),
         timestamp: new Date(),
         trackId: attach.trackId
     };
@@ -4437,7 +4422,7 @@ function insertLocalQueue(h, venue, item) {
         row.attachError = attachFailureMessage(item, attach.attachFailure);
     }
     st.queue.push(row);
-    sortQueueByRotation(h);
+    KaraokeQueue.sortQueueByRotation(h.state);
     if (attach.trackId && venue) {
         recordAttachedHistory(h, {
             queueId: String(row.id),
@@ -4942,9 +4927,9 @@ app.post('/api/admin/venues/:id/inbox/:requestId/accept', requireAdmin, (req, re
     }
     st.inbox.splice(index, 1);
     if (pickedTrackId) item.trackId = pickedTrackId;
-    item.rotation = assignRotation(h, item.name, item.initials);
+    item.rotation = KaraokeQueue.assignRotation(h.state, item.name, item.initials);
     st.queue.push(item);
-    sortQueueByRotation(h);
+    KaraokeQueue.sortQueueByRotation(h.state);
     if (item.trackId) {
         recordAttachedHistory(h, {
             queueId: String(item.id), type: 'attach',
@@ -5765,7 +5750,7 @@ app.post('/api/rotation/next', requireAdmin, (req, res) => {
     // the next rotation instead of deleting them.
     st.queue.forEach(q => { if ((q.rotation || 1) <= st.currentRotation) q.rotation = st.currentRotation + 1; });
     st.currentRotation++;
-    sortQueueByRotation(h);
+    KaraokeQueue.sortQueueByRotation(h.state);
     saveHost(h.accountId);
     res.json({ success: true, currentRotation: st.currentRotation, queue: st.queue });
 });
@@ -5793,7 +5778,7 @@ app.post('/api/rotation/move-boundary', requireAdmin, (req, res) => {
     } else {
         return res.status(400).json({ error: 'Direction must be "up" or "down".' });
     }
-    sortQueueByRotation(h);
+    KaraokeQueue.sortQueueByRotation(h.state);
     saveHost(h.accountId);
     res.json({ success: true, queue: st.queue });
 });
@@ -5820,7 +5805,7 @@ app.post('/api/rotation/move-boundary-to', requireAdmin, (req, res) => {
             item.rotation = st.currentRotation + 1;
         }
     });
-    sortQueueByRotation(h);
+    KaraokeQueue.sortQueueByRotation(h.state);
     saveHost(h.accountId);
     res.json({ success: true, queue: st.queue });
 });
@@ -5856,9 +5841,9 @@ app.post('/api/inbox/:id/accept', requireAdmin, (req, res) => {
     const [item] = st.inbox.splice(index, 1);
     // Assign rotation. If singer already has a song in the current
     // rotation, the new song goes to the next rotation.
-    item.rotation = assignRotation(h, item.name, item.initials);
+    item.rotation = KaraokeQueue.assignRotation(h.state, item.name, item.initials);
     st.queue.push(item);
-    sortQueueByRotation(h);
+    KaraokeQueue.sortQueueByRotation(h.state);
     if (item.trackId) {
         const venue = activeVenueOf(h);
         if (venue) {
@@ -6033,7 +6018,7 @@ app.post('/api/queue/:id/done', requireAdmin, (req, res) => {
             recordSungHistory(h, item, activeVenueOf(h));
         }
     }
-    const advanced = maybeAdvanceRotation(h);
+    const advanced = KaraokeQueue.maybeAdvanceRotation(h.state);
     saveHost(h.accountId);
     res.json({ success: true, currentRotation: st.currentRotation, advanced });
 });
@@ -6048,7 +6033,7 @@ app.post('/api/queue/:id/sung', requireAdmin, (req, res) => {
     if (!hasAttachHistory(h, activeVenueOf(h), item.id, item.name, item.initials)) {
         recordSungHistory(h, item, activeVenueOf(h));
     }
-    const advanced = maybeAdvanceRotation(h);
+    const advanced = KaraokeQueue.maybeAdvanceRotation(h.state);
     saveHost(h.accountId);
     res.json({ success: true, currentRotation: st.currentRotation, advanced });
 });
@@ -6074,7 +6059,7 @@ app.post('/api/sung/undo', requireAdmin, (req, res) => {
     }
     const { sungAt, ...item } = last;
     st.queue.unshift(item);
-    sortQueueByRotation(h);
+    KaraokeQueue.sortQueueByRotation(h.state);
     saveHost(h.accountId);
     res.json({ success: true, restored: { name: item.name, title: item.title } });
 });
@@ -6229,7 +6214,7 @@ app.post('/api/queue/:id/move', requireAdmin, (req, res) => {
             moved.rotation = neighbor.rotation || 1;
         }
     }
-    sortQueueByRotation(h);
+    KaraokeQueue.sortQueueByRotation(h.state);
     saveHost(h.accountId);
     res.json({ success: true });
 });
@@ -6257,7 +6242,7 @@ app.post('/api/queue/:id/move-to', requireAdmin, (req, res) => {
     if (neighbor && (moved.rotation || 1) !== (neighbor.rotation || 1)) {
         moved.rotation = neighbor.rotation || 1;
     }
-    sortQueueByRotation(h);
+    KaraokeQueue.sortQueueByRotation(h.state);
     saveHost(h.accountId);
     res.json({ success: true, queue: st.queue });
 });
