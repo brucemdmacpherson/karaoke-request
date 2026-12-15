@@ -77,6 +77,10 @@ function makePickerEnv() {
         // Same pattern: fmtPickerTime delegates to the shared
         // lib/timefmt.js the page loads in its head.
         KaraokeTimefmt: require(path.join(ROOT, 'public', 'player', 'lib', 'timefmt.js')),
+        // Dec 14, 2026 (Phase 4): renderTrackPickerList
+        // delegates to the shared picker component
+        // (lib/pickerui.js) the page loads; same supply.
+        KaraokePickerUi: require(path.join(ROOT, 'public', 'player', 'lib', 'pickerui.js')),
         escapeHTML: (s) => String(s == null ? '' : s),
         URLSearchParams,
         adminFetch: async (url) => {

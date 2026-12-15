@@ -185,6 +185,14 @@ test('picker recheck produces no verdict when this player holds no local record 
 });
 
 // --- Part 2: the change-track picker row renders the Recheck ---------------
+// Phase 4 (Dec 14, 2026): the rows are the shared picker
+// component's markup (lib/pickerui.js) rendered into the
+// list, so the harness captures innerHTML and hands back
+// clickable stand-ins for the rows and buttons the markup
+// declares — the structure and the click behaviour stay
+// pinned, through the component instead of DOM calls.
+
+const PickerUi = require(path.join(ROOT, 'public', 'player', 'lib', 'pickerui.js'));
 
 function fakeElement(tag) {
     const el = {
@@ -207,10 +215,40 @@ function fakeElement(tag) {
     return el;
 }
 
+function fakeClickable(attrs) {
+    return {
+        attrs,
+        listeners: {},
+        disabled: false,
+        textContent: 'Recheck',
+        getAttribute(name) { return this.attrs[name] || null; },
+        addEventListener(type, fn) { this.listeners[type] = fn; }
+    };
+}
+
+function fakePickerList() {
+    const cache = new Map();
+    return {
+        innerHTML: '',
+        querySelectorAll(selector) {
+            const attr = selector.includes('data-recheck') ? 'data-recheck' : 'data-trackid';
+            const out = [];
+            const re = new RegExp(attr + '="([^"]+)"', 'g');
+            let m;
+            while ((m = re.exec(this.innerHTML)) !== null) {
+                const key = attr + '=' + m[1];
+                if (!cache.has(key)) cache.set(key, fakeClickable({ [attr]: m[1] }));
+                out.push(cache.get(key));
+            }
+            return out;
+        }
+    };
+}
+
 test('a corrupted picker row carries a Recheck button that rechecks without attaching the track', async () => {
     const els = {
         changeFileSearch: Object.assign(fakeElement('input'), { value: 'weezer' }),
-        changeFileList: fakeElement('tbody'),
+        changeFileList: fakePickerList(),
         changeFileStatus: fakeElement('p')
     };
     const applied = [];
@@ -221,16 +259,13 @@ test('a corrupted picker row carries a Recheck button that rechecks without atta
         console,
         state: { library: [track], libraryById: new Map([['t1', track]]) },
         Picker,
+        PickerUi,
         KeyName,
         karaokeBusy: () => false,
         changeFileVisibleTracks: () => [track],
         changeFileSearchGen: 0,
         changeFileItem: { singer: 'Sam', artist: 'Weezer', title: "Say It Ain't So", trackId: '' },
         $: (id) => els[id],
-        document: {
-            createElement: (tag) => fakeElement(tag),
-            createTextNode: (text) => ({ isText: true, textContent: text })
-        },
         applyChangeFile: (t) => { applied.push(t); },
         recheckPickerRowTrack: async (t) => { rechecked.push(t); delete t.corrupted; return true; },
         setStatus: (m) => { statuses.push(m); }
@@ -238,17 +273,16 @@ test('a corrupted picker row carries a Recheck button that rechecks without atta
     sandbox.window = sandbox;
     vm.createContext(sandbox);
     const src = APP_JS.match(/function renderChangeFileList\(precomputed\) \{[\s\S]*?\n\}/)[0];
-    vm.runInContext(src + '\nthis.__render = renderChangeFileList;', sandbox);
+    const clickSrc = extractFn(APP_JS, 'onPickerRecheckClick', true);
+    vm.runInContext(src + '\n' + clickSrc + '\nthis.__render = renderChangeFileList;', sandbox);
     // Render with the row in hand (the server-search callback shape).
     sandbox.__render([track]);
-    const rows = els.changeFileList.children;
-    assert.strictEqual(rows.length, 1, 'the marked row renders');
-    const titleCell = rows[0].children[1];
-    const badge = titleCell.children.find(c => c.className === 'corrupt-badge');
-    assert.ok(badge && badge.textContent === 'Unsupported', 'the badge is on the row, with the unsupported verdict word');
-    const btn = titleCell.children.find(c => c.className === 'corrupt-recheck-btn');
-    assert.ok(btn, 'the Recheck button is on the corrupted row, next to the badge');
-    assert.strictEqual(btn.textContent, 'Recheck');
+    const html = els.changeFileList.innerHTML;
+    assert.ok(html.includes('<span class="corrupt-badge" title="Unsupported compression: earlier failure">Unsupported</span>'),
+        'the badge is on the row, with the unsupported verdict word');
+    assert.ok(html.includes('data-recheck="t1"'), 'the Recheck button is on the corrupted row, next to the badge');
+    const btn = els.changeFileList.querySelectorAll('button[data-recheck]')[0];
+    assert.ok(btn, 'the Recheck button stand-in is retrievable');
     let stopped = false;
     await btn.listeners.click({ stopPropagation: () => { stopped = true; } });
     assert.ok(stopped, 'the button click stops before the row handler, so Recheck does not attach the track');
@@ -256,13 +290,9 @@ test('a corrupted picker row carries a Recheck button that rechecks without atta
     assert.deepStrictEqual(rechecked.map(t => t.id), ['t1'], 'the recheck ran for the row track');
     assert.ok(els.changeFileStatus.textContent.startsWith('Recheck passed'),
         'the verdict lands in the dialog status line the host is looking at');
-    const repainted = els.changeFileList.children;
-    assert.strictEqual(repainted.length, 1, 'the row repainted after the recheck');
-    const newTitle = repainted[0].children[1];
-    assert.ok(!newTitle.children.find(c => c.className === 'corrupt-badge'),
-        'the cleared mark loses its badge on the repaint');
-    assert.ok(!newTitle.children.find(c => c.className === 'corrupt-recheck-btn'),
-        'the cleared mark loses its Recheck button on the repaint');
+    const repainted = els.changeFileList.innerHTML;
+    assert.ok(!repainted.includes('corrupt-badge'), 'the cleared mark loses its badge on the repaint');
+    assert.ok(!repainted.includes('data-recheck'), 'the cleared mark loses its Recheck button on the repaint');
 });
 
 // --- Part 3: the Edit form --------------------------------------------------

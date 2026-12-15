@@ -51,6 +51,7 @@ const PLAYER = path.join(ROOT, 'public', 'player');
 const APP_JS = fs.readFileSync(path.join(PLAYER, 'app.js'), 'utf8');
 const Search = require(path.join(PLAYER, 'lib', 'search.js'));
 const Picker = require(path.join(PLAYER, 'lib', 'picker.js'));
+const PickerUi = require(path.join(PLAYER, 'lib', 'pickerui.js'));
 const KeyName = require(path.join(PLAYER, 'lib', 'keyname.js'));
 
 function extractFn(src, name, isAsync) {
@@ -147,11 +148,37 @@ function fakeElement(tag) {
     };
 }
 
+// Phase 4 (Dec 14, 2026): the dialog renders the shared
+// picker component's markup (lib/pickerui.js) into the list
+// instead of building DOM nodes, so the fake list derives
+// its row/cell stand-ins from the rendered HTML.
+function fakeListElement() {
+    const el = { innerHTML: '', querySelectorAll: () => [] };
+    Object.defineProperty(el, 'children', {
+        get() {
+            const rows = [];
+            const rowRe = /<tr[^>]*>([\s\S]*?)<\/tr>/g;
+            let m;
+            while ((m = rowRe.exec(el.innerHTML)) !== null) {
+                const cells = [];
+                const cellRe = /<td[^>]*>([\s\S]*?)<\/td>/g;
+                let c;
+                while ((c = cellRe.exec(m[1])) !== null) {
+                    cells.push({ textContent: c[1].replace(/<[^>]+>/g, '').trim() });
+                }
+                rows.push({ children: cells });
+            }
+            return rows;
+        }
+    });
+    return el;
+}
+
 function makeDialogEngine(library, busy, opts) {
     const o = opts || {};
     const els = {
         changeFileSearch: Object.assign(fakeElement('input'), { value: '' }),
-        changeFileList: fakeElement('tbody'),
+        changeFileList: fakeListElement(),
         changeFileStatus: fakeElement('p')
     };
     let yields = 0;
@@ -178,6 +205,7 @@ function makeDialogEngine(library, busy, opts) {
         // unlinked player has).
         state: { library, link: o.link || null, venueId: 'venue-1' },
         Picker: countingPicker,
+        PickerUi,
         changeFileItem: null,
         KeyName,
         karaokeBusy: () => busy,

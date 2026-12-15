@@ -69,6 +69,42 @@ class KaraokeBridge {
         return json.account || null;
     }
 
+    // Sign-in validation for the Creator's own login
+    // (Dec 14, 2026 consolidation, Phase 4; decision 7: the
+    // Creator adopts the main system's sign-in model). The
+    // Creator login validates the SUBMITTED credentials
+    // against the main server, over this same bridge channel:
+    //   { status: 'ok', account }  the credentials belong to
+    //     an OWNER account there (the Creator is owner-only);
+    //   { status: 'rejected' }     the main server answered
+    //     and the credentials do not sign in as an owner
+    //     (wrong password, unknown user, non-owner account,
+    //     or the main server's own login rate limit);
+    //   { status: 'unreachable', detail }  the main server
+    //     could not be asked (no base configured, network
+    //     error, timeout, 5xx) — the caller decides the
+    //     fallback policy; this method never guesses.
+    async validateCredentials(username, password) {
+        if (!this.base) return { status: 'unreachable', detail: 'no main-server base configured' };
+        let res;
+        try {
+            res = await this.fetch(this.base + '/api/auth', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ username, password }),
+                signal: AbortSignal.timeout(5000)
+            });
+        } catch (e) {
+            return { status: 'unreachable', detail: (e && e.message) || String(e) };
+        }
+        if (res.status === 400 || res.status === 401 || res.status === 429) return { status: 'rejected' };
+        if (!res.ok) return { status: 'unreachable', detail: 'HTTP ' + res.status };
+        const json = await res.json().catch(() => null);
+        const account = json && json.account;
+        if (account && account.role === 'owner' && account.username) return { status: 'ok', account };
+        return { status: 'rejected' };
+    }
+
     async listVenues() {
         const venues = await this.request('GET', '/api/venues');
         return Array.isArray(venues) ? venues : [];

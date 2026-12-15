@@ -35,6 +35,7 @@ const RealJSZip = require(path.join(ROOT, 'public', 'player', 'vendor', 'jszip.m
 const APP_JS = fs.readFileSync(path.join(ROOT, 'public', 'player', 'app.js'), 'utf8');
 const SERVER_JS = fs.readFileSync(path.join(ROOT, 'server.js'), 'utf8');
 const ADMIN_HTML = fs.readFileSync(path.join(ROOT, 'public', 'admin.html'), 'utf8');
+const PICKERUI_JS = fs.readFileSync(path.join(ROOT, 'public', 'player', 'lib', 'pickerui.js'), 'utf8');
 
 const sleep = (ms) => new Promise(r => setTimeout(r, ms));
 
@@ -408,11 +409,14 @@ test('the corrupted flag survives the library serialize path (sanitiseTrack)', a
 test('picker surfaces carry the corrupted marker', async () => {
     assert.ok(SERVER_JS.includes('corrupted: !!t.corrupted'), 'the library-search row carries the flag to the dashboard picker');
     assert.ok(SERVER_JS.includes('corruptedReason'), 'the row carries the reason for the badge tooltip');
-    assert.ok(ADMIN_HTML.includes('t.corrupted') && ADMIN_HTML.includes('Corrupted</span>'), 'the dashboard accept picker renders a Corrupted badge');
+    // Phase 4: both pickers render through the shared
+    // component (lib/pickerui.js); the badge lives there.
+    assert.ok(PICKERUI_JS.includes("badge.unsupported ? 'Unsupported' : 'Corrupted'") && ADMIN_HTML.includes('KaraokePickerUi.rowsHtml'),
+        'the dashboard accept picker renders a Corrupted badge (via the shared component)');
     assert.ok(APP_JS.includes("track.corrupted.kind === 'unsupported-compression' ? ' (unsupported compression)' : ' (corrupted zip)'"),
         'the library browser suffixes the row with the mark verdict: (unsupported compression) for that kind, (corrupted zip) otherwise (the change-file dialog uses the badge, below)');
-    assert.ok(APP_JS.includes("badge.className = 'corrupt-badge'") && APP_JS.includes("badge.textContent = 'Corrupted'"),
-        'the player change-file dialog shows the dashboard-style Corrupted badge (Dec 5, 2026 layout copy)');
+    assert.ok(PICKERUI_JS.includes('class="corrupt-badge"') && PICKERUI_JS.includes("'Corrupted'"),
+        'the player change-file dialog shows the dashboard-style Corrupted badge (Dec 5, 2026 layout copy; rendered by the shared component since Phase 4)');
     assert.ok(APP_JS.includes("Marked corrupted in the library."), 'the load path reports the mark in the status line');
     assert.ok(APP_JS.includes("is marked corrupted'"), 'the prefetch skip explains itself in the diagnostics log');
 });
