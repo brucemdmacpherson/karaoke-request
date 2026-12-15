@@ -176,6 +176,142 @@ test('mode2 extract: duet colour hint suggests singer tags only for blue/pink sw
     assert.equal(session.lines[0].singer, 'singer1');
 });
 
+// --- word-stream matcher (v0.8.20, Bruce's design) -----------
+// Two rows of one wrapped line on screen together, the
+// sweep crossing the words in order across both rows.
+function wrappedObs() {
+    const rowA = "AND I'M SITTIN' HERE";
+    const rowB = 'JUST PARKED OUT BY THE LAKE';
+    const sweptAt = { 'A0': 30.5, 'A1': 31, 'A2': 31.5, 'A3': 32, 'B0': 32.5, 'B1': 33, 'B2': 33.5, 'B3': 34, 'B4': 34.5, 'B5': 35 };
+    const times = [30, ...Object.values(sweptAt)];
+    return times.map(t => ({
+        t,
+        lines: [
+            { text: rowA, highlighted: t >= 30.5, words: rowA.split(' ').map((w, i) => ({ text: w, swept: sweptAt['A' + i] <= t })) },
+            { text: rowB, highlighted: t >= 32.5, words: rowB.split(' ').map((w, i) => ({ text: w, swept: sweptAt['B' + i] <= t })) }
+        ]
+    }));
+}
+
+test('mode2 wordstream: a wrapped two-row line is fully timed by word alignment', () => {
+    const line = "AND I'M SITTIN' HERE JUST PARKED OUT BY THE LAKE";
+    const { session, report } = Extract.buildExtractionDraft(line, wrappedObs());
+    // The line matcher could never attach either row (each
+    // is a fragment of the line); the word stream times the
+    // whole line, word by word, from the sweep.
+    assert.equal(report.matched.length, 1);
+    assert.deepEqual(report.sweptLines, [0]);
+    assert.deepEqual(session.lines[0].words.map(w => w.start),
+        [30.5, 31, 31.5, 32, 32.5, 33, 33.5, 34, 34.5, 35]);
+    assert.deepEqual(report.degradedLines, []);
+    assert.deepEqual(report.mismatches, [], 'every word read as typed: nothing to call out');
+});
+
+test('mode2 wordstream: an early fragment aligns to the FIRST occurrence of a repeated line', () => {
+    const obs = [
+        // A fragment of the repeated line, early (its first
+        // occurrence): only the first three words are read.
+        { t: 10, lines: [{ text: 'Parked out by', highlighted: false, words: [{ text: 'Parked', swept: false }, { text: 'out', swept: false }, { text: 'by', swept: false }] }] },
+        { t: 10.5, lines: [{ text: 'Parked out by', highlighted: false, words: [{ text: 'Parked', swept: false }, { text: 'out', swept: false }, { text: 'by', swept: false }] }] },
+        // The other two lines in full, two frames each, never swept.
+        { t: 20, lines: [{ text: 'Eighty miles from Santa Fe', highlighted: false, words: 'Eighty miles from Santa Fe'.split(' ').map(w => ({ text: w, swept: false })) }] },
+        { t: 21, lines: [{ text: 'Eighty miles from Santa Fe', highlighted: false, words: 'Eighty miles from Santa Fe'.split(' ').map(w => ({ text: w, swept: false })) }] },
+        { t: 40, lines: [{ text: 'Parked out by the lake', highlighted: false, words: 'Parked out by the lake'.split(' ').map(w => ({ text: w, swept: false })) }] },
+        { t: 41, lines: [{ text: 'Parked out by the lake', highlighted: false, words: 'Parked out by the lake'.split(' ').map(w => ({ text: w, swept: false })) }] }
+    ];
+    const lyrics = 'Parked out by the lake\nEighty miles from Santa Fe\nParked out by the lake';
+    const { session, report } = Extract.buildExtractionDraft(lyrics, obs);
+    // The fragment times the FIRST occurrence (from ~10 s),
+    // the full later reading times the repeat (from ~40 s);
+    // the fragment never steals the later line's place.
+    assert.ok(session.lines[0].words[0].start >= 10 && session.lines[0].words[0].start < 11,
+        'first occurrence timed from the fragment, got ' + session.lines[0].words[0].start);
+    assert.ok(session.lines[2].words[0].start >= 40, 'the repeat is timed from its own reading');
+    assert.ok(session.lines[1].words[0].start >= 20 && session.lines[1].words[0].start < 21);
+    // The two words of the first line that its fragment
+    // never showed are called out as not seen; the fully
+    // read repeat has nothing to call out.
+    const first = report.mismatches.find(mm => mm.lineIndex === 0);
+    assert.ok(first, 'the partial first line carries a mismatch callout');
+    assert.deepEqual(first.missing, ['the', 'lake']);
+    assert.equal(report.mismatches.find(mm => mm.lineIndex === 2), undefined);
+});
+
+test('mode2 wordstream: a different word on screen is called out with read vs typed', () => {
+    // The video sings "late" where the typed lyrics say
+    // "lake", and adds a "yeah" the lyrics do not have.
+    const obs = lineObs('Parked out by the late yeah', 50, { 0: 50.5, 1: 51, 2: 51.5, 3: 52, 4: 52.5, 5: 53 });
+    // A never-sung garbled re-read of the same line (a title
+    // card, a stray variant) is NOT called out as extra
+    // words: only words the sweep crossed count as sung.
+    for (const t of [60, 61]) {
+        obs.push({ t, lines: [{ text: 'Porked oat bi the loch', highlighted: false, words: 'Porked oat bi the loch'.split(' ').map(w => ({ text: w, swept: false })) }] });
+    }
+    const { session, report } = Extract.buildExtractionDraft('Parked out by the lake', obs);
+    assert.deepEqual(report.sweptLines, [0], 'the line still times from its sweep');
+    assert.equal(report.mismatches.length, 1);
+    const mm = report.mismatches[0];
+    assert.equal(mm.lineIndex, 0);
+    assert.deepEqual(mm.substitutions, [{ typed: 'lake', read: 'late' }]);
+    assert.deepEqual(mm.missing, []);
+    assert.deepEqual(mm.extra, ['yeah']);
+    // The typed lyrics are never rewritten by a callout.
+    assert.equal(session.lines[0].text, 'Parked out by the lake');
+});
+
+test('mode2 wordstream: a swept variant re-read is not called out as extra words', () => {
+    // The same line read a second time, swept, slightly
+    // garbled ("betta"), plus one genuinely extra sung word
+    // ("yeah"). The garble is a variant re-read of words the
+    // clean reading already paired, so only "yeah" is
+    // called out.
+    const obs = [
+        ...lineObs('Alpha beta gamma', 10, { 0: 10.5, 1: 11, 2: 11.5 }),
+        ...lineObs('Alpha betta gamma yeah', 30, { 0: 30.5, 1: 31, 2: 31.5, 3: 32 })
+    ];
+    const { report } = Extract.buildExtractionDraft('Alpha beta gamma', obs);
+    assert.deepEqual(report.sweptLines, [0]);
+    assert.equal(report.mismatches.length, 1);
+    assert.deepEqual(report.mismatches[0].extra, ['yeah']);
+    assert.deepEqual(report.mismatches[0].substitutions, []);
+    assert.deepEqual(report.mismatches[0].missing, []);
+});
+
+test('mode2 wordstream: alignment prefers the earliest occurrence on ties', () => {
+    const known = Extract.buildKnownStream(['la la', 'la la']).stream;
+    const observed = [{ text: 'la', folded: 'la' }];
+    const aln = Extract.alignWordStreams(known, observed);
+    assert.deepEqual(aln.pairs.map(p => p.knownPos), [0], 'the single read word pairs with the first la');
+    // A fragment cannot jump a repeat: pairing the second
+    // word of the song with the repeat would have to skip
+    // the words in between, and the skip costs forbid it.
+    const known2 = Extract.buildKnownStream(['one two', 'one two']).stream;
+    const aln2 = Extract.alignWordStreams(known2, [{ text: 'one', folded: 'one' }, { text: 'two', folded: 'two' }]);
+    assert.deepEqual(aln2.pairs.map(p => p.knownPos), [0, 1]);
+});
+
+test('mode2 wordstream: Sing King-style single-row lines time exactly as the old matcher timed them', () => {
+    const lyrics = 'Shining bright tonight\nDancing in the moonlight\nQuiet humming softly now';
+    const obs = [
+        ...lineObs('Shining bright tonight', 10, { 0: 10.5, 1: 11, 2: 11.5 }),
+        ...lineObs('Dancing in the moonlight', 14, { 0: 14.5, 1: 15, 2: 15.5 }),
+        { t: 20, lines: [{ text: 'Quiet humming softly now', highlighted: false, words: [{ text: 'Quiet', swept: false }, { text: 'humming', swept: false }, { text: 'softly', swept: false }, { text: 'now', swept: false }] }] },
+        { t: 21, lines: [{ text: 'Quiet humming softly now', highlighted: false, words: [{ text: 'Quiet', swept: false }, { text: 'humming', swept: false }, { text: 'softly', swept: false }, { text: 'now', swept: false }] }] },
+        { t: 22, lines: [{ text: 'Quiet humming softly now', highlighted: false, words: [{ text: 'Quiet', swept: false }, { text: 'humming', swept: false }, { text: 'softly', swept: false }, { text: 'now', swept: false }] }] }
+    ];
+    const knownLines = lyrics.split('\n');
+    const oldResult = Extract.matchExtraction(knownLines, Extract.buildSweepEvents(obs));
+    const newResult = Extract.matchWordAlignment(knownLines, obs);
+    assert.ok(newResult, 'the word-stream matcher handled the fixture');
+    for (const lineIndex of [0, 1, 2]) {
+        assert.deepEqual(newResult.perLine[lineIndex].words, oldResult.perLine[lineIndex].words,
+            'line ' + lineIndex + ' word timings are unchanged');
+        assert.equal(newResult.perLine[lineIndex].mode, oldResult.perLine[lineIndex].mode);
+    }
+    assert.deepEqual(newResult.sweptLines, oldResult.sweptLines);
+    assert.deepEqual(newResult.degraded.map(d => d.reason), oldResult.degraded.map(d => d.reason));
+});
+
 test('mode2 colour: blend fraction, clustering and the swept-cluster vote on synthetic samples', () => {
     const unswept = [240, 240, 240], swept = [250, 200, 40];
     assert.equal(Extract.blendFraction(unswept, unswept, swept), 0);

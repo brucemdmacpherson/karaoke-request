@@ -619,7 +619,8 @@ class Pipeline {
             });
             log('sampled ' + observations.length + ' frames from the timing source');
             const { session, report } = Extract.buildExtractionDraft(lyrics, observations);
-            log('matched ' + report.matched.length + ' lines (' + report.sweptLines.length + ' with per-word sweep, ' + report.degradedLines.length + ' degraded, ' + (report.interpolatedLines || []).length + ' of them interpolated between matched lines)');
+            log('matched ' + report.matched.length + ' lines (' + report.sweptLines.length + ' with per-word sweep, ' + report.degradedLines.length + ' degraded, ' + (report.interpolatedLines || []).length + ' of them interpolated between matched lines)'
+                + ((report.mismatches || []).length ? ', ' + report.mismatches.length + (report.mismatches.length === 1 ? ' line' : ' lines') + ' with words that read differently from the lyrics' : ''));
 
             let offsetInfo = { measured: false, note: 'Offset was not measured.' };
             if (report.matched.length) {
@@ -663,6 +664,7 @@ class Pipeline {
                 interpolatedLines: report.interpolatedLines || [],
                 unmatchedLines: report.unmatchedLines,
                 unmatchedOcr: report.unmatchedOcr,
+                mismatches: report.mismatches || [],
                 offset: offsetInfo
             };
             job.status = 'extracted';

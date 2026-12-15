@@ -419,6 +419,19 @@ function renderExtractInfo(job, stale) {
             add('Line ' + (d.lineIndex + 1) + ': “' + d.text + '” — ' + d.reason, 'muted');
         }
     }
+    if (ex.mismatches && ex.mismatches.length) {
+        const head = document.createElement('div');
+        head.style.marginTop = '6px';
+        head.textContent = '⚠ Words that read differently from your lyrics (your lyrics were not changed — check whether the video sings different words):';
+        info.appendChild(head);
+        for (const mm of ex.mismatches) {
+            const parts = [];
+            for (const s of mm.substitutions || []) parts.push('the screen read “' + s.read + '” where your lyrics say “' + s.typed + '”');
+            if (mm.missing && mm.missing.length) parts.push('never seen on screen: ' + mm.missing.map(w => '“' + w + '”').join(', '));
+            if (mm.extra && mm.extra.length) parts.push('extra on screen: ' + mm.extra.map(w => '“' + w + '”').join(', '));
+            add('Line ' + (mm.lineIndex + 1) + ': “' + mm.text + '” — ' + parts.join('; '), 'muted');
+        }
+    }
     if (unmatched.length) {
         add('Lines that never appeared on screen and have no timing yet: ' + unmatched.map(i => i + 1).join(', '), 'muted');
     }
