@@ -1,10 +1,12 @@
 // Tests for deferring the heavy library pushes while a karaoke
 // song plays (v3.9.52): saving a track edit mid-song used to mark
-// the catalog and the full-library backup dirty, and the next
+// the full-library backup dirty, and the next
 // sync round rebuilt and uploaded the whole library, which made
 // the playing song stutter. The edit still lands in memory and
-// IndexedDB at once; only catalogForPush / backupForPush (the
-// heavy build + upload) wait until no karaoke song is playing.
+// IndexedDB at once; only backupForPush (the
+// heavy build + upload) waits until no karaoke song is playing.
+// (Phase 3 removed the catalog push this file also covered: the
+// server derives the catalog from the backup now.)
 // Filler playback does not block the push, and a manual
 // "Back up now" still goes at once.
 //
@@ -193,34 +195,29 @@ function stopLink(engine) {
     try { if (engine.state.link) engine.state.link.stop(); } catch (e) {}
 }
 
-test('catalog and backup pushes defer while a karaoke song plays, then go out', async () => {
+test('the backup push defers while a karaoke song plays, then goes out', async () => {
     const engine = await loadEngine();
     try {
         await seedPlayingSong(engine);
         assert.strictEqual(engine.karaokeSongPlaying(), true, 'a karaoke song is playing');
-        // A mid-song edit lands: catalog version bumped, backup dirty.
-        engine.bumpCatalogVersion();
+        // A mid-song edit lands: backup dirty.
         engine.state.backupDirty = true;
-        assert.strictEqual(engine.catalogForPush(), null, 'catalog push deferred while playing');
         assert.strictEqual(engine.backupForPush(), null, 'backup push deferred while playing');
         // Filler playing instead (the gap between songs) does not block.
         engine.state.current = { item: { queueId: 'filler-1' }, kind: 'audio' };
         engine.state.playing = true;
         assert.strictEqual(engine.karaokeSongPlaying(), false, 'filler is not a karaoke song');
-        assert.ok(engine.catalogForPush(), 'catalog push goes out during filler');
         assert.ok(engine.backupForPush(), 'backup push goes out during filler');
     } finally {
         stopLink(engine);
     }
 });
 
-test('nothing playing: karaokeSongPlaying is false and the pushes are not gated', async () => {
+test('nothing playing: karaokeSongPlaying is false and the push is not gated', async () => {
     const engine = await loadEngine();
     try {
         assert.strictEqual(engine.karaokeSongPlaying(), false);
-        engine.bumpCatalogVersion();
         engine.state.backupDirty = true;
-        assert.ok(engine.catalogForPush(), 'catalog push available while idle');
         assert.ok(engine.backupForPush(), 'backup push available while idle');
     } finally {
         stopLink(engine);

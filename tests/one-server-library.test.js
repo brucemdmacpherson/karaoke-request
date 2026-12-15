@@ -235,7 +235,10 @@ test('write-through: a track added on the player side appears in the next search
     const s = await search('q=brand%20new');
     assert.deepEqual(s.data.items.map(i => i.trackId), ['n1']);
     const b = await api('GET', venuePath('player-backup'));
-    assert.equal(b.data.count, FIXTURE.length + 1, 'the file grew by exactly the added record');
+    // Phase 3 (C10): the backup wrapper carries no count any
+    // more; the library length is the count.
+    assert.ok(!('count' in b.data), 'the backup wrapper carries no count (Phase 3)');
+    assert.equal(b.data.library.length, FIXTURE.length + 1, 'the file grew by exactly the added record');
 });
 
 test('a full backup upload still works after upserts and stays authoritative for snapshot records', async () => {

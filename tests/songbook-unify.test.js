@@ -14,11 +14,9 @@
 //    ahead of any venue player catalog;
 //  - a Songs-dialog add (POST /api/songs/add) is immediately
 //    visible to singer search;
-//  - a player catalog push always lands as the venue's library
-//    mirror (no keptSongbook holdback), and it replaces a
-//    legacy pre-unification 'songbook' catalog file;
 //  - clearing the book empties it for every venue, and singer
-//    search falls back to the venue catalog (source 'player')
+//    search falls back to the venue catalog the server derives
+//    from the venue's library backup (source 'player', Phase 3)
 //    or the empty library result (source 'library');
 //  - search stays accent-insensitive ("celine" finds "Céline"),
 //    as the old catalog search was.
@@ -152,56 +150,41 @@ test('a Songs dialog add reaches singer search at once', async () => {
     assert.equal(statusA.data.count, 3);
 });
 
-test('the book wins over a venue player catalog, and catalog pushes are never held back', async () => {
-    const push = await api('POST', venuePath(venueB, 'player-catalog'), {
+test('the book wins over the venue catalog derived from the library backup', async () => {
+    // Phase 3: there is no catalog push any more. The venue
+    // catalog singer search falls back to is derived from the
+    // library backup the player pushes.
+    const push = await api('POST', venuePath(venueB, 'player-backup'), {
         token: ownerToken,
-        body: { chunk: 0, totalChunks: 1, catalogVersion: 1, catalog: [{ trackId: 'lyrx:1', artist: 'Catalog Only', title: 'Catalog Song', key: '', genre: '' }] }
+        body: { chunk: 0, totalChunks: 1, libraryVersion: 1, library: [{ id: 'lyrx:1', artist: 'Catalog Only', title: 'Catalog Song', kind: 'cdg', lyrxPath: 'Catalog Only - Catalog Song.zip' }] }
     });
-    assert.equal(push.status, 200, 'catalog push: ' + JSON.stringify(push.data));
-    assert.notEqual(push.data.keptSongbook, true, 'no keptSongbook holdback since the unification');
+    assert.equal(push.status, 200, 'backup push: ' + JSON.stringify(push.data));
 
     const s = await search(venueB, 'catalog');
     assert.equal(s.data.source, 'songbook');
     assert.equal(s.data.items.length, 0, 'the catalog song stays hidden behind the book');
 });
 
-test('clearing the book empties it for every venue and singer search falls back to the catalog', async () => {
+test('clearing the book empties it for every venue and singer search falls back to the derived catalog', async () => {
     const clear = await api('POST', venuePath(venueA, 'songbook/clear'), { token: ownerToken, body: {} });
     assert.equal(clear.status, 200);
     const statusB = await api('GET', venuePath(venueB, 'songbook'), { token: ownerToken });
     assert.equal(statusB.data.songbookSet, false);
     assert.equal(statusB.data.count, 0);
 
-    // Venue B has a catalog: it answers again, with trackIds.
+    // Venue B has a library backup: the catalog derived from
+    // it answers again, with trackIds.
     let s = await search(venueB, 'catalog');
     assert.equal(s.data.source, 'player');
     assert.equal(s.data.items.length, 1);
     assert.equal(s.data.items[0].trackId, 'lyrx:1');
 
-    // Venue A has no catalog and the book is empty.
+    // No per-venue catalog file was ever written for venue B.
+    assert.equal(fs.existsSync(path.join(LIVE, 'players', String(venueB.id), 'player-catalog.json')), false,
+        'Phase 3 stores no per-venue catalog file');
+
+    // Venue A has no library backup and the book is empty.
     s = await search(venueA, 'celine');
     assert.equal(s.data.source, 'library');
     assert.equal(s.data.total, 0);
-});
-
-test('a legacy songbook catalog file is replaced by the next library push', async () => {
-    const file = path.join(LIVE, 'players', String(venueB.id), 'player-catalog.json');
-    const legacy = JSON.parse(fs.readFileSync(file, 'utf8'));
-    legacy.source = 'songbook';
-    legacy.songbookCount = legacy.catalog.length;
-    fs.writeFileSync(file, JSON.stringify(legacy));
-
-    const push = await api('POST', venuePath(venueB, 'player-catalog'), {
-        token: ownerToken,
-        body: { chunk: 0, totalChunks: 1, catalogVersion: 2, catalog: [{ trackId: 'lyrx:2', artist: 'Fresh', title: 'Fresh Song', key: '', genre: '' }] }
-    });
-    assert.equal(push.status, 200);
-    const after = JSON.parse(fs.readFileSync(file, 'utf8'));
-    assert.equal(after.source, 'library');
-    assert.equal(after.catalog.length, 1);
-    assert.equal(after.catalog[0].trackId, 'lyrx:2');
-
-    const s = await search(venueB, 'fresh');
-    assert.equal(s.data.source, 'player');
-    assert.equal(s.data.items[0].title, 'Fresh Song');
 });

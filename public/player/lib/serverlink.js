@@ -103,9 +103,6 @@
         var onUnauthorized = opts.onUnauthorized || function () {};
         var getSyncBody = opts.getSyncBody || function () { return null; };
         var onInbox = opts.onInbox || function () { return Promise.resolve({ requestIds: [], commandIds: [] }); };
-        var getCatalog = opts.getCatalog || function () { return null; };
-        var onCatalogPushed = opts.onCatalogPushed || function () {};
-        var onCatalogProgress = opts.onCatalogProgress || function () {};
         var getBackup = opts.getBackup || function () { return null; };
         var onBackupPushed = opts.onBackupPushed || function () {};
         var onBackupProgress = opts.onBackupProgress || function () {};
@@ -137,22 +134,16 @@
             onStatus(pollStatus || uploadStatus);
         }
 
-        function catalogProgress(done, total) {
-            uploadStatus = done < total ? 'Uploading catalog... chunk ' + done + ' of ' + total + '.' : '';
-            reportStatus();
-            onCatalogProgress(done, total);
-        }
-        // v3.9.16: one chunked push of a kind at a time. The poll
-        // and the "Back up now" button both call pushCatalog /
-        // pushBackup, and a slow push (the full 373k-record library
+        // v3.9.16: one chunked push at a time. The poll
+        // and the "Back up now" button both call pushBackup, and
+        // a slow push (the full 373k-record library
         // is many ~1.5 MB chunks) used to be started twice: the
         // second push's finalize found the chunk dir already
         // deleted by the first and failed with "Backup chunk 0 is
-        // missing". While a push of a kind is in flight, a second
-        // call of that kind is skipped (it reports inFlight) and
+        // missing". While a push is in flight, a second
+        // call is skipped (it reports inFlight) and
         // the first push completes alone; the dirty/version state
         // is untouched, so the next poll retries what is still due.
-        var catalogInFlight = false;
         var backupInFlight = false;
 
         function venuePath(suffix) {
@@ -234,7 +225,7 @@
             });
         }
 
-        // One chunked upload. kind is 'catalog' or 'backup';
+        // One chunked upload of the library backup;
         // items is the full array, version distinguishes one
         // upload from the next. Returns {ok, count} or {ok:false,
         // error}. A failed chunk aborts the upload; the next
@@ -243,11 +234,15 @@
         // given, is called with (done, total) chunks: (0, total)
         // at the start, then after each chunk that was accepted,
         // so the player UI can show a progress bar.
+        // (There used to be a second chunked upload, the singer
+        // catalog; Phase 3 retired it — the server derives the
+        // catalog from this backup, so the backup is the only
+        // bulk upload left.)
         async function pushChunked(kind, items, version, onProgress) {
             var chunks = splitIntoChunks(items, CHUNK_RECORDS);
-            var endpoint = venuePath(kind === 'catalog' ? '/player-catalog' : '/player-backup');
-            var field = kind === 'catalog' ? 'catalog' : 'library';
-            var versionField = kind === 'catalog' ? 'catalogVersion' : 'libraryVersion';
+            var endpoint = venuePath('/player-backup');
+            var field = 'library';
+            var versionField = 'libraryVersion';
             if (typeof onProgress === 'function') { try { onProgress(0, chunks.length); } catch (e) {} }
             var lastData = null;
             for (var i = 0; i < chunks.length; i++) {
@@ -269,20 +264,6 @@
             // server preserved (library convergence), so the
             // caller can adopt them locally in the same round.
             return { ok: true, count: items.length, data: lastData, preservedTracks: (lastData && lastData.preservedTracks) || [] };
-        }
-
-        async function pushCatalog() {
-            if (catalogInFlight) return { ok: true, skipped: true, inFlight: true };
-            var c = getCatalog();
-            if (!c) return { ok: true, skipped: true };
-            catalogInFlight = true;
-            try {
-                var res = await pushChunked('catalog', c.catalog || [], c.version || 0, catalogProgress);
-                if (res.ok) onCatalogPushed(c.version || 0);
-                return res;
-            } finally {
-                catalogInFlight = false;
-            }
         }
 
         // One delta library sync: the changed records only,
@@ -442,18 +423,15 @@
         }
 
         // Bulk transfers run in the background so show commands can
-        // still wake the poll while a catalog or backup chunk is pending.
+        // still wake the poll while a backup chunk is pending.
         async function pushPendingUploads() {
-            if (!running || stopped || uploading || catalogInFlight || backupInFlight) return;
+            if (!running || stopped || uploading || backupInFlight) return;
             uploading = true;
             try {
-                var cat = await pushCatalog();
-                if (stopped) return;
                 var bak = await pushBackup();
                 if (stopped) return;
-                if (!cat.ok) uploadStatus = 'Show link: catalog upload failed (' + cat.error + '). Retrying.';
-                else if (!bak.ok) uploadStatus = 'Show link: library backup failed (' + bak.error + '). Retrying.';
-                else if (!cat.skipped || !bak.skipped) uploadStatus = '';
+                if (!bak.ok) uploadStatus = 'Show link: library backup failed (' + bak.error + '). Retrying.';
+                else if (!bak.skipped) uploadStatus = '';
                 reportStatus();
             } catch (e) {
                 if (!stopped) {
@@ -553,7 +531,6 @@
             isRunning: function () { return running && !stopped; },
             login: login,
             requestTokenHandoff: requestTokenHandoff,
-            pushCatalogNow: pushCatalog,
             pushBackupNow: pushBackup,
             pushBackupDeltaNow: pushBackupDelta,
             pushDuration: pushDuration,

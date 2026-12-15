@@ -60,8 +60,6 @@ const state = {
     link: null,             // KaraokeServerLink instance (null until linked)
     historyOutbox: [],      // v3.9.57: attach-based history events waiting for the server to ack (mirrored in the library DB)
     linkAuthed: false,      // an admin token is available
-    catalogVersion: 0,      // bumped on import/edit; pushed when ahead of catalogSyncedVersion
-    catalogSyncedVersion: 0,
     backupVersion: 0,       // revision of the backup snapshot
     backupDirty: false,     // library changed since the last backup push
     lastBackupPushAt: 0,
@@ -3202,7 +3200,6 @@ function trackRecordFromXml(attrs) {
         artist: String(attrs.arti || ''),
         title: String(attrs.titl || ''),
         genre: String(attrs.genr || ''),
-        notes: '',
         kind: Files.kindFor(fnam, mediatype, false),
         origin: 'lyrx',
         lyrxAlbum: String(attrs.albm || ''),
@@ -3225,7 +3222,6 @@ function trackRecordFromXml(attrs) {
         audioPath: '',
         graphicsPath: '',
         zipUnverified: false,
-        key: null,
         edited: false,
         syncOffsetMs: 0,
         _rel: null
@@ -3545,11 +3541,10 @@ async function importXml() {
         ' found, ' + missing + ' missing, ' + streaming + ' streaming.' +
         (missing ? ' Missing tracks stay in the library and can be revived by a re-import.' : ''));
     setStatus(tracks.length + ' tracks in the library (' + missing + ' missing).');
-    // The library changed: the singer catalog and the server
-    // backup are due for a push. An import replaces the whole
-    // library, so the backup push is a full snapshot, not a
-    // delta.
-    bumpCatalogVersion();
+    // The library changed: the server backup is due for a
+    // push (the catalog singer search sees derives from it).
+    // An import replaces the whole library, so the backup
+    // push is a full snapshot, not a delta.
     noteBackupFullDue();
     await searchLibrary('');
     // Background fallback pass: walk the whole folder once and
@@ -3657,13 +3652,47 @@ function healTrackSource(rec) {
 function sanitiseTrack(rec) {
     const out = Object.assign({}, rec);
     delete out._hay;
+    // Phase 3 (Dec 14, 2026, Decisions 5 and 3): the track
+    // notes field is dropped (nothing outside the system ever
+    // used it, Bruce confirmed), and the phantom `key` field
+    // the factories used to stamp is deleted on sight; the
+    // real key field is lyrxPitchKey. Old records that still
+    // carry either lose them at the next write.
+    delete out.notes;
+    delete out.key;
     // Guarded: several test harnesses extract sanitiseTrack
     // on its own, without the heal helpers in scope.
     if (typeof healTrackSource === 'function') healTrackSource(out);
+    // Phase 3 zip-verification inversion (Decision 3): the
+    // server library backup stores zipVerified:true ONLY on
+    // records whose zip was actually opened and checked, and
+    // omits it otherwise; the player's in-memory convention is
+    // the inverse (zipUnverified true = not yet checked). A
+    // record arriving WITH a zipVerified field is in the
+    // server shape: translate it, and never let the server
+    // field itself ride into IndexedDB.
+    if (rec && 'zipVerified' in rec) {
+        if (rec.zipVerified === true) out.zipUnverified = false;
+        else if (out.source === 'zip') out.zipUnverified = true;
+        else delete out.zipUnverified;
+        delete out.zipVerified;
+    } else if (out.source === 'zip' && !('zipUnverified' in out)) {
+        // A zip record carrying NEITHER flag is in the stored
+        // shape with the verified mark absent, which means
+        // not checked (working-shape records always carry
+        // zipUnverified explicitly: the factories and the
+        // import stamp it). Mark it unverified so a restore
+        // keeps the distinction the old stored flag carried.
+        out.zipUnverified = true;
+    }
     // Per-track sync offset: normalised on every serialize, so
     // it persists through IndexedDB and (via backupForPush, which
     // also goes through this shape) the server library backup.
-    out.syncOffsetMs = clampSyncMs(rec ? rec.syncOffsetMs : 0);
+    // Phase 3: zero is the default and is OMITTED (readers all
+    // treat absence as 0), so untouched records stay clean.
+    const syncVal = clampSyncMs(rec ? rec.syncOffsetMs : 0);
+    if (syncVal !== 0) out.syncOffsetMs = syncVal;
+    else delete out.syncOffsetMs;
     // Per-track volume trim (lib/trackvolume.js): a gain
     // multiplier 0..2, normalised on every serialize the same
     // way, so it persists through IndexedDB and the server
@@ -4509,8 +4538,8 @@ function zipErrorKind(err) {
 // merely missing from the drive, a zip with no mp3+cdg pair
 // inside, and audio the decoder rejects are NOT corruption and
 // never land here. The flag persists on the library record
-// (IndexedDB, and from there into the library backup and the
-// catalog push, because sanitiseTrack carries the whole
+// (IndexedDB, and from there into the library backup,
+// because sanitiseTrack carries the whole
 // record), so it survives reloads and the dashboard track
 // picker can show it. Marking only: the track is not deleted,
 // not hidden, and not blocked; the host can still pick it.
@@ -4528,7 +4557,6 @@ async function markTrackCorrupted(track, err) {
     track.zipUnverified = false;
     try { await DB.putTrack(sanitiseTrack(track)); } catch (e) {}
     pushTrackToServer(track);
-    bumpCatalogVersion();
     markBackupDirty();
     loadLog('track marked corrupted', (track.artist ? track.artist + ' - ' : '') + track.title + ': ' + track.corrupted.reason);
 }
@@ -4645,7 +4673,6 @@ async function recheckCorruptedTrack(track) {
         track.zipUnverified = false;
         try { await DB.putTrack(sanitiseTrack(track)); } catch (e) {}
         pushTrackToServer(track);
-        bumpCatalogVersion();
         markBackupDirty();
         loadLog('track recheck passed', label + ': the file reads clean, the mark is cleared');
         return true;
@@ -4663,7 +4690,6 @@ async function recheckCorruptedTrack(track) {
     if (kind) track.corrupted.kind = kind;
     try { await DB.putTrack(sanitiseTrack(track)); } catch (e) {}
     pushTrackToServer(track);
-    bumpCatalogVersion();
     markBackupDirty();
     loadLog('track recheck failed', label + ': ' + track.corrupted.reason);
     return false;
@@ -4722,7 +4748,7 @@ async function recheckPickerRowTrack(rowTrack) {
 // A zip track whose contents fail the lazy check at playback
 // time (no mp3+cdg pair inside, or the zip cannot be opened):
 // mark it missing in the library (persisted, so singer requests
-// and the catalog stop offering it), tell the host which track
+// stop offering it), tell the host which track
 // failed, and move on to the next queue item the way the Next
 // button does (queue.next() + load the next item). Returns the
 // result of loading the next item, or false when the queue is
@@ -4740,7 +4766,6 @@ async function skipBadZipTrack(item, track, reason, depth, fadeInMs, fadeOutMs, 
         track.zipUnverified = false;
         try { await DB.putTrack(sanitiseTrack(track)); } catch (e) {}
         pushTrackToServer(track);
-        bumpCatalogVersion();
         markBackupDirty();
         setStatus(reason + ' Marked missing.');
     }
@@ -6189,7 +6214,6 @@ async function adoptLibraryUpserts(records) {
     }
     if (changed) {
         indexLibrary();
-        bumpCatalogVersion();
         markBackupDirty();
     }
     return ids;
@@ -8046,19 +8070,18 @@ async function saveEdit() {
         return;
     }
     pushTrackToServer(track);
-    // v3.9.52: mid-song, the heavy push (catalog rebuild, library
-    // backup upload) waits until the song finishes so playback
+    // v3.9.52: mid-song, the heavy push (library backup
+    // upload) waits until the song finishes so playback
     // does not stutter; the edit itself is already saved above.
     setStatus(karaokeSongPlaying()
-        ? 'Saved. A song is playing, so the catalog and backup sync after it finishes; use "Sync changes to LYRX XML" below to write edits back to the database.'
+        ? 'Saved. A song is playing, so the backup syncs after it finishes; use "Sync changes to LYRX XML" below to write edits back to the database.'
         : 'Saved. Edits survive re-imports; use "Sync changes to LYRX XML" below to write them back to the database.');
     $('editPanel').style.display = 'none';
     editingTrackId = null;
     await searchLibrary($('librarySearch').value.trim());
-    // The edit changes the catalog singers see, so it is pushed
-    // to the server on the next sync round, and the library backup
-    // is marked dirty.
-    bumpCatalogVersion();
+    // The edit changes what singers can find (the server
+    // derives its catalog from the library backup), so the
+    // backup is marked dirty for the next sync round.
     markBackupDirty();
 }
 
@@ -8069,8 +8092,8 @@ async function saveEdit() {
 // song at once (file name on one row, editable Artist / Title /
 // Album below it) for checking before anything is committed.
 // Committing writes the same store as a library edit: an
-// IndexedDB track record (pushed to state.library, the catalog,
-// and the server backup like any edit), and because the new
+// IndexedDB track record (pushed to state.library and the
+// server backup like any edit), and because the new
 // records have no lyrxId, "Sync changes to LYRX XML" writes them
 // into database.xml as new tracks, the same write-back path
 // edits use. Audio-only files are NOT karaoke tracks and never
@@ -8237,7 +8260,7 @@ async function commitAddTracks() {
         const track = {
             id: 'local:' + Date.now().toString(36) + '-' + (addTrackCounter++),
             lyrxId: '',
-            artist: p.artist, title: p.title, genre: '', notes: '',
+            artist: p.artist, title: p.title, genre: '',
             kind: p.kind, origin: 'added',
             lyrxAlbum: p.album, lyrxTrack: '',
             lyrxPath: p.lyrxPath,
@@ -8246,7 +8269,7 @@ async function commitAddTracks() {
             dir: '', path: '', missing: false, pathResolved: '',
             source: 'file',
             audioEntry: '', graphicsEntry: '', audioPath: '', graphicsPath: '',
-            zipUnverified: false, key: null, edited: false, syncOffsetMs: 0, _rel: null
+            zipUnverified: false, edited: false, syncOffsetMs: 0, _rel: null
         };
         // Resolve against the karaoke folder right away (sets
         // _rel, the real kind/source, and the missing flag), so
@@ -8266,7 +8289,6 @@ async function commitAddTracks() {
     }
     pendingAddTracks = [];
     indexLibrary();
-    bumpCatalogVersion();
     markBackupDirty();
     await searchLibrary($('librarySearch').value.trim());
     setStatus(added
@@ -8330,21 +8352,16 @@ function showServerLogin(show) {
     if (btn) btn.style.display = show ? '' : 'none';
 }
 
-function bumpCatalogVersion() {
-    state.catalogVersion += 1;
-    state.catalogCache = null;
-    DB.setMeta('catalogVersion', state.catalogVersion).catch(() => {});
-}
-
 // --- Singer songbook (v3.9.17) --------------------------------------------
 // The songbook moved to the admin dashboard (owner-only) in v3.9.17:
 // the owner uploads the curated CSV there. Dec 7, 2026: the upload
 // replaces the ONE shared songbook (the server's songs.json, the
 // same database the Songs button edits), so the player has nothing
-// songbook-shaped to protect: its catalog pushes are the venue's
-// library mirror and land independently. The player only tracks
-// the server's songbookSet flag so a cleared book triggers a fresh
-// catalog push (singer search falls back to the catalog then). The
+// songbook-shaped to protect. Dec 14, 2026 (Phase 3): the player
+// no longer pushes a singer catalog at all; the server derives
+// the catalog singer search falls back to from the library
+// backup this player already pushes, so there is no catalog
+// version to track and no songbookSet flag to watch. The
 // IndexedDB 'songbook' store in lib/db.js is left in place, unused.
 
 // Push the queue state to the server at once instead of
@@ -8448,42 +8465,15 @@ function syncBody() {
     };
 }
 
-// The catalog singers search is the library minus the tracks
-// that cannot play (missing from disk, KCP streaming). Built
-// once per catalog version and cached.
-let catalogCache = null;
-let catalogCacheVersion = -1;
-let lastCatalogAttemptAt = 0;
-let catalogForcePush = false; // a songbook clear forces a re-push at once, not after the 60 s throttle
-// v3.9.17: whether the server has a songbook set (the owner
-// uploaded it in the dashboard). The player learns it from
-// the sync/inbox responses (see updateServerSongbookSet).
-// While it was stored AS the venue catalog (pre-Dec 7, 2026),
-// the player had to hold its library pushes so it did not
-// overwrite the book. Since the unification the songbook is
-// the shared songs.json store, which a catalog push can never
-// touch, so pushes always flow; the flag now only drives the
-// re-push below, because singer search falls back to this
-// venue's catalog when the shared book is empty.
-let serverSongbookSet = false;
-function updateServerSongbookSet(value) {
-    const next = !!value;
-    if (next === serverSongbookSet) return;
-    const wasSet = serverSongbookSet;
-    serverSongbookSet = next;
-    if (wasSet && !next) {
-        // The shared songbook was cleared: singer search now
-        // falls back to this venue's catalog, so re-push the
-        // library catalog at once. Bump the version so
-        // catalogForPush rebuilds it.
-        bumpCatalogVersion();
-        catalogForcePush = true;
-    }
-}
+// Dec 14, 2026 (Phase 3): the player-side singer catalog is
+// gone. The player used to build the catalog (the library
+// minus the tracks that cannot play: missing from disk, KCP
+// streaming, audio-only) and push it to the server per venue;
+// the server now derives exactly that view from the library
+// backup, so the only bulk upload left is the backup itself.
 // v3.9.52: is a karaoke song playing right now (as opposed to
 // filler, or nothing)? The heavy library writes below (building
-// and uploading the full-library backup, rebuilding the singer
-// catalog) are deferred while one is: saving a track edit
+// and uploading the full-library backup) are deferred while one is: saving a track edit
 // mid-song used to kick off a full-library rebuild + chunked
 // upload on the next sync round and the playing song stuttered.
 // The edit itself is NOT deferred: it lands in memory and in
@@ -8493,79 +8483,6 @@ function updateServerSongbookSet(value) {
 // decode pipeline the push would starve.
 function karaokeSongPlaying() {
     return !!(state.current && state.playing && !isFillerCurrent());
-}
-
-// The catalog version a stage hold is currently keeping back
-// (0 = nothing held). The version pair (catalogVersion ahead of
-// catalogSyncedVersion) is the source of truth and is persisted
-// in the library DB meta, so a hold survives a link cycle or a
-// tab reload: this marker only drives the diagnostics lines and
-// the prompt flush below, never the decision about what is owed.
-let catalogPushHeldVersion = 0;
-
-function catalogForPush() {
-    // v3.9.17 held the push while a songbook catalog was set on
-    // the server. Dec 7, 2026: the songbook lives in the shared
-    // songs.json store now, so this push (the venue's library
-    // mirror) can never overwrite it and always flows when the
-    // version is unsynced.
-    if (state.catalogVersion <= state.catalogSyncedVersion) {
-        catalogPushHeldVersion = 0;
-        return null;
-    }
-    // v3.9.52: defer the rebuild while a karaoke song plays (see
-    // karaokeSongPlaying). The version stays unsynced, so the
-    // first poll after the song ends pushes it.
-    // Dec 8, 2026 (v3.9.92): the hold is explicit and logged,
-    // mirroring the library-upsert deferral. The v3.9.52 gate was
-    // silent, so when a push that had started in a stage-clear
-    // window ran its ~36 MB build + chunked upload into the next
-    // song (the Dec 8 show: the server's catalog file landed
-    // 8:53:04 PM, half a minute into the following track, after
-    // the previous track's end saved the next track's analysis),
-    // the diagnostics log showed the upsert holds but nothing
-    // about the catalog. The hold tests karaokeBusy() (the
-    // v3.9.57 on-stage predicate: loading, cued, playing, or
-    // paused) rather than the sounding instant alone, because a
-    // push that starts into a load window spends its whole life
-    // inside the song that load is putting on stage. Changes
-    // that arrive while held coalesce: the version advancing
-    // under the hold just moves the held version, and the one
-    // flush after the stage clears carries the latest catalog.
-    if (karaokeBusy()) {
-        if (catalogPushHeldVersion !== state.catalogVersion) {
-            catalogPushHeldVersion = state.catalogVersion;
-            loadLog('catalog push deferred',
-                'catalog version ' + state.catalogVersion + ' held until the song ends (' +
-                (state.catalogVersion - state.catalogSyncedVersion) + ' unsynced change(s))');
-        }
-        return null;
-    }
-    // A held release is not throttled: the 60 s pace below exists
-    // to space repeat attempts, and making a catalog that waited
-    // out a whole song wait out the throttle too would break the
-    // flush-when-clear promise.
-    if (!catalogForcePush && !catalogPushHeldVersion && Date.now() - lastCatalogAttemptAt < 60000) return null;
-    catalogForcePush = false;
-    if (catalogPushHeldVersion) {
-        loadLog('catalog push flush',
-            'held catalog version ' + state.catalogVersion + ' released now the stage is clear');
-        catalogPushHeldVersion = 0;
-    }
-    if (!catalogCache || catalogCacheVersion !== state.catalogVersion) {
-        // v3.9.12: audio-only files are not karaoke tracks, so
-        // they are left out of the singer catalog/songbook and
-        // singers cannot request them. The filter is here, so it
-        // applies to the existing library at once (the catalog
-        // version is bumped once on upgrade, see init, so the
-        // filtered catalog is re-pushed with no re-import).
-        catalogCache = state.library
-            .filter(t => !t.missing && t.ostatus !== '1' && t.kind !== 'audio')
-            .map(t => ({ trackId: t.id, artist: t.artist, title: t.title, key: t.lyrxPitchKey || '', genre: t.genre || '' }));
-        catalogCacheVersion = state.catalogVersion;
-    }
-    lastCatalogAttemptAt = Date.now();
-    return { catalog: catalogCache, version: state.catalogVersion };
 }
 
 // The library backup is the full library (metadata only, no
@@ -11307,7 +11224,6 @@ async function writeBackXml() {
                 noteBackupRecordChanged(t);
             }
         }
-        bumpCatalogVersion();
         markBackupDirty();
         setStatus('Wrote ' + res.updated + ' edits and ' + res.added + ' new tracks to database.xml (backup: ' + res.backupName + ').' +
             (res.missing.length ? ' ' + res.missing.length + ' edited track(s) were not found in the XML.' : '') +
@@ -11329,7 +11245,12 @@ async function restoreBackup() {
         setStatus('No library backup on the server yet.');
         return;
     }
-    const tracks = backup.library.map(t => healTrackSource(Object.assign({}, t)));
+    // Phase 3: restored records go through sanitiseTrack like
+    // every other IndexedDB write, so a server-shaped record
+    // (zipVerified instead of zipUnverified, notes/key fields
+    // on old backups) is normalised on the way in instead of
+    // riding raw into the local library.
+    const tracks = backup.library.map(t => sanitiseTrack(healTrackSource(Object.assign({}, t))));
     try {
         await DB.clearTracks();
         await DB.putTracks(tracks);
@@ -11339,7 +11260,6 @@ async function restoreBackup() {
     }
     state.library = tracks;
     indexLibrary();
-    bumpCatalogVersion();
     state.backupDirty = false;
     // The local library IS the server's now: any delta entries
     // owed from before the restore describe a library that no
@@ -11380,10 +11300,6 @@ async function initServerLink() {
         refreshToken: () => refreshLinkToken(),
         getSyncBody: syncBody,
         onInbox: async (inbox) => {
-            // v3.9.17: the inbox carries the server's songbook
-            // flag, so the player learns a songbook was set or
-            // cleared on every poll.
-            if (inbox && typeof inbox.songbookSet === 'boolean') updateServerSongbookSet(inbox.songbookSet);
             // PR 3: adopt the rows the server direct-inserted
             // into the shared queue file since the last poll,
             // BEFORE the commands apply and before this round's
@@ -11406,8 +11322,6 @@ async function initServerLink() {
             const requestIds = await applyServerRequests(inbox.requests || []);
             return { requestIds: requestIds, commandIds: commandIds, libraryUpsertIds: libraryUpsertIds };
         },
-        getCatalog: catalogForPush,
-        onCatalogPushed: (version) => { state.catalogSyncedVersion = version; DB.setMeta('catalogSyncedVersion', version).catch(() => {}); },
         getBackup: backupForPush,
         onBackupProgress: (done, total) => { setBackupProgress(done, total); },
         onBackupPushed: (version, preservedTracks) => {
@@ -13085,27 +12999,10 @@ async function init() {
     const count = await loadLibraryFromDb();
     loadLog('warm-up stage end', 'library load (' + count + ' tracks)');
     setWarmupProgress(45, 'Library loaded: ' + count + ' tracks. Attaching the drive...');
-    // Catalog/backup versions: a library imported before v3.9 has
-    // no stored version, so it pushes its catalog once (version 1)
-    // and marks a backup due.
+    // Backup bookkeeping. (Phase 3 removed the catalog version
+    // pair that used to be restored here; the stored meta keys
+    // are simply never read again.)
     try {
-        const storedCat = await DB.getMeta('catalogVersion');
-        const storedSynced = await DB.getMeta('catalogSyncedVersion');
-        state.catalogVersion = (storedCat === null || storedCat === undefined) ? (count ? 1 : 0) : storedCat;
-        state.catalogSyncedVersion = (storedSynced === null || storedSynced === undefined) ? 0 : storedSynced;
-        if (storedCat === null || storedCat === undefined) await DB.setMeta('catalogVersion', state.catalogVersion);
-        // v3.9.12: audio-only files left the catalog, so a library
-        // whose catalog was already synced must push it once more
-        // with the filter applied. One-time: the flag is set here,
-        // so later loads do not bump the version again. A fresh
-        // library (no stored version) pushes the filtered catalog
-        // anyway, so it needs no bump.
-        const audioFiltered = await DB.getMeta('catalogAudioFiltered');
-        if (count && storedCat !== null && storedCat !== undefined && !audioFiltered) {
-            state.catalogVersion += 1;
-            await DB.setMeta('catalogVersion', state.catalogVersion);
-            await DB.setMeta('catalogAudioFiltered', true);
-        }
         // The backup dirty set (delta sync) is restored before
         // the never-backed-up check: pending record changes
         // from the last session are owed to the server again.
@@ -13227,7 +13124,7 @@ async function init() {
         initServerLink, applyServerCommands, applyServerRequests, updateNewRequestIndicator,
         openChangeFileDialog, applyChangeFile, openEditSingerDialog, saveEditSinger,
         isUnattachedItem, holdUnattached, mergeDirectInsertRows, adoptDirectInsertRows, playQueueItem,
-        syncBody, catalogForPush, backupForPush, updateServerSongbookSet,
+        syncBody, backupForPush,
         // Delta library sync: the dirty-set API, so tests can
         // drive a change and read the job the link would send.
         backupDeltaForPush, noteBackupRecordChanged, noteBackupRecordDeleted,
@@ -13237,7 +13134,7 @@ async function init() {
             entries: [...backupDirtyMap.entries()].map(([id, e]) => ({ id, rec: e.rec, seq: e.seq }))
         }),
         setFiller, startFillerTrack, karaokeBusy, writeBackXml, restoreBackup,
-        backupNow, resumePlayback, bumpCatalogVersion,
+        backupNow, resumePlayback,
         loadOverlays, saveOverlays, migrateLogoOverlay, broadcastOverlays,
         resolveVenueId, migrateVenueSettings, updateSingerMirror,
         saveSetting, setFillerStatus, fadeOutFiller, autoMusicOn,

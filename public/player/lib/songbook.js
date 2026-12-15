@@ -2,8 +2,7 @@
 // singers search, instead of the full 373k-track library. The
 // songbook is a CSV with an "Artist,Title" header (Bruce's cleaned
 // v6 file, ~96k songs). This lib parses it and gives each song a
-// stable synthetic id, so the songbook can ride the same
-// player-catalog push the library-derived catalog uses, and a
+// stable synthetic id, and a
 // singer request can be matched back to a library track by
 // artist+title. Pure JS, UMD like the other libs, so the Node
 // harness can load it (no browser APIs here; the File read and
