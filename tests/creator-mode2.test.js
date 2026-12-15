@@ -455,7 +455,7 @@ test('mode2 editor handoff: an extraction draft opens with Restore Extracted Syn
 test('ocr boundary: sampleObservations reports progress per frame', async (t) => {
     const workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'creator-ocr-'));
     t.after(() => fs.rmSync(workDir, { recursive: true, force: true }));
-    const frameBytes = 320 * 144 * 3; // rawW 320, rawH from the 320x240 probe
+    const frameBytes = 320 * 240 * 3; // rawW 320, rawH from the 320x240 probe (full frame)
     const boundary = Extract.createOcrBoundary({
         probeSize: async () => ({ width: 320, height: 240 }),
         runText: async (bin, argv) => {
@@ -480,12 +480,14 @@ test('ocr boundary: sampleObservations reports progress per frame', async (t) =>
 });
 
 test('mode2 ocr: stills are prepped (upscale + grayscale) and box mapping divides the upscale back out', async (t) => {
-    // Geometry: for a 320x240 video the colour stream is
-    // 320x144 and a tesseract box (in the 2x prepped frame)
-    // maps into it at half scale on both axes.
+    // Geometry: for a 320x240 video the colour stream is the
+    // FULL frame at 320x240 (re-pinned Dec 15, 2026: the old
+    // pin was the lower-60% crop's 320x144) and a tesseract
+    // box (in the 2x prepped frame) maps into it at half
+    // scale on both axes.
     const geo = Extract.ocrFrameGeometry({ width: 320, height: 240 });
     assert.equal(geo.rawW, 320);
-    assert.equal(geo.rawH, 144);
+    assert.equal(geo.rawH, 240);
     assert.equal(geo.scaleX, 0.5);
     assert.equal(geo.scaleY, 0.5);
     assert.ok(Extract.OCR_PREP_FILTER.includes('scale=iw*2:ih*2'), 'stills are upscaled for tesseract');
@@ -504,11 +506,71 @@ test('mode2 ocr: stills are prepped (upscale + grayscale) and box mapping divide
             fs.writeFileSync(pattern.replace('%05d', '00001'), 'png');
             return '';
         },
-        runBinary: async () => Buffer.alloc(320 * 144 * 3)
+        runBinary: async () => Buffer.alloc(320 * 240 * 3)
     });
     await boundary.sampleObservations(path.join(workDir, 'timing.mp4'), { workDir });
     const stills = seen.find(a => a.includes('frame-%05d'));
     assert.ok(stills && stills.includes(Extract.OCR_PREP_FILTER), 'the frame sampling applies the OCR prep filter');
+    assert.ok(stills && !stills.includes('crop'), 'the frame sampling does not crop the frame');
+});
+
+test('ocr boundary: a line in the TOP of the frame is observed (full frame, Dec 15, 2026 regression)', async (t) => {
+    // The old boundary cropped frames to the lower 60%
+    // before OCR, so a lyric line sitting in the top strip
+    // was never read at all: Bruce's Zipper Karaoke job
+    // ("Parked Out By The Lake", lines stacked over the
+    // whole frame) matched 4 of 41 lines. This drives the
+    // real boundary with fakes whose only word sits at the
+    // top of the frame and pins that it is observed, colour
+    // sampled at its true (unshifted) position, and swept.
+    const workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'creator-ocr-'));
+    t.after(() => fs.rmSync(workDir, { recursive: true, force: true }));
+    const W = 320, H = 240, frameBytes = W * H * 3;
+    // Raw-stream box at the very top of the frame: y 10..22
+    // of 240 — inside the strip the old crop discarded
+    // (it kept only y >= 96).
+    const box = { x: 10, y: 10, w: 30, h: 12 };
+    const frame = (col) => {
+        const buf = Buffer.alloc(frameBytes);
+        for (let y = box.y; y < box.y + box.h; y++) for (let x = box.x; x < box.x + box.w; x++) {
+            const o = (y * W + x) * 3; buf[o] = col[0]; buf[o + 1] = col[1]; buf[o + 2] = col[2];
+        }
+        return buf;
+    };
+    // Five frames (four white, then gold): the colour
+    // clustering needs at least four samples to separate
+    // the unswept and swept colours at all.
+    const raw = Buffer.concat([frame([240, 240, 240]), frame([240, 240, 240]), frame([240, 240, 240]), frame([240, 240, 240]), frame([255, 215, 0])]);
+    const header = 'level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext';
+    // Tesseract boxes are in the 2x prepped frame: raw box * 2.
+    const row = ['5', '1', '1', '1', '1', '1', String(box.x * 2), String(box.y * 2), String(box.w * 2), String(box.h * 2), '90', 'TOPLINE'].join('\t');
+    const tsv = header + '\n' + row + '\n';
+    const seen = [];
+    const boundary = Extract.createOcrBoundary({
+        probeSize: async () => ({ width: 320, height: 240 }),
+        runText: async (bin, argv) => {
+            seen.push(argv.join(' '));
+            if (bin === 'tesseract') return tsv;
+            const pattern = argv[argv.length - 1];
+            for (let i = 1; i <= 5; i++) fs.writeFileSync(pattern.replace('%05d', String(i).padStart(5, '0')), 'png');
+            return '';
+        },
+        runBinary: async (bin, argv) => { seen.push('RAW ' + argv.join(' ')); return raw; }
+    });
+    const observations = await boundary.sampleObservations(path.join(workDir, 'timing.mp4'), { workDir, fps: 1 });
+    const stills = seen.find(a => a.includes('frame-%05d'));
+    assert.ok(stills && !stills.includes('crop'), 'the stills sampling reads the full frame');
+    const rawArgv = seen.find(a => a.startsWith('RAW '));
+    assert.ok(rawArgv && !rawArgv.includes('crop'), 'the colour stream reads the full frame');
+    assert.ok(rawArgv && rawArgv.includes('scale=320:240'), 'the colour stream is the full frame scaled to 320x240');
+    assert.equal(observations.length, 5);
+    const first = observations[0].lines.find(l => l.text.includes('TOPLINE'));
+    assert.ok(first, 'the top-of-frame line is observed in the first frame');
+    assert.equal(first.words[0].swept, false, 'the word starts unswept');
+    const last = observations[4].lines.find(l => l.text.includes('TOPLINE'));
+    assert.ok(last, 'the top-of-frame line is observed in the last frame');
+    assert.equal(last.words[0].swept, true, 'the top-of-frame word is read as swept once its colour changes');
+    assert.deepEqual(last.words[0].colour, [255, 215, 0], 'its colour is sampled at its true top-of-frame position');
 });
 
 test('mode2 pipeline: extraction lands frame progress on the job stage, throttled', async (t) => {
@@ -542,7 +604,7 @@ test('mode2 pipeline: extraction lands frame progress on the job stage, throttle
 test('ocr boundary: sampled frames are cleaned up after extraction (review 2.6)', async (t) => {
     const workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'creator-ocr-'));
     t.after(() => fs.rmSync(workDir, { recursive: true, force: true }));
-    const frameBytes = 320 * 144 * 3;
+    const frameBytes = 320 * 240 * 3;
     const boundary = Extract.createOcrBoundary({
         probeSize: async () => ({ width: 320, height: 240 }),
         runText: async (bin, argv) => {
@@ -564,7 +626,7 @@ test('ocr boundary: sampled frames are cleaned up after extraction (review 2.6)'
 test('ocr boundary: a swept word keeps its OWN colour, not the global centroid (review 4.4)', async (t) => {
     const workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'creator-ocr-'));
     t.after(() => fs.rmSync(workDir, { recursive: true, force: true }));
-    const W = 320, H = 144, frameBytes = W * H * 3;
+    const W = 320, H = 240, frameBytes = W * H * 3;
     // Two words on two lines. Frames 1-2: both white
     // (unswept; two samples so each word's group reaches the
     // swept-cluster picker's 3-sample minimum). Frame 3:

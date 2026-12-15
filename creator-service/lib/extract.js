@@ -679,29 +679,29 @@ function spawnBinary(bin, argv, timeoutMs = 20 * 60 * 1000, maxBytes = 0) {
 }
 
 // OCR frame preparation: the stills tesseract reads are the
-// cropped lyric region upscaled 2x (lanczos) and grayscaled.
-// The stock boundary fed tesseract the native-resolution
-// crop, and on the Sing King video (a stylised lyric font at
-// modest resolution) most lines came back garbled past
-// recognition. Upscaling is the single biggest cheap win
-// for tesseract on small text; the word boxes tesseract
-// reports are in the PREPPED frame's pixels, so the colour
-// sampling maps them back through ocrFrameGeometry, which
-// divides the upscale back out.
+// full frame upscaled 2x (lanczos) and grayscaled. The stock
+// boundary fed tesseract the native-resolution frame, and on
+// the Sing King video (a stylised lyric font at modest
+// resolution) most lines came back garbled past recognition.
+// Upscaling is the single biggest cheap win for tesseract on
+// small text; the word boxes tesseract reports are in the
+// PREPPED frame's pixels, so the colour sampling maps them
+// back through ocrFrameGeometry, which divides the upscale
+// back out.
 const OCR_UPSCALE = 2;
 const OCR_PREP_FILTER = 'scale=iw*' + OCR_UPSCALE + ':ih*' + OCR_UPSCALE + ':flags=lanczos,format=gray';
 
 // Geometry shared by the boundary and its tests: the raw
-// colour stream's dimensions (320 wide, the crop's aspect)
-// and the factors that map a tesseract box (prepped-frame
-// pixels) into raw-stream pixels.
+// colour stream's dimensions (320 wide, the full frame's
+// aspect) and the factors that map a tesseract box
+// (prepped-frame pixels) into raw-stream pixels.
 function ocrFrameGeometry(size) {
     const rawW = 320;
-    const rawH = Math.max(2, Math.round(size.height * 0.6 * (rawW / size.width)));
+    const rawH = Math.max(2, Math.round(size.height * (rawW / size.width)));
     return {
         rawW, rawH,
         scaleX: rawW / (size.width * OCR_UPSCALE),
-        scaleY: rawH / (size.height * 0.6 * OCR_UPSCALE)
+        scaleY: rawH / (size.height * OCR_UPSCALE)
     };
 }
 
@@ -720,15 +720,19 @@ function createOcrBoundary({ ffmpeg = 'ffmpeg', ffprobe = 'ffprobe', tesseract =
     // Sample observations from a karaoke video. fps defaults
     // to 3: fine enough to catch word sweeps on typical
     // karaoke pacing, coarse enough to keep the OCR pass
-    // bounded. The lyric region crop (lower 60%) is the old
-    // boundary's, kept.
+    // bounded. Frames are read FULL (no crop): the old
+    // boundary cropped to the lower 60%, which fit videos
+    // whose lyrics sit low on screen, but stacked-line
+    // videos (Zipper Karaoke: up to five lines spread over
+    // nearly the whole frame) put most lines in the strip
+    // the crop threw away — Bruce's "Parked Out By The Lake"
+    // job matched 4 of 41 lines that way (Dec 15, 2026).
     async function sampleObservations(videoPath, { workDir, fps = 3, onProgress } = {}) {
         const framesDir = path.join(workDir, 'extract-frames');
         fs.rmSync(framesDir, { recursive: true, force: true });
         fs.mkdirSync(framesDir, { recursive: true });
         try {
-            const crop = 'crop=iw:ih*0.6:0:ih*0.4';
-            await text(ffmpeg, ['-y', '-v', 'error', '-i', videoPath, '-vf', 'fps=' + fps + ',' + crop + ',' + OCR_PREP_FILTER, path.join(framesDir, 'frame-%05d.png')], 20 * 60 * 1000);
+            await text(ffmpeg, ['-y', '-v', 'error', '-i', videoPath, '-vf', 'fps=' + fps + ',' + OCR_PREP_FILTER, path.join(framesDir, 'frame-%05d.png')], 20 * 60 * 1000);
             const frameFiles = fs.readdirSync(framesDir).filter(f => /^frame-\d+\.png$/i.test(f)).sort();
             if (!frameFiles.length) throw new Error('ffmpeg sampled no frames from the timing video.');
 
@@ -736,12 +740,12 @@ function createOcrBoundary({ ffmpeg = 'ffmpeg', ffprobe = 'ffprobe', tesseract =
             const geo = ocrFrameGeometry(size);
             const rawW = geo.rawW, rawH = geo.rawH;
             const frameBytes = rawW * rawH * 3;
-            // The raw pass samples the same fps and crop as the
-            // PNG pass above, so its frame count cannot
+            // The raw pass samples the same fps as the PNG
+            // pass above, so its frame count cannot
             // legitimately exceed the PNG count; cap the buffer
             // there (plus slack) instead of buffering a raw
             // stream of unbounded length (review 4.2).
-            const raw = await binary(ffmpeg, ['-y', '-v', 'error', '-i', videoPath, '-vf', 'fps=' + fps + ',' + crop + ',scale=' + rawW + ':' + rawH, '-f', 'rawvideo', '-pix_fmt', 'rgb24', 'pipe:1'], 20 * 60 * 1000, frameBytes * (frameFiles.length + 2));
+            const raw = await binary(ffmpeg, ['-y', '-v', 'error', '-i', videoPath, '-vf', 'fps=' + fps + ',scale=' + rawW + ':' + rawH, '-f', 'rawvideo', '-pix_fmt', 'rgb24', 'pipe:1'], 20 * 60 * 1000, frameBytes * (frameFiles.length + 2));
             const rawFrames = Math.floor(raw.length / frameBytes);
 
             // Pass 1: OCR + per-word colours, frame by frame.
