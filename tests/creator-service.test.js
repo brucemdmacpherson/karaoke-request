@@ -78,8 +78,18 @@ async function call(base, method, p, body, cookie) {
     return { status: res.status, json, cookie: res.headers.get('set-cookie') };
 }
 
-async function login(base) {
-    const r = await call(base, 'POST', '/api/login', { username: 'owner', password: 'creator-pw' });
+async function login(base, username, password) {
+    // Default: the standalone owner credentials, which sign
+    // in through the break-glass path whenever the karaoke
+    // server is unreachable (the default test config points
+    // karaokeBase at a dead port). A test whose karaoke
+    // server IS reachable passes the main-server owner
+    // credentials instead: since the Phase 4 sign-in
+    // alignment, a reachable main server's verdict is final.
+    const r = await call(base, 'POST', '/api/login', {
+        username: username || 'owner',
+        password: password || 'creator-pw'
+    });
     assert.equal(r.status, 200);
     return r.cookie.split(';')[0];
 }
@@ -156,7 +166,7 @@ test('creator service: bridge status reports the karaoke install it can reach', 
         karaokePassword: 'karaoke-pw',
         bridgeConfigured: true
     });
-    const cookie = await login(base);
+    const cookie = await login(base, 'boss', 'karaoke-pw');
     const s = await call(base, 'GET', '/api/bridge/status', undefined, cookie);
     assert.equal(s.json.ok, true);
     assert.deepEqual(s.json.venues, [{ id: 'v1', name: 'Village Idiot' }]);

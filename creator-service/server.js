@@ -412,17 +412,42 @@ function createCreatorServer(config) {
                 if (loginThrottled(clientIp)) return sendJson(res, 429, { error: 'Too many failed login attempts. Wait a few minutes and try again.' });
                 const body = await readJson(req);
                 const username = String(body.username || '').trim().toLowerCase();
-                const digest = crypto.createHash('sha256').update(String(body.password || '')).digest();
-                const ok = config.ownerConfigured && passwordDigest &&
-                    username === config.ownerUsername &&
-                    crypto.timingSafeEqual(digest, passwordDigest);
+                const password = String(body.password || '');
+                // Sign-in alignment (Dec 14, 2026 consolidation,
+                // Phase 4; decision 7): the Creator sign-in IS
+                // the main system's owner sign-in. The submitted
+                // credentials are validated against the main
+                // karaoke server over the bridge channel, and
+                // only an OWNER account there signs in here.
+                // When the main server answers, its verdict is
+                // final (fail closed: no local bypass). Only
+                // when it cannot be reached at all does the
+                // standalone CREATOR_OWNER_* check run, as a
+                // break-glass so the owner is never locked out
+                // of the Creator by a main-server outage; every
+                // break-glass offer is logged.
+                const verdict = await bridge.validateCredentials(String(body.username || '').trim(), password);
+                let ok = false;
+                let sessionUsername = username;
+                let via = 'main-server';
+                if (verdict.status === 'ok') {
+                    ok = true;
+                    sessionUsername = String(verdict.account.username).toLowerCase();
+                } else if (verdict.status === 'unreachable') {
+                    via = 'break-glass';
+                    console.log('[creator] main server unreachable for sign-in (' + (verdict.detail || 'no detail') + '); break-glass standalone sign-in offered');
+                    const digest = crypto.createHash('sha256').update(password).digest();
+                    ok = !!(config.ownerConfigured && passwordDigest &&
+                        username === config.ownerUsername &&
+                        crypto.timingSafeEqual(digest, passwordDigest));
+                }
                 if (!ok) {
                     noteLoginFailure(clientIp);
                     return sendJson(res, 401, { error: config.ownerConfigured ? 'Invalid username or password.' : 'The Creator owner password is not configured on the server (CREATOR_OWNER_PASSWORD in the service .env). Login is disabled until it is set.' });
                 }
                 loginFailures.delete(clientIp);
                 const token = crypto.randomBytes(32).toString('hex');
-                sessions.set(token, { username, expiresAt: Date.now() + SESSION_MS });
+                sessions.set(token, { username: sessionUsername, expiresAt: Date.now() + SESSION_MS });
                 // Secure when the request arrived over HTTPS
                 // (nginx sets X-Forwarded-Proto); plain HTTP
                 // on the LAN/localhost keeps working without.
@@ -431,7 +456,7 @@ function createCreatorServer(config) {
                     'Content-Type': 'application/json',
                     'Set-Cookie': 'creator_session=' + token + '; HttpOnly; Path=/; SameSite=Lax' + secure + '; Max-Age=' + Math.floor(SESSION_MS / 1000)
                 });
-                return res.end(JSON.stringify({ success: true, username }));
+                return res.end(JSON.stringify({ success: true, username: sessionUsername, via }));
             }
 
             // Everything below requires the owner session.
