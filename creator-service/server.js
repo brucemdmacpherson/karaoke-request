@@ -391,6 +391,11 @@ function createCreatorServer(config) {
                 res.writeHead(200, { 'Content-Type': 'text/javascript; charset=utf-8' });
                 return res.end(js);
             }
+            if (p === '/intent.js') {
+                const js = fs.readFileSync(path.join(SERVICE_DIR, 'public', 'intent.js'), 'utf8');
+                res.writeHead(200, { 'Content-Type': 'text/javascript; charset=utf-8' });
+                return res.end(js);
+            }
             if (p === '/lrc-lib.js') {
                 const js = fs.readFileSync(path.join(SERVICE_DIR, 'lib', 'lrc.js'), 'utf8');
                 res.writeHead(200, { 'Content-Type': 'text/javascript; charset=utf-8' });
@@ -494,7 +499,7 @@ function createCreatorServer(config) {
             if (p === '/api/jobs' && req.method === 'GET') return sendJson(res, 200, { jobs: store.list() });
             if (p === '/api/jobs' && req.method === 'POST') {
                 const body = await readJson(req);
-                const job = store.create({ mode: body.mode, artist: body.artist, title: body.title });
+                const job = store.create({ mode: body.mode, intent: body.intent, artist: body.artist, title: body.title });
                 return sendJson(res, 201, { job });
             }
             const jobMatch = /^\/api\/jobs\/([A-Za-z0-9-]+)$/.exec(p);
