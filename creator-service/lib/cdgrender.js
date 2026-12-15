@@ -21,14 +21,28 @@
 // built-in default draws one block per character, structurally
 // identical but not real lettering (the caveat this format has
 // always carried headless).
+//
+// The packet primitives (encodeColor, packet, CLUT / preset /
+// tile packets, lineTiles) are the shared module
+// lib/cdgpackets.js (Dec 14, 2026 consolidation, Phase 4; the
+// Creator-side twin of the player's lib/cdgpackets.js), also
+// consumed by the legacy writer; this file keeps only its
+// palette building and paging policy.
 (function (root, factory) {
     if (typeof module !== 'undefined' && module.exports) module.exports = factory();
     else root.CdgRender = factory();
 })(typeof self !== 'undefined' ? self : this, function () {
     'use strict';
 
-    var PACKET_BYTES = 24, PACKETS_PER_SECOND = 300;
-    var TILE_W = 6, TILE_H = 12, COLS = 50, ROWS = 18;
+    var Packets = null;
+    try { Packets = (typeof globalThis !== 'undefined' ? globalThis : self).KaraokeCdgPackets || null; } catch (e) { Packets = null; }
+    if (!Packets && typeof require === 'function') {
+        try { Packets = require('./cdgpackets.js'); } catch (e) { Packets = null; }
+    }
+    if (!Packets) throw new Error('KaraokeCdgPackets (lib/cdgpackets.js) must load before lib/cdgrender.js');
+
+    var PACKET_BYTES = Packets.PACKET_BYTES, PACKETS_PER_SECOND = Packets.PACKETS_PER_SECOND;
+    var TILE_W = Packets.TILE_W, TILE_H = Packets.TILE_H, COLS = 50, ROWS = 18;
     var CANVAS_W = 288, CANVAS_H = 192, CANVAS_COL = 1, CANVAS_ROW = 1;
     var LINE_STRIDE_ROWS = 3, FIRST_LINE_ROW = 2, TEXT_COL = 1;
     var MAX_TEXT_PX = 288, PAGE_LEAD_IN_S = 2.5, TITLE_AT_S = 0.3;
@@ -119,46 +133,17 @@
         return pal;
     }
 
-    function encodeColor(r, g, b) {
-        r &= 0x0F; g &= 0x0F; b &= 0x0F;
-        // Standard CD+G CLUT packing (v0.8.12; the v0.8.11 review's
-        // directed fix): byte 1 = 00RRRRGG (red, then green's high
-        // 2 bits), byte 2 = 00GGBBBB (green's low 2 bits in bits
-        // 5-4, then blue in bits 3-0). Matches the player decoder
-        // (public/player/lib/cdg.js decodeColor) AND every
-        // standards-based CD+G player, so compiled packages travel.
-        return [((r << 2) | (g >> 2)) & 0x3F, (((g & 0x03) << 4) | b) & 0x3F];
-    }
-
-    function packet(instruction, data16) {
-        var p = new Uint8Array(PACKET_BYTES);
-        p[0] = 0x09;
-        p[1] = instruction & 0x3F;
-        for (var i = 0; i < 16; i++) p[4 + i] = (data16 && data16[i]) || 0;
-        return p;
-    }
-
-    function clutPacket(palette, high) {
-        var data = [], base = high ? 8 : 0;
-        for (var i = 0; i < 8; i++) {
-            var enc = encodeColor(palette[base + i][0], palette[base + i][1], palette[base + i][2]);
-            data.push(enc[0], enc[1]);
-        }
-        return packet(high ? 31 : 30, data);
-    }
-
-    function memoryPresetPacket(color) { return packet(1, [color & 0x0F, 0]); }
-    function borderPresetPacket(color) { return packet(2, [color & 0x0F]); }
-
-    function tilePacket(xor, color0, color1, row, col, block) {
-        var data = [color0 & 0x0F, color1 & 0x0F, row & 0x1F, col & 0x3F];
-        for (var y = 0; y < TILE_H; y++) {
-            var bits = 0;
-            for (var x = 0; x < TILE_W; x++) if (block[y] && block[y][x]) bits |= (0x20 >> x);
-            data.push(bits);
-        }
-        return packet(xor ? 38 : 6, data);
-    }
+    // The packet primitives themselves are the shared module
+    // (lib/cdgpackets.js): encodeColor is the standard CD+G
+    // CLUT packing (byte 1 = 00RRRRGG, byte 2 = 00GGBBBB),
+    // matching the player decoder (public/player/lib/cdg.js
+    // decodeColor) AND every standards-based CD+G player, so
+    // compiled packages travel.
+    var packet = Packets.packet;
+    var clutPacket = Packets.clutPacket;
+    var memoryPresetPacket = Packets.memoryPresetPacket;
+    var borderPresetPacket = Packets.borderPresetPacket;
+    var tilePacket = Packets.tilePacket;
 
     // Fallback rasterizer: one solid block per character.
     function defaultRasterizeWord(word) {
@@ -254,26 +239,10 @@
     }
 
     // Slice a composed line bitmap (24 rows x CANVAS_W of 0/1)
-    // into tile blocks at a screen position.
+    // into tile blocks at a screen position: the shared slicer
+    // (lib/cdgpackets.js), scanning the full canvas width.
     function lineTiles(rows, row, col) {
-        var out = [];
-        var tilesWide = Math.ceil(CANVAS_W / TILE_W);
-        for (var t = 0; t < 2; t++) {
-            for (var tc = 0; tc < tilesWide; tc++) {
-                var block = [], any = false;
-                for (var y = 0; y < TILE_H; y++) {
-                    var brow = [];
-                    for (var x = 0; x < TILE_W; x++) {
-                        var v = (rows[t * TILE_H + y] && rows[t * TILE_H + y][tc * TILE_W + x]) ? 1 : 0;
-                        brow.push(v);
-                        if (v) any = true;
-                    }
-                    block.push(brow);
-                }
-                if (any) out.push({ row: row + t, col: col + tc, block: block });
-            }
-        }
-        return out;
+        return Packets.lineTiles(rows, row, col, Math.ceil(CANVAS_W / TILE_W));
     }
 
     // --- Title card canvas ------------------------------------

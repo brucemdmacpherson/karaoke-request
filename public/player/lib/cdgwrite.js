@@ -20,14 +20,27 @@
 // rendering); the built-in default draws one solid block per
 // character, which keeps the packet structure identical for
 // tests and headless use but is NOT real lettering.
+//
+// The packet primitives (encodeColor, packet, CLUT / preset /
+// tile packets, lineTiles) are the shared module
+// lib/cdgpackets.js (Dec 14, 2026 consolidation, Phase 4),
+// also consumed by the Creator's renderer; this file keeps
+// only its palette and paging policy.
 (function (root, factory) {
     if (typeof module !== 'undefined' && module.exports) module.exports = factory();
     else root.CdgWriter = factory();
 })(typeof self !== 'undefined' ? self : this, function () {
     'use strict';
 
-    var PACKET_BYTES = 24, PACKETS_PER_SECOND = 300;
-    var TILE_W = 6, TILE_H = 12, COLS = 50, ROWS = 18;
+    var Packets = null;
+    try { Packets = (typeof globalThis !== 'undefined' ? globalThis : self).KaraokeCdgPackets || null; } catch (e) { Packets = null; }
+    if (!Packets && typeof require === 'function') {
+        try { Packets = require('./cdgpackets.js'); } catch (e) { Packets = null; }
+    }
+    if (!Packets) throw new Error('KaraokeCdgPackets (lib/cdgpackets.js) must load before lib/cdgwrite.js');
+
+    var PACKET_BYTES = Packets.PACKET_BYTES, PACKETS_PER_SECOND = Packets.PACKETS_PER_SECOND;
+    var TILE_W = Packets.TILE_W, TILE_H = Packets.TILE_H, COLS = 50, ROWS = 18;
     var COLOR_BG = 0, COLOR_UNSUNG = 1, COLOR_SUNG = 2, COLOR_TITLE = 3;
     var LINES_PER_PAGE = 4;
     var LINE_STRIDE_ROWS = 3;      // 2 tile rows of text + 1 gap row
@@ -37,13 +50,11 @@
     var PAGE_LEAD_IN_S = 2.5;      // page drawn this long before its first line
     var TITLE_AT_S = 0.3;
 
-    // 4-bit-per-channel CDG colour packing, standard CD+G layout
-    // (inverse of lib/cdg.js decodeColor as of v3.9.100): byte 1 =
-    // 00RRRRGG, byte 2 = 00GGBBBB.
-    function encodeColor(r, g, b) {
-        r &= 0x0F; g &= 0x0F; b &= 0x0F;
-        return [((r << 2) | (g >> 2)) & 0x3F, (((g & 0x03) << 4) | b) & 0x3F];
-    }
+    var encodeColor = Packets.encodeColor;
+    var packet = Packets.packet;
+    var memoryPresetPacket = Packets.memoryPresetPacket;
+    var borderPresetPacket = Packets.borderPresetPacket;
+    var tilePacket = Packets.tilePacket;
 
     var PALETTE = (function () {
         var colors = [];
@@ -55,45 +66,8 @@
         return colors;
     })();
 
-    function packet(instruction, data16) {
-        var p = new Uint8Array(PACKET_BYTES);
-        p[0] = 0x09;
-        p[1] = instruction & 0x3F;
-        for (var i = 0; i < 16; i++) p[4 + i] = (data16 && data16[i]) || 0;
-        return p;
-    }
-
     function clutPacket(high) {
-        var data = [];
-        var base = high ? 8 : 0;
-        for (var i = 0; i < 8; i++) {
-            var enc = encodeColor(PALETTE[base + i][0], PALETTE[base + i][1], PALETTE[base + i][2]);
-            data.push(enc[0], enc[1]);
-        }
-        return packet(high ? 31 : 30, data);
-    }
-
-    function memoryPresetPacket(color) {
-        return packet(1, [color & 0x0F, 0]);
-    }
-
-    function borderPresetPacket(color) {
-        return packet(2, [color & 0x0F]);
-    }
-
-    // One tile block (or XOR) packet from a 12x6 pixel block of
-    // 0/1 glyph bits. color0 applies to 0 bits, color1 to 1 bits
-    // (for XOR: the value XORed into those pixels).
-    function tilePacket(xor, color0, color1, row, col, block) {
-        var data = [color0 & 0x0F, color1 & 0x0F, row & 0x1F, col & 0x3F];
-        for (var y = 0; y < TILE_H; y++) {
-            var bits = 0;
-            for (var x = 0; x < TILE_W; x++) {
-                if (block[y] && block[y][x]) bits |= (0x20 >> x);
-            }
-            data.push(bits);
-        }
-        return packet(xor ? 38 : 6, data);
+        return Packets.clutPacket(PALETTE, high);
     }
 
     // The fallback rasterizer: one solid block per character.
@@ -118,28 +92,12 @@
     }
 
     // Slice a line bitmap into the non-empty 12x6 tile blocks
-    // at a screen tile position (row, col). Returns
-    // [{ row, col, block }] with block = 12 rows of 6 bits.
+    // at a screen tile position (row, col): the shared slicer
+    // (lib/cdgpackets.js), scanning this writer's own bitmap
+    // width (clipped at MAX_TEXT_PX).
     function lineTiles(bitmap, row, col) {
-        var out = [];
         var tilesWide = Math.ceil(Math.min(bitmap.width, MAX_TEXT_PX) / TILE_W);
-        for (var t = 0; t < 2; t++) {
-            for (var tc = 0; tc < tilesWide; tc++) {
-                var block = [], any = false;
-                for (var y = 0; y < TILE_H; y++) {
-                    var brow = [];
-                    for (var x = 0; x < TILE_W; x++) {
-                        var px = tc * TILE_W + x;
-                        var v = (bitmap.rows[t * TILE_H + y] && bitmap.rows[t * TILE_H + y][px]) ? 1 : 0;
-                        brow.push(v);
-                        if (v) any = true;
-                    }
-                    block.push(brow);
-                }
-                if (any) out.push({ row: row + t, col: col + tc, block: block });
-            }
-        }
-        return out;
+        return Packets.lineTiles(bitmap.rows, row, col, tilesWide);
     }
 
     // Group timed lines into pages. lines: [{ text, start, end }]
