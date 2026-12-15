@@ -258,7 +258,14 @@ test('cleaner: the server library file preserves the playback fields on upload a
         assert.equal(byId.zip1.source, 'zip', 'the zip keeps its source, so it is never routed to the loose-pair branch');
         assert.equal(byId.zip1.audioEntry, 'inner.mp3');
         assert.equal(byId.zip1.graphicsEntry, 'inner.cdg');
-        assert.equal(byId.zip1.zipUnverified, true);
+        // Phase 3 (Dec 14, 2026): the stored file no longer
+        // carries zipUnverified at all. Verification is stored
+        // inverted (zipVerified:true, only on a checked zip),
+        // so this unverified zip stores neither flag; absence
+        // is what "not checked" means now, and the player
+        // translates it back on ingest.
+        assert.ok(!('zipUnverified' in byId.zip1), 'the stored file never carries zipUnverified (Phase 3)');
+        assert.ok(!('zipVerified' in byId.zip1), 'an unverified zip stores no verified flag');
 
         // The write-through path cleans through the same function.
         r = await srv.request('POST', vp('player-backup-track'), { track: pairRecord({ title: "Say It Ain't So (edit)" }) }, { token });

@@ -162,8 +162,11 @@ test('BPM row: blank when the record carries no BPM (every real track today)', (
 test('BPM row: a carried value is shown as a whole number (Bruce, Dec 5, 2026)', () => {
     assert.equal(Waveform.bpmLabel({ bpm: 79 }), '79');
     assert.equal(Waveform.bpmLabel({ bpm: '120.5' }), '121');
-    assert.equal(Waveform.bpmLabel({ lyrxBpm: 92.25 }), '92');
-    assert.equal(Waveform.bpmLabel({ tempo: 100 }), '100');
+    // Phase 3 (Decision 6): bpm is the only BPM field. Nothing
+    // writes lyrxBpm or tempo, so the label no longer reads
+    // them; a record carrying only those shows blank.
+    assert.equal(Waveform.bpmLabel({ lyrxBpm: 92.25 }), '');
+    assert.equal(Waveform.bpmLabel({ tempo: 100 }), '');
     assert.equal(Waveform.bpmLabel({ bpm: 104.65 }), '105');
 });
 

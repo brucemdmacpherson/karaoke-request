@@ -151,8 +151,15 @@ function loginFailuresExceeded(username) {
 // destructive operations force a backup first. Restore is manual:
 // stop the server, copy the backup over the live file, restart.
 // See README "Backups" and backups/README.txt.
+// Dec 14, 2026 (consolidation Phase 3, Decision 4): the library
+// backup file keeps only its newest 2 copies here. At ~262 MB a
+// copy, keep-10 meant up to ~2.6 GB of old libraries in this one
+// folder; the file is re-pushable from the player's library and
+// the nightly snapshots keep their own history, so 2 quick
+// copies are the right depth for it.
 const backupsDir = path.join(__dirname, 'backups');
 const BACKUP_KEEP_PER_FILE = 10;
+const BACKUP_KEEP_LIBRARY_FILE = 2;
 const BACKUP_MIN_INTERVAL_MS = 60 * 60 * 1000;
 const backupLastAt = new Map(); // file -> timestamp ms of last backup
 function backupDataFile(file, force) {
@@ -170,7 +177,8 @@ function backupDataFile(file, force) {
                 'Each file here is a copy of a data file (songs.json, accounts.json,',
                 'a host\'s state/history/suggestions/comments, server-email.json,',
                 'server-settings.json, setup.json) taken before it was overwritten.',
-                'At most one backup per file per hour; the newest 10 per file are kept.',
+                'At most one backup per file per hour; the newest 10 per file are kept',
+                '(a library backup file keeps only its newest 2: it is ~262 MB a copy).',
                 '',
                 'TO RESTORE A FILE:',
                 '  1. Stop the server (sudo systemctl stop karaoke).',
@@ -188,12 +196,15 @@ function backupDataFile(file, force) {
         const dest = path.join(backupsDir, `${rel}.${stamp}.json`);
         fs.copyFileSync(file, dest);
         backupLastAt.set(file, now);
-        // Rotation: keep the newest 10 backups per file.
+        // Rotation: keep the newest backups per file (10 in
+        // general; 2 for a library backup file, see above).
+        const keep = rel.endsWith('-library-backup') || rel === 'library-backup'
+            ? BACKUP_KEEP_LIBRARY_FILE : BACKUP_KEEP_PER_FILE;
         const files = fs.readdirSync(backupsDir)
             .filter(f => f.startsWith(rel + '.') && f.endsWith('.json'))
             .map(f => ({ f, t: fs.statSync(path.join(backupsDir, f)).mtimeMs }))
             .sort((a, b) => b.t - a.t);
-        for (const extra of files.slice(BACKUP_KEEP_PER_FILE)) {
+        for (const extra of files.slice(keep)) {
             try { fs.unlinkSync(path.join(backupsDir, extra.f)); } catch (e) { /* already gone */ }
         }
         return dest;
@@ -669,6 +680,76 @@ function migrateServerEmail() {
     console.log('📧 Adopted the owner\'s previous SMTP settings as the server mail setup (v3.1 upgrade).');
 }
 
+// The current name of a venue in a host state, for read-time
+// display (Phase 3, audit C9): history, suggestion and comment
+// entries no longer copy the venue name in at write time — a
+// copied name went stale on every venue rename — so readers
+// resolve it from the venueId, the way the polls history
+// already did. Entries written before the change keep their
+// stored copy as a fallback for a venue that no longer exists.
+function venueNameFor(state, venueId) {
+    const venues = (state && Array.isArray(state.venues)) ? state.venues : [];
+    const v = venues.find(v => String(v.id) === String(venueId));
+    return v ? String(v.name || '') : '';
+}
+
+// Retention (Dec 14, 2026, Decision 9): singer history is
+// capped at 500 entries PER SINGER (singers mostly re-sing a
+// handful of songs; the cap prunes a singer's oldest entries
+// by last activity — updatedAt, falling back to sungAt — and
+// never touches another singer's entries), and polls older
+// than 24 months are pruned with their voter records (the
+// voters live on the poll object, so dropping the poll drops
+// them). An ACTIVE poll is never pruned: it is the poll
+// singers are voting in, however old its month is. Both
+// prunes run when a host is loaded and again at the history
+// write points, and report whether anything changed so the
+// caller can persist.
+const HISTORY_PER_SINGER_CAP = 500;
+const POLL_RETENTION_MONTHS = 24;
+function pruneHistoryEntries(h) {
+    if (!h || !Array.isArray(h.history) || !h.history.length) return false;
+    const bySinger = new Map();
+    h.history.forEach((e, i) => {
+        if (!e) return;
+        // KaraokeQueue.singerKey directly, not the module-level
+        // singerKey const: loadHost runs during the boot calls
+        // above, before that const is initialised.
+        const key = KaraokeQueue.singerKey(e.name, e.initials);
+        if (!bySinger.has(key)) bySinger.set(key, []);
+        bySinger.get(key).push(i);
+    });
+    const drop = new Set();
+    for (const idxs of bySinger.values()) {
+        if (idxs.length <= HISTORY_PER_SINGER_CAP) continue;
+        const ranked = idxs.slice().sort((a, b) => {
+            const ea = h.history[a], eb = h.history[b];
+            const sa = String((ea && (ea.updatedAt || ea.sungAt)) || '');
+            const sb = String((eb && (eb.updatedAt || eb.sungAt)) || '');
+            if (sa !== sb) return sa < sb ? 1 : -1; // newest activity first
+            return b - a; // tie: the later entry is the newer one
+        });
+        for (const i of ranked.slice(HISTORY_PER_SINGER_CAP)) drop.add(i);
+    }
+    if (!drop.size) return false;
+    h.history = h.history.filter((e, i) => !drop.has(i));
+    return true;
+}
+function prunePolls(state) {
+    if (!state || !Array.isArray(state.polls) || !state.polls.length) return false;
+    const now = new Date();
+    const cutoff = (now.getFullYear() * 12 + now.getMonth()) - (POLL_RETENTION_MONTHS - 1);
+    const before = state.polls.length;
+    state.polls = state.polls.filter(p => {
+        if (!p || p.active) return true;
+        const month = parseInt(p.month, 10);
+        const year = parseInt(p.year, 10);
+        if (isNaN(month) || isNaN(year)) return true; // undatable: keep
+        return (year * 12 + (month - 1)) >= cutoff;
+    });
+    return state.polls.length !== before;
+}
+
 // In-memory cache of host state + history + suggestions + comments.
 // Single Node process, so this is the live copy; every mutation
 // saves to disk immediately.
@@ -715,6 +796,16 @@ function loadHost(accountId) {
     if (!Array.isArray(comments)) comments = [];
     const entry = { accountId, state, history, suggestions, comments };
     hostCache.set(accountId, entry);
+    // Retention prunes (Decision 9): bound the history per
+    // singer and drop polls past 24 months at load, so the
+    // stores shrink even for a host nobody writes to; persist
+    // when either prune actually removed something.
+    // Both prunes always run: a || chain would short-circuit
+    // and skip the poll prune whenever the history prune
+    // removed something.
+    const historyPruned = pruneHistoryEntries(entry);
+    const pollsPruned = prunePolls(state);
+    if (historyPruned || pollsPruned) saveHost(accountId);
     return entry;
 }
 function saveHost(accountId) {
@@ -1174,12 +1265,12 @@ function recordSungHistory(h, item, venue) {
         pitch: item.pitch || '0',
         singers: item.singers || 1,
         venueId: venue.id,
-        venueName: venue.name,
         sungAt: new Date().toISOString()
     };
     if (item.trackId) entry.trackId = String(item.trackId).slice(0, 100);
     if (item.filePath) entry.filePath = String(item.filePath).slice(0, 500);
     h.history.push(entry);
+    pruneHistoryEntries(h);
     saveHost(h.accountId);
 }
 // Attach-based history (browser player): the history entry is
@@ -1288,7 +1379,6 @@ function recordAttachedHistory(h, ev, venue) {
         pitch: ev.pitch || '0',
         singers: KaraokePitch.clampSingers(ev.singers),
         venueId: venue.id,
-        venueName: venue.name,
         sungAt: new Date().toISOString(),
         updatedAt: new Date().toISOString(),
         queueId
@@ -1296,6 +1386,7 @@ function recordAttachedHistory(h, ev, venue) {
     if (ev.trackId) entry.trackId = String(ev.trackId).slice(0, 100);
     if (ev.filePath) entry.filePath = String(ev.filePath).slice(0, 500);
     h.history.push(entry);
+    pruneHistoryEntries(h);
     saveHost(h.accountId);
     return entry;
 }
@@ -2034,21 +2125,25 @@ app.post('/api/active-venue', requireAdmin, (req, res) => {
 // /api/player/:venueCode/* routes) was removed in v3.9: the
 // browser player is the only player, and the dashboard tab talks
 // to the server API directly.
-// The player syncs its queue, now-playing state, and song catalog
-// to the server, and picks up singer requests + host commands in
+// The player syncs its queue and now-playing state to the
+// server, and picks up singer requests + host commands in
 // return. The server NEVER holds song files: it only mirrors
-// catalog metadata (artist/title/key/genre/trackId), never audio,
-// video, or CDG. A venue whose browser player has never synced
+// library metadata (the library backup), never audio, video,
+// or CDG. A venue whose browser player has never synced
 // keeps working exactly as before (local inbox + queue); the
 // player paths only run once the player has synced for it, which
 // sets venue.browserPlayer.
-// The catalog and the library backup are too big for one JSON
-// body (the global cap is 2 MB; the real library is 373k tracks),
-// so they upload in chunks through player-catalog and
-// player-backup below; the small sync/inbox/ack calls stay
-// single-POST.
+// The library backup is too big for one JSON body (the global
+// cap is 2 MB; the real library is 373k tracks), so it uploads
+// in chunks through player-backup below; the small
+// sync/inbox/ack calls stay single-POST. (The singer catalog
+// used to be a second chunked upload and a stored per-venue
+// file; since Phase 3 it is derived from the library backup,
+// see derivedPlayerCatalog.)
 const playersRoot = path.join(__dirname, 'players');
 function playerStateFile(venueId) { return path.join(playersRoot, String(venueId), 'player-state.json'); }
+// Only the Phase 3 boot migration still names this path (to
+// retire a leftover stored catalog); nothing reads the file.
 function playerCatalogFile(venueId) { return path.join(playersRoot, String(venueId), 'player-catalog.json'); }
 function playerBackupFile(venueId) { return path.join(playersRoot, String(venueId), 'library-backup.json'); }
 function defaultPlayerState(venue) {
@@ -2287,26 +2382,31 @@ function showModeView(state) {
         showPromptLatched: !!(state && state.showPromptLatched)
     };
 }
-function loadPlayerCatalog(venue) {
-    const saved = loadJson(playerCatalogFile(venue.id), null);
-    if (saved && typeof saved === 'object' && Array.isArray(saved.catalog)) {
-        return {
-            venueId: venue.id,
-            venueCode: venue.code || '',
-            updatedAt: saved.updatedAt || null,
-            catalogVersion: saved.catalogVersion || 0,
-            catalog: saved.catalog,
-            // v3.9.17: 'songbook' marked a catalog that held the
-            // curated songbook. Dec 7, 2026: the songbook moved
-            // into the shared songs.json store, so nothing writes
-            // a 'songbook' catalog anymore; the value is read
-            // only so a pre-unification file is recognized (and
-            // replaced by the player's next library push).
-            source: saved.source === 'songbook' ? 'songbook' : 'library',
-            songbookCount: saved.songbookCount || 0
-        };
+// Dec 14, 2026 (consolidation Phase 3, Decision 2): there is
+// no stored per-venue catalog any more. The catalog singer
+// search falls back to is DERIVED from the venue's library
+// (the effective backup: base + journal), with the player's
+// own build rule — the library minus the tracks that cannot
+// play (missing from disk, KCP streaming, audio-only) — and
+// the same field caps the old stored cleaner applied, so the
+// derived rows are byte-for-byte the rows the player used to
+// push. Bruce's model: the owner account maintains the one
+// central library; a per-venue copy of a slice of it was a
+// second source of truth that had to be re-pushed on every
+// change. The derivation is cached on the library search
+// cache entry, so it is rebuilt only when the library itself
+// changes. The singer songbook (songs.json) is a separate
+// database and stays separate: this is the TRACK catalog
+// only, never the book.
+function derivedPlayerCatalog(venue) {
+    const cached = cachedLibraryBackup(venue);
+    if (!cached) return null;
+    if (!cached.derivedCatalog) {
+        cached.derivedCatalog = cleanPlayerCatalog(cached.library
+            .filter(t => t && !t.missing && t.ostatus !== '1' && t.kind !== 'audio')
+            .map(t => ({ trackId: t.id, artist: t.artist, title: t.title, key: t.lyrxPitchKey || '', genre: t.genre || '' })));
     }
-    return { venueId: venue.id, venueCode: venue.code || '', updatedAt: null, catalogVersion: 0, catalog: [], source: 'library', songbookCount: 0 };
+    return cached.derivedCatalog;
 }
 function playerCatalogMetadata(venue) {
     // Dec 7, 2026: the songbook status describes the ONE shared
@@ -2326,17 +2426,7 @@ function playerBackupMetadata(venue) {
         ? { backupUpdatedAt: cached.updatedAt || null, backupCount: cached.library.length }
         : { backupUpdatedAt: null, backupCount: 0 };
 }
-function savePlayerCatalog(venue, catalogVersion, catalog, source, songbookCount) {
-    saveJson(playerCatalogFile(venue.id), {
-        venueId: venue.id,
-        venueCode: venue.code || '',
-        updatedAt: new Date().toISOString(),
-        catalogVersion,
-        catalog,
-        source: source === 'songbook' ? 'songbook' : 'library',
-        songbookCount: songbookCount || 0
-    });
-}
+
 // Bound + clean what a library backup may store. Backup
 // records are library metadata only (no file contents, no live
 // handles); the _hay search text is derived on restore, so it
@@ -2367,49 +2457,71 @@ function savePlayerCatalog(venue, catalogVersion, catalog, source, songbookCount
 // through the same single-record function.
 function cleanLibraryBackupRecord(t) {
     t = (t && typeof t === 'object') ? t : {};
+    // Dec 14, 2026 (consolidation Phase 3, Decisions 3 and 5):
+    // omit-when-default serialisation. A field holding its
+    // default (an empty string, a false boolean, durationMs
+    // -1, syncOffsetMs 0, a null _rel) is left out of the
+    // stored record entirely, and every reader treats absence
+    // as the default — the conditional half of this record
+    // (bpm, the audio start/end, the volume trim) has always
+    // worked that way. A field appears when the song is
+    // analysed or otherwise gains a real value, so the stored
+    // file stops paying for defaults 373k times. This applies
+    // to NEW writes only: the existing file slims down as its
+    // records are next written, never by a forced rewrite
+    // (Bruce, Decision 3). The track `notes` field is gone
+    // outright (Decision 5: nothing outside this system used
+    // it), and zipUnverified is inverted to zipVerified,
+    // stored only on a verified zip, so the unverified
+    // majority no longer stores the flag at all.
     const out = {
         id: String(t.id ?? '').slice(0, 100),
-        lyrxId: (t.lyrxId === undefined || t.lyrxId === null) ? '' : String(t.lyrxId).slice(0, 100),
         artist: String(t.artist || '').slice(0, 200),
-        title: String(t.title || '').slice(0, 200),
-        genre: (t.genre === undefined || t.genre === null) ? '' : String(t.genre).slice(0, 100),
-        notes: (t.notes === undefined || t.notes === null) ? '' : String(t.notes).slice(0, 500),
-        kind: String(t.kind || '').slice(0, 40),
-        origin: String(t.origin || '').slice(0, 40),
-        lyrxAlbum: (t.lyrxAlbum === undefined || t.lyrxAlbum === null) ? '' : String(t.lyrxAlbum).slice(0, 200),
-        lyrxTrack: (t.lyrxTrack === undefined || t.lyrxTrack === null) ? '' : String(t.lyrxTrack).slice(0, 20),
-        lyrxPath: (t.lyrxPath === undefined || t.lyrxPath === null) ? '' : String(t.lyrxPath).slice(0, 500),
-        lyrxPitchKey: (t.lyrxPitchKey === undefined || t.lyrxPitchKey === null) ? '' : String(t.lyrxPitchKey).slice(0, 20),
-        durationMs: (t.durationMs === undefined || t.durationMs === null) ? -1 : (isNaN(parseInt(t.durationMs)) ? -1 : parseInt(t.durationMs)),
-        explicit: !!t.explicit,
-        ostatus: (t.ostatus === undefined || t.ostatus === null) ? '' : String(t.ostatus).slice(0, 20),
-        mediatype: (t.mediatype === undefined || t.mediatype === null) ? '' : String(t.mediatype).slice(0, 20),
-        missing: !!t.missing,
-        pathResolved: (t.pathResolved === undefined || t.pathResolved === null) ? '' : String(t.pathResolved).slice(0, 40),
-        edited: !!t.edited,
-        _rel: Array.isArray(t._rel) ? t._rel.slice(0, 20).map(s => String(s).slice(0, 200)) : null,
-        // The playback fields (Dec 7, 2026): source says whether
-        // the track plays from a zip or a loose file, and
-        // audioPath/graphicsPath (loose pairs) and
-        // audioEntry/graphicsEntry (zips) say which files. This
-        // cleaner used to drop them all while keeping _rel and
-        // kind, so every record that round-tripped through this
-        // file (an upsert adoption, a backup restore) came back
-        // unable to find its own .cdg: the player looked the
-        // missing graphicsPath up, found nothing, and reported
-        // "The .cdg file next to the mp3 is missing" for a file
-        // that was there. The player now also derives the
-        // sibling from the mp3 as a fallback, but the canonical
-        // file must not degrade the records it stores.
-        source: (t.source === undefined || t.source === null) ? '' : String(t.source).slice(0, 40),
-        dir: (t.dir === undefined || t.dir === null) ? '' : String(t.dir).slice(0, 500),
-        path: (t.path === undefined || t.path === null) ? '' : String(t.path).slice(0, 300),
-        audioPath: (t.audioPath === undefined || t.audioPath === null) ? '' : String(t.audioPath).slice(0, 300),
-        graphicsPath: (t.graphicsPath === undefined || t.graphicsPath === null) ? '' : String(t.graphicsPath).slice(0, 300),
-        audioEntry: (t.audioEntry === undefined || t.audioEntry === null) ? '' : String(t.audioEntry).slice(0, 300),
-        graphicsEntry: (t.graphicsEntry === undefined || t.graphicsEntry === null) ? '' : String(t.graphicsEntry).slice(0, 300),
-        zipUnverified: !!t.zipUnverified
+        title: String(t.title || '').slice(0, 200)
     };
+    const putStr = (key, val, cap) => {
+        if (val === undefined || val === null) return;
+        const s = String(val).slice(0, cap);
+        if (s) out[key] = s;
+    };
+    putStr('lyrxId', t.lyrxId, 100);
+    putStr('genre', t.genre, 100);
+    putStr('kind', t.kind, 40);
+    putStr('origin', t.origin, 40);
+    putStr('lyrxAlbum', t.lyrxAlbum, 200);
+    putStr('lyrxTrack', t.lyrxTrack, 20);
+    putStr('lyrxPath', t.lyrxPath, 500);
+    putStr('lyrxPitchKey', t.lyrxPitchKey, 20);
+    const durationVal = (t.durationMs === undefined || t.durationMs === null)
+        ? -1 : (isNaN(parseInt(t.durationMs)) ? -1 : parseInt(t.durationMs));
+    if (durationVal !== -1) out.durationMs = durationVal;
+    if (t.explicit) out.explicit = true;
+    putStr('ostatus', t.ostatus, 20);
+    putStr('mediatype', t.mediatype, 20);
+    if (t.missing) out.missing = true;
+    putStr('pathResolved', t.pathResolved, 40);
+    if (t.edited) out.edited = true;
+    if (Array.isArray(t._rel)) out._rel = t._rel.slice(0, 20).map(s => String(s).slice(0, 200));
+    // The playback fields (Dec 7, 2026): source says whether
+    // the track plays from a zip or a loose file, and
+    // audioPath/graphicsPath (loose pairs) and
+    // audioEntry/graphicsEntry (zips) say which files. This
+    // cleaner used to drop them all while keeping _rel and
+    // kind, so every record that round-tripped through this
+    // file (an upsert adoption, a backup restore) came back
+    // unable to find its own .cdg: the player looked the
+    // missing graphicsPath up, found nothing, and reported
+    // "The .cdg file next to the mp3 is missing" for a file
+    // that was there. The player now also derives the
+    // sibling from the mp3 as a fallback, but the canonical
+    // file must not degrade the records it stores.
+    putStr('source', t.source, 40);
+    putStr('dir', t.dir, 500);
+    putStr('path', t.path, 300);
+    putStr('audioPath', t.audioPath, 300);
+    putStr('graphicsPath', t.graphicsPath, 300);
+    putStr('audioEntry', t.audioEntry, 300);
+    putStr('graphicsEntry', t.graphicsEntry, 300);
     // Round two (Dec 7, 2026): re-derive the playback routing
     // from the record's own file name, the same rule the
     // player applies on its side (healTrackSource). Records
@@ -2432,6 +2544,17 @@ function cleanLibraryBackupRecord(t) {
         const routeExt = dotAt >= 0 ? routeName.slice(dotAt).toLowerCase() : '';
         if (routeExt === '.zip') out.source = 'zip';
         else if (!out.source && ['.mp3', '.m4a', '.wav', '.flac', '.ogg'].includes(routeExt)) out.source = 'file';
+    }
+    // The zip-verified mark (Phase 3 inversion, see the note
+    // at the top of this function): stored only on a zip whose
+    // contents have been checked. The input may carry the new
+    // shape (zipVerified, from a record already in this file's
+    // form) or the player's working shape (zipUnverified ===
+    // false after a successful read); both mean verified. An
+    // absent mark means "not checked", which is the majority
+    // and now costs nothing to store.
+    if (out.source === 'zip' && (t.zipVerified === true || t.zipUnverified === false)) {
+        out.zipVerified = true;
     }
     // The corrupted-zip mark (v3.9.57): an object with when it
     // was marked and why; anything else is not a mark.
@@ -2508,9 +2631,12 @@ function cleanLibraryBackupRecord(t) {
         out.audioStartManual = !!t.audioStartManual;
     }
     // Per-track sync offset, clamped to the slider range the
-    // player's lib/sync.js enforces (-3000..+3000 ms).
+    // player's lib/sync.js enforces (-3000..+3000 ms). Zero is
+    // the default and is omitted (Phase 3): an absent field
+    // reads as 0 everywhere the offset is consumed.
     const syncVal = Number(t.syncOffsetMs);
-    out.syncOffsetMs = isFinite(syncVal) ? Math.max(-3000, Math.min(3000, Math.round(syncVal))) : 0;
+    const syncRounded = isFinite(syncVal) ? Math.max(-3000, Math.min(3000, Math.round(syncVal))) : 0;
+    if (syncRounded !== 0) out.syncOffsetMs = syncRounded;
     // Per-track volume trim (the player's sanitiseTrack shape:
     // a gain multiplier 0..2, two decimals, with unity carried
     // as the field's absence). Without this the server file
@@ -2630,9 +2756,12 @@ function loadPlayerBackup(venue) {
 function playerJournalFile(venueId) { return path.join(playersRoot, String(venueId), 'library-journal.json'); }
 const LIBRARY_JOURNAL_MAX_ENTRIES = 2000;
 function emptyPlayerJournal(venue) {
+    // Phase 3 wrapper hygiene: no venueCode in this wrapper
+    // (the player state file is the one that keeps it); a
+    // journal file written earlier still loads, its stored
+    // code is simply not carried forward.
     return {
         venueId: venue.id,
-        venueCode: venue.code || '',
         updatedAt: null,
         upserts: {},
         durations: {},
@@ -2743,10 +2872,8 @@ function loadEffectivePlayerBackup(venue) {
     const library = applyPlayerJournal(base.library, journal);
     return {
         venueId: base.venueId,
-        venueCode: base.venueCode,
         updatedAt: (journal.updatedAt && String(journal.updatedAt) > String(base.updatedAt || '')) ? journal.updatedAt : base.updatedAt,
         libraryVersion: base.libraryVersion,
-        count: library.length,
         library
     };
 }
@@ -2760,7 +2887,11 @@ function compactPlayerJournal(venue) {
     const base = loadPlayerBackup(venue);
     if (!base) return false;
     base.library = applyPlayerJournal(base.library, journal);
-    base.count = base.library.length;
+    // Phase 3 wrapper hygiene: a base file written before the
+    // slimming may still carry the derivable wrapper fields;
+    // compaction is a rewrite, so it drops them here.
+    delete base.count;
+    delete base.venueCode;
     base.updatedAt = new Date().toISOString();
     saveJson(playerBackupFile(venue.id), base);
     try { fs.rmSync(playerJournalFile(venue.id), { force: true }); } catch (e) {}
@@ -2868,8 +2999,8 @@ function cleanPlayerCatalog(list) {
 // requests to the player's pending list and lets the dashboard
 // queue commands for it. A stale Node-player token hash, if the
 // venue still carries one, is deleted here: the token flow is
-// gone in v3.9. The catalog is NOT sent here any more (it is too
-// big for one body); it goes through player-catalog below.
+// gone in v3.9. The catalog is not sent at all any more
+// (Phase 3): the server derives it from the library backup.
 app.post('/api/admin/venues/:id/player-sync', requireAdmin, (req, res) => {
     const found = ownPlayerVenue(req, res);
     if (!found) return;
@@ -3236,52 +3367,28 @@ app.post('/api/admin/venues/:id/player-ack', requireAdmin, (req, res) => {
     res.json({ success: true });
 });
 
-// Chunked catalog upload (see the chunked-upload note above).
-// Body: { chunk, totalChunks, catalog: [...], catalogVersion }.
-// The last chunk assembles, cleans, and replaces the mirrored
-// catalog; earlier chunks just store their file and reply.
+// Chunked catalog upload — RETIRED Dec 14, 2026 (consolidation
+// Phase 3, Decision 2). The server derives the singer catalog
+// from the venue's library (derivedPlayerCatalog) and stores
+// no per-venue catalog file, so there is nothing for a push to
+// land in. Current players no longer send one. The route stays
+// as a discard-only stub so a player page cached from before
+// the change can finish its push cycle without an error: every
+// chunk is acknowledged and dropped, nothing is written to
+// disk, and no chunk directory is created.
 app.post('/api/admin/venues/:id/player-catalog', requireAdmin, (req, res) => {
     const found = ownPlayerVenue(req, res);
     if (!found) return;
     const body = req.body || {};
     const chunk = parseInt(body.chunk);
     const totalChunks = parseInt(body.totalChunks);
-    const version = parseInt(body.catalogVersion) || 0;
     if (isNaN(chunk) || chunk < 0 || chunk >= UPLOAD_MAX_CHUNKS ||
         isNaN(totalChunks) || totalChunks < 1 || totalChunks > UPLOAD_MAX_CHUNKS ||
         chunk >= totalChunks || !Array.isArray(body.catalog) || body.catalog.length > UPLOAD_CHUNK_RECORDS) {
         return res.status(400).json({ error: 'Bad catalog chunk: chunk/totalChunks out of range or too many records.' });
     }
-    const dir = uploadDir(found.venue.id, 'catalog', version);
-    try {
-        fs.mkdirSync(dir, { recursive: true });
-        fs.writeFileSync(path.join(dir, `chunk-${chunk}.json`), JSON.stringify(body.catalog));
-    } catch (e) {
-        return res.status(500).json({ error: 'Could not store the catalog chunk.' });
-    }
     if (chunk !== totalChunks - 1) return res.json({ success: true, received: chunk + 1, totalChunks });
-    const all = [];
-    for (let i = 0; i < totalChunks; i++) {
-        const f = path.join(dir, `chunk-${i}.json`);
-        if (!fs.existsSync(f)) {
-            return res.status(400).json({ error: `Catalog chunk ${i} is missing. Re-send the upload.` });
-        }
-        try {
-            const part = JSON.parse(fs.readFileSync(f, 'utf8'));
-            if (!Array.isArray(part)) throw new Error('chunk is not an array');
-            all.push(...part);
-        } catch (e) {
-            return res.status(400).json({ error: `Catalog chunk ${i} is unreadable. Re-send the upload.` });
-        }
-    }
-    // v3.9.21 kept a library push from overwriting a 'songbook'
-    // catalog. Dec 7, 2026: the songbook lives in the shared
-    // songs.json store now, so a catalog push can never touch it;
-    // the push always lands as the venue's library mirror,
-    // replacing any pre-unification 'songbook' catalog file.
-    savePlayerCatalog(found.venue, version, cleanPlayerCatalog(all), 'library', 0);
-    try { fs.rmSync(dir, { recursive: true, force: true }); } catch (e) {}
-    res.json({ success: true, count: all.length });
+    res.json({ success: true, retired: true });
 });
 
 // v3.9.17: the singer songbook lives in the dashboard now
@@ -3316,13 +3423,10 @@ app.post('/api/admin/venues/:id/songbook', requireAdmin, requireOwner, async (re
     // deduped rows, exactly what singers used to search.
     songs = indexSongs(parsed.songs.map(s => ({ artist: s.artist, title: s.title })));
     persistSongs();
-    // A pre-unification 'songbook' catalog for this venue is
-    // inert now; drop it so the venue's catalog file is the
-    // player's library mirror again from the next push on.
-    const existing = loadPlayerCatalog(found.venue);
-    if (existing.source === 'songbook') {
-        try { fs.rmSync(playerCatalogFile(found.venue.id), { force: true }); } catch (e) {}
-    }
+    // (A pre-unification 'songbook' catalog file for this venue
+    // used to be dropped here. Since Phase 3 there is no stored
+    // catalog at all; the boot migration removes any leftover
+    // file, so there is nothing left to clean up in this route.)
     // v3.9.21: keep the uploaded CSV itself on the server (next
     // to the venue's catalog) so the songbook source is retained
     // across installs like the karaoke database, and the owner
@@ -3480,12 +3584,13 @@ app.post('/api/admin/venues/:id/player-backup', requireAdmin, (req, res) => {
             }
         }
     }
+    // Phase 3 wrapper hygiene: no venueCode here (the player
+    // state file is the one wrapper that keeps it) and no
+    // count (it is just library.length, derivable on read).
     saveJson(playerBackupFile(found.venue.id), {
         venueId: found.venue.id,
-        venueCode: found.venue.code || '',
         updatedAt: new Date().toISOString(),
         libraryVersion: version,
-        count: cleaned.length,
         library: cleaned
     });
     // The snapshot supersedes the delta journal: every
@@ -5481,11 +5586,13 @@ app.post('/api/polls/vote', publicLimiter, (req, res) => {
 // songs: it is the book the owner curates in the Songs dialog
 // and by CSV upload (Bruce: the Songs button is how he updates
 // the public songbook, so the two are the same database). Only
-// when no songbook is set does a venue's mirrored player
-// catalog answer instead (same bounded-term rules), so singers
-// at a bookless venue still see what the player there can
-// play, with the trackId the player needs. `source` tells the
-// singer page which one answered.
+// when no songbook is set does the venue's player catalog
+// answer instead (same bounded-term rules), so singers at a
+// bookless venue still see what the player there can play,
+// with the trackId the player needs. Dec 14, 2026 (Phase 3):
+// that catalog is derived from the venue's library on demand
+// (derivedPlayerCatalog); it is not a stored file any more.
+// `source` tells the singer page which one answered.
 app.get('/api/songs', publicLimiter, (req, res) => {
     // Bounded: a 100-char query with at most 5 terms keeps the
     // 96k-song scan short no matter what a client sends.
@@ -5504,24 +5611,24 @@ app.get('/api/songs', publicLimiter, (req, res) => {
             source: 'songbook'
         });
     }
-    const catalog = venue ? loadPlayerCatalog(venue) : null;
-    if (catalog && Array.isArray(catalog.catalog) && catalog.catalog.length > 0) {
+    const catalogRows = venue ? derivedPlayerCatalog(venue) : null;
+    if (catalogRows && catalogRows.length > 0) {
         if (!rawQuery) {
-            return res.json({ total: catalog.catalog.length, items: [], source: 'player' });
+            return res.json({ total: catalogRows.length, items: [], source: 'player' });
         }
         const terms = foldText(rawQuery).split(/\s+/).filter(Boolean).slice(0, 5);
         if (terms.length === 0) {
-            return res.json({ total: catalog.catalog.length, items: [], source: 'player' });
+            return res.json({ total: catalogRows.length, items: [], source: 'player' });
         }
         const items = [];
-        for (const c of catalog.catalog) {
+        for (const c of catalogRows) {
             const title = foldText(c.title);
             const artist = foldText(c.artist);
             if (!terms.every(term => title.includes(term) || artist.includes(term))) continue;
             items.push({ artist: c.artist, title: c.title, key: c.key || '', genre: c.genre || '', trackId: c.trackId || '' });
             if (items.length === 100) break;
         }
-        return res.json({ total: catalog.catalog.length, items, source: 'player' });
+        return res.json({ total: catalogRows.length, items, source: 'player' });
     }
     const { terms, matches } = searchLibrary(rawQuery);
     if (terms.length === 0) {
@@ -6312,8 +6419,12 @@ app.get('/api/history', requireAdmin, (req, res) => {
         // recorded any other way carry no plays and count once.
         const plays = Math.max(1, parseInt(h.plays, 10) || 1);
         song.totalCount += plays;
-        if (!song.venues[h.venueName]) song.venues[h.venueName] = 0;
-        song.venues[h.venueName] += plays;
+        // Venue name resolved at read time (Phase 3): new
+        // entries carry only venueId; older ones fall back to
+        // their stored copy when the venue is gone.
+        const vName = venueNameFor(req.hostEntry.state, h.venueId) || h.venueName || '';
+        if (!song.venues[vName]) song.venues[vName] = 0;
+        song.venues[vName] += plays;
         const pitchKey = h.pitch || '0';
         if (!song.pitches[pitchKey]) song.pitches[pitchKey] = 0;
         song.pitches[pitchKey] += plays;
@@ -6514,7 +6625,8 @@ app.get('/api/history/export', requireAdmin, (req, res) => {
     const csv = 'Singer,Initials,Artist,Title,Pitch,Singers,Venue,Sung At\n' +
         req.hostEntry.history.map(h => [
             csvCell(h.name), csvCell(h.initials), csvCell(h.artist), csvCell(h.title),
-            csvCell(h.pitch || '0'), csvCell(h.singers || 1), csvCell(h.venueName || ''),
+            csvCell(h.pitch || '0'), csvCell(h.singers || 1),
+            csvCell(venueNameFor(req.hostEntry.state, h.venueId) || h.venueName || ''),
             csvCell(h.sungAt || '')
         ].join(',')).join('\n');
     const date = new Date().toISOString().slice(0, 10);
@@ -6827,7 +6939,6 @@ app.post('/api/suggestions', publicLimiter, (req, res) => {
         title: title.trim().slice(0, 120),
         url: cleanUrl,
         venueId: venue.id,
-        venueName: venue.name,
         status: 'new',
         createdAt: new Date().toISOString()
     };
@@ -6863,7 +6974,6 @@ app.post('/api/comments', publicLimiter, (req, res) => {
         phone: (phone || '').trim().slice(0, 30),
         text: text.trim().slice(0, 2000),
         venueId: venue.id,
-        venueName: venue.name,
         read: false,
         createdAt: new Date().toISOString()
     };
@@ -6889,11 +6999,13 @@ app.get('/api/admin/all-messages', requireAdmin, requireOwner, (req, res) => {
     const comments = [];
     for (const a of accounts) {
         const h = loadHost(a.id);
+        // Venue names resolved at read time (Phase 3): new
+        // entries store only venueId.
         for (const s of h.suggestions) {
-            suggestions.push({ ...s, hostId: a.id, hostUsername: a.username, hostDisplayName: a.displayName });
+            suggestions.push({ ...s, venueName: venueNameFor(h.state, s.venueId) || s.venueName || '', hostId: a.id, hostUsername: a.username, hostDisplayName: a.displayName });
         }
         for (const c of h.comments) {
-            comments.push({ ...c, hostId: a.id, hostUsername: a.username, hostDisplayName: a.displayName });
+            comments.push({ ...c, venueName: venueNameFor(h.state, c.venueId) || c.venueName || '', hostId: a.id, hostUsername: a.username, hostDisplayName: a.displayName });
         }
     }
     suggestions.sort((x, y) => new Date(y.createdAt) - new Date(x.createdAt));
@@ -6902,11 +7014,12 @@ app.get('/api/admin/all-messages', requireAdmin, requireOwner, (req, res) => {
 });
 
 app.get('/api/admin/suggestions', requireAdmin, (req, res) => {
-    res.json(req.hostEntry.suggestions);
+    // Venue names resolved at read time (Phase 3).
+    res.json(req.hostEntry.suggestions.map(s => ({ ...s, venueName: venueNameFor(req.hostEntry.state, s.venueId) || s.venueName || '' })));
 });
 
 app.get('/api/admin/comments', requireAdmin, (req, res) => {
-    res.json(req.hostEntry.comments);
+    res.json(req.hostEntry.comments.map(c => ({ ...c, venueName: venueNameFor(req.hostEntry.state, c.venueId) || c.venueName || '' })));
 });
 
 // v3.3: the owner may act on another host's message by passing hostId
@@ -7180,5 +7293,49 @@ const server = app.listen(port, bindHost, () => {
                 }
             }
         } catch (e) { /* best effort: the post-write checks keep journals bounded */ }
+    });
+    // Phase 3 boot maintenance (Dec 14, 2026), off the request
+    // path like the journal pass above:
+    //  - Stored player catalogs are retired (Decision 2): the
+    //    singer catalog is derived from the library now, so a
+    //    venue's player-catalog.json is a stale second copy.
+    //    It is removed only when the venue HAS a library backup
+    //    to derive from; without one the file is the venue's
+    //    only record of its playable list, so it stays (and is
+    //    logged) until a backup lands, and a later boot
+    //    finishes the job.
+    //  - Abandoned chunk-upload dirs (.upload-*) are swept: a
+    //    chunk dir is only ever live during one push session,
+    //    so any dir present at boot belongs to a push the last
+    //    run never finished assembling, and its contents are
+    //    unusable by construction (the next push rewrites
+    //    every chunk from 0 under its own version dir).
+    setImmediate(() => {
+        try {
+            if (!fs.existsSync(playersRoot)) return;
+            for (const dir of fs.readdirSync(playersRoot)) {
+                const venueDir = path.join(playersRoot, dir);
+                let entries;
+                try { entries = fs.readdirSync(venueDir); } catch (e) { continue; }
+                for (const entry of entries) {
+                    if (!entry.startsWith('.upload-')) continue;
+                    try {
+                        fs.rmSync(path.join(venueDir, entry), { recursive: true, force: true });
+                        console.log(`🧹 Swept abandoned upload dir ${entry} for venue ${dir}.`);
+                    } catch (e) { /* best effort */ }
+                }
+                const catalogFile = playerCatalogFile(dir);
+                if (fs.existsSync(catalogFile)) {
+                    if (fs.existsSync(playerBackupFile(dir))) {
+                        try {
+                            fs.rmSync(catalogFile, { force: true });
+                            console.log(`🗂️  Retired the stored player catalog for venue ${dir}: singer search derives it from the library now.`);
+                        } catch (e) { /* best effort */ }
+                    } else {
+                        console.log(`🗂️  Venue ${dir} still has a stored player catalog but no library backup to derive from; leaving it in place until a backup lands.`);
+                    }
+                }
+            }
+        } catch (e) { /* best effort */ }
     });
 });

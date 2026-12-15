@@ -186,7 +186,10 @@ test('delta upserts journal the changes and leave the base file untouched', asyn
     assert.deepEqual(b.data.library.map(t => t.id), ['d1', 'd2', 'd3', 'd4'],
         'restore sees the edit in place and the new record appended (library order is search order)');
     assert.equal(b.data.library[1].title, 'Second Song (Remix)');
-    assert.equal(b.data.count, 4);
+    // Phase 3 (C10): the backup wrapper no longer carries a
+    // count; it is the library length, derivable on read.
+    assert.ok(!('count' in b.data), 'the backup wrapper carries no count (Phase 3)');
+    assert.equal(b.data.library.length, 4);
     const s = await search('q=second%20remix');
     assert.deepEqual(s.data.items.map(i => i.trackId), ['d2'], 'the picker search reflects the journaled edit');
     const stateFile = JSON.parse(fs.readFileSync(path.join(LIVE, 'players', String(venueId), 'player-state.json'), 'utf8'));
@@ -273,7 +276,9 @@ test('a full snapshot push merges over the effective library and clears the jour
     // endpoint never stamped), so a snapshot that carries the
     // record wins over the fill: exactly the pre-journal
     // behavior, when the fill lived in the base file.
-    assert.equal(byId.d3.durationMs, -1, 'an unstamped duration fill yields to a snapshot carrying the record (pre-journal parity)');
+    // Phase 3: -1 (unknown) is the default and is omitted on
+    // write, so absence is what -1 reads as everywhere.
+    assert.equal(byId.d3.durationMs ?? -1, -1, 'an unstamped duration fill yields to a snapshot carrying the record (pre-journal parity)');
 });
 
 // --- compaction ----------------------------------------------------------------------

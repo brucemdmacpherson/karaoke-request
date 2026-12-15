@@ -88,7 +88,10 @@ test('offset persists per track through serialize/reload', () => {
     const stored = JSON.parse(JSON.stringify([trackA, trackB, trackC].map(sanitiseTrack)));
     assert.equal(stored[0].syncOffsetMs, 140, 'track A keeps its offset');
     assert.equal(stored[1].syncOffsetMs, -80, 'track B keeps its own (different) offset');
-    assert.equal(stored[2].syncOffsetMs, 0, 'a track with no offset reloads as 0');
+    // Phase 3 (Decision 3): 0 is the default and is omitted on
+    // write; every reader (sliderValueForTrack below) treats
+    // the absent field as 0, so the reload value is unchanged.
+    assert.equal(stored[2].syncOffsetMs, undefined, 'a track with no offset stores no field (Phase 3 omit-when-default)');
     assert.equal(stored[0]._hay, undefined, 'in-memory-only fields still stripped');
     // Reload: the slider value for each reloaded record.
     assert.equal(Sync.sliderValueForTrack(stored[0]), 140);

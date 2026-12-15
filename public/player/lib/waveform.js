@@ -26,8 +26,9 @@
 // (lib/analysis.js) estimates the tempo from the decoded
 // audio in a background pass and saves it, or the host clicks
 // the readout and types one in. bpmLabel itself still only
-// FORMATS a value the record actually carries (bpm / lyrxBpm
-// / tempo); it never estimates or detects anything.
+// FORMATS a value the record actually carries (bpm, the one
+// BPM field since Phase 3); it never estimates or detects
+// anything.
 (function (root, factory) {
     if (typeof module !== 'undefined' && module.exports) module.exports = factory();
     else root.KaraokeWaveform = factory();
@@ -311,12 +312,15 @@
     // 104.65 reads "105"). The stored value keeps its two
     // decimals; only this label rounds. Anything absent,
     // non-numeric or non-positive displays blank.
+    // Dec 14, 2026 (Phase 3, Decision 6): `bpm` is the ONLY
+    // BPM field. The lyrxBpm / tempo fallback branches that
+    // used to sit here are gone: nothing anywhere writes
+    // those names (Bruce confirmed), so the branches only
+    // ever fired on records written outside this system.
     function bpmLabel(track) {
         if (!track) return '';
         var raw = null;
         if (track.bpm !== undefined && track.bpm !== null && track.bpm !== '') raw = track.bpm;
-        else if (track.lyrxBpm !== undefined && track.lyrxBpm !== null && track.lyrxBpm !== '') raw = track.lyrxBpm;
-        else if (track.tempo !== undefined && track.tempo !== null && track.tempo !== '') raw = track.tempo;
         if (raw === null) return '';
         var n = Number(raw);
         if (!isFinite(n) || n <= 0) return '';
