@@ -1,5 +1,11 @@
 ## Unreleased
 
+# Karaoke Request System v3.9.110 - Changes (2026-12-15)
+
+Change record: `2026-12-15 | Release | GitHub Actions | workflow | v3.9.110: Creator v0.8.19: Mode 2 timing extraction reads the FULL frame (Bruce, Dec 15, 2026).`
+
+## NEW in v3.9.110
+
 - **Creator v0.8.19: Mode 2 timing extraction reads the FULL frame (Bruce, Dec 15, 2026).** The OCR boundary cropped every sampled frame to the lower 60% before reading it, an assumption inherited from the old boundary that fit videos whose lyrics sit low on screen. Stacked-line videos break it: Zipper Karaoke spreads up to five lyric lines over nearly the whole frame, so most lines lived in the strip the crop threw away. Bruce's live job ("Parked Out By The Lake", Dean Summerwind) extracted with only 4 of 41 lines matched and 37 lines reported "not read on screen" with interpolated timing. The boundary now OCRs and colour-samples the full frame: the crop filter is gone from both ffmpeg passes, and ocrFrameGeometry's raw colour stream is the full frame's aspect at 320 wide (320x240 for a 4:3 video) with the box-mapping factors updated to match, so tesseract word boxes still land on the right pixels. The 2x lanczos upscale + grayscale prep and the 3 fps sampling are unchanged. Tests: tests/creator-mode2.test.js — the geometry pin is re-pinned from the crop's 320x144 to the full frame's 320x240 (the three boundary tests' raw-frame sizes follow it), the stills/colour-stream commands are pinned crop-free, and a new regression test drives the boundary with a word at the very top of the frame and pins that it is observed and read as swept at its true position. Live-unverified until Bruce re-reads the timing in his job: the Zipper job should match most of its 41 lines instead of 4.
 
 # Karaoke Request System v3.9.109 - Changes (2026-12-15)
