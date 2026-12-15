@@ -1,5 +1,7 @@
 ## Unreleased
 
+- **Correction to the v3.9.110 Creator note below (measured Dec 15, 2026).** The note said Bruce's Zipper job "should match most of its 41 lines instead of 4". The standalone re-extraction of that job's actual timing video with the new full-frame extractor measured: **9 of 41 lines matched (7 with per-word sweep), 20 degraded, 18 of them interpolated** — a real improvement over the cropped run's 4 matched / 1 swept / 40 degraded, but not most lines. A diagnostic pass over the same observations showed why the rest still miss: the OCR itself now reads nearly every line (best observed similarity 1.00 for most lines), but lines the video wraps across two on-screen lines arrive as separate half-line events, and the forward-only matcher can attach a fragment to a later repeated line (this song repeats its lines heavily) and skip the true line. That is a matcher/fragmentation weakness, separate from the crop, and it is NOT fixed in v0.8.19; it is recorded here so nobody takes the v3.9.110 note's expectation as the measured result.
+
 # Karaoke Request System v3.9.110 - Changes (2026-12-15)
 
 Change record: `2026-12-15 | Release | GitHub Actions | workflow | v3.9.110: Creator v0.8.19: Mode 2 timing extraction reads the FULL frame (Bruce, Dec 15, 2026).`
