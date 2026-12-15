@@ -86,15 +86,23 @@
             <div class="row" style="justify-content:space-between">
                 <div><b>Jobs</b> <span id="bridgeStatus" class="muted"></span></div>
                 <div class="row">
-                    <select id="newJobMode" style="width:auto">
-                        <option value="1">Mode 1: single source</option>
-                        <option value="2">Mode 2: put new audio on an existing karaoke video</option>
-                    </select>
                     <button id="newJobBtn">New job</button>
                     <button id="logoutBtn" class="secondary">Log out</button>
                 </div>
             </div>
             <div id="jobList" style="margin-top:8px"></div>
+        </div>
+        <div id="intentChooser" class="card hidden">
+            <div style="font-weight:700">What are you trying to do?</div>
+            <div class="choicegrid" style="margin-top:10px">
+                <button type="button" class="choice" id="intentRebrand"><h4>Rebrand an existing karaoke track</h4><p>The track already exists as a karaoke video, with the lyrics on screen. One video gives you both the audio and the synced lyrics.</p></button>
+                <button type="button" class="choice" id="intentSwap"><h4>Lyrics from one source, audio from another</h4><p>One karaoke video's on-screen lyrics set the timing; the singing comes from a different source.</p></button>
+                <button type="button" class="choice" id="intentVocals"><h4>Create a karaoke track from a song with vocals</h4><p>Start from a regular song: the vocals are taken out, then your lyrics are lined up against what is left.</p></button>
+            </div>
+            <div class="row" style="margin-top:10px">
+                <button id="intentCancelBtn" class="secondary">Cancel</button>
+                <span id="intentError" class="error"></span>
+            </div>
         </div>
         <div id="jobCard" class="card hidden">
             <div class="row" style="justify-content:space-between">
@@ -119,6 +127,7 @@
                 </div>
             </div>
             <div id="mode1PanelA">
+            <div id="m1Intro" class="stepframe">Making a new karaoke track from a song with vocals: get the song in, take the vocals out, then line your lyrics up against the track that is left.</div>
             <label>Source: YouTube link</label>
             <div class="row">
                 <input id="jobUrl" type="text" placeholder="https://www.youtube.com/watch?v=..." style="flex:1;min-width:220px">
@@ -280,7 +289,7 @@
         </div>
         <div class="card muted">
             The full creation flow (download or upload, separation, AI sync,
-            the sync editor, Mode 2 audio swaps and rebrands, title cards
+            the sync editor, audio swaps and rebrands, title cards
             and packaging) lives here.
         </div>
     </div>
@@ -291,6 +300,7 @@
 <script src="timefmt.js"></script>
 <script src="api.js"></script>
 <script src="confirm.js"></script>
+<script src="intent.js"></script>
 <script src="app.js"></script>
 </body>
 </html>

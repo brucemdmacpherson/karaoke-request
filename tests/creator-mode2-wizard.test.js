@@ -30,7 +30,7 @@ test('the Mode 2 wizard is six numbered steps with the approved headings', () =>
     for (const heading of ['Name the song', 'Get the new audio', 'Where should the timing come from?', 'Add the lyrics', 'Read the timing', 'Check it and finish']) {
         assert.ok(INDEX.includes(heading), 'heading present: ' + heading);
     }
-    assert.ok(INDEX.includes('Mode 2: put new audio on an existing karaoke video'), 'the mode dropdown speaks plainly');
+    assert.ok(!INDEX.includes('id="newJobMode"'), 'the mode dropdown is gone (the intent chooser replaced it, v0.8.18)');
     assert.ok(!INDEX.includes('id="mode2Panel"'), 'the old single Mode 2 panel is gone');
     assert.ok(!INDEX.includes('title cards land in a later step'), 'the stale footer line is gone');
 });

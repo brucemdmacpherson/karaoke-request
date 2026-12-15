@@ -130,7 +130,7 @@ async function loadJobs() {
         row.innerHTML = '<div><div></div><div class="muted"></div></div>';
         row.firstElementChild.firstElementChild.textContent = name;
         row.firstElementChild.lastElementChild.textContent =
-            'Mode ' + job.mode + ' · ' + (job.mode === 2 ? mode2ListStatus(job) : job.status) + ' · ' + new Date(job.createdAt).toLocaleString();
+            window.KaraokeIntent.labelOf(job) + ' · ' + (job.mode === 2 ? mode2ListStatus(job) : job.status) + ' · ' + new Date(job.createdAt).toLocaleString();
         const actions = document.createElement('div');
         actions.className = 'row';
         const open = document.createElement('button');
@@ -212,7 +212,7 @@ async function refreshJob() {
     if (!currentJobId) return;
     const { job } = await api('GET', 'api/jobs/' + encodeURIComponent(currentJobId));
     currentJob = job;
-    $('jobHeading').textContent = 'Job · Mode ' + job.mode + ' · ' + (job.mode === 2 ? mode2ListStatus(job) : job.status);
+    $('jobHeading').textContent = 'Job · ' + window.KaraokeIntent.labelOf(job) + ' · ' + (job.mode === 2 ? mode2ListStatus(job) : job.status);
     writeBack('jobArtist', job.artist);
     writeBack('jobTitle', job.title);
     writeBack('jobLyrics', job.lyrics);
@@ -519,7 +519,12 @@ function renderMode2(job) {
         $('m2Step3Summary').classList.add('hidden');
     }
     $('m2Step3Body').classList.toggle('hidden', s3Done && !timingRunning && !m2RedoSteps.has(3));
-    const choice = m2TimingChoice || (m2.sameSource ? 'same' : 'diff');
+    // The choice Bruce made in this session wins; until then a
+    // job whose timing is already linked to its audio reads
+    // 'same', and a fresh job opens on the choice its intent
+    // preselected in the "What are you trying to do?" chooser
+    // (rebrand: same video; audio swap: a different one).
+    const choice = m2TimingChoice || (m2.sameSource ? 'same' : window.KaraokeIntent.timingChoiceFor(window.KaraokeIntent.intentOf(job)) || 'diff');
     $('m2ChoiceSame').classList.toggle('sel', choice === 'same');
     $('m2ChoiceDiff').classList.toggle('sel', choice === 'diff');
     $('m2SameActions').classList.toggle('hidden', choice !== 'same');
@@ -838,7 +843,30 @@ $('loginBtn').onclick = async () => {
 };
 $('loginPass').addEventListener('keydown', (e) => { if (e.key === 'Enter') $('loginBtn').click(); });
 $('logoutBtn').onclick = async () => { await api('POST', 'api/logout'); showLogin(); };
-$('newJobBtn').onclick = async () => { await api('POST', 'api/jobs', { mode: Number($('newJobMode').value) || 1 }); loadJobs(); };
+// New job starts with the intent chooser (v0.8.18): "What
+// are you trying to do?" Picking one creates the job with the
+// intent (the server files it under the intent's internal
+// mode) and opens it straight into the matching flow — the
+// two-source wizard with its Step 3 choice preselected, or
+// the from-a-song-with-vocals flow.
+$('newJobBtn').onclick = () => {
+    $('intentError').textContent = '';
+    $('intentChooser').classList.toggle('hidden');
+};
+$('intentCancelBtn').onclick = () => { $('intentChooser').classList.add('hidden'); };
+async function startJob(intent) {
+    try {
+        const { job } = await api('POST', 'api/jobs', { mode: window.KaraokeIntent.modeFor(intent), intent });
+        $('intentChooser').classList.add('hidden');
+        loadJobs();
+        openJob(job.id);
+    } catch (e) {
+        $('intentError').textContent = e.message;
+    }
+}
+$('intentRebrand').onclick = () => startJob('rebrand');
+$('intentSwap').onclick = () => startJob('swap');
+$('intentVocals').onclick = () => startJob('vocals');
 
 (async () => {
     try {

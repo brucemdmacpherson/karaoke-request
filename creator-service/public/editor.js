@@ -727,7 +727,7 @@ async function load() {
         $('restoreBtn').textContent = restoreLabel;
         $('restoreBtn').disabled = !draft;
         $('jobName').textContent = ([job.artist, job.title].filter(Boolean).join(' - ') || '(untitled)') +
-            ' · Mode ' + job.mode + ' · draft source: ' + data.draftSource;
+            ' · ' + window.KaraokeIntent.labelOf(job) + ' · draft source: ' + data.draftSource;
         $('downloadBtn').href = 'api/jobs/' + encodeURIComponent(jobId) + '/lyrics.lrc';
         const files = job.files || {};
         if (files.instrumental) instAudio.src = 'api/jobs/' + encodeURIComponent(jobId) + '/file/instrumental';

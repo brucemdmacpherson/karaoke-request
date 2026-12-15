@@ -9,6 +9,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const { atomicWriteJson } = require('./atomic.js');
+const KaraokeIntent = require('../public/intent.js');
 
 function newJobId() {
     return 'cj-' + Date.now().toString(36) + '-' + crypto.randomBytes(3).toString('hex');
@@ -25,9 +26,17 @@ class JobStore {
     }
 
     create(fields = {}) {
+        // The intent is what the user picked in the "What are
+        // you trying to do?" chooser (v0.8.18); when a valid
+        // one is given it decides the internal mode, so the
+        // two can never disagree. Jobs created without one
+        // (every job before v0.8.18) store null and their
+        // intent is derived at read time (public/intent.js).
+        const intent = KaraokeIntent.isIntent(fields.intent) ? fields.intent : null;
         const job = {
             id: newJobId(),
-            mode: fields.mode === 2 ? 2 : 1,
+            mode: intent ? KaraokeIntent.modeFor(intent) : (fields.mode === 2 ? 2 : 1),
+            intent,
             status: 'new',
             artist: fields.artist || '',
             title: fields.title || '',
