@@ -33,6 +33,8 @@ const ServerLink = window.KaraokeServerLink;
 const XmlWrite = window.KaraokeXmlWrite;
 const KeyName = window.KaraokeKeyName;
 const Picker = window.KaraokePicker;
+const PickerUi = window.KaraokePickerUi;
+const FallbackSync = window.KaraokeFallbackSync;
 const Waveform = window.KaraokeWaveform;
 const AudioEndLib = window.KaraokeAudioEnd || null;
 const AddTracks = window.KaraokeAddTracks;
@@ -9229,9 +9231,65 @@ function sendHistoryEvent(type, item, track) {
 let changeFileItem = null;
 let changeFileSearchTimer = null;
 
+// Weekly sync of the picker's local fallback data (Dec 14,
+// 2026 consolidation, Phase 4; Bruce's decision 10: the
+// offline fallback stays, with a weekly sync to minimise
+// drift). The fallback (lib/picker.js over this player's
+// local library copy) serves a search only when the server
+// cannot be reached; the copy is stamped whenever it is
+// refreshed from the server source, and opening this dialog
+// with a stamp older than a week refreshes it in the
+// background from the server backup (lib/fallbacksync.js
+// merge: the server record wins unless the local copy has
+// an edit or an unpushed change on it; nothing is deleted).
+// The dialog never waits for the refresh, and the refresh
+// never runs while a track is on stage.
+const PICKER_FALLBACK_SYNC_KEY = 'karaokePickerFallbackSyncAt';
+let pickerFallbackRefreshInFlight = false;
+
+function pickerFallbackSyncStamp() {
+    try { return Number(localStorage.getItem(PICKER_FALLBACK_SYNC_KEY)) || 0; } catch (e) { return 0; }
+}
+
+function stampPickerFallbackSync() {
+    try { localStorage.setItem(PICKER_FALLBACK_SYNC_KEY, String(Date.now())); } catch (e) {}
+}
+
+async function maybeRefreshPickerFallback() {
+    if (pickerFallbackRefreshInFlight) return;
+    if (!FallbackSync || !state.link || typeof state.link.fetchBackup !== 'function') return;
+    if (!FallbackSync.isStale(pickerFallbackSyncStamp(), Date.now())) return;
+    if (karaokeBusy()) return; // the stage comes first; the next open tries again
+    pickerFallbackRefreshInFlight = true;
+    try {
+        const backup = await state.link.fetchBackup();
+        if (!backup || !Array.isArray(backup.library) || !backup.library.length) return;
+        const serverTracks = backup.library.map(t => sanitiseTrack(healTrackSource(Object.assign({}, t))));
+        const protectedIds = new Set();
+        for (const t of state.library) if (t && t.edited) protectedIds.add(String(t.id));
+        backupDirtyMap.forEach((entry, id) => protectedIds.add(String(id)));
+        const merged = FallbackSync.mergeServerTracks(state.library, serverTracks, protectedIds);
+        if (merged.replaced || merged.added) {
+            const before = new Map(state.library.map(t => [String(t.id), t]));
+            const changed = merged.tracks.filter(t => before.get(String(t.id)) !== t);
+            if (changed.length) { try { await DB.putTracks(changed); } catch (e) {} }
+            state.library = merged.tracks;
+            indexLibrary();
+            loadLog('picker fallback library refreshed from the server',
+                merged.replaced + ' record(s) updated, ' + merged.added + ' adopted; the local fallback copy is current with the server file');
+        }
+        stampPickerFallbackSync();
+    } catch (e) {
+        loadLog('picker fallback library refresh failed', (e && e.message) || String(e));
+    } finally {
+        pickerFallbackRefreshInFlight = false;
+    }
+}
+
 function openChangeFileDialog(item) {
     if (!item) return;
     changeFileItem = item;
+    maybeRefreshPickerFallback();
     $('changeFileTitle').textContent = 'Change file for ' + (item.singer || 'singer');
     // The dashboard picker's subtitle line, in its change-file
     // form: the song this dialog is about ("artist - title").
@@ -9481,15 +9539,9 @@ function renderChangeFileList(precomputed) {
             ? (item ? Picker.versions(state.library, item.artist || '', item.title || '', item.trackId || '') : [])
             : Picker.search(state.library, query);
     const list = $('changeFileList');
-    list.innerHTML = '';
     if (!results.length) {
-        const row = document.createElement('tr');
-        const cell = document.createElement('td');
-        cell.colSpan = 5;
-        cell.className = 'change-file-empty';
-        cell.textContent = 'No tracks match. Try different words, or dismiss the request.';
-        row.appendChild(cell);
-        list.appendChild(row);
+        list.innerHTML = PickerUi.emptyHtml('player',
+            'No tracks match. Try different words, or dismiss the request.');
         // The dashboard's versions-empty status, in this
         // dialog's own form: this dialog works on a song
         // already in the queue, so there is nothing to send
@@ -9501,91 +9553,64 @@ function renderChangeFileList(precomputed) {
         return;
     }
     $('changeFileStatus').textContent = '';
-    for (const track of results) {
-        const row = document.createElement('tr');
-        row.className = 'change-file-row';
-        const artistCell = document.createElement('td');
-        artistCell.textContent = track.artist || '';
-        row.appendChild(artistCell);
-        const titleCell = document.createElement('td');
-        titleCell.textContent = track.title || '';
-        if (track.corrupted) {
-            const badge = document.createElement('span');
-            badge.className = 'corrupt-badge';
-            badge.textContent = 'Corrupted';
-            // The unsupported-compression verdict gets its own
-            // badge word: the file may be fine, this reader
-            // cannot inflate its compression method.
-            if (track.corrupted.kind === 'unsupported-compression') badge.textContent = 'Unsupported';
-            badge.title = (track.corrupted && track.corrupted.reason) || 'This zip failed to open or read';
-            if (track.corrupted.kind === 'unsupported-compression') badge.title = 'Unsupported compression: ' + badge.title;
-            titleCell.appendChild(document.createTextNode(' '));
-            titleCell.appendChild(badge);
-            // A marked row also carries the Recheck control
-            // itself, next to the badge: until now this dialog
-            // (the surface a host actually opens for a problem
-            // track, mid-show, from the queue) could only SHOW
-            // the verdict, and the one Recheck in the player
-            // hid in the Library panel's list row and Edit
-            // form, on the local library copy, so a host who
-            // found the badge here had nowhere to act on it.
-            // The button does not attach the track: its click
-            // stops before the row's own click handler. The
-            // recheck runs on the local library record, never
-            // on this stripped picker row (see
-            // recheckPickerRowTrack); with no local record it
-            // reports that instead of inventing a verdict.
-            const recheckBtn = document.createElement('button');
-            recheckBtn.type = 'button';
-            recheckBtn.className = 'corrupt-recheck-btn';
-            recheckBtn.textContent = 'Recheck';
-            recheckBtn.title = (track.corrupted.reason || 'This zip failed to open or read') +
-                ' Recheck re-reads the file from the drive and clears the mark if it reads clean.';
-            recheckBtn.addEventListener('click', async (ev) => {
-                if (ev && ev.stopPropagation) ev.stopPropagation();
-                recheckBtn.disabled = true;
-                recheckBtn.textContent = 'Checking...';
-                let ok = false;
-                let noLocal = false;
-                try {
-                    if (typeof recheckPickerRowTrack === 'function') {
-                        const local = (state.libraryById && track.id)
-                            ? (state.libraryById.get(track.id) || state.libraryById.get(String(track.id)))
-                            : null;
-                        noLocal = !local;
-                        if (local) ok = await recheckPickerRowTrack(track);
-                    }
-                } catch (e) {}
-                const label = (track.artist ? track.artist + ' - ' : '') + track.title;
-                const msg = noLocal
-                    ? 'Recheck needs ' + label + ' in this player\'s local library: it is only in the server file here, and only the local record can read the file from the drive.'
-                    : (ok
-                        ? 'Recheck passed: ' + label + ' reads clean, the mark is cleared.'
-                        : 'Recheck failed: ' + label + ' is still marked. ' + (track.corrupted ? (track.corrupted.reason || '') : ''));
-                // Repaint the rows in hand (a cleared mark loses
-                // its badge and button at once), then put the
-                // verdict in the dialog's own status line, the
-                // one the host is looking at.
-                renderChangeFileList(results);
-                $('changeFileStatus').textContent = msg;
-                if (typeof setStatus === 'function') setStatus(msg);
-            });
-            titleCell.appendChild(document.createTextNode(' '));
-            titleCell.appendChild(recheckBtn);
+    // The rows are the shared picker component's
+    // (lib/pickerui.js, Dec 14, 2026 consolidation, Phase 4):
+    // the dashboard picker renders its light theme and this
+    // dialog the dark theme from the one component, so the
+    // two surfaces cannot drift apart again. Row clicks bind
+    // by data-trackid after the render (the dashboard's own
+    // pattern); the Recheck control on a corrupted row binds
+    // by data-recheck (see onPickerRecheckClick).
+    list.innerHTML = PickerUi.rowsHtml(results, 'player', { recheck: true });
+    list.querySelectorAll('tr[data-trackid]').forEach(row => {
+        const track = results.find(t => String(t.id) === row.getAttribute('data-trackid'));
+        if (track) row.addEventListener('click', () => applyChangeFile(track));
+    });
+    list.querySelectorAll('button[data-recheck]').forEach(btn => {
+        const track = results.find(t => String(t.id) === btn.getAttribute('data-recheck'));
+        if (track) btn.addEventListener('click', (ev) => onPickerRecheckClick(ev, btn, track, results));
+    });
+}
+
+// The Recheck control on a corrupted row in this dialog: a
+// marked row carries the control next to its badge, because
+// until it existed this dialog (the surface a host actually
+// opens for a problem track, mid-show, from the queue) could
+// only SHOW the verdict, and the one Recheck in the player
+// hid in the Library panel's list row and Edit form. The
+// button does not attach the track: its click stops before
+// the row's own click handler. The recheck runs on the local
+// library record, never on the stripped picker row (see
+// recheckPickerRowTrack); with no local record it reports
+// that instead of inventing a verdict.
+async function onPickerRecheckClick(ev, recheckBtn, track, results) {
+    if (ev && ev.stopPropagation) ev.stopPropagation();
+    recheckBtn.disabled = true;
+    recheckBtn.textContent = 'Checking...';
+    let ok = false;
+    let noLocal = false;
+    try {
+        if (typeof recheckPickerRowTrack === 'function') {
+            const local = (state.libraryById && track.id)
+                ? (state.libraryById.get(track.id) || state.libraryById.get(String(track.id)))
+                : null;
+            noLocal = !local;
+            if (local) ok = await recheckPickerRowTrack(track);
         }
-        row.appendChild(titleCell);
-        const albumCell = document.createElement('td');
-        albumCell.textContent = track.lyrxAlbum || '';
-        row.appendChild(albumCell);
-        const keyCell = document.createElement('td');
-        keyCell.textContent = KeyName.keyName(track.lyrxPitchKey, track.keyMode) || '';
-        row.appendChild(keyCell);
-        const timeCell = document.createElement('td');
-        timeCell.textContent = Picker.fmtTimeMs(track.durationMs);
-        row.appendChild(timeCell);
-        row.addEventListener('click', () => applyChangeFile(track));
-        list.appendChild(row);
-    }
+    } catch (e) {}
+    const label = (track.artist ? track.artist + ' - ' : '') + track.title;
+    const msg = noLocal
+        ? 'Recheck needs ' + label + ' in this player\'s local library: it is only in the server file here, and only the local record can read the file from the drive.'
+        : (ok
+            ? 'Recheck passed: ' + label + ' reads clean, the mark is cleared.'
+            : 'Recheck failed: ' + label + ' is still marked. ' + (track.corrupted ? (track.corrupted.reason || '') : ''));
+    // Repaint the rows in hand (a cleared mark loses its
+    // badge and button at once), then put the verdict in the
+    // dialog's own status line, the one the host is looking
+    // at.
+    renderChangeFileList(results);
+    $('changeFileStatus').textContent = msg;
+    if (typeof setStatus === 'function') setStatus(msg);
 }
 
 function applyChangeFile(track) {
@@ -11260,6 +11285,9 @@ async function restoreBackup() {
     }
     state.library = tracks;
     indexLibrary();
+    // A restore IS a refresh from the server source: stamp
+    // the picker's weekly fallback sync (Phase 4).
+    stampPickerFallbackSync();
     state.backupDirty = false;
     // The local library IS the server's now: any delta entries
     // owed from before the restore describe a library that no

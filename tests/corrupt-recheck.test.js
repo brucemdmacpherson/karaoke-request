@@ -36,6 +36,7 @@ const APP_JS = fs.readFileSync(path.join(ROOT, 'public', 'player', 'app.js'), 'u
 const INDEX_HTML = fs.readFileSync(path.join(ROOT, 'public', 'player', 'index.html'), 'utf8');
 const SERVER_JS = fs.readFileSync(path.join(ROOT, 'server.js'), 'utf8');
 const ADMIN_HTML = fs.readFileSync(path.join(ROOT, 'public', 'admin.html'), 'utf8');
+const PICKERUI_JS = fs.readFileSync(path.join(ROOT, 'public', 'player', 'lib', 'pickerui.js'), 'utf8');
 
 const UNSUPPORTED_MSG = 'Corrupted zip : compression \u0009\u0000 unknown (inner file : SC8562-02 - Weezer - Say It Ain\'t So.cdg)';
 
@@ -271,8 +272,11 @@ test('the recheck surfaces exist in the player UI', async () => {
         'the library section has the Recheck All row');
     assert.ok(INDEX_HTML.includes('id="editRecheckBtn"') && INDEX_HTML.includes('id="editCorruptRow"'),
         'the Edit panel has the verdict line and its Recheck button');
-    assert.ok(APP_JS.includes("badge.textContent = 'Unsupported'"),
-        'the change-file dialog badges the unsupported verdict distinctly');
+    // Phase 4: the picker rows render through the shared
+    // component (lib/pickerui.js); the verdict distinction
+    // lives there now, for both surfaces.
+    assert.ok(PICKERUI_JS.includes("badge.unsupported ? 'Unsupported' : 'Corrupted'"),
+        'the shared picker component badges the unsupported verdict distinctly');
     assert.ok(APP_JS.includes('row.corruptedKind'), 'the player picker row mapping carries the verdict kind from the server');
 });
 
@@ -281,6 +285,6 @@ test('the server carries the verdict kind and the recheck stamp', async () => {
         'the backup cleaner preserves the unsupported-compression kind in the server library file');
     assert.ok(SERVER_JS.includes('out.corrupted.lastCheckedAt'), 'the cleaner preserves the recheck stamp');
     assert.ok(SERVER_JS.includes('corruptedKind'), 'the library-search row carries the kind to both pickers');
-    assert.ok(ADMIN_HTML.includes("t.corruptedKind === 'unsupported-compression'") && ADMIN_HTML.includes('Unsupported</span>'),
-        'the dashboard picker badges the unsupported verdict distinctly from Corrupted');
+    assert.ok(PICKERUI_JS.includes("kind === 'unsupported-compression'") && PICKERUI_JS.includes("'Unsupported'"),
+        'the dashboard picker badges the unsupported verdict distinctly from Corrupted (via the shared component)');
 });

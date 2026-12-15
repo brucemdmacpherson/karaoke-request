@@ -103,40 +103,86 @@ test('the dialog styling stays the player dark theme (layout copy, not a color c
     assert.ok(!INDEX_HTML.includes('.missing-badge'), 'the Missing badge styling is gone (unplayable tracks are excluded, as in the dashboard)');
 });
 
-test('renderChangeFileList no longer uses the "(corrupted zip)" suffix', () => {
+test('renderChangeFileList renders through the shared picker component (Phase 4)', () => {
     const m = APP_JS.match(/function renderChangeFileList\(precomputed\) \{[\s\S]*?\n\}/);
     assert.ok(m, 'renderChangeFileList found');
     assert.ok(!m[0].includes('(corrupted zip)'), 'the old suffix is gone');
-    assert.ok(m[0].includes("badge.className = 'corrupt-badge'"), 'the badge is rendered instead');
-    assert.ok(m[0].includes("document.createElement('tr')"), 'rows are table rows');
-    assert.ok(m[0].includes("document.createElement('td')"), 'cells are table cells');
+    assert.ok(m[0].includes("PickerUi.rowsHtml(results, 'player', { recheck: true })"),
+        'the rows come from the one shared component (lib/pickerui.js), in the player theme');
+    assert.ok(m[0].includes('PickerUi.emptyHtml'), 'the empty row comes from the component too');
     assert.ok(!m[0].includes('missing-badge'), 'no Missing badge: unplayable tracks never reach the render');
     assert.ok(m[0].includes('Picker.search(state.library, query)'), 'the search runs the dashboard rules (lib/picker.js)');
     assert.ok(m[0].includes('Picker.versions(state.library'), 'an empty field shows the exact versions, like the dashboard');
-    assert.ok(m[0].includes('Picker.fmtTimeMs(track.durationMs)'), 'the time cell uses the dashboard rounding format');
+    assert.ok(require('node:fs').readFileSync(path.join(PLAYER, 'lib', 'pickerui.js'), 'utf8').includes('Timefmt.formatMsRounded'),
+        'the component formats times with the dashboard rounding format (the same one Picker.fmtTimeMs wraps)');
     assert.ok(!m[0].includes('track(s)'), 'no result-count line, as in the dashboard');
+    assert.ok(INDEX_HTML.includes('lib/pickerui.js'), 'the player page loads the shared component');
 });
 
-// --- rendering, with a recording fake DOM -------------------------------------
+// --- rendering, through the shared component's markup -------------------------
+// Phase 4 (Dec 14, 2026): the player renders the component's
+// HTML (lib/pickerui.js) instead of building DOM nodes, the
+// dashboard's own pattern. The harness below executes the
+// real renderChangeFileList against a list element that
+// captures innerHTML and hands back clickable stand-ins for
+// the rows and Recheck buttons the markup declares, so the
+// structure AND the click behaviour stay pinned.
 
-function fakeElement(tag) {
+const PickerUi = require(path.join(PLAYER, 'lib', 'pickerui.js'));
+
+function fakeClickable(attrs) {
     return {
-        tagName: String(tag || '').toUpperCase(),
-        children: [],
+        attrs,
         listeners: {},
-        className: '',
+        disabled: false,
         textContent: '',
-        title: '',
-        innerHTML: '',
-        appendChild(child) { this.children.push(child); return child; },
+        getAttribute(name) { return this.attrs[name] || null; },
         addEventListener(type, fn) { this.listeners[type] = fn; }
     };
+}
+
+function fakeListElement() {
+    // Clickable stand-ins are cached per attribute value, so
+    // the objects a test retrieves are the very ones the
+    // render bound its listeners to.
+    const cache = new Map();
+    return {
+        innerHTML: '',
+        querySelectorAll(selector) {
+            const attr = selector.includes('data-recheck') ? 'data-recheck' : 'data-trackid';
+            const out = [];
+            const re = new RegExp(attr + '="([^"]+)"', 'g');
+            let m;
+            while ((m = re.exec(this.innerHTML)) !== null) {
+                const key = attr + '=' + m[1];
+                if (!cache.has(key)) cache.set(key, fakeClickable({ [attr]: m[1] }));
+                out.push(cache.get(key));
+            }
+            return out;
+        }
+    };
+}
+
+function fakeElement(tag) {
+    return { tagName: String(tag || '').toUpperCase(), value: '', textContent: '' };
+}
+
+function rowHtmlList(html) {
+    return html.split('<tr class="change-file-row"').slice(1).map(r => '<tr class="change-file-row"' + r);
+}
+
+function cellTexts(rowHtml) {
+    const cells = [];
+    const re = /<td>([\s\S]*?)<\/td>/g;
+    let m;
+    while ((m = re.exec(rowHtml)) !== null) cells.push(m[1].replace(/<[^>]+>/g, '').trim());
+    return cells;
 }
 
 function renderWith(tracks, query, item) {
     const els = {
         changeFileSearch: Object.assign(fakeElement('input'), { value: query || '' }),
-        changeFileList: fakeElement('tbody'),
+        changeFileList: fakeListElement(),
         changeFileStatus: fakeElement('p')
     };
     const applied = [];
@@ -144,21 +190,18 @@ function renderWith(tracks, query, item) {
         console,
         state: { library: tracks },
         Picker,
+        PickerUi,
         KeyName,
-        // v3.9.60: renderChangeFileList dispatches to a
-        // throttled search while a track is on stage; these
-        // rendering tests exercise the idle (full-speed) path,
-        // so karaokeBusy reports false and the visible-tracks
+        // renderChangeFileList dispatches to a throttled
+        // search while a track is on stage; these rendering
+        // tests exercise the idle (full-speed) path, so
+        // karaokeBusy reports false and the visible-tracks
         // cache is the plain non-audio filter.
         karaokeBusy: () => false,
         changeFileVisibleTracks: () => tracks.filter(t => t.kind !== 'audio'),
         changeFileSearchGen: 0,
         changeFileItem: item || null,
         $: (id) => els[id],
-        document: {
-            createElement: (tag) => fakeElement(tag),
-            createTextNode: (text) => ({ isText: true, textContent: text })
-        },
         applyChangeFile: (track) => { applied.push(track); }
     };
     sandbox.window = sandbox;
@@ -179,37 +222,35 @@ const TRACKS = [
 
 test('rows carry the five dashboard columns in order', () => {
     const { els } = renderWith(TRACKS, 'ABBA');
-    const rows = els.changeFileList.children;
+    const rows = rowHtmlList(els.changeFileList.innerHTML);
     assert.strictEqual(rows.length, 2, 'only the playable tracks render');
-    assert.ok(rows.every(r => r.tagName === 'TR'), 'every result is a table row');
-    assert.deepStrictEqual(rows[0].children.map(c => c.textContent),
+    assert.deepStrictEqual(cellTexts(rows[0]),
         ['ABBA', 'Waterloo', 'Gold', 'C', '3:07'],
         'artist, title, album, key (note name), time');
-    assert.deepStrictEqual(rows[1].children.map(c => c.textContent),
-        ['ABBA', 'Fernando', '', 'A', '4:00']);
+    assert.deepStrictEqual(cellTexts(rows[1]).slice(0, 1), ['ABBA']);
+    assert.ok(cellTexts(rows[1])[1].startsWith('Fernando'), 'the title cell leads with the title');
+    assert.deepStrictEqual(cellTexts(rows[1]).slice(2), ['', 'A', '4:00']);
     assert.strictEqual(els.changeFileStatus.textContent, '', 'no result-count line, as in the dashboard');
 });
 
 test('a corrupted track shows the Corrupted badge and stays clickable', () => {
     const { els, applied } = renderWith(TRACKS, 'ABBA');
-    const titleCell = els.changeFileList.children[1].children[1];
-    const badge = titleCell.children.find(c => c.className === 'corrupt-badge');
-    assert.ok(badge, 'the badge is in the title cell');
-    assert.strictEqual(badge.textContent, 'Corrupted');
-    assert.strictEqual(badge.title, 'bad zip', 'the badge tooltip carries the corruption reason');
-    const row = els.changeFileList.children[1];
-    assert.strictEqual(typeof row.listeners.click, 'function', 'a corrupted row stays pickable');
-    row.listeners.click();
+    const rows = rowHtmlList(els.changeFileList.innerHTML);
+    assert.ok(rows[1].includes('<span class="corrupt-badge" title="bad zip">Corrupted</span>'),
+        'the badge is in the title cell, its tooltip carrying the corruption reason');
+    const clickables = els.changeFileList.querySelectorAll('tr[data-trackid]');
+    assert.strictEqual(clickables.length, 2, 'both rows are clickable');
+    clickables[1].listeners.click();
     assert.strictEqual(applied.length, 1);
     assert.strictEqual(applied[0].id, 't2', 'clicking applies the change with that track');
 });
 
 test('unplayable tracks are excluded outright, as the dashboard picker excludes them', () => {
     const { els } = renderWith(TRACKS, 'ABBA');
-    const titles = els.changeFileList.children.map(r => r.children[1].textContent);
-    assert.ok(!titles.includes('Mamma Mia'), 'a missing file is not offered (no dimmed row, no Missing badge)');
-    assert.ok(!titles.includes('Streaming Only'), 'a KCP streaming track (ostatus 1) is not offered');
-    assert.ok(!titles.includes('Audio Only'), 'an audio-only track is not offered');
+    const html = els.changeFileList.innerHTML;
+    assert.ok(!html.includes('Mamma Mia'), 'a missing file is not offered (no dimmed row, no Missing badge)');
+    assert.ok(!html.includes('Streaming Only'), 'a KCP streaming track (ostatus 1) is not offered');
+    assert.ok(!html.includes('Audio Only'), 'an audio-only track is not offered');
 });
 
 test('an empty search field shows the exact versions, the attached track first', () => {
@@ -218,20 +259,16 @@ test('an empty search field shows the exact versions, the attached track first',
     ]);
     const item = { singer: 'Sam', artist: 'ABBA', title: 'Waterloo', trackId: 't6' };
     const { els } = renderWith(tracks, '', item);
-    const titles = els.changeFileList.children.map(r => r.children[1].textContent);
+    const titles = rowHtmlList(els.changeFileList.innerHTML).map(r => cellTexts(r)[1]);
     assert.deepStrictEqual(titles, ['Waterloo (Karaoke Version)', 'Waterloo'],
         'both versions, the currently attached track pinned first');
 });
 
 test('no matches render the dashboard in-table empty row', () => {
     const { els } = renderWith(TRACKS, 'zzzz nothing');
-    const rows = els.changeFileList.children;
-    assert.strictEqual(rows.length, 1, 'one empty-state row');
-    assert.strictEqual(rows[0].children.length, 1, 'a single cell');
-    assert.strictEqual(rows[0].children[0].colSpan, 5, 'spanning all five columns');
-    assert.strictEqual(rows[0].children[0].textContent,
-        'No tracks match. Try different words, or dismiss the request.',
-        'the dashboard pickers empty-state text, verbatim');
+    assert.strictEqual(els.changeFileList.innerHTML,
+        '<tr><td colspan="5" class="change-file-empty">No tracks match. Try different words, or dismiss the request.</td></tr>',
+        'one empty-state row, a single cell spanning all five columns, the dashboard pickers empty-state text verbatim');
     assert.strictEqual(els.changeFileStatus.textContent, '', 'the search view leaves the status blank, as the dashboard does');
 });
 
