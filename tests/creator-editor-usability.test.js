@@ -146,13 +146,38 @@ test('a block body press becomes a whole-block move once the pointer travels', (
     // travels stays a click (select + seek on release).
     assert.ok(EDITOR_JS.includes('let pendingMove = null'), 'the pending-move state exists');
     assert.ok(EDITOR_JS.includes('MOVE_THRESHOLD_PX'), 'a travel threshold separates click from move');
-    assert.ok(EDITOR_JS.includes('C.moveWordBlock(session, pm.block.line, pm.block.word, step, duration())'), 'words mode moves the whole word');
+    assert.ok(EDITOR_JS.includes('C.moveWordBlock(session, pm.block.line, pm.block.word, step, duration(), pm.positions)'), 'words mode moves the whole word, border positions included');
     assert.ok(EDITOR_JS.includes('C.moveLineBy(session, pm.block.line, step, duration())'), 'lines mode moves the whole line');
     assert.ok(EDITOR_JS.includes('pm.applied += appliedNow'), 'the shift tracks what actually applied, so boundaries do not stick');
     assert.ok(EDITOR_JS.includes('else if (seekOnClick) seek(pm.block.start);'), 'an untravelled press still seeks to the block start');
     assert.ok(EDITOR_JS.includes("if (pm.block.placeholder && pm.block.word >= 0)"), 'a placeholder body stamps real before moving, like an edge grab');
     assert.ok(EDITOR_JS.includes("'grabbing'"), 'the cursor shows the move while it runs');
     assert.ok(EDITOR_JS.includes("hit.edge ? 'ew-resize' : 'grab'"), 'hover cursor separates edge trims from body moves');
+});
+
+test('word drags carry the border rule: drawn positions snapshot in, model clamps', () => {
+    // Bruce, Dec 15, 2026: a dragged word may not overlap its
+    // neighbours — the words before and after it in the song,
+    // across line boundaries included — while whole-line
+    // drags stay free to overlap. The clamp lives in the
+    // model (lib/creator.js); this pins the page half: each
+    // words-mode drag snapshots the untimed words' drawn
+    // placeholder positions from the editor model (after any
+    // placeholder stamp makes the grabbed word real) and
+    // hands them to the model calls, and lines mode / pip
+    // drags get no snapshot and no clamp.
+    assert.ok(EDITOR_JS.includes('drag.positions = (mode === \'words\' && hit.edge !== \'pip\')'),
+        'an edge grab snapshots positions for words mode only, pips excluded');
+    assert.ok(EDITOR_JS.includes('pm.positions = E.placeholderPositions(session, duration());'),
+        'a body move snapshots positions at activation, after its stamp');
+    assert.ok(EDITOR_JS.includes('C.moveWordEdge(session, block.line, block.word, edge, t, drag.positions)'),
+        'the edge drag passes its snapshot to the model');
+    assert.ok(EDITOR_JS.includes("E.placeholderPositions(session, duration())"),
+        'the snapshot is the editor model\'s own placeholder derivation');
+    assert.ok(EDITOR_JS.includes('C.moveLineBy(session, pm.block.line, step, duration())'),
+        'lines-mode body moves keep the old call: no positions, no clamp');
+    assert.ok(EDITOR_JS.includes('E.moveCountInPip(session, block.line, block.word, t, duration());'),
+        'pip drags keep their own clamped helper, untouched');
 });
 
 test('only lines over the CDG character guide are flagged, with the overage', () => {

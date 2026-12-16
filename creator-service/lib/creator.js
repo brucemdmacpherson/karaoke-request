@@ -374,28 +374,94 @@
         return pos;
     }
 
+    // The position a word presents as a drag BORDER: its
+    // real span when it is timed; for an untimed word, the
+    // placeholder span the editor DRAWS for it (Bruce,
+    // Dec 15, 2026: an untimed word still has a border —
+    // "there's a start of a block for a line, so the first
+    // word of the line would have the start of the block of
+    // the line"). The drawn positions are derived by the
+    // editor model (lib/editor.js placeholderPositions, from
+    // its display blocks) and handed in as `positions`
+    // ([line][word] -> { start, end }); this module owns no
+    // second copy of that derivation. Null when the word has
+    // no position at all — untimed, and no placeholder could
+    // be derived — and only then does it set no border.
+    function wordBorderPos(session, positions, lineIdx, wordIdx) {
+        var line = session.lines[lineIdx];
+        var word = line && line.words[wordIdx];
+        if (!word) return null;
+        if (word.start !== null && word.start !== undefined) {
+            return { start: word.start, end: word.end !== null && word.end !== undefined ? word.end : word.start };
+        }
+        var linePos = positions && positions[lineIdx];
+        var p = linePos && linePos[wordIdx];
+        return p ? { start: p.start, end: p.end } : null;
+    }
+
+    // The bordering positions around one word in the
+    // FLATTENED session order (every line in turn): the
+    // nearest earlier / later word that has a position at
+    // all. Word-drag borders (Bruce, Dec 15, 2026) are
+    // judged against these, so a line's first word cannot
+    // be dragged back over the previous line's last word,
+    // nor its last word forward over the next line's first
+    // word: words on different lines can still sit
+    // back-to-back in the song, and he does not want a drag
+    // wrecking that sync.
+    function prevBorderPos(session, positions, lineIdx, wordIdx) {
+        for (var li = lineIdx; li >= 0; li--) {
+            var words = session.lines[li].words;
+            for (var wi = (li === lineIdx ? wordIdx : words.length) - 1; wi >= 0; wi--) {
+                var p = wordBorderPos(session, positions, li, wi);
+                if (p) return p;
+            }
+        }
+        return null;
+    }
+
+    function nextBorderPos(session, positions, lineIdx, wordIdx) {
+        for (var li = lineIdx; li < session.lines.length; li++) {
+            var words = session.lines[li].words;
+            for (var wi = (li === lineIdx ? wordIdx : -1) + 1; wi < words.length; wi++) {
+                var p = wordBorderPos(session, positions, li, wi);
+                if (p) return p;
+            }
+        }
+        return null;
+    }
+
     // Drag one edge ('start' | 'end') of one word. A start
-    // cannot pass the previous word's end (or start) nor its
-    // own end; an end cannot pass its own start nor the next
-    // word's start. Returns the applied value, or null when
-    // the word is not draggable yet (untimed).
-    function moveWordEdge(session, lineIdx, wordIdx, edge, timeSec) {
+    // cannot pass the previous word's border end nor its
+    // own end; an end cannot pass its own start nor the
+    // next word's border start — neighbours in flattened
+    // session order, so the border holds across line
+    // boundaries (Bruce, Dec 15, 2026). Whole-LINE drags
+    // stay free to overlap; only word drags carry the rule.
+    // When the neighbours already overlap around the word
+    // so the edge has no legal position, the edge does not
+    // move rather than collapsing the word's span (start
+    // <= end always). Returns the applied value, or null
+    // when the word is not draggable yet (untimed).
+    function moveWordEdge(session, lineIdx, wordIdx, edge, timeSec, positions) {
         var line = session.lines[lineIdx];
         if (!line) return null;
         var word = line.words[wordIdx];
         if (!word || word.start === null) return null;
-        var prev = line.words[wordIdx - 1] || null;
-        var next = line.words[wordIdx + 1] || null;
+        var prev = prevBorderPos(session, positions, lineIdx, wordIdx);
+        var next = nextBorderPos(session, positions, lineIdx, wordIdx);
         var t = roundCentis(Math.max(0, Number(timeSec) || 0));
         if (edge === 'start') {
-            var lo = prev ? (prev.end !== null ? prev.end : prev.start) : 0;
-            var hi = word.end !== null ? word.end : (next && next.start !== null ? next.start : Infinity);
-            if (!isFinite(hi)) hi = Math.max(lo, t);
+            var lo = prev ? prev.end : 0;
+            var hi = word.end !== null ? word.end : (next ? next.start : Infinity);
+            if (!isFinite(hi)) { word.start = Math.max(t, lo); return word.start; }
+            if (lo > hi) return word.start;
             word.start = Math.min(Math.max(t, lo), hi);
             return word.start;
         }
         if (edge === 'end') {
-            var hi2 = next && next.start !== null ? next.start : Infinity;
+            var hi2 = next ? next.start : Infinity;
+            if (isFinite(hi2) && hi2 < word.start) return word.end;
             word.end = isFinite(hi2) ? Math.min(Math.max(t, word.start), hi2) : Math.max(t, word.start);
             return word.end;
         }
@@ -414,17 +480,32 @@
 
     // Shift ONE whole word by delta seconds, its duration
     // preserved (Bruce, Dec 9, 2026: dragging a block's body
-    // should move the block, not just trim its edges). Returns
+    // should move the block, not just trim its edges). The
+    // shift also obeys the word-drag border rule (Bruce,
+    // Dec 15, 2026): in flattened session order, the word
+    // may not cross the previous word's border end going
+    // back or the next word's border start going forward,
+    // across line boundaries included — the same borders
+    // moveWordEdge enforces, untimed neighbours presenting
+    // their drawn placeholder spans via `positions`. A word
+    // already overlapping a neighbour (an extraction
+    // leftover) is not yanked back by the clamp: that
+    // border only stops the drag moving FURTHER past it,
+    // so the word can still be dragged back out. Returns
     // the applied delta (after clamping), or null when the
-    // word is untimed — an estimated word is stamped real by
-    // the caller first, the same rule as edge grabs.
-    function moveWordBlock(session, lineIdx, wordIdx, deltaSec, durationSec) {
+    // word is untimed — an estimated word is stamped real
+    // by the caller first, the same rule as edge grabs.
+    function moveWordBlock(session, lineIdx, wordIdx, deltaSec, durationSec, positions) {
         var line = session.lines[lineIdx];
         if (!line) return null;
         var word = line.words[wordIdx];
         if (!word || word.start === null) return null;
         var end = word.end !== null ? word.end : word.start;
         var d = clampShift(deltaSec, word.start, end, durationSec);
+        var prev = prevBorderPos(session, positions, lineIdx, wordIdx);
+        if (prev) d = Math.max(d, Math.min(prev.end - word.start, 0));
+        var next = nextBorderPos(session, positions, lineIdx, wordIdx);
+        if (next) d = Math.min(d, Math.max(next.start - end, 0));
         word.start = roundCentis(word.start + d);
         word.end = roundCentis(end + d);
         return roundCentis(d);
