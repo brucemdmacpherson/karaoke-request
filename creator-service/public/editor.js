@@ -661,6 +661,15 @@ $('wave').addEventListener('pointerdown', (ev) => {
                 hit.block.placeholder = false;
             }
             drag = hit;
+            // The word-drag border rule (Bruce, Dec 15,
+            // 2026) judges neighbours by their drawn
+            // positions: snapshot the untimed words'
+            // placeholder spans now (after any stamp above),
+            // so the drag's borders are the blocks on screen
+            // for the whole drag. Lines mode and pip drags
+            // carry no border rule and get no snapshot.
+            drag.positions = (mode === 'words' && hit.edge !== 'pip')
+                ? E.placeholderPositions(session, duration()) : null;
             $('wave').style.cursor = 'ew-resize';
             $('wave').setPointerCapture(ev.pointerId);
             return;
@@ -690,6 +699,12 @@ $('wave').addEventListener('pointermove', (ev) => {
                 if (w && w.start === null) { w.start = pm.block.start; w.end = pm.block.end; }
                 pm.block.placeholder = false;
             }
+            // Border-rule snapshot, as on an edge grab:
+            // taken at activation, after the stamp, so the
+            // borders match the session this drag moves in.
+            if (mode === 'words' && pm.positions === undefined) {
+                pm.positions = E.placeholderPositions(session, duration());
+            }
             pm.active = true;
             $('wave').style.cursor = 'grabbing';
         }
@@ -702,7 +717,7 @@ $('wave').addEventListener('pointermove', (ev) => {
         if (step !== 0) {
             const appliedNow = mode === 'lines'
                 ? C.moveLineBy(session, pm.block.line, step, duration())
-                : C.moveWordBlock(session, pm.block.line, pm.block.word, step, duration());
+                : C.moveWordBlock(session, pm.block.line, pm.block.word, step, duration(), pm.positions);
             if (appliedNow !== null) pm.applied += appliedNow;
         }
         renderPreview();
@@ -724,7 +739,7 @@ $('wave').addEventListener('pointermove', (ev) => {
     } else if (edge === 'pip') {
         E.moveCountInPip(session, block.line, block.word, t, duration());
     } else {
-        C.moveWordEdge(session, block.line, block.word, edge, t);
+        C.moveWordEdge(session, block.line, block.word, edge, t, drag.positions);
     }
     renderPreview();
     drawWave();

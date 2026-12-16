@@ -929,6 +929,28 @@
         return blocks.sort(function (a, b) { return a.start - b.start; });
     }
 
+    // The positions map the word-drag border rule consumes
+    // (lib/creator.js moveWordEdge / moveWordBlock): for
+    // every UNTIMED word, the placeholder span
+    // displayBlocksForSession draws for it, as
+    // positions[line][word] = { start, end } — so an untimed
+    // word borders a drag at exactly the block the editor
+    // draws for it (Bruce, Dec 15, 2026: the first word of a
+    // line carries the start of that line's block). Timed
+    // words are absent from the map — the rule prefers their
+    // real timings. A word missing from the map has no
+    // derivable position (no timed line anywhere to anchor
+    // an estimate, and no duration) and sets no border.
+    function placeholderPositions(session, durationSec) {
+        var positions = [];
+        displayBlocksForSession(session, 'words', durationSec).forEach(function (b) {
+            if (!b.placeholder) return;
+            if (!positions[b.line]) positions[b.line] = [];
+            positions[b.line][b.word] = { start: b.start, end: b.end };
+        });
+        return positions;
+    }
+
     // --- Undo / redo -------------------------------------------------
     // Snapshot history for the editor: commit() after every
     // mutation, undo()/redo() return the session to apply (a
@@ -1015,6 +1037,7 @@
         peaksFromSamples: peaksFromSamples,
         blocksForSession: blocksForSession,
         displayBlocksForSession: displayBlocksForSession,
+        placeholderPositions: placeholderPositions,
         estimateLineWindows: estimateLineWindows,
         EditHistory: EditHistory
     };

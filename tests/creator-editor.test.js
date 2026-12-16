@@ -656,11 +656,17 @@ test('editor: moveWordBlock shifts a whole word with its duration preserved', ()
     assert.equal(s.lines[0].words[1].start, 1.85);
     assert.equal(s.lines[0].words[1].end, 2.1, 'the word keeps its 0.25s duration');
     assert.equal(s.lines[0].words[0].start, 1.0, 'neighbour words do not move');
-    // Back past zero: the shift clamps so the word starts at 0.
+    // Back toward the previous word: since the Dec 15, 2026
+    // border rule, a body drag may not cross the previous
+    // timed word's end, so the shift clamps at that border
+    // (start 1.3, exactly word[0]'s end) instead of running
+    // to zero as it did before the rule. (Re-pinned here
+    // deliberately: the old -1.85-to-zero expectation WAS
+    // the neighbour-crossing behaviour the rule removes.)
     const clamped = Creator.moveWordBlock(s, 0, 1, -3, 10);
-    assert.equal(clamped, -1.85);
-    assert.equal(s.lines[0].words[1].start, 0);
-    assert.equal(s.lines[0].words[1].end, 0.25);
+    assert.equal(clamped, -0.55);
+    assert.equal(s.lines[0].words[1].start, 1.3);
+    assert.equal(s.lines[0].words[1].end, 1.55);
     // Forward past the end: the shift clamps at the duration.
     const clampedEnd = Creator.moveWordBlock(s, 0, 1, 99, 10);
     assert.equal(s.lines[0].words[1].end, 10);
@@ -668,6 +674,192 @@ test('editor: moveWordBlock shifts a whole word with its duration preserved', ()
     // Untimed words refuse, like moveWordEdge.
     assert.equal(Creator.moveWordBlock(s, 0, 2, 0.5, 10), null);
     assert.equal(s.lines[0].words[2].start, null);
+});
+
+test('editor: word edge drags stop at the border across line boundaries', () => {
+    const s = Creator.createWordSession('First line\nSecond line');
+    // Line 1: words at [2.0, 2.3] and [2.35, 2.7].
+    s.lines[0].words[0].start = 2.0; s.lines[0].words[0].end = 2.3;
+    s.lines[0].words[1].start = 2.35; s.lines[0].words[1].end = 2.7;
+    // Line 2: words at [2.75, 3.1] and [3.2, 3.6] — back-to-back
+    // with line 1 in the song, though on a separate line.
+    s.lines[1].words[0].start = 2.75; s.lines[1].words[0].end = 3.1;
+    s.lines[1].words[1].start = 3.2; s.lines[1].words[1].end = 3.6;
+
+    // (a) The first word of line 2 cannot start before line 1's
+    // last word ends (2.7) — and CAN move right up to that border.
+    const atBorder = Creator.moveWordEdge(s, 1, 0, 'start', 2.7);
+    assert.equal(atBorder, 2.7);
+    assert.equal(s.lines[1].words[0].start, 2.7);
+    const pastBorder = Creator.moveWordEdge(s, 1, 0, 'start', 1.0);
+    assert.equal(pastBorder, 2.7, 'the start clamps at the previous line\'s last word end');
+    assert.equal(s.lines[1].words[0].start, 2.7);
+
+    // (b) The last word of line 1 cannot end after line 2's
+    // first word starts (2.7, where it now sits).
+    const endPast = Creator.moveWordEdge(s, 0, 1, 'end', 3.5);
+    assert.equal(endPast, 2.7, 'the end clamps at the next line\'s first word start');
+    assert.equal(s.lines[0].words[1].end, 2.7);
+    // Right up to the border is fine.
+    const endAt = Creator.moveWordEdge(s, 0, 1, 'end', 2.7);
+    assert.equal(endAt, 2.7);
+});
+
+test('editor: word body drags clamp at both borders across a line boundary', () => {
+    const s = Creator.createWordSession('Alpha beta\nGamma delta');
+    s.lines[0].words[0].start = 1.0; s.lines[0].words[0].end = 1.4;
+    s.lines[0].words[1].start = 1.5; s.lines[0].words[1].end = 1.9;
+    s.lines[1].words[0].start = 2.0; s.lines[1].words[0].end = 2.5;
+    s.lines[1].words[1].start = 2.6; s.lines[1].words[1].end = 3.0;
+
+    // (c) Drag line 2's first word far left: it stops with its
+    // start on line 1's last word end (1.9), duration preserved.
+    const back = Creator.moveWordBlock(s, 1, 0, -5, 10);
+    assert.equal(back, -0.1);
+    assert.equal(s.lines[1].words[0].start, 1.9);
+    assert.equal(s.lines[1].words[0].end, 2.4);
+    // Drag line 1's last word far right: it stops with its end
+    // on line 2's first word start (1.9, where it now sits).
+    const fwd = Creator.moveWordBlock(s, 0, 1, 5, 10);
+    assert.equal(fwd, 0, 'already touching the border: no forward shift applies');
+    assert.equal(s.lines[0].words[1].start, 1.5);
+    assert.equal(s.lines[0].words[1].end, 1.9);
+    // And a word mid-line still stops at its within-line
+    // neighbour, exactly as before the rule.
+    const mid = Creator.moveWordBlock(s, 1, 1, -5, 10);
+    assert.equal(mid, -0.2);
+    assert.equal(s.lines[1].words[1].start, 2.4, 'stops on the previous word\'s end within the line');
+});
+
+test('editor: untimed words still border a drag at the block the editor draws for them', () => {
+    // (e, as corrected by Bruce, Dec 15, 2026: an untimed word
+    // is NOT skipped — it has a border, because its line has a
+    // block with a start; the first word of a line carries the
+    // start of that line's block. The positions map is the
+    // editor model's own placeholder derivation.)
+    const s = Creator.createWordSession('One two\nThree four\nFive six');
+    s.lines[0].words[0].start = 1.0; s.lines[0].words[0].end = 1.4;
+    s.lines[0].words[1].start = 1.5; s.lines[0].words[1].end = 1.9;
+    // Line 2 ('Three four') is wholly untimed.
+    s.lines[2].words[0].start = 6.0; s.lines[2].words[0].end = 6.4;
+    s.lines[2].words[1].start = 6.5; s.lines[2].words[1].end = 6.9;
+    const positions = Editor.placeholderPositions(s, 10);
+    // The untimed line's drawn window is its share of the gap
+    // between the timed lines around it: [1.9, 6.0], split by
+    // word — so 'Three', its first word, is drawn starting at
+    // the line block's start, 1.9.
+    assert.deepEqual(positions[1][0], { start: 1.9, end: 3.95 });
+    assert.deepEqual(positions[1][1], { start: 3.95, end: 6.0 });
+
+    // The previous line's last word cannot end past the
+    // untimed line's block start: an end drag to 5.0 stops
+    // at 1.9, exactly where the editor draws 'Three'.
+    const end = Creator.moveWordEdge(s, 0, 1, 'end', 5.0, positions);
+    assert.equal(end, 1.9, 'the untimed first word of the next line blocks at its block start');
+    assert.equal(s.lines[0].words[1].end, 1.9);
+    // And the next timed line's first word cannot start
+    // before the untimed line's last drawn word ends (6.0).
+    const start = Creator.moveWordEdge(s, 2, 0, 'start', 0.5, positions);
+    assert.equal(start, 6.0, 'the untimed line\'s last word borders by its drawn end');
+
+    // An untimed word INSIDE a line borders by its drawn span
+    // too: here 'Two' is drawn across the gap [1.4, 2.0].
+    const s2 = Creator.createWordSession('One two three');
+    s2.lines[0].words[0].start = 1.0; s2.lines[0].words[0].end = 1.4;
+    s2.lines[0].words[2].start = 2.0; s2.lines[0].words[2].end = 2.4;
+    const pos2 = Editor.placeholderPositions(s2, 10);
+    assert.deepEqual(pos2[0][1], { start: 1.4, end: 2.0 });
+    assert.equal(Creator.moveWordEdge(s2, 0, 2, 'start', 1.2, pos2), 2.0,
+        'Three\'s start stops at untimed Two\'s drawn end');
+    assert.equal(Creator.moveWordEdge(s2, 0, 0, 'end', 1.8, pos2), 1.4,
+        'One\'s end stops at untimed Two\'s drawn start');
+    // Body drags honour the same drawn borders. Placeholder
+    // spans TILE the gaps they sit in, so the border sits
+    // exactly at the dragged word's current edge: the word
+    // is frozen toward the untimed neighbour, free away.
+    assert.equal(Creator.moveWordBlock(s2, 0, 2, -1, 10, pos2), 0,
+        'Three cannot body-drag back over untimed Two\'s drawn span');
+    assert.equal(Creator.moveWordBlock(s2, 0, 0, 1, 10, pos2), 0,
+        'One cannot body-drag forward over untimed Two\'s drawn span');
+    assert.equal(Creator.moveWordBlock(s2, 0, 2, 1, 10, pos2), 1,
+        'dragging AWAY from the untimed neighbour still applies in full');
+
+    // Only when NO position can be derived does the border
+    // fall away: a session with no timed word anywhere and
+    // no duration yields an empty positions map...
+    const s3 = Creator.createWordSession('All untimed\nHere too');
+    const pos3 = Editor.placeholderPositions(s3, null);
+    assert.ok(!pos3.length || pos3.every(l => !l || !l.length), 'no derivable positions without an anchor or a duration');
+    // ...and a drag called without positions keeps only the
+    // word's own-span clamps, as before the rule.
+    const s4 = Creator.createWordSession('One two\nThree four');
+    s4.lines[0].words[0].start = 1.0; s4.lines[0].words[0].end = 1.4;
+    s4.lines[0].words[1].start = 1.5; s4.lines[0].words[1].end = 1.9;
+    assert.equal(Creator.moveWordEdge(s4, 0, 1, 'end', 5.0), 5.0,
+        'no positions supplied: the untimed next line sets no border');
+});
+
+test('editor: word drags on pre-overlapped words never break the span or throw', () => {
+    const s = Creator.createWordSession('Wide word\nInside it');
+    // Line 1's word spans [1.0, 5.0]; line 2's first word sits
+    // INSIDE it at [2.0, 3.0] — a pre-existing overlap, the
+    // extraction-leftover shape.
+    s.lines[0].words[0].start = 1.0; s.lines[0].words[0].end = 5.0;
+    s.lines[0].words[1].start = 5.1; s.lines[0].words[1].end = 5.5;
+    s.lines[1].words[0].start = 2.0; s.lines[1].words[0].end = 3.0;
+    s.lines[1].words[1].start = 6.0; s.lines[1].words[1].end = 6.4;
+
+    // Start edge of the inside word: the previous word in
+    // flattened order ('word', end 5.5) ends past this word's
+    // own end (3.0) — no legal position, so the edge does not
+    // move and the span stands.
+    const st = Creator.moveWordEdge(s, 1, 0, 'start', 2.5);
+    assert.equal(st, 2.0);
+    assert.equal(s.lines[1].words[0].start, 2.0);
+    assert.equal(s.lines[1].words[0].end, 3.0);
+    // End edge of 'word' ([5.1, 5.5]): the next word in
+    // flattened order is 'Inside', starting at 2.0 — before
+    // 'word' itself starts. The end has no legal position
+    // either, so it does not move rather than collapsing
+    // below the word's own start.
+    const en = Creator.moveWordEdge(s, 0, 1, 'end', 5.3);
+    assert.equal(en, 5.5);
+    assert.equal(s.lines[0].words[1].end, 5.5);
+    assert.ok(s.lines[0].words[1].start <= s.lines[0].words[1].end, 'span stays valid');
+    // Body drag of the inside word leftwards: already past
+    // the previous border, so the border does not yank it —
+    // it just cannot move FURTHER left; rightward still works.
+    const left = Creator.moveWordBlock(s, 1, 0, -1, 10);
+    assert.equal(left, 0, 'no further leftward move past an already-crossed border');
+    assert.equal(s.lines[1].words[0].start, 2.0);
+    const right = Creator.moveWordBlock(s, 1, 0, 0.5, 10);
+    assert.equal(right, 0.5, 'dragging back out of the overlap still works');
+    assert.equal(s.lines[1].words[0].start, 2.5);
+    assert.equal(s.lines[1].words[0].end, 3.5);
+});
+
+test('editor: line-mode drags still overlap freely (no word border rule on lines)', () => {
+    const s = Creator.createWordSession('First line\nSecond line');
+    s.lines[0].words[0].start = 2.0; s.lines[0].words[0].end = 2.4;
+    s.lines[0].words[1].start = 2.5; s.lines[0].words[1].end = 2.9;
+    s.lines[1].words[0].start = 4.0; s.lines[1].words[0].end = 4.4;
+    s.lines[1].words[1].start = 4.5; s.lines[1].words[1].end = 4.9;
+    const norm = Editor.normalizeSession(s);
+
+    // (f) setLineStart shifts line 2 back OVER line 1's words —
+    // allowed, unchanged by the word border rule: rearranging
+    // lines sometimes needs the overlap.
+    Editor.setLineStart(norm, 1, 2.2);
+    assert.equal(norm.lines[1].words[0].start, 2.2);
+    assert.ok(norm.lines[1].words[0].start < norm.lines[0].words[1].end,
+        'the moved line\'s first word now overlaps the previous line — line drags stay free');
+    // scaleLineEnd stretches line 1 forward over line 2's
+    // territory just as freely.
+    const before = norm.lines[0].words.map(w => [w.start, w.end]);
+    Editor.scaleLineEnd(norm, 0, 6.0);
+    assert.ok(norm.lines[0].words[1].end > norm.lines[1].words[0].start,
+        'the scaled line\'s last word now ends after the next line starts — still allowed');
+    assert.notDeepEqual(norm.lines[0].words.map(w => [w.start, w.end]), before, 'the scale actually moved words');
 });
 
 test('editor: moveLineBy shifts every timed word of a line by the same delta', () => {
