@@ -174,6 +174,46 @@ test('only lines over the CDG character guide are flagged, with the overage', ()
     assert.ok(!EDITOR_JS.includes('chars.textContent = (line.text'), 'no per-line character count is shown on within-limit lines');
 });
 
+test('line tools offer add above, move up/down, and space pips evenly on count-in lines', () => {
+    // Bruce, Dec 15, 2026: an intro count-in belongs BEFORE
+    // the first sung line, but only add-below existed, and a
+    // hand-made count-in's pips came out uneven, overlapping
+    // and partly untimed. The page half: the new tools ride
+    // the same commitEdit history path as every other edit,
+    // and the space-evenly button shows on count-in lines
+    // only. The model half is covered in
+    // tests/creator-editor.test.js.
+    assert.ok(EDITOR_JS.includes("mkBtn('Add above'"), 'an Add above button exists');
+    assert.ok(EDITOR_JS.includes("E.addLineAbove(session, li, '', duration())"), 'add above goes through the model with the song duration for count-in stamping');
+    assert.ok(EDITOR_JS.includes("mkBtn('Add below'") && EDITOR_JS.includes("E.addLineBelow(session, li, '', duration())"), 'add below passes the duration too');
+    assert.ok(EDITOR_JS.includes("mkBtn('Move up'") && EDITOR_JS.includes('E.moveLine(session, li, -1)'), 'move up swaps with the line above');
+    assert.ok(EDITOR_JS.includes("mkBtn('Move down'") && EDITOR_JS.includes('E.moveLine(session, li, 1)'), 'move down swaps with the line below');
+    assert.ok(EDITOR_JS.includes('if (E.isCountInLine(line.text))'), 'the space-evenly button is gated on count-in lines');
+    assert.ok(EDITOR_JS.includes("mkBtn('Space pips evenly'"), 'a Space pips evenly button exists');
+    assert.ok(EDITOR_JS.includes('E.spaceCountInEvenly(session, li, duration())'), 'space-evenly re-stamps through the model');
+    assert.ok(EDITOR_JS.includes('E.editLineText(session, li, textInput.value, duration())'), 'typing text passes the duration so a fresh count-in line stamps its pips');
+    assert.ok(LIB.includes('function addLineAbove(session, lineIdx, text, durationSec)'), 'the model has addLineAbove');
+    assert.ok(LIB.includes('function moveLine(session, lineIdx, direction)'), 'the model has moveLine');
+    assert.ok(LIB.includes('function spaceCountInEvenly(session, lineIdx, durationSec)'), 'the model has spaceCountInEvenly');
+});
+
+test('count-in pips draw and hit-test as slim handles at their start, dragged as pips', () => {
+    // The waveform half of the pip cleanup: in Words mode a
+    // count-in word block is a fixed-width handle at its
+    // start (its span width is what made pips un-grabbable),
+    // a hit on the handle is a pip drag routed to the
+    // model's pip move, and sung-word geometry is untouched
+    // (the span formula still lives in blockGeom).
+    assert.ok(EDITOR_JS.includes('const PIP_HANDLE_PX = 6;'), 'the handle width is a fixed pixel constant');
+    assert.ok(EDITOR_JS.includes('function blockGeom(block)'), 'draw and hit-test share one geometry helper');
+    assert.ok(EDITOR_JS.includes('block.countIn) return { x1, x2: x1 + PIP_HANDLE_PX };'), 'a count-in word block takes handle geometry');
+    assert.ok(EDITOR_JS.includes('Math.max(x1 + 6,'), 'sung blocks keep their span geometry');
+    assert.ok(EDITOR_JS.includes("edge: 'pip'"), 'a hit on a pip handle is a pip drag, not an edge trim or body move');
+    assert.ok(EDITOR_JS.includes("else if (edge === 'pip')"), 'the drag loop routes pips separately');
+    assert.ok(EDITOR_JS.includes('E.moveCountInPip(session, block.line, block.word, t, duration())'), 'a pip drag moves the pip start through the model');
+    assert.ok(LIB.includes('function moveCountInPip(session, lineIdx, wordIdx, newStart, durationSec)'), 'the model has moveCountInPip');
+});
+
 test('the lines-mode end edge scales the whole line, not just the last word', () => {
     // Bruce, Dec 10, 2026: "when shrinking or stretching whole
     // lines in the editor, it only manipulates the last word

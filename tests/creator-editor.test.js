@@ -132,6 +132,141 @@ test('editor: applyCountInDefaults stamps an untimed count-in line and leaves ti
     assert.equal(Editor.applyCountInDefaults(s), 0);
 });
 
+test('editor: addLineAbove inserts above any line, the first included, inheriting its singer tag', () => {
+    const s = timedSession();
+    Editor.setSingerTag(s, 0, 'singer1');
+    const top = Editor.addLineAbove(s, 0, 'Intro line');
+    assert.equal(top, 0);
+    assert.equal(s.lines[0].text, 'Intro line');
+    assert.equal(s.lines[0].singer, 'singer1');
+    assert.equal(s.lines[1].text, 'FIRST LINE HERE');
+    const mid = Editor.addLineAbove(s, 2, 'Above the count-in');
+    assert.equal(mid, 2);
+    assert.equal(s.lines[3].text, '- - -');
+    assert.equal(Editor.addLineAbove(s, 99, 'Nope'), -1);
+    // addLineBelow still lands under the invoked line.
+    const below = Editor.addLineBelow(s, 0, 'Under the intro');
+    assert.equal(below, 1);
+    assert.equal(s.lines[1].text, 'Under the intro');
+});
+
+test('editor: moveLine swaps a line with its neighbour and is a no-op at the ends', () => {
+    const s = timedSession();
+    assert.equal(Editor.moveLine(s, 0, -1), false);
+    assert.equal(s.lines[0].text, 'FIRST LINE HERE');
+    assert.equal(Editor.moveLine(s, 0, 1), true);
+    assert.equal(s.lines[0].text, '- - -');
+    assert.equal(s.lines[1].text, 'FIRST LINE HERE');
+    assert.equal(Editor.moveLine(s, 2, 1), false);
+    assert.equal(s.lines[2].text, 'SECOND LINE');
+    assert.equal(Editor.moveLine(s, 2, -1), true);
+    assert.equal(s.lines[1].text, 'SECOND LINE');
+    assert.equal(Editor.moveLine(s, 99, 1), false);
+    assert.equal(Editor.moveLine(s, 0, 0), false);
+});
+
+test('editor: a count-in line added above or below arrives with every pip stamped, even and chained', () => {
+    // Above the first sung line (starts 13.9): the window
+    // runs one second per dash back from that start, the only
+    // anchor countInWindow has at the top of the song.
+    const s = Editor.normalizeSession({ lines: [
+        { text: 'First sung line', words: [
+            { text: 'First', start: 13.9, end: 14.4 },
+            { text: 'sung', start: 14.4, end: 14.9 },
+            { text: 'line', start: 14.9, end: 15.6 }
+        ] }
+    ] });
+    const ni = Editor.addLineAbove(s, 0, '- - - -');
+    assert.equal(ni, 0);
+    assert.deepEqual(s.lines[0].words.map((w) => [w.start, w.end]), [[9.9, 10.9], [10.9, 11.9], [11.9, 12.9], [12.9, 13.9]]);
+    // Below a timed line, between two timed lines: the
+    // window is the gap, shared by dash.
+    const s2 = timedSession();
+    const nb = Editor.addLineBelow(s2, 0, '- -');
+    assert.deepEqual(s2.lines[nb].words.map((w) => [w.start, w.end]), [[2, 3.5], [3.5, 5]]);
+    // A lyric line added the same way stays untimed.
+    const s3 = timedSession();
+    const nl = Editor.addLineBelow(s3, 0, 'Brand new');
+    assert.equal(s3.lines[nl].words[0].start, null);
+});
+
+test('editor: typing dashes into a fresh line stamps its pips; a timed line is never re-stamped', () => {
+    const s = timedSession();
+    const ni = Editor.addLineBelow(s, 0, '');
+    Editor.editLineText(s, ni, '- - -');
+    // The new line sits between line 0 (ends 2.0) and the
+    // next sung line (starts 5.0): three pips share 2..5.
+    assert.deepEqual(s.lines[ni].words.map((w) => [w.start, w.end]), [[2, 3], [3, 4], [4, 5]]);
+    // Editing a TIMED count-in line's text keeps its stamps.
+    const s2 = timedSession();
+    Editor.applyCountInDefaults(s2);
+    Editor.editLineText(s2, 1, '- - - -');
+    assert.equal(s2.lines[1].words[0].start, 2);
+    assert.equal(s2.lines[1].words[3].start, null);
+});
+
+function bruceCountInSession() {
+    // Bruce's actual line (Dec 15, 2026), reduced to the
+    // fixture the fix is measured against: 12 pips, the
+    // first five unevenly timed (one zero-width), the rest
+    // untimed, above a first sung line starting at 13.9.
+    const s = Editor.normalizeSession({ lines: [
+        { text: '- - - - - - - - - - - -', words: [] },
+        { text: 'First sung line', words: [
+            { text: 'First', start: 13.9, end: 14.4 },
+            { text: 'sung', start: 14.4, end: 14.9 },
+            { text: 'line', start: 14.9, end: 15.6 }
+        ] }
+    ] });
+    const messy = [[0.78, 2.5], [2.5, 6.28], [6.28, 6.28], [6.28, 9.93], [9.93, 13.63]];
+    messy.forEach(([a, b], i) => { s.lines[0].words[i].start = a; s.lines[0].words[i].end = b; });
+    return s;
+}
+
+test('editor: spaceCountInEvenly repairs a hand-made count-in line end to end', () => {
+    const s = bruceCountInSession();
+    assert.equal(Editor.spaceCountInEvenly(s, 0, 216), true);
+    const words = s.lines[0].words;
+    assert.equal(words.length, 12);
+    words.forEach((w, i) => {
+        assert.notEqual(w.start, null, 'pip ' + i + ' is timed');
+        assert.notEqual(w.end, null, 'pip ' + i + ' has an end');
+        assert.ok(w.end > w.start, 'pip ' + i + ' is not zero-width');
+        if (i > 0) assert.equal(w.start, words[i - 1].end, 'pip ' + i + ' chains to the previous pip');
+        if (i > 0) assert.ok(w.start > words[i - 1].start, 'pip ' + i + ' start increases');
+    });
+    assert.equal(words[0].start, 0);
+    assert.equal(words[11].end, 13.9);
+    // Even shares: every pip spans the same width (to the
+    // centisecond the stamps are rounded to).
+    const widths = words.map((w) => Math.round((w.end - w.start) * 100));
+    assert.ok(Math.max(...widths) - Math.min(...widths) <= 1, 'pip widths are even: ' + widths.join(','));
+    // A lyric line refuses, and an unknown line refuses.
+    assert.equal(Editor.spaceCountInEvenly(s, 1, 216), false);
+    assert.equal(Editor.spaceCountInEvenly(s, 99, 216), false);
+});
+
+test('editor: moveCountInPip moves one pip start, clamped between its neighbours, chain intact', () => {
+    const s = timedSession();
+    Editor.applyCountInDefaults(s); // count-in words at [2,3] [3,4] [4,5]
+    assert.equal(Editor.moveCountInPip(s, 1, 1, 3.6), 3.6);
+    assert.deepEqual(s.lines[1].words.map((w) => [w.start, w.end]), [[2, 3.6], [3.6, 4], [4, 5]]);
+    // Clamped at the next pip's start, then at the previous.
+    assert.equal(Editor.moveCountInPip(s, 1, 1, 99), 4);
+    assert.equal(Editor.moveCountInPip(s, 1, 1, -5), 2);
+    assert.deepEqual(s.lines[1].words.map((w) => [w.start, w.end]), [[2, 2], [2, 4], [4, 5]]);
+    // The last pip's end is free to stay; its start clamps
+    // at the duration when one is given.
+    assert.equal(Editor.moveCountInPip(s, 1, 2, 99, 20), 20);
+    assert.equal(s.lines[1].words[2].start, 20);
+    assert.equal(s.lines[1].words[1].end, 20);
+    // Refusals: a lyric line, an untimed word, a bad index.
+    assert.equal(Editor.moveCountInPip(s, 0, 0, 1), null);
+    const s2 = timedSession();
+    assert.equal(Editor.moveCountInPip(s2, 1, 0, 1), null);
+    assert.equal(Editor.moveCountInPip(s, 99, 0, 1), null);
+});
+
 test('editor: line edits split, set start, edit text, add and delete', () => {
     const s = timedSession();
     assert.equal(Editor.splitLine(s, 0, 2), 1);

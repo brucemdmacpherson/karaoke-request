@@ -242,41 +242,119 @@
         return session;
     }
 
-    // Stamp an untimed count-in line with its default window:
-    // the window is shared out by dash CHARACTER, so a word of
+    // Stamp ONE count-in line's words across a window: the
+    // window is shared out by dash CHARACTER, so a word of
     // "----" covers four pips' worth of the window and the
     // stamped shares line up with the markers countInMarkers
     // lights. (Words with no dash in them — impossible on a
     // normalized count-in line, whose text is only dashes —
-    // fall back to an equal per-word share.) Timed count-in
-    // lines are left alone (the editor owns them).
+    // fall back to an equal per-word share.) Every word is
+    // stamped and the shares chain: each word's end is the
+    // next word's start, and the last word's end is the
+    // window end. Returns false when there is nothing to
+    // stamp (no words, or a window with no room).
+    function stampCountInLine(session, li, win) {
+        var line = session && session.lines[li];
+        if (!line || !win || !line.words.length) return false;
+        var span = win.end - win.start;
+        if (!(span > 0)) return false;
+        var perWord = line.words.map(function (w) { return countDashChars(w && w.text); });
+        var total = perWord.reduce(function (a, b) { return a + b; }, 0);
+        if (total <= 0 || total !== dashCount(line)) {
+            var share = span / line.words.length;
+            line.words.forEach(function (word, wi) {
+                word.start = roundCentis(win.start + share * wi);
+                word.end = roundCentis(win.start + share * (wi + 1));
+            });
+        } else {
+            var before = 0;
+            line.words.forEach(function (word, wi) {
+                word.start = roundCentis(win.start + span * (before / total));
+                before += perWord[wi];
+                word.end = roundCentis(win.start + span * (before / total));
+            });
+        }
+        return true;
+    }
+
+    // Stamp an untimed count-in line with its default window.
+    // Timed count-in lines are left alone (the editor owns
+    // them).
     function applyCountInDefaults(session, durationSec) {
         var changed = 0;
         session.lines.forEach(function (line, li) {
             if (!isCountInLine(line.text)) return;
             if (lineTiming(session, li)) return;
             var win = countInWindow(session, li, durationSec);
-            if (!win || !line.words.length) return;
-            var span = win.end - win.start;
-            var perWord = line.words.map(function (w) { return countDashChars(w && w.text); });
-            var total = perWord.reduce(function (a, b) { return a + b; }, 0);
-            if (total <= 0 || total !== dashCount(line)) {
-                var share = span / line.words.length;
-                line.words.forEach(function (word, wi) {
-                    word.start = roundCentis(win.start + share * wi);
-                    word.end = roundCentis(win.start + share * (wi + 1));
-                });
-            } else {
-                var before = 0;
-                line.words.forEach(function (word, wi) {
-                    word.start = roundCentis(win.start + span * (before / total));
-                    before += perWord[wi];
-                    word.end = roundCentis(win.start + span * (before / total));
-                });
-            }
-            changed++;
+            if (win && stampCountInLine(session, li, win)) changed++;
         });
         return changed;
+    }
+
+    // Re-stamp a count-in line's pips evenly across the gap
+    // the line sits in, whatever state they are in now
+    // (Bruce, Dec 15, 2026: a hand-added count-in line came
+    // out with five unevenly timed pips and the rest untimed,
+    // its wide, overlapping and zero-width blocks nearly
+    // impossible to grab and fix one by one). The window is
+    // the previous timed line's end (or 0) to the next timed
+    // sung line's start, with the song duration as the outer
+    // bound. Returns true when the line was re-stamped.
+    function spaceCountInEvenly(session, lineIdx, durationSec) {
+        var line = session && session.lines[lineIdx];
+        if (!line || !isCountInLine(line.text)) return false;
+        var start = 0;
+        for (var j = lineIdx - 1; j >= 0; j--) {
+            var p = lineTiming(session, j);
+            if (p) { start = p.end; break; }
+        }
+        var end = null;
+        for (var i = lineIdx + 1; i < session.lines.length; i++) {
+            if (isCountInLine(session.lines[i].text)) continue;
+            var t = lineTiming(session, i);
+            if (t) { end = t.start; break; }
+        }
+        if (end === null) {
+            var own = lineTiming(session, lineIdx);
+            if (own) end = own.end;
+        }
+        if (end === null && typeof durationSec === 'number' && durationSec > 0) end = durationSec;
+        if (end === null) return false;
+        if (typeof durationSec === 'number' && durationSec > 0 && end > durationSec) end = durationSec;
+        if (start >= end) start = Math.max(0, end - Math.max(1, dashCount(line)));
+        return stampCountInLine(session, lineIdx, { start: roundCentis(start), end: roundCentis(end) });
+    }
+
+    // Move ONE pip of a count-in line: its start goes to
+    // newStart, clamped between the nearest timed neighbours'
+    // starts (the line's ends are the outer clamps: 0 and the
+    // song duration). The chain is maintained — the previous
+    // timed word's end follows the moved start, and the moved
+    // word's end stays on the next timed word's start.
+    // Returns the new start, or null when the move does not
+    // apply (not a count-in line, or the word is untimed).
+    function moveCountInPip(session, lineIdx, wordIdx, newStart, durationSec) {
+        var line = session && session.lines[lineIdx];
+        if (!line || !isCountInLine(line.text)) return null;
+        var word = line.words[wordIdx];
+        if (!word || word.start === null || word.start === undefined) return null;
+        var t = Number(newStart);
+        if (!isFinite(t)) return null;
+        var lo = 0, hi = null, prevIdx = -1, nextIdx = -1;
+        for (var i = wordIdx - 1; i >= 0; i--) {
+            if (line.words[i].start !== null && line.words[i].start !== undefined) { lo = line.words[i].start; prevIdx = i; break; }
+        }
+        for (var j = wordIdx + 1; j < line.words.length; j++) {
+            if (line.words[j].start !== null && line.words[j].start !== undefined) { hi = line.words[j].start; nextIdx = j; break; }
+        }
+        if (hi === null && typeof durationSec === 'number' && durationSec > 0) hi = durationSec;
+        var clamped = Math.max(lo, t);
+        if (hi !== null) clamped = Math.min(hi, clamped);
+        clamped = roundCentis(clamped);
+        word.start = clamped;
+        if (prevIdx >= 0) line.words[prevIdx].end = clamped;
+        if (nextIdx >= 0) word.end = roundCentis(line.words[nextIdx].start);
+        return clamped;
     }
 
     // --- Timing edits ----------------------------------------------
@@ -522,8 +600,15 @@
 
     // Replace a line's text: words rebuild from the new text,
     // keeping timings positionally (word i keeps word i's
-    // start/end) so a typo fix does not lose the sync.
-    function editLineText(session, lineIdx, text) {
+    // start/end) so a typo fix does not lose the sync. One
+    // exception: a line whose text BECOMES a count-in line
+    // while it carries no timings at all (the page flow for
+    // a hand-made count-in: add a line, then type its
+    // dashes) is a count-in line being created, so its pips
+    // are stamped with the default window, the same rule
+    // applyCountInDefaults uses at open. A timed line's
+    // positional timings are never re-stamped.
+    function editLineText(session, lineIdx, text, durationSec) {
         var line = session && session.lines[lineIdx];
         if (!line) return false;
         var old = line.words;
@@ -533,6 +618,10 @@
             return { text: piece, start: prev ? prev.start : null, end: prev ? prev.end : null };
         });
         line.text = pieces.join(' ');
+        if (isCountInLine(line.text) && !lineTiming(session, lineIdx)) {
+            var win = countInWindow(session, lineIdx, durationSec);
+            if (win) stampCountInLine(session, lineIdx, win);
+        }
         return true;
     }
 
@@ -542,17 +631,59 @@
         return true;
     }
 
-    // Insert a new (untimed) line below lineIdx, inheriting its
-    // singer tag. Returns the new line's index.
-    function addLineBelow(session, lineIdx, text) {
+    // Insert a fresh line at index, inheriting the singer tag
+    // of the line at singerIdx (the line the add was invoked
+    // on). A lyric line arrives untimed; a count-in line
+    // arrives already stamped — its pips take the default
+    // window for its position, evenly shared and chained, so
+    // a hand-made count-in never lands as untimed or
+    // zero-width blocks (Bruce, Dec 15, 2026). Returns the
+    // new line's index.
+    function insertLine(session, index, text, singerIdx, durationSec) {
+        if (!session || !Array.isArray(session.lines) || !session.lines.length) return -1;
+        var at = Math.max(0, Math.min(session.lines.length, index));
+        var tagIdx = Math.max(0, Math.min(session.lines.length - 1, singerIdx));
+        var body = String(text || '');
+        session.lines.splice(at, 0, {
+            text: body,
+            singer: singerTagOf(session.lines[tagIdx]),
+            words: body.split(/\s+/).filter(Boolean).map(function (w) { return { text: w, start: null, end: null }; })
+        });
+        if (isCountInLine(session.lines[at].text)) {
+            var win = countInWindow(session, at, durationSec);
+            if (win) stampCountInLine(session, at, win);
+        }
+        return at;
+    }
+
+    // Insert a new line below lineIdx, inheriting its singer
+    // tag. Returns the new line's index.
+    function addLineBelow(session, lineIdx, text, durationSec) {
         if (!session || !session.lines[lineIdx]) return -1;
-        var line = {
-            text: String(text || ''),
-            singer: singerTagOf(session.lines[lineIdx]),
-            words: String(text || '').split(/\s+/).filter(Boolean).map(function (w) { return { text: w, start: null, end: null }; })
-        };
-        session.lines.splice(lineIdx + 1, 0, line);
-        return lineIdx + 1;
+        return insertLine(session, lineIdx + 1, text, lineIdx, durationSec);
+    }
+
+    // Insert a new line above lineIdx (the first line
+    // included: an intro count-in belongs before the first
+    // sung line, and add-below alone could never put it
+    // there). Returns the new line's index.
+    function addLineAbove(session, lineIdx, text, durationSec) {
+        if (!session || !session.lines[lineIdx]) return -1;
+        return insertLine(session, lineIdx, text, lineIdx, durationSec);
+    }
+
+    // Swap a line with its neighbour: direction -1 moves it
+    // up, +1 down. A no-op (false) at either end of the list
+    // and for an unknown line.
+    function moveLine(session, lineIdx, direction) {
+        if (!session || !session.lines[lineIdx]) return false;
+        var step = direction < 0 ? -1 : direction > 0 ? 1 : 0;
+        var target = lineIdx + step;
+        if (!step || target < 0 || target >= session.lines.length) return false;
+        var tmp = session.lines[target];
+        session.lines[target] = session.lines[lineIdx];
+        session.lines[lineIdx] = tmp;
+        return true;
     }
 
     // --- Waveform --------------------------------------------------
@@ -855,7 +986,10 @@
         dashCount: dashCount,
         countInWindow: countInWindow,
         countInMarkers: countInMarkers,
+        stampCountInLine: stampCountInLine,
         applyCountInDefaults: applyCountInDefaults,
+        spaceCountInEvenly: spaceCountInEvenly,
+        moveCountInPip: moveCountInPip,
         applyDefaultTimings: applyDefaultTimings,
         shiftAllTimings: shiftAllTimings,
         clearLineTimings: clearLineTimings,
@@ -874,7 +1008,10 @@
         splitLine: splitLine,
         editLineText: editLineText,
         deleteLine: deleteLine,
+        insertLine: insertLine,
         addLineBelow: addLineBelow,
+        addLineAbove: addLineAbove,
+        moveLine: moveLine,
         peaksFromSamples: peaksFromSamples,
         blocksForSession: blocksForSession,
         displayBlocksForSession: displayBlocksForSession,
