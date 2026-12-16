@@ -274,7 +274,10 @@ function suggestSingerTag(rgb) {
 // never looks behind the last match taken), extended from
 // line stamps to word timings with the per-line
 // sweep/appearance decision. knownLines are the session's
-// line texts; count-in lines are excluded as targets.
+// line texts; count-in lines are excluded as targets. Since
+// v0.8.20 this is the FALLBACK matcher: buildExtractionDraft
+// runs Bruce's word-stream alignment (below) first and only
+// lands here when the streams are too large for its tables.
 //
 // The scorer is extraction-specific. lyricSimilarity blends
 // its character ratio with an exact-token Jaccard, and the
@@ -460,8 +463,343 @@ function interpolateUnmatched(known, perLine, knownLines) {
     return out;
 }
 
-// The whole draft: a word session for the known lyrics with
-// the extraction applied, plus the report the job shows.
+// --- Word-stream matching (v0.8.20, Bruce's design) ---------
+// The line matcher above treats each typed line as a unit
+// and hunts for that exact line on screen, in order. Two
+// measured failures on Bruce's Zipper Karaoke job (Dec 15,
+// 2026; 9 of 41 lines matched under the full-frame
+// extractor): the video wraps one lyric line across two
+// on-screen rows, so no single event carries the full line;
+// and the song repeats its lines heavily, so the greedy
+// forward scan can attach a fragment to a later repeat and
+// skip the true line.
+//
+// Bruce's replacement design: line boundaries do not
+// participate in matching at all. The known lyrics flatten
+// into one ordered stream of words; the words read off the
+// screen flatten into another; a whole-song, order-
+// preserving alignment (dynamic programming, similarity-
+// based substitution gains, explicit skip costs on both
+// sides) pairs them up. A screen fragment cannot jump to a
+// later repeat without the alignment accounting for every
+// word in between. Each typed line then takes its timing
+// from its own aligned words — the sweep-crossing time for
+// a word read as swept, else its first appearance — and
+// the per-line sweep/appearance/interpolated verdicts are
+// derived exactly as the line matcher derived them, so the
+// draft shape and the degraded report keep their meanings.
+// The alignment's disagreements are reported per line as
+// word mismatches (below): they inform, they never rewrite
+// Bruce's lyrics.
+const WORD_ALIGN_MIN_SIM = 0.4;   // below this, two words may not pair at all
+const WORD_SKIP_COST = 0.45;      // per skipped word, either stream
+const MISMATCH_FLAG_SIM = 0.85;   // a pair reading differently past this is flagged
+const WORD_DP_CELL_CAP = 4000000; // past this the DP's tables are too big; fall back
+
+// Similarity of two FOLDED words: the character ratio, so
+// an OCR garble of the right word ("deiore" for "before")
+// still scores well above a genuinely different word.
+function wordSimilarity(a, b) {
+    if (!a || !b) return 0;
+    if (a === b) return 1;
+    const ratio = 1 - Creator.levenshtein(a, b) / Math.max(a.length, b.length);
+    return Math.round(ratio * 1000) / 1000;
+}
+
+// The known side: every word of every matchable line, in
+// song order, each remembering its line and its position
+// in that line. Count-in lines are excluded (the model's
+// rule, same as the line matcher), and a word that folds
+// to nothing (pure punctuation) cannot be read on screen,
+// so it takes no stream slot; lineWords maps each line's
+// word positions to stream slots (-1 for no slot).
+function buildKnownStream(knownLines) {
+    const stream = [];
+    const lineWords = [];
+    (knownLines || []).forEach((line, i) => {
+        const countable = !Align.isCountInLine(line) && !!Creator.foldOcrText(line);
+        const words = String(line || '').split(/\s+/).filter(Boolean);
+        lineWords[i] = words.map((w, wi) => {
+            if (!countable) return -1;
+            const folded = Creator.foldOcrText(w);
+            if (!folded) return -1;
+            stream.push({ text: w, folded, lineIndex: i, wordIndex: wi });
+            return stream.length - 1;
+        });
+    });
+    return { stream, lineWords };
+}
+
+// The screen side: the sweep events the existing machinery
+// already builds (one per displayed line instance, garble
+// variants merged, flicker dropped) flattened into word
+// tokens in display order. Each token carries its line
+// instance's first-appearance time and, when the sweep was
+// read crossing it, the first time it was seen swept. A
+// token that folds to nothing is screen noise (a music
+// note, a logo glyph) and takes no slot.
+function buildObservedStream(observations) {
+    const events = buildSweepEvents(observations);
+    const stream = [];
+    events.forEach((ev, eventIndex) => {
+        const marks = Object.create(null);
+        (ev.wordMarks || []).forEach(mk => { marks[mk.index] = mk.t; });
+        String(ev.text || '').split(/\s+/).filter(Boolean).forEach((w, wi) => {
+            const folded = Creator.foldOcrText(w);
+            if (!folded) return;
+            stream.push({
+                text: w, folded,
+                tAppear: ev.appearT,
+                tSwept: marks[wi] !== undefined ? marks[wi] : null,
+                sung: ev.singT !== null && ev.singT !== undefined,
+                colourHint: ev.colourHint, eventIndex
+            });
+        });
+    });
+    return { stream, events };
+}
+
+// Whole-song, order-preserving alignment of the two word
+// streams (Needleman-Wunsch over word similarities).
+// Pairing two words gains their similarity; skipping a
+// word on either side costs WORD_SKIP_COST, so pairing a
+// garble of the right word (similarity ~0.6) beats skipping
+// both sides, and a fragment can only reach a later repeat
+// by paying for every word in between. On exact score ties
+// the stored move prefers skipping over pairing, which
+// pushes every match to the EARLIEST position it can
+// occupy on both axes — the first occurrence of a repeat,
+// never a later one. Returns the aligned pairs plus the
+// skipped positions on each side.
+const MOVE_DIAG = 1, MOVE_SKIP_KNOWN = 2, MOVE_SKIP_OBS = 3;
+function alignWordStreams(known, observed) {
+    const n = known.length, m = observed.length;
+    const W = m + 1;
+    const score = new Float64Array((n + 1) * W);
+    const move = new Int8Array((n + 1) * W);
+    for (let i = 1; i <= n; i++) { score[i * W] = -WORD_SKIP_COST * i; move[i * W] = MOVE_SKIP_KNOWN; }
+    for (let j = 1; j <= m; j++) { score[j] = -WORD_SKIP_COST * j; move[j] = MOVE_SKIP_OBS; }
+    for (let i = 1; i <= n; i++) {
+        for (let j = 1; j <= m; j++) {
+            const sim = wordSimilarity(known[i - 1].folded, observed[j - 1].folded);
+            let best = score[i * W + (j - 1)] - WORD_SKIP_COST, mv = MOVE_SKIP_OBS;
+            if (sim >= WORD_ALIGN_MIN_SIM) {
+                const diag = score[(i - 1) * W + (j - 1)] + sim;
+                if (diag >= best) { best = diag; mv = MOVE_DIAG; }
+            }
+            const skipKnown = score[(i - 1) * W + j] - WORD_SKIP_COST;
+            if (skipKnown >= best) { best = skipKnown; mv = MOVE_SKIP_KNOWN; }
+            score[i * W + j] = best;
+            move[i * W + j] = mv;
+        }
+    }
+    const pairs = [];        // { knownPos, obsPos, sim }
+    const skippedKnown = []; // stream positions, ascending
+    const skippedObs = [];   // stream positions, ascending
+    let i = n, j = m;
+    while (i > 0 || j > 0) {
+        const mv = move[i * W + j];
+        if (i > 0 && j > 0 && mv === MOVE_DIAG) {
+            pairs.push({ knownPos: i - 1, obsPos: j - 1, sim: wordSimilarity(known[i - 1].folded, observed[j - 1].folded) });
+            i--; j--;
+        } else if (i > 0 && (j === 0 || mv === MOVE_SKIP_KNOWN)) {
+            skippedKnown.push(i - 1); i--;
+        } else {
+            skippedObs.push(j - 1); j--;
+        }
+    }
+    pairs.reverse(); skippedKnown.reverse(); skippedObs.reverse();
+    return { pairs, skippedKnown, skippedObs };
+}
+
+// The word-stream matcher: same result shape as
+// matchExtraction (perLine entries, matched, degraded,
+// sweptLines, interpolated and unmatched lines) plus the
+// per-line word mismatches the alignment disagreed on.
+// Returns null when the streams are too large for the DP
+// tables, so the caller can fall back to the line matcher.
+function matchWordAlignment(knownLines, observations) {
+    const known = [];
+    (knownLines || []).forEach((line, i) => {
+        if (Align.isCountInLine(line)) return;
+        if (Creator.foldOcrText(line)) known.push({ i, text: line });
+    });
+    const { stream: knownStream } = buildKnownStream(knownLines);
+    const { stream: obsStream, events } = buildObservedStream(observations);
+    if (knownStream.length * Math.max(1, obsStream.length) > WORD_DP_CELL_CAP) return null;
+    const aln = alignWordStreams(knownStream, obsStream);
+    const pairByKnown = new Map();
+    for (const p of aln.pairs) pairByKnown.set(p.knownPos, p);
+    const pairLineAtObs = new Map();
+    for (const p of aln.pairs) pairLineAtObs.set(p.obsPos, knownStream[p.knownPos].lineIndex);
+
+    // Attribute the screen words that aligned to nothing to
+    // the line they followed on screen (extras before the
+    // first paired word belong to that word's line). Only
+    // words the sweep actually crossed are called out: a
+    // displayed-but-never-sung reading is as often a title
+    // card or a garbled re-read of a neighbouring line as a
+    // real extra word, and on the live Zipper job the
+    // unfiltered list ran to dozens of junk tokens per line.
+    // A word read the same way several times around one
+    // line is listed once.
+    const extraByLine = Object.create(null);
+    {
+        const extraPos = new Set(aln.skippedObs);
+        const seenExtra = Object.create(null);
+        let lastLine = null;
+        for (let j = 0; j < obsStream.length; j++) {
+            if (pairLineAtObs.has(j)) { lastLine = pairLineAtObs.get(j); continue; }
+            if (!extraPos.has(j) || !obsStream[j].sung) continue;
+            const target = lastLine !== null ? lastLine
+                : (aln.pairs.length ? knownStream[aln.pairs[0].knownPos].lineIndex : null);
+            if (target === null) continue;
+            const dedupeKey = target + '|' + obsStream[j].folded;
+            if (seenExtra[dedupeKey]) continue;
+            seenExtra[dedupeKey] = true;
+            (extraByLine[target] = extraByLine[target] || []).push({ text: obsStream[j].text, folded: obsStream[j].folded });
+        }
+    }
+    // A called-out extra that closely resembles a word of
+    // this line or a neighbouring line (typed, or read and
+    // paired) is a variant re-read of that word — the stack
+    // shows each line for seconds and OCR reads it several
+    // ways — not an extra word in the song. Suppress those;
+    // what survives is a sung word nothing nearby explains.
+    const nearFoldedByLine = Object.create(null);
+    {
+        const collect = (lineIndex, folded) => {
+            (nearFoldedByLine[lineIndex] = nearFoldedByLine[lineIndex] || []).push(folded);
+        };
+        for (const tok of knownStream) collect(tok.lineIndex, tok.folded);
+        for (const p of aln.pairs) collect(knownStream[p.knownPos].lineIndex, obsStream[p.obsPos].folded);
+    }
+    const extraTextsByLine = Object.create(null);
+    for (const lineKey of Object.keys(extraByLine)) {
+        const lineIndex = Number(lineKey);
+        const near = [];
+        for (let l = lineIndex - 2; l <= lineIndex + 2; l++) {
+            if (nearFoldedByLine[l]) near.push(...nearFoldedByLine[l]);
+        }
+        extraTextsByLine[lineIndex] = extraByLine[lineKey]
+            .filter(e => !near.some(f => wordSimilarity(e.folded, f) >= 0.6))
+            .map(e => e.text);
+    }
+    const missingByLine = Object.create(null);
+    for (const pos of aln.skippedKnown) {
+        const tok = knownStream[pos];
+        (missingByLine[tok.lineIndex] = missingByLine[tok.lineIndex] || []).push(tok.text);
+    }
+
+    const perLine = Object.create(null);
+    const matched = [];
+    for (const k of known) {
+        const aligned = [];
+        knownStream.forEach((tok, pos) => {
+            if (tok.lineIndex !== k.i) return;
+            const p = pairByKnown.get(pos);
+            if (p) aligned.push({ tok, obs: obsStream[p.obsPos], sim: p.sim });
+        });
+        if (!aligned.length) continue;
+        aligned.sort((a, b) => a.tok.wordIndex - b.tok.wordIndex);
+        const wordTotal = String(knownLines[k.i]).split(/\s+/).filter(Boolean).length;
+        const marks = aligned
+            .filter(a => a.obs.tSwept !== null)
+            .map(a => ({ index: a.tok.wordIndex, t: a.obs.tSwept }));
+        // The line's window: it starts when its sweep first
+        // crossed a word, else when its first word appeared;
+        // it ends when the last display instance carrying
+        // its words left the screen.
+        const start = marks.length
+            ? Math.min(...marks.map(mk => mk.t))
+            : Math.min(...aligned.map(a => a.obs.tAppear));
+        const end = Math.max(...aligned.map(a => events[a.obs.eventIndex].endT));
+        const simSum = aligned.reduce((s, a) => s + a.sim, 0);
+        const evCounts = Object.create(null);
+        for (const a of aligned) evCounts[a.obs.eventIndex] = (evCounts[a.obs.eventIndex] || 0) + 1;
+        let mainEvent = aligned[0].obs.eventIndex;
+        for (const idx of Object.keys(evCounts)) if (evCounts[idx] > evCounts[mainEvent]) mainEvent = Number(idx);
+        perLine[k.i] = {
+            lineIndex: k.i,
+            score: Math.round((simSum / aligned.length) * 1000) / 1000,
+            event: events[mainEvent],
+            start: roundCentis(start), end: roundCentis(end),
+            _aligned: aligned, _marks: marks, _wordTotal: wordTotal
+        };
+        matched.push(perLine[k.i]);
+    }
+    // The window rules are the line matcher's: a window
+    // never runs into the next matched line, and never
+    // collapses to nothing.
+    const ordered = matched.slice().sort((a, b) => a.lineIndex - b.lineIndex);
+    ordered.forEach((entry, idx) => {
+        const next = ordered[idx + 1];
+        if (next && next.start > entry.start && next.start < entry.end) entry.end = next.start;
+        if (entry.end <= entry.start) entry.end = roundCentis(entry.start + 2);
+    });
+
+    const degraded = [];
+    const sweptLines = [];
+    const mismatches = [];
+    for (const entry of ordered) {
+        const wordTotal = entry._wordTotal;
+        const verdict = judgeSweep({ wordMarks: entry._marks }, wordTotal);
+        let starts;
+        if (verdict.ok) {
+            starts = wordStartsFromMarks({ wordMarks: entry._marks, wordCount: wordTotal }, wordTotal, entry.start, entry.end);
+            entry.mode = 'sweep';
+            sweptLines.push(entry.lineIndex);
+        } else {
+            starts = [];
+            for (let w = 0; w < wordTotal; w++) {
+                starts.push(roundCentis(entry.start + (entry.end - entry.start) * (wordTotal > 1 ? w / wordTotal : 0)));
+            }
+            entry.mode = 'appearance';
+            entry.degradedReason = verdict.reason;
+            degraded.push({ lineIndex: entry.lineIndex, text: knownLines[entry.lineIndex], reason: verdict.reason });
+        }
+        entry.words = starts.map((s, w) => ({
+            start: s,
+            end: w + 1 < starts.length ? starts[w + 1] : entry.end
+        }));
+        entry.singerHint = suggestSingerTag(entry.event ? entry.event.colourHint : null);
+        // The mismatch callout for this line: pairs that read
+        // differently, typed words the screen never showed,
+        // screen words that belonged to no typed word. Only
+        // lines at least partly read from the screen appear
+        // here; a line read not at all already carries the
+        // interpolated flag below.
+        const substitutions = entry._aligned
+            .filter(a => a.tok.folded !== a.obs.folded && a.sim < MISMATCH_FLAG_SIM)
+            .map(a => ({ typed: a.tok.text, read: a.obs.text }));
+        const missing = missingByLine[entry.lineIndex] || [];
+        const extra = extraTextsByLine[entry.lineIndex] || [];
+        if (substitutions.length || missing.length || extra.length) {
+            mismatches.push({
+                lineIndex: entry.lineIndex, text: knownLines[entry.lineIndex],
+                substitutions, missing, extra
+            });
+        }
+        delete entry._aligned; delete entry._marks; delete entry._wordTotal;
+    }
+
+    const interpolated = interpolateUnmatched(known, perLine, knownLines);
+    for (const entry of interpolated) {
+        degraded.push({ lineIndex: entry.lineIndex, text: knownLines[entry.lineIndex], reason: entry.degradedReason });
+    }
+    const unmatchedLines = known.filter(k => !perLine[k.i]).map(k => k.i);
+    const unmatchedOcr = [];
+    {
+        const byEvent = Object.create(null);
+        for (const pos of aln.skippedObs) {
+            const tok = obsStream[pos];
+            (byEvent[tok.eventIndex] = byEvent[tok.eventIndex] || []).push(tok.text);
+        }
+        for (const idx of Object.keys(byEvent).sort((a, b) => a - b)) unmatchedOcr.push(byEvent[idx].join(' '));
+    }
+    return { perLine, matched: ordered, degraded, sweptLines, unmatchedLines, unmatchedOcr, interpolatedLines: interpolated.map(e => e.lineIndex), mismatches };
+}
+
 // Always returns a session: matched lines carry sweep or
 // appearance timing, lines no event matched carry
 // interpolated timing between their matched neighbours, and
@@ -469,8 +807,16 @@ function interpolateUnmatched(known, perLine, knownLines) {
 // end, never a silent guess.
 function buildExtractionDraft(lyricsText, observations) {
     const session = Creator.createWordSession(lyricsText);
-    const events = buildSweepEvents(observations);
-    const m = matchExtraction(session.lines.map(l => l.text), events);
+    const knownLines = session.lines.map(l => l.text);
+    // Bruce's word-stream alignment is the matcher (v0.8.20);
+    // the line matcher remains only as the fallback for
+    // streams too large for the alignment tables.
+    let m = matchWordAlignment(knownLines, observations);
+    if (!m) {
+        const events = buildSweepEvents(observations);
+        m = matchExtraction(knownLines, events);
+        m.mismatches = [];
+    }
     // Every perLine entry lands in the draft: true matches
     // (sweep or appearance) and the interpolated fallbacks
     // for lines no event matched.
@@ -494,6 +840,7 @@ function buildExtractionDraft(lyricsText, observations) {
             interpolatedLines: m.interpolatedLines,
             unmatchedLines: m.unmatchedLines,
             unmatchedOcr: m.unmatchedOcr,
+            mismatches: m.mismatches || [],
             usable: m.matched.length >= 2
         }
     };
@@ -826,6 +1173,7 @@ module.exports = {
     EVENT_GAP_S, MATCH_THRESHOLD, MERGE_SIMILARITY,
     frameInterval, buildSweepEvents, mergeSimilarEvents, judgeSweep, wordStartsFromMarks,
     suggestSingerTag, extractionSimilarity, matchExtraction, buildExtractionDraft,
+    wordSimilarity, buildKnownStream, buildObservedStream, alignWordStreams, matchWordAlignment,
     blendFraction, clusterWordColours, pickSweptCluster, wordColourInFrame,
     parseTsvWords, createOcrBoundary, OCR_UPSCALE, OCR_PREP_FILTER, ocrFrameGeometry
 };
