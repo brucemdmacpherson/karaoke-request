@@ -24,7 +24,7 @@
 // block list the waveform + minimap draw.
 (function (root, factory) {
     if (typeof module !== 'undefined' && module.exports) module.exports = factory(require('./creator.js'));
-    else root.CreatorEditor = factory(root.Creator);
+    else root.CreatorEditor = factory(root.KaraokeCreator);
 })(typeof self !== 'undefined' ? self : this, function (Creator) {
     'use strict';
 
