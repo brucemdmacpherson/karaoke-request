@@ -214,7 +214,7 @@ function renderLineList() {
         textInput.type = 'text'; textInput.value = line.text; textInput.style.flex = '1';
         const textGo = document.createElement('button');
         textGo.textContent = 'Save text';
-        textGo.onclick = () => { E.editLineText(session, li, textInput.value); commitEdit(); };
+        textGo.onclick = () => { E.editLineText(session, li, textInput.value, duration()); commitEdit(); };
         textEdit.appendChild(textInput); textEdit.appendChild(textGo);
         mkBtn('Edit text…', 'Edit this line\'s text (timings keep their positions)', () => textEdit.classList.toggle('open'));
 
@@ -224,7 +224,13 @@ function renderLineList() {
         });
         mkBtn('Reset line', 'Reset this line\'s timing to the draft', () => { E.restoreLineFromDraft(session, draft, li); commitEdit(); });
         mkBtn('Delete', 'Delete this line', () => { E.deleteLine(session, li); sel = { line: -1, word: -1 }; commitEdit(); });
-        mkBtn('Add below', 'Add a new line below this one', () => { const ni = E.addLineBelow(session, li, ''); sel = { line: ni, word: -1 }; commitEdit(); });
+        mkBtn('Add above', 'Add a new line above this one', () => { const ni = E.addLineAbove(session, li, '', duration()); sel = { line: ni, word: -1 }; commitEdit(); });
+        mkBtn('Add below', 'Add a new line below this one', () => { const ni = E.addLineBelow(session, li, '', duration()); sel = { line: ni, word: -1 }; commitEdit(); });
+        mkBtn('Move up', 'Move this line up one', () => { if (E.moveLine(session, li, -1)) { sel = { line: li - 1, word: -1 }; commitEdit(); } });
+        mkBtn('Move down', 'Move this line down one', () => { if (E.moveLine(session, li, 1)) { sel = { line: li + 1, word: -1 }; commitEdit(); } });
+        if (E.isCountInLine(line.text)) {
+            mkBtn('Space pips evenly', 'Re-space this count-in line\'s pips evenly across the gap it sits in', () => { if (E.spaceCountInEvenly(session, li, duration())) commitEdit(); });
+        }
         row.appendChild(tools);
         row.appendChild(startEdit);
         row.appendChild(textEdit);
@@ -434,6 +440,21 @@ function blockColour(block, t) {
     return '#16a34a';
 }
 
+// Count-in pips draw as HANDLES, not spans (Bruce, Dec 15,
+// 2026): a pip is a moment, not a duration, and its word's
+// span — seconds wide, uneven, sometimes zero width — made
+// the neighbouring pips impossible to grab. In Words mode a
+// count-in word block draws (and hit-tests) as a slim
+// fixed-width handle at its start time; dragging the handle
+// moves that pip's start (E.moveCountInPip). Sung-word
+// blocks keep their span geometry exactly as before.
+const PIP_HANDLE_PX = 6;
+function blockGeom(block) {
+    const x1 = (block.start - viewStart) * pxPerSec;
+    if (mode === 'words' && block.kind === 'word' && block.countIn) return { x1, x2: x1 + PIP_HANDLE_PX };
+    return { x1, x2: Math.max(x1 + 6, (Math.max(block.end, block.start + 0.05) - viewStart) * pxPerSec) };
+}
+
 function drawWave() {
     const canvas = $('wave');
     if (!canvas.clientWidth) return;
@@ -445,7 +466,7 @@ function drawWave() {
     const blocks = E.displayBlocksForSession(session, mode, dur);
     const bandY = 6, bandH = h - 12;
     for (const block of blocks) {
-        const x1 = xFor(block.start), x2 = Math.max(x1 + 6, xFor(Math.max(block.end, block.start + 0.05)));
+        const { x1, x2 } = blockGeom(block);
         if (x2 < 0 || x1 > w) continue;
         ctx.fillStyle = blockColour(block, t);
         // Placeholder blocks (untimed words spread across
@@ -478,7 +499,7 @@ function drawWave() {
     ctx.fillStyle = '#f8fafc';
     ctx.font = '11px system-ui';
     for (const block of blocks) {
-        const x1 = xFor(block.start), x2 = Math.max(x1 + 6, xFor(Math.max(block.end, block.start + 0.05)));
+        const { x1, x2 } = blockGeom(block);
         if (x2 < 0 || x1 > w || x2 - x1 <= 30) continue;
         ctx.fillText(block.text, x1 + 4, bandY + bandH / 2 + 4, x2 - x1 - 6);
     }
@@ -607,9 +628,16 @@ function hitTestWave(ev) {
     const blocks = E.displayBlocksForSession(session, mode, duration());
     let hit = null, hitDist = Infinity, insideHit = null;
     for (const block of blocks) {
-        const x1 = (block.start - viewStart) * pxPerSec;
-        const x2 = Math.max(x1 + 6, (Math.max(block.end, block.start + 0.05) - viewStart) * pxPerSec);
+        const { x1, x2 } = blockGeom(block);
         if (x2 < -GRAB_PX || x1 > rect.width + GRAB_PX) continue;
+        if (mode === 'words' && block.kind === 'word' && block.countIn) {
+            // A pip handle: the whole handle is the grab
+            // zone, and a hit is a pip drag (edge 'pip') —
+            // never an edge trim or a body move.
+            const dPip = Math.abs(clickX - (x1 + PIP_HANDLE_PX / 2));
+            if (dPip <= GRAB_PX + PIP_HANDLE_PX / 2 && dPip < hitDist) { hit = { block, edge: 'pip' }; hitDist = dPip; }
+            continue;
+        }
         const dStart = Math.abs(clickX - x1), dEnd = Math.abs(clickX - x2);
         if (dStart <= GRAB_PX && dStart < hitDist) { hit = { block, edge: 'start' }; hitDist = dStart; }
         if (dEnd <= GRAB_PX && dEnd < hitDist) { hit = { block, edge: 'end' }; hitDist = dEnd; }
@@ -693,6 +721,8 @@ $('wave').addEventListener('pointermove', (ev) => {
     if (mode === 'lines') {
         if (edge === 'start') E.setLineStart(session, block.line, t);
         else E.scaleLineEnd(session, block.line, t);
+    } else if (edge === 'pip') {
+        E.moveCountInPip(session, block.line, block.word, t, duration());
     } else {
         C.moveWordEdge(session, block.line, block.word, edge, t);
     }
