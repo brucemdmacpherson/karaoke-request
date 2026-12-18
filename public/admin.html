@@ -424,6 +424,22 @@
                         <button type="button" id="disablePlayerBtn" onclick="disableBrowserPlayer()" class="px-3 py-2 bg-red-100 hover:bg-red-200 text-red-700 rounded-lg font-semibold text-sm hidden">Turn off browser player</button>
                     </div>
                 </div>
+                <!-- THEME NIGHT SUGGESTIONS (per venue): the list
+                     behind the singer page's Theme Night
+                     Suggestions button lives in this venue's file
+                     (players/<venueId>/theme-night.json). Edit it
+                     here as JSON, or edit the file on the server.
+                     Swap the contents each month for the next
+                     theme; no code change needed. -->
+                <div class="border-t border-gray-200 pt-4" id="themeNightSection">
+                    <h3 class="font-bold text-gray-700 mb-2">🎉 Theme Night Suggestions (this venue)</h3>
+                    <p class="text-xs text-gray-400 mb-2">The songs behind the "Theme Night Suggestions" button on this venue's singer page. Give artist names to include every library song by them, and/or name individual songs. Only songs that are in the library show, up to 100. The button itself is switched on or off in Settings.</p>
+                    <textarea id="vThemeNightJson" rows="8" class="w-full p-3 border rounded-lg text-sm font-mono focus:ring-2 focus:ring-blue-500" spellcheck="false" placeholder='{"artists": ["NSYNC", "Spice Girls"], "songs": [{"artist": "TLC", "title": "No Scrubs"}]}'></textarea>
+                    <p id="themeNightMsg" class="text-sm font-semibold mt-2 hidden"></p>
+                    <div class="flex gap-2 mt-2">
+                        <button type="button" onclick="saveThemeNightList()" class="px-3 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg font-semibold text-sm">Save Theme Night List</button>
+                    </div>
+                </div>
                 <div class="flex space-x-2 pt-3 pb-4 -mx-6 px-6 border-t border-gray-200 rounded-b-xl z-10 sticky bottom-0 bg-white items-center">
                     <button type="button" onclick="closeSettings()" class="py-2 px-3 bg-gray-200 text-gray-800 rounded-lg font-medium text-sm">Cancel</button>
                     <button type="button" id="deleteVenueBtn" onclick="deleteCurrentVenue()" class="py-2 px-3 bg-red-600 text-white rounded-lg font-medium text-sm hover:bg-red-700 hidden">Delete</button>
@@ -640,6 +656,10 @@
             <div class="space-y-3 mb-5">
                 <label class="flex items-center gap-2 text-sm font-medium text-gray-700">
                     <input type="checkbox" id="setHistoryButtonEnabled" class="w-4 h-4"> Show "My Song History" button on the song book page
+                </label>
+                <label class="flex items-center gap-2 text-sm font-medium text-gray-700">
+                    <input type="checkbox" id="setThemeNightSuggestionsEnabled" class="w-4 h-4"> Show "Theme Night Suggestions" button on the song book page
+                    <span class="text-xs text-gray-400 font-normal">(100 library songs for the current theme night)</span>
                 </label>
                 <p id="historyOwnerOffNote" class="text-xs text-amber-600 hidden">The history button is turned off for all hosts by the owner. It won't show on singer pages until the owner turns it back on.</p>
                 <label class="flex items-center gap-2 text-sm font-medium text-gray-700">
@@ -2008,6 +2028,7 @@
             loadEmailSettings();
             const s = await res.json();
             document.getElementById('setHistoryButtonEnabled').checked = !!s.historyButtonEnabled;
+            document.getElementById('setThemeNightSuggestionsEnabled').checked = s.themeNightSuggestionsEnabled !== false;
             document.getElementById('setPublicHistoryEnabled').checked = !!s.publicHistoryEnabled;
             document.getElementById('setShowInitialsOnQueue').checked = !!s.showInitialsOnQueue;
             document.getElementById('setRequestShowSingers').checked = !!s.requestShowSingers;
@@ -2060,6 +2081,7 @@
             // v3.3: tip is per-venue now, so it is not sent from here.
             const payload = {
                 historyButtonEnabled: document.getElementById('setHistoryButtonEnabled').checked,
+                themeNightSuggestionsEnabled: document.getElementById('setThemeNightSuggestionsEnabled').checked,
                 publicHistoryEnabled: document.getElementById('setPublicHistoryEnabled').checked,
                 showInitialsOnQueue: document.getElementById('setShowInitialsOnQueue').checked,
                 requestShowSingers: document.getElementById('setRequestShowSingers').checked,
@@ -2678,6 +2700,7 @@
             document.getElementById('vTipLabel').value = currentActiveVenueData.tipLabel || 'Tip the Host';
             loadVenueTipNote();
             loadPlayerLink();
+            loadThemeNightEditor();
             document.getElementById('deleteVenueBtn').classList.remove('hidden');
             document.getElementById('settingsModal').classList.remove('hidden');
         }
@@ -2695,6 +2718,7 @@
             document.getElementById('vTipLabel').value = "Tip the Host";
             loadVenueTipNote();
             loadPlayerLink();
+            loadThemeNightEditor();
             document.getElementById('deleteVenueBtn').classList.add('hidden');
             document.getElementById('settingsModal').classList.remove('hidden');
         }
@@ -2731,6 +2755,57 @@
                     : '';
                 document.getElementById('disablePlayerBtn').classList.toggle('hidden', !data.browserPlayer);
             } catch (e) { /* link status is cosmetic; ignore failures */ }
+        }
+
+        // Theme Night Suggestions editor (per venue): the list
+        // lives in the venue's theme-night.json on the server.
+        // The textarea shows and edits it as JSON; saving POSTs
+        // the parsed object, and the server sanitizes and writes
+        // the file. Hidden for a venue that does not exist yet.
+        async function loadThemeNightEditor() {
+            const section = document.getElementById('themeNightSection');
+            const venueId = document.getElementById('vEditId').value;
+            const msg = document.getElementById('themeNightMsg');
+            msg.classList.add('hidden');
+            if (!venueId) { section.classList.add('hidden'); return; }
+            section.classList.remove('hidden');
+            const area = document.getElementById('vThemeNightJson');
+            area.value = '';
+            try {
+                const res = await adminFetch(`/api/admin/venues/${encodeURIComponent(venueId)}/theme-night`);
+                if (!res.ok) return;
+                const data = await res.json();
+                area.value = JSON.stringify({ artists: data.artists || [], songs: data.songs || [] }, null, 2);
+            } catch (e) { /* editor is best-effort; the file can be edited on the server instead */ }
+        }
+
+        async function saveThemeNightList() {
+            const venueId = document.getElementById('vEditId').value;
+            if (!venueId) return;
+            const msg = document.getElementById('themeNightMsg');
+            let parsed;
+            try {
+                parsed = JSON.parse(document.getElementById('vThemeNightJson').value || '{}');
+            } catch (e) {
+                msg.innerText = 'That is not valid JSON. Fix it and save again.';
+                msg.className = 'text-sm font-semibold mt-2 text-red-600';
+                return;
+            }
+            const res = await adminFetch(`/api/admin/venues/${encodeURIComponent(venueId)}/theme-night`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(parsed)
+            });
+            if (!res.ok) {
+                const err = await res.json().catch(() => ({}));
+                msg.innerText = 'Failed to save: ' + (err.error || 'Unknown error');
+                msg.className = 'text-sm font-semibold mt-2 text-red-600';
+                return;
+            }
+            const data = await res.json();
+            document.getElementById('vThemeNightJson').value = JSON.stringify({ artists: data.artists || [], songs: data.songs || [] }, null, 2);
+            msg.innerText = 'Theme night list saved.';
+            msg.className = 'text-sm font-semibold mt-2 text-green-600';
         }
         async function disableBrowserPlayer() {
             const venueId = document.getElementById('vEditId').value;
