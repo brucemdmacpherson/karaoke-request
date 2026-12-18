@@ -55,8 +55,15 @@
             🎤 View Queue
         </a>
 
-        <button id="myHistoryBtn" onclick="openMyHistory()" class="block w-full py-3 mb-6 text-center bg-white border border-gray-200 rounded-2xl font-bold text-lg shadow-sm text-gray-700 transition hover:bg-gray-50">
+        <button id="myHistoryBtn" onclick="openMyHistory()" class="block w-full py-3 mb-3 text-center bg-white border border-gray-200 rounded-2xl font-bold text-lg shadow-sm text-gray-700 transition hover:bg-gray-50">
             🎵 My Song History
+        </button>
+
+        <!-- THEME NIGHT SUGGESTIONS: starts hidden; the settings
+             hook below shows it only while the host has Theme
+             Night Suggestions turned on in Settings (default on). -->
+        <button id="themeNightBtn" onclick="openThemeNight()" class="hidden block w-full py-3 mb-6 text-center text-white rounded-2xl font-bold text-lg shadow-md theme-bg transition hover:opacity-90">
+            🎉 Theme Night Suggestions
         </button>
 
         <div id="pollContainer" class="hidden bg-white p-5 rounded-2xl shadow-sm border border-gray-200 mb-6">
@@ -118,6 +125,20 @@
             <div id="myHistoryList" class="space-y-2"></div>
             <div class="sticky bottom-0 bg-white pt-3 pb-4 -mx-6 sm:-mx-8 px-6 sm:px-8 border-t border-gray-200 rounded-b-2xl z-10">
                 <button onclick="closeMyHistory()" class="w-full py-2.5 bg-gray-200 text-gray-800 rounded-lg font-semibold">Close</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- THEME NIGHT SUGGESTIONS MODAL: 100 library songs for the
+         current theme night, from /api/theme-suggestions. Tap a
+         song and it opens the normal request dialog for it. -->
+    <div id="themeNightModal" class="fixed inset-0 bg-black bg-opacity-60 hidden flex items-center justify-center p-4 z-40">
+        <div class="bg-white rounded-2xl shadow-2xl px-6 sm:px-8 pt-6 sm:pt-8 pb-0 w-full max-w-md max-h-[85vh] overflow-y-auto">
+            <h2 class="text-xl font-bold mb-1 text-gray-800">🎉 Theme Night Suggestions</h2>
+            <p class="text-sm text-gray-500 mb-4">Picks for this month's theme night. Tap a song to request it.</p>
+            <div id="themeNightList" class="space-y-2"></div>
+            <div class="sticky bottom-0 bg-white pt-3 pb-4 -mx-6 sm:-mx-8 px-6 sm:px-8 border-t border-gray-200 rounded-b-2xl z-10">
+                <button onclick="closeThemeNight()" class="w-full py-2.5 bg-gray-200 text-gray-800 rounded-lg font-semibold">Close</button>
             </div>
         </div>
     </div>
@@ -202,6 +223,11 @@
                 // My Song History button: owner on + host on.
                 const footer = s.footer || {};
                 document.getElementById('myHistoryBtn').classList.toggle('hidden', footer.showHistory === false || !s.historyButtonEnabled);
+                // Theme Night Suggestions button: host setting,
+                // default on. The button starts hidden in the
+                // markup, so it only ever appears once settings
+                // confirm the feature is on.
+                document.getElementById('themeNightBtn').classList.toggle('hidden', s.themeNightSuggestionsEnabled === false);
                 // Request dialog fields. Name and initials always
                 // show and are always required (Bruce, Dec 7,
                 // 2026): there is no venue option to hide the
@@ -439,6 +465,50 @@
             document.getElementById('reqFromHistory').value = trackId ? '1' : '';
             // Pre-set the pitch to what they used last time.
             if (pitch) document.getElementById('reqPitch').value = pitch;
+        }
+
+        // --- THEME NIGHT SUGGESTIONS ---
+        // The list comes from /api/theme-suggestions (up to 100
+        // library songs by the theme artists). Tapping one closes
+        // this modal and opens the normal request dialog for it,
+        // so a theme pick goes through the exact same request
+        // flow (name + initials required) as a search pick.
+        async function openThemeNight() {
+            const list = document.getElementById('themeNightList');
+            document.getElementById('themeNightModal').classList.remove('hidden');
+            list.innerHTML = '<div class="p-4 text-center text-gray-400 text-sm">Loading suggestions...</div>';
+            try {
+                const out = await KaraokeApi.publicApi(`/api/theme-suggestions${venueParam ? '?venueId=' + encodeURIComponent(venueParam) : ''}`);
+                const data = out.data || {};
+                if (data.enabled === false) {
+                    // The host turned the feature off while this
+                    // page was open: close up and hide the button.
+                    closeThemeNight();
+                    document.getElementById('themeNightBtn').classList.add('hidden');
+                    return;
+                }
+                const items = data.items || [];
+                if (!items.length) {
+                    list.innerHTML = '<div class="p-4 text-center text-gray-500 text-sm">No theme night songs in the library yet. Try the search above!</div>';
+                    return;
+                }
+                list.innerHTML = items.map(s => `
+                    <div class="p-3 bg-gray-50 border border-gray-200 rounded-xl flex justify-between items-center gap-2 cursor-pointer hover:bg-gray-100 transition" data-artist="${escapeHTML(s.artist)}" data-title="${escapeHTML(s.title)}" data-trackid="${escapeHTML(s.trackId || '')}" onclick="pickThemeSong(this.dataset.artist, this.dataset.title, this.dataset.trackid)">
+                        <div class="flex-1 min-w-0">
+                            <div class="font-bold text-gray-800 truncate">${escapeHTML(s.title)}</div>
+                            <div class="text-sm text-gray-500 truncate">${escapeHTML(s.artist)}</div>
+                        </div>
+                        <span class="text-2xl font-bold theme-text opacity-80 pl-2">+</span>
+                    </div>
+                `).join('');
+            } catch (e) {
+                list.innerHTML = '<div class="p-4 text-center text-red-500 text-sm">Could not load suggestions. Try again.</div>';
+            }
+        }
+        function closeThemeNight() { document.getElementById('themeNightModal').classList.add('hidden'); }
+        function pickThemeSong(artist, title, trackId) {
+            closeThemeNight();
+            openModal(artist, title, trackId);
         }
 
         // v3.7: trackId is set when the song came from a player

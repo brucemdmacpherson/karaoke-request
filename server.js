@@ -349,6 +349,7 @@ const DEFAULT_SETTINGS = {
     tipUrl: '',
     tipLabel: 'Tip the Host',
     historyButtonEnabled: true,
+    themeNightSuggestionsEnabled: true,
     showInitialsOnQueue: false,
     requestShowSingers: true,
     requestShowPitch: true
@@ -1645,6 +1646,111 @@ function searchLibrary(rawQuery) {
     if (terms.length === 0) return { terms, matches: songs };
     const matches = songs.filter(s => terms.every(term => s.nt.includes(term) || s.na.includes(term)));
     return { terms, matches };
+}
+
+// --- THEME NIGHT SUGGESTIONS ---
+// The singer page's Theme Night Suggestions button lists songs
+// for the venue's current theme night (Dec 29, 2026: Boy Bands
+// vs Girl Groups, Bruce's pick). WHICH songs appear is not in
+// the code: it comes from the venue's own editable file,
+// players/<venueId>/theme-night.json, sitting with the venue's
+// other per-venue files (player-state.json, library-backup
+// .json). Next month the host swaps that file's contents for
+// the next theme and the same button works, no code change.
+// File shape (both keys optional):
+//   {
+//     "artists": ["NSYNC", "Spice Girls"],
+//     "songs": [{ "artist": "TLC", "title": "No Scrubs" }]
+//   }
+// "artists" matches every library song by those artists (the
+// folded name equals a listed artist, or starts with one
+// followed by a space, so a "... feat." suffix still counts);
+// "songs" names individual songs. Either way a suggestion must
+// EXIST in the library: the list is derived from the same data
+// singer search reads (the shared songbook when one is set,
+// else the venue's derived player catalog, the same precedence
+// as GET /api/songs), capped at 100 songs. A venue with no
+// theme file (or an empty one) simply has no suggestions. The
+// host edits the file from the dashboard (Modify Venue) or by
+// hand, and turns the whole feature off in Settings
+// (themeNightSuggestionsEnabled, default on): the singer page
+// then shows no button and the endpoint answers empty.
+function themeNightFile(venueId) { return path.join(playersRoot, String(venueId), 'theme-night.json'); }
+function sanitizeThemeNight(raw) {
+    const clean = { artists: [], songs: [] };
+    if (!raw || typeof raw !== 'object') return clean;
+    if (Array.isArray(raw.artists)) {
+        const seen = new Set();
+        for (const a of raw.artists) {
+            if (typeof a !== 'string') continue;
+            const name = a.trim().slice(0, 120);
+            if (!name || seen.has(name.toLowerCase())) continue;
+            seen.add(name.toLowerCase());
+            clean.artists.push(name);
+            if (clean.artists.length >= 200) break;
+        }
+    }
+    if (Array.isArray(raw.songs)) {
+        for (const s of raw.songs) {
+            if (!s || typeof s !== 'object') continue;
+            const artist = typeof s.artist === 'string' ? s.artist.trim().slice(0, 120) : '';
+            const title = typeof s.title === 'string' ? s.title.trim().slice(0, 120) : '';
+            if (!artist || !title) continue;
+            clean.songs.push({ artist, title });
+            if (clean.songs.length >= 500) break;
+        }
+    }
+    return clean;
+}
+function loadThemeNight(venueId) {
+    // Lenient on purpose: a missing file is the normal "no theme
+    // set" state, and a hand-edited file with a typo must empty
+    // the list, never break the singer page.
+    try {
+        const file = themeNightFile(venueId);
+        if (!fs.existsSync(file)) return { artists: [], songs: [] };
+        return sanitizeThemeNight(JSON.parse(fs.readFileSync(file, 'utf8')));
+    } catch (e) {
+        console.error(`Could not read theme night file for venue ${venueId} (treated as empty):`, e.message);
+        return { artists: [], songs: [] };
+    }
+}
+function saveThemeNight(venueId, theme) {
+    const file = themeNightFile(venueId);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    saveJson(file, theme);
+}
+function themeNightSuggestions(venue) {
+    if (!venue) return { total: 0, items: [] };
+    const theme = loadThemeNight(venue.id);
+    if (theme.artists.length === 0 && theme.songs.length === 0) return { total: 0, items: [] };
+    const artistFolds = new Set(theme.artists.map(a => normalizeText(a)));
+    const songKeys = new Set(theme.songs.map(s => normalizeText(s.artist) + '\n' + normalizeText(s.title)));
+    const isThemeSong = (foldedArtist, foldedTitle) => {
+        if (songKeys.has(foldedArtist + '\n' + foldedTitle)) return true;
+        if (!foldedArtist) return false;
+        if (artistFolds.has(foldedArtist)) return true;
+        for (const f of artistFolds) {
+            if (f && foldedArtist.startsWith(f + ' ')) return true;
+        }
+        return false;
+    };
+    if (songs.length > 0) {
+        const matches = songs.filter(s => isThemeSong(s.na, s.nt));
+        return {
+            total: matches.length,
+            items: matches.slice(0, 100).map(s => ({ artist: s.artist, title: s.title }))
+        };
+    }
+    const catalogRows = derivedPlayerCatalog(venue);
+    if (catalogRows && catalogRows.length > 0) {
+        const matches = catalogRows.filter(c => isThemeSong(normalizeText(c.artist), normalizeText(c.title)));
+        return {
+            total: matches.length,
+            items: matches.slice(0, 100).map(c => ({ artist: c.artist, title: c.title, trackId: c.trackId || '' }))
+        };
+    }
+    return { total: 0, items: [] };
 }
 
 // --- UPLOAD CONFIGURATIONS ---
@@ -3938,6 +4044,26 @@ app.post('/api/admin/venues/:id/show-prompt', requireAdmin, (req, res) => {
     res.json({ success: true, ...showModeView(state) });
 });
 
+// Theme Night Suggestions list for one venue: the editable
+// per-venue file players/<venueId>/theme-night.json (see the
+// THEME NIGHT SUGGESTIONS block above). GET reports the file's
+// current contents (empty lists when no file exists yet); POST
+// replaces them with the sanitized body and writes the file.
+// The dashboard's Modify Venue dialog edits it as JSON text;
+// the file can equally be edited by hand on the server.
+app.get('/api/admin/venues/:id/theme-night', requireAdmin, (req, res) => {
+    const found = ownPlayerVenue(req, res);
+    if (!found) return;
+    res.json({ success: true, ...loadThemeNight(found.venue.id) });
+});
+app.post('/api/admin/venues/:id/theme-night', requireAdmin, (req, res) => {
+    const found = ownPlayerVenue(req, res);
+    if (!found) return;
+    const theme = sanitizeThemeNight(req.body || {});
+    saveThemeNight(found.venue.id, theme);
+    res.json({ success: true, ...theme });
+});
+
 // v3.9.17: cached parsed library backup per venue, keyed by
 // file mtime, so the dashboard track picker can search the full
 // library without re-reading and re-parsing a large JSON file on
@@ -5397,7 +5523,7 @@ app.post('/api/admin/settings', requireAdmin, (req, res) => {
     // and is always required, so there is no venue option left to
     // write. A legacy requestShowInitials value in a stored
     // settings object is simply never read any more.
-    const boolKeys = ['tipEnabled', 'historyButtonEnabled', 'showInitialsOnQueue', 'requestShowSingers', 'requestShowPitch'];
+    const boolKeys = ['tipEnabled', 'historyButtonEnabled', 'themeNightSuggestionsEnabled', 'showInitialsOnQueue', 'requestShowSingers', 'requestShowPitch'];
     boolKeys.forEach(k => {
         if (typeof body[k] === 'boolean') h.state.settings[k] = body[k];
     });
@@ -5657,6 +5783,23 @@ app.get('/api/songs', publicLimiter, (req, res) => {
         items: matches.slice(0, 100).map(s => ({ artist: s.artist, title: s.title })),
         source: 'library'
     });
+});
+
+// Theme Night Suggestions (public): up to 100 library songs
+// picked by the venue's theme-night.json file (see the THEME
+// NIGHT SUGGESTIONS block above).
+// Answers { enabled: false, items: [] } when the host has the
+// feature turned off in Settings, so an already-open singer page
+// closes its list instead of showing stale suggestions.
+app.get('/api/theme-suggestions', publicLimiter, (req, res) => {
+    const resolved = takePublicHost(req, res);
+    if (!resolved) return;
+    const { host, venue } = resolved;
+    if (host.state.settings && host.state.settings.themeNightSuggestionsEnabled === false) {
+        return res.json({ enabled: false, total: 0, items: [] });
+    }
+    const { total, items } = themeNightSuggestions(venue);
+    res.json({ enabled: true, total, items });
 });
 
 // A singer's request goes to the INBOX of the host who owns the
