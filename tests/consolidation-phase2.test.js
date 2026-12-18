@@ -250,7 +250,7 @@ test('apiclient: the pages build on the shared contracts (source pins)', () => {
     const shell = read('public/player/lib/singershell.js');
     assert.ok(shell.includes('KaraokeApi.publicApi'), 'singer shell uses publicApi');
     assert.ok(!shell.includes('await fetch('), 'no raw fetches left in the singer shell');
-    assert.ok(read('public/index.html').includes('KaraokeApi.publicApi'), 'singer page uses publicApi');
+    assert.ok(read('public/venueid.html').includes('KaraokeApi.publicApi'), 'singer page uses publicApi');
     assert.ok(read('public/queue.html').includes('KaraokeApi.publicApi'), 'queue page uses publicApi');
 });
 

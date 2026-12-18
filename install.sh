@@ -60,7 +60,7 @@ require_root() {
 }
 
 check_files() {
-    for f in "server.js" "package.json" "karaoke.service" "public/index.html" "public/admin.html" "public/queue.html" "public/setup.html" "public/player/index.html" "public/vendor/tailwind.js" "public/vendor/qrcode.min.js"; do
+    for f in "server.js" "package.json" "karaoke.service" "public/index.html" "public/venueid.html" "public/admin.html" "public/queue.html" "public/setup.html" "public/player/index.html" "public/vendor/tailwind.js" "public/vendor/qrcode.min.js"; do
         [ -f "$SRC_DIR/$f" ] || die "Missing $SRC_DIR/$f - run this script from the extracted v3.9.16 folder."
     done
 }
@@ -365,6 +365,8 @@ backup_current() {
     [ -f "$APP_DIR/package.json" ] && cp "$APP_DIR/package.json" "$backup_dir/package.json"
     [ -f "$APP_DIR/public/admin.html" ] && cp "$APP_DIR/public/admin.html" "$backup_dir/public/admin.html"
     [ -f "$APP_DIR/public/index.html" ] && cp "$APP_DIR/public/index.html" "$backup_dir/public/index.html"
+    [ -f "$APP_DIR/public/venueid.html" ] && cp "$APP_DIR/public/venueid.html" "$backup_dir/public/venueid.html"
+    [ -d "$APP_DIR/public/assets" ] && cp -r "$APP_DIR/public/assets" "$backup_dir/public/assets"
     [ -f "$APP_DIR/public/queue.html" ] && cp "$APP_DIR/public/queue.html" "$backup_dir/public/queue.html"
     [ -f "$APP_DIR/public/setup.html" ] && cp "$APP_DIR/public/setup.html" "$backup_dir/public/setup.html"
     [ -d "$APP_DIR/public/player" ] && cp -r "$APP_DIR/public/player" "$backup_dir/public/player"
@@ -399,6 +401,9 @@ do_install() {
     cp "$SRC_DIR/server.js" "$APP_DIR/server.js"
     cp "$SRC_DIR/package.json" "$APP_DIR/package.json"
     cp "$SRC_DIR/public/index.html" "$APP_DIR/public/index.html"
+    cp "$SRC_DIR/public/venueid.html" "$APP_DIR/public/venueid.html"
+    rm -rf "$APP_DIR/public/assets"
+    cp -r "$SRC_DIR/public/assets" "$APP_DIR/public/assets"
     cp "$SRC_DIR/public/admin.html" "$APP_DIR/public/admin.html"
     cp "$SRC_DIR/public/queue.html" "$APP_DIR/public/queue.html"
     cp "$SRC_DIR/public/setup.html" "$APP_DIR/public/setup.html"
@@ -478,6 +483,9 @@ do_rollback() {
     [ -f "$BACKUP_ROOT/latest/package.json" ] && cp "$BACKUP_ROOT/latest/package.json" "$APP_DIR/package.json"
     [ -f "$BACKUP_ROOT/latest/public/admin.html" ] && cp "$BACKUP_ROOT/latest/public/admin.html" "$APP_DIR/public/admin.html"
     [ -f "$BACKUP_ROOT/latest/public/index.html" ] && cp "$BACKUP_ROOT/latest/public/index.html" "$APP_DIR/public/index.html"
+    [ -f "$BACKUP_ROOT/latest/public/venueid.html" ] && cp "$BACKUP_ROOT/latest/public/venueid.html" "$APP_DIR/public/venueid.html"
+    [ -d "$BACKUP_ROOT/latest/public/assets" ] && { rm -rf "$APP_DIR/public/assets"; cp -r "$BACKUP_ROOT/latest/public/assets" "$APP_DIR/public/assets"; }
+    [ -d "$BACKUP_ROOT/latest/public/assets" ] || rm -rf "$APP_DIR/public/assets"
     [ -f "$BACKUP_ROOT/latest/public/queue.html" ] && cp "$BACKUP_ROOT/latest/public/queue.html" "$APP_DIR/public/queue.html"
     [ -f "$BACKUP_ROOT/latest/public/setup.html" ] && cp "$BACKUP_ROOT/latest/public/setup.html" "$APP_DIR/public/setup.html"
     [ -d "$BACKUP_ROOT/latest/public/player" ] && { rm -rf "$APP_DIR/public/player"; cp -r "$BACKUP_ROOT/latest/public/player" "$APP_DIR/public/player"; }

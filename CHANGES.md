@@ -1,5 +1,13 @@
 ## Unreleased
 
+# Karaoke Request System v3.9.114 - Changes (2026-12-17)
+
+Change record: `2026-12-17 | Buddy | Muse | Muse Wonder | v3.9.114: the Turn It Up Entertainment business page is the site root; the singer venue entry page moves to /venueid (Dec 17, 2026).`
+
+## NEW in v3.9.114
+
+- **Business homepage at the root; singer entry page at /venueid (Dec 17, 2026).** Bruce's call: the page singers land on should be the business. GET / now serves the Turn It Up Entertainment business page (the same page built as the Muse web artifact: dark mode by default, the logo, and the Karaoke / Weddings / Events / OSU Hillel photo albums), shipped with the app as public/index.html + public/assets; in this hosted copy its singer links point at /venueid instead of the bare domain. The singer page itself (the "Enter Venue ID" screen and the venue-scoped singer page behind it) is unchanged in behaviour and now lives at /venueid (public/venueid.html): its post-entry landings, the queue page's back link, and every newly generated singer link use /venueid. **Printed QR posters keep working:** posters printed before this change encode <origin>/?code=<CODE>, so any root URL still carrying a ?code= or ?venue= parameter answers with a 302 redirect to the same URL under /venueid, parameters preserved; new QR codes from the dashboard and the setup page encode /venueid?code= directly, and the printed poster's "enter the code at" line names the /venueid address. The dashboard, player, queue, setup and admin paths are untouched. Tests: tests/venue-entry-landing.test.js — the root now serves the business page, /venueid serves the entry screen (bare and with a code), root URLs with ?code= / ?venue= redirect to /venueid with the query preserved, and the singer-page path pins across the suite move from public/index.html to public/venueid.html. Live-unverified until Bruce opens turnitupent.us and scans a printed poster.
+
 # Karaoke Request System v3.9.113 - Changes (2026-12-16)
 
 Change record: `2026-12-16 | Release | GitHub Actions | workflow | v3.9.113: Creator v0.8.23: Sync Editor — word drags stop at the border (Dec 15, 2026).`

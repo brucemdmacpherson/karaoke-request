@@ -7,7 +7,14 @@
 // the right venue, but nothing defaults to his venue. The singer
 // page now binds only from the URL and shows the entry screen
 // otherwise, and the venue lookup endpoint also resolves a full
-// venue ID (matchedBy says which matched). These tests boot a
+// venue ID (matchedBy says which matched).
+//
+// Business homepage move (Dec 17, 2026): the root now serves the
+// Turn It Up Entertainment business page, and the singer entry
+// page lives at /venueid (public/venueid.html). New QR codes
+// encode /venueid?code=; printed posters encoding /?code= keep
+// working because a root URL carrying ?code= or ?venue= answers
+// 302 to the same URL under /venueid. These tests boot a
 // throwaway copy of the server (same pattern as
 // rotation-live-queue.test.js) and drive the real HTTP routes,
 // plus static checks on the served page's gate. Run with: npm test
@@ -115,8 +122,16 @@ test('direct links still bind: config by code and by venue id', async () => {
     assert.equal(String(r.data.id), String(venueId), 'the venue route (?venue=) binds the venue');
 });
 
-test('the served root page carries the venue entry screen', async () => {
+test('the served root page is the business homepage, not the entry screen', async () => {
     const res = await fetch(base + '/');
+    assert.equal(res.status, 200);
+    const html = await res.text();
+    assert.ok(html.includes('Turn It Up Entertainment'), 'root serves the business page');
+    assert.ok(!html.includes('id="venueEntry"'), 'root no longer serves the venue entry screen');
+});
+
+test('the served /venueid page carries the venue entry screen', async () => {
+    const res = await fetch(base + '/venueid');
     assert.equal(res.status, 200);
     const html = await res.text();
     assert.ok(html.includes('id="venueEntry"'), 'entry screen container is served');
@@ -125,8 +140,39 @@ test('the served root page carries the venue entry screen', async () => {
     assert.ok(html.includes('id="venueEntryError"'), 'entry screen has an in-page error line');
 });
 
+test('printed-poster root links redirect into the venue flow', async () => {
+    // Posters printed before Dec 17, 2026 encode /?code=<CODE>;
+    // venue links used /?venue=<id>. Both must land on /venueid
+    // with the query string preserved.
+    let res = await fetch(base + `/?code=${encodeURIComponent(venueCode)}`, { redirect: 'manual' });
+    assert.equal(res.status, 302, 'root ?code= redirects');
+    assert.equal(res.headers.get('location'), `/venueid?code=${encodeURIComponent(venueCode)}`);
+    res = await fetch(base + `/?venue=${encodeURIComponent(venueId)}`, { redirect: 'manual' });
+    assert.equal(res.status, 302, 'root ?venue= redirects');
+    assert.equal(res.headers.get('location'), `/venueid?venue=${encodeURIComponent(venueId)}`);
+    res = await fetch(base + `/index.html?code=${encodeURIComponent(venueCode)}`, { redirect: 'manual' });
+    assert.equal(res.status, 302, '/index.html ?code= redirects');
+    assert.equal(res.headers.get('location'), `/venueid?code=${encodeURIComponent(venueCode)}`);
+    // And following the poster link lands on the singer page.
+    res = await fetch(base + `/?code=${encodeURIComponent(venueCode)}`);
+    assert.equal(res.status, 200);
+    const html = await res.text();
+    assert.ok(html.includes('id="venueEntry"'), 'the redirected poster link serves the singer page');
+});
+
+test('new QR codes and singer links point at /venueid', () => {
+    const admin = fs.readFileSync(path.join(ROOT, 'public', 'admin.html'), 'utf8');
+    assert.ok(admin.includes('${base}/venueid?code='), 'dashboard QR encodes /venueid?code=');
+    assert.ok(!admin.includes('${base}/?code='), 'dashboard QR no longer encodes the bare root');
+    const setup = fs.readFileSync(path.join(ROOT, 'public', 'setup.html'), 'utf8');
+    assert.ok(setup.includes("window.location.origin + '/venueid?code='"), 'setup access link uses /venueid?code=');
+    const business = fs.readFileSync(path.join(ROOT, 'public', 'index.html'), 'utf8');
+    assert.ok(business.includes('href="/venueid"'), 'the hosted business page singer links point at /venueid');
+    assert.ok(!business.includes('href="https://turnitupent.us"'), 'no hosted singer link points at the bare domain root');
+});
+
 test('page wiring: the boot gate binds only from the URL', () => {
-    const html = fs.readFileSync(path.join(ROOT, 'public', 'index.html'), 'utf8');
+    const html = fs.readFileSync(path.join(ROOT, 'public', 'venueid.html'), 'utf8');
     assert.ok(
         html.includes('if (!venueParam && !codeParam) { showVenueEntry(false); return; }'),
         'a bare root shows the entry screen and returns before any venue load'
