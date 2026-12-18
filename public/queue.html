@@ -42,7 +42,7 @@
             </div>
         </div>
 
-        <a id="backLink" href="/" class="block w-full py-3.5 text-center bg-white border border-gray-200 rounded-2xl font-bold text-lg shadow-sm text-gray-700 transition hover:bg-gray-50">
+        <a id="backLink" href="/venueid" class="block w-full py-3.5 text-center bg-white border border-gray-200 rounded-2xl font-bold text-lg shadow-sm text-gray-700 transition hover:bg-gray-50">
             ← Back to Song Book
         </a>
 
@@ -153,7 +153,7 @@
             loadHostSettings();
             // Carry the venue back to the song book page.
             if (venueParam) {
-                document.getElementById('backLink').href = '/?venue=' + encodeURIComponent(venueParam);
+                document.getElementById('backLink').href = '/venueid?venue=' + encodeURIComponent(venueParam);
             }
             fetchRotation();
             // The real 15-second poll. This is what the old inline panel

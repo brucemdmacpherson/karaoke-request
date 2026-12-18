@@ -99,7 +99,7 @@ test('player and tester take the redirect URI from /api/config and guard the lin
 // --- tip button -----------------------------------------------------
 
 test('tip button starts hidden with a placeholder href on both singer pages', () => {
-    for (const rel of ['public/index.html', 'public/queue.html']) {
+    for (const rel of ['public/venueid.html', 'public/queue.html']) {
         const html = read(rel);
         const wrap = html.match(/<div id="tipButtonWrap"[^>]*>/);
         assert.ok(wrap && wrap[0].includes('hidden'),
@@ -119,7 +119,7 @@ test('singer pages show the tip button only from the configured tip link', () =>
         'the shared shell gates the tip button on a configured tip link');
     assert.ok(shell.includes("$('tipLink').href = s.tipUrl"),
         'the shared shell sets the tip href from settings, never a default');
-    for (const rel of ['public/index.html', 'public/queue.html']) {
+    for (const rel of ['public/venueid.html', 'public/queue.html']) {
         assert.ok(read(rel).includes('/player/lib/singershell.js'),
             rel + ' loads the shared shell that gates the tip button');
     }

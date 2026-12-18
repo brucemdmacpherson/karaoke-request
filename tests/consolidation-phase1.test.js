@@ -242,7 +242,7 @@ test('the four notice copies are gone; every surface wraps the shared component'
     const app = read('public/player/app.js');
     assert.ok(!app.includes('playerNoticeTimer'), 'player timer copy is gone');
     assert.ok(app.includes('KaraokeNotice.create'), 'player wraps the shared component');
-    for (const page of ['public/index.html', 'public/queue.html']) {
+    for (const page of ['public/venueid.html', 'public/queue.html']) {
         const src = read(page);
         assert.ok(!src.includes('function showToast('), page + ' toast copy is gone');
         assert.ok(src.includes('/player/lib/notice.js'), page + ' loads the shared notice component');
@@ -252,7 +252,7 @@ test('the four notice copies are gone; every surface wraps the shared component'
 // --- The singer/queue shared shell ---
 
 test('singer shell: both pages load it and keep no shell copies', () => {
-    for (const page of ['public/index.html', 'public/queue.html']) {
+    for (const page of ['public/venueid.html', 'public/queue.html']) {
         const src = read(page);
         assert.ok(src.includes('/player/lib/singershell.js'), page + ' loads the shared shell');
         assert.ok(src.includes('id="singerBanners"'), page + ' has the banner placeholder');
@@ -266,7 +266,7 @@ test('singer shell: both pages load it and keep no shell copies', () => {
         assert.ok(!src.includes('function loadHostSettings('), page + ' settings-loader copy is gone');
         assert.ok(!src.includes('suggestForm'), page + ' suggestion form markup and wiring are the shell\'s now');
     }
-    const singer = read('public/index.html');
+    const singer = read('public/venueid.html');
     assert.ok(singer.includes("KaraokeSingerShell.init({"), 'the singer page initialises the shell');
     assert.ok(singer.includes("page: 'singer'"), 'the singer page parameterises the shell as singer');
     const queue = read('public/queue.html');

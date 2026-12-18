@@ -21,7 +21,7 @@ const path = require('node:path');
 
 const ROOT = path.join(__dirname, '..');
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const INDEX_HTML = fs.readFileSync(path.join(ROOT, 'public', 'index.html'), 'utf8');
+const INDEX_HTML = fs.readFileSync(path.join(ROOT, 'public', 'venueid.html'), 'utf8');
 const ADMIN_HTML = fs.readFileSync(path.join(ROOT, 'public', 'admin.html'), 'utf8');
 const SERVER_JS = fs.readFileSync(path.join(ROOT, 'server.js'), 'utf8');
 

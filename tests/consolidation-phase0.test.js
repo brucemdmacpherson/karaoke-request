@@ -25,7 +25,7 @@ test('shared escapeHTML: the dashboard semantics, null-safe', () => {
 });
 
 test('the four karaoke pages load the shared escapeHTML and keep no copy', () => {
-    for (const page of ['public/admin.html', 'public/index.html', 'public/queue.html', 'public/setup.html']) {
+    for (const page of ['public/admin.html', 'public/venueid.html', 'public/queue.html', 'public/setup.html']) {
         const src = read(page);
         assert.ok(src.includes('/player/lib/escapehtml.js'), page + ' loads the shared lib');
         assert.ok(!src.includes('function escapeHTML('), page + ' has no local escapeHTML copy');

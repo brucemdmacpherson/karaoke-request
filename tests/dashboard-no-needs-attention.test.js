@@ -33,7 +33,7 @@ const vm = require('node:vm');
 
 const ROOT = path.join(__dirname, '..');
 const ADMIN_HTML = fs.readFileSync(path.join(ROOT, 'public', 'admin.html'), 'utf8');
-const INDEX_HTML = fs.readFileSync(path.join(ROOT, 'public', 'index.html'), 'utf8');
+const INDEX_HTML = fs.readFileSync(path.join(ROOT, 'public', 'venueid.html'), 'utf8');
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 // --- Static dashboard checks --------------------------------

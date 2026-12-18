@@ -2526,7 +2526,7 @@
 
         // --- VENUE QR CODE (v3.0) ---
         // The QR encodes the singer link with the venue code:
-        // <base>/?code=K7X2. The base defaults to the address this
+        // <base>/venueid?code=K7X2. The base defaults to the address this
         // dashboard was opened on, so no config is needed; the host
         // can override it if singers use a different address.
         let qrVenue = null;
@@ -2555,7 +2555,7 @@
 
         function qrSingerUrl() {
             const base = (document.getElementById('qrBaseUrl').value.trim().replace(/\/$/, '')) || window.location.origin;
-            return `${base}/?code=${encodeURIComponent(qrVenue.code)}`;
+            return `${base}/venueid?code=${encodeURIComponent(qrVenue.code)}`;
         }
 
         // v3.9.12: the venue name in the header is a link to the
@@ -2568,7 +2568,7 @@
             el.innerText = name;
             const c = (code === undefined || code === null) ? '' : String(code).trim();
             if (c) {
-                el.href = window.location.origin + '/?code=' + encodeURIComponent(c);
+                el.href = window.location.origin + '/venueid?code=' + encodeURIComponent(c);
                 el.target = '_blank';
             } else {
                 el.removeAttribute('href');

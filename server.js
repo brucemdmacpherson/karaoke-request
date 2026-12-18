@@ -1180,7 +1180,7 @@ app.use((req, res, next) => {
 // --- FIRST-RUN SETUP: send browsers to the wizard until setup is done ---
 // Only HTML pages redirect; API calls never do. The wizard itself,
 // its status/owner endpoints, and the login endpoint are exempt.
-const SETUP_PAGES = new Set(['/', '/index.html', '/admin', '/admin.html', '/queue', '/queue.html', '/player', '/player/', '/player/index.html', '/player/singer.html']);
+const SETUP_PAGES = new Set(['/', '/index.html', '/venueid', '/venueid.html', '/admin', '/admin.html', '/queue', '/queue.html', '/player', '/player/', '/player/index.html', '/player/singer.html']);
 app.use((req, res, next) => {
     if (isSetupComplete()) return next();
     if (req.method === 'GET' && SETUP_PAGES.has(req.path)) {
@@ -1195,6 +1195,24 @@ app.use('/api', (req, res, next) => {
     if (ownerExists()) return next();
     if (req.path === '/setup-status' || req.path === '/setup/owner') return next();
     return res.status(503).json({ error: 'Setup is not finished yet. Open the setup page in a browser to create the owner account.' });
+});
+
+// --- BUSINESS HOMEPAGE AT THE ROOT (Dec 17, 2026) ---
+// The root of the site is now the Turn It Up Entertainment
+// business page (public/index.html + public/assets). The singer
+// venue entry page lives at /venueid (public/venueid.html).
+// QR posters printed before this change encode
+// <origin>/?code=<CODE>, and venue links used /?venue=<id>:
+// any root URL still carrying a code or venue parameter
+// redirects to the same URL under /venueid, so every printed
+// poster and old link keeps working. New QR codes are generated
+// with /venueid directly (dashboard + setup page).
+app.use((req, res, next) => {
+    if (req.method === 'GET' && (req.path === '/' || req.path === '/index.html') && (req.query.code || req.query.venue)) {
+        const q = req.originalUrl.slice(req.originalUrl.indexOf('?'));
+        return res.redirect(302, '/venueid' + q);
+    }
+    next();
 });
 
 // Uploaded venue logos are user-supplied files. Serve them with
@@ -7219,6 +7237,13 @@ app.get('/healthz', (req, res) => {
 });
 
 app.get('/admin', (req, res) => res.sendFile(path.join(__dirname, 'public', 'admin.html')));
+
+// Singer venue entry page (Dec 17, 2026): the "Enter Venue ID"
+// screen and the venue-scoped singer page behind it. The site
+// root serves the business homepage instead; root URLs with a
+// ?code= or ?venue= parameter redirect here (see the middleware
+// above the static mount).
+app.get('/venueid', (req, res) => res.sendFile(path.join(__dirname, 'public', 'venueid.html')));
 
 // Dedicated singer queue view. The main page links here with a
 // "View Queue" button; this page polls /api/rotation every 15 seconds.

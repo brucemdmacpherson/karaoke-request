@@ -30,7 +30,7 @@ const path = require('node:path');
 
 const ROOT = path.join(__dirname, '..');
 const ADMIN_HTML = fs.readFileSync(path.join(ROOT, 'public', 'admin.html'), 'utf8');
-const INDEX_HTML = fs.readFileSync(path.join(ROOT, 'public', 'index.html'), 'utf8');
+const INDEX_HTML = fs.readFileSync(path.join(ROOT, 'public', 'venueid.html'), 'utf8');
 
 function selectBlock(html, id) {
     const start = html.indexOf('<select id="' + id + '"');

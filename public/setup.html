@@ -402,7 +402,7 @@ function renderAccess() {
     sel.innerHTML = (status.venues || []).map(v => `<option value="${v.id}">${escapeHTML(v.name)}</option>`).join('');
     const v = currentAccessVenue();
     if (!v) { document.getElementById('accessCode').innerText = ''; document.getElementById('accessLink').innerText = 'No venue yet. Go back and create one.'; return; }
-    const url = window.location.origin + '/?code=' + encodeURIComponent(v.code || '');
+    const url = window.location.origin + '/venueid?code=' + encodeURIComponent(v.code || '');
     document.getElementById('accessCode').innerText = v.code || '';
     document.getElementById('accessLink').innerText = url;
     const box = document.getElementById('accessQrBox');
@@ -436,7 +436,7 @@ function printAccessQr() {
     const canvas = accessQrCanvas || document.querySelector('#accessQrBox canvas');
     const img = document.querySelector('#accessQrBox img');
     const dataUrl = canvas ? canvas.toDataURL('image/png') : (img ? img.src : '');
-    if (!window.KaraokeQrPrint.printQr({ name: v.name, code: v.code || '', siteRoot: window.location.origin, dataUrl }, escapeHTML)) {
+    if (!window.KaraokeQrPrint.printQr({ name: v.name, code: v.code || '', siteRoot: window.location.origin + '/venueid', dataUrl }, escapeHTML)) {
         return showError('Popup blocked. Allow popups to print.');
     }
 }

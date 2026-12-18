@@ -181,7 +181,7 @@ test('singer-side history lookup still keys on name + initials, unchanged', asyn
 });
 
 test('page wiring: the singer page always shows initials, refuses without the pair, and never derives', () => {
-    const page = fs.readFileSync(path.join(ROOT, 'public', 'index.html'), 'utf8');
+    const page = fs.readFileSync(path.join(ROOT, 'public', 'venueid.html'), 'utf8');
     assert.ok(!page.includes('requestShowInitials'), 'the singer page no longer reads the removed option');
     assert.ok(!page.includes('deriveInitials'), 'the singer page no longer derives initials from the name');
     assert.ok(page.includes('id="reqInitials" required'), 'the initials input is present and required');
