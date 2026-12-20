@@ -62,23 +62,14 @@
        (cross-checked in tests/ticker-hug.test.js). */
     :root { --ticker-bar-height: calc(var(--ticker-font-size) * var(--ticker-line-height) + 6px); --ticker-font-size: max(24px, 3.4vw); --ticker-line-height: 1.2; --ticker-bottom-inset: 5px; }
     #content { position: relative; z-index: 1; height: calc(100vh - var(--ticker-bar-height) - var(--ticker-bottom-inset)); display: flex; flex-direction: column; }
-    /* Title card fit (Dec 7, 2026): the singer name and the song
-       line are the title card shown before the lyrics. Their base
-       sizes are viewport-relative, which says nothing about the
-       text: a long artist/title wrapped to more lines than the
-       short embedded preview frame has room for and overflowed
-       its container ("Bop To The Top", Dec 6-7, 2026). Both lines
-       now wrap anywhere (a long unbroken word cannot spill
-       sideways) and singer.js shrinks the two font sizes via
-       lib/titlecard.js until the measured card fits the content
-       area. The base sizes, fonts, colours and position here are
-       unchanged, and text that already fits renders exactly as
-       before (the shrink only ever sets a smaller inline size).
-       This page is both surfaces (standalone singer window and
-       the dashboard's embedded preview), so the one fix covers
-       both. */
-    #singerName { font-size: min(9vh, 72px); font-weight: bold; color: #ffd23f; padding: 2vh 10px 0; min-height: 11vh; max-width: 100%; overflow-wrap: break-word; }
-    #songTitle { font-size: min(4vh, 32px); color: #ccc; padding: 0 10px; max-width: 100%; overflow-wrap: break-word; }
+    /* No title card (Dec 20, 2026): this page used to carry a
+       singer name + song line card (#singerName + #songTitle)
+       above the stage, shown whenever a song was staged, paused,
+       stopped, or had no graphics. Bruce's rule is that the card
+       never shows, in any state: the singer name and the song
+       appear on this screen only in the ticker. The elements,
+       their styles, and the fit machinery that shrank them
+       (lib/titlecard.js) are gone. */
     /* Stage surfaces (Dec 7, 2026): the CDG canvas and the
        video element used to be fixed at inset: 0 / height:
        100%, the FULL viewport height, so their bottom strip
@@ -159,17 +150,17 @@
     /* Full-screen lyrics (v3.9.14): while a song is playing and
        there is a visual to show (CDG lyrics, a video, or synced
        LRC lines), the lyrics fill the whole screen and the
-       background and the info text are hidden, so the singer sees
-       only lyrics with the ticker and the overlays on top. When
-       idle (or when a CDG has no graphics), the background and the
-       info text show as before. The class is set by singer.js
-       (updatePlayingClass); the !important wins over the inline
-       display styles applyMedia sets on the background. */
+       background is hidden, so the singer sees only lyrics with
+       the ticker and the overlays on top. When idle (or when a
+       CDG has no graphics), the background shows as before.
+       There is no info text to hide: the title card is gone
+       (Dec 20, 2026, see the note at the stage surfaces). The
+       class is set by singer.js (updatePlayingClass); the
+       !important wins over the inline display styles applyMedia
+       sets on the background. */
     body.playing-visual #bgVideo,
     body.playing-visual #bgImage,
-    body.playing-visual #logoImg,
-    body.playing-visual #singerName,
-    body.playing-visual #songTitle { display: none !important; }
+    body.playing-visual #logoImg { display: none !important; }
     #fsBtn { position: fixed; top: 12px; right: 12px; z-index: 5; background: rgba(20,20,20,0.85); color: #fff; border: 1px solid #666; border-radius: 6px; padding: 8px 14px; font-size: 15px; cursor: pointer; }
     #fsBtn:hover { border-color: #ffd23f; }
     #fsStatus { position: fixed; left: 50%; bottom: calc(var(--ticker-bar-height) + var(--ticker-bottom-inset) + 16px); transform: translateX(-50%); z-index: 5; background: rgba(20,20,20,0.9); color: #ffd23f; border: 1px solid #666; border-radius: 6px; padding: 8px 16px; font-size: 16px; display: none; }
@@ -182,8 +173,8 @@
 <button id="fsBtn" type="button">Full screen</button>
 <div id="fsStatus"></div>
 <div id="content">
-    <div id="singerName"></div>
-    <div id="songTitle"></div>
+    <!-- Dec 20, 2026: no title card elements here (see the CSS
+         note): no singer name / song line above the stage, ever. -->
     <!-- v3.9.52: no waiting placeholder and no separate Coming
          up list: queued singers appear on this screen ONLY in
          the ticker. -->
@@ -197,7 +188,6 @@
 <script src="lib/sync.js"></script>
 <script src="lib/lrc.js"></script>
 <script src="lib/ticker.js"></script>
-<script src="lib/titlecard.js"></script>
 <script src="lib/db.js"></script>
 <script src="lib/overlays.js"></script>
 <script src="singer.js"></script>

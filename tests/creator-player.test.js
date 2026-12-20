@@ -38,9 +38,14 @@ test('titleCard is normalised on the record and survives a LYRX re-import', () =
         'the re-import merge carries the card (the XML has no field for it)');
 });
 
-test('the title card reaches the singer display and wins over artist - title', () => {
+test('the title card data still flows to the singer display, which no longer renders it', () => {
     assert.ok(app.includes('titleCard: track.titleCard || \'\''), 'the load path carries the card into current');
     assert.ok(app.includes('titleCard: c.titleCard || null'), 'the broadcast sends it');
-    assert.ok(singer.includes("msg.titleCard ? msg.titleCard : ((msg.artist ? msg.artist + ' - ' : '') + msg.title)"),
-        'the singer display prefers the custom card, falling back to artist - title');
+    // Dec 20, 2026: the singer display's title card is gone in
+    // every state (Bruce's rule: it never shows), so the display
+    // no longer consumes msg.titleCard at all. The DATA plumbing
+    // above is untouched; only the rendering went away. See
+    // tests/singer-no-title-card.test.js.
+    assert.ok(!singer.includes('msg.titleCard'),
+        'the singer display does not consume the card since Dec 20, 2026');
 });
