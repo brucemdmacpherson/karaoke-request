@@ -54,9 +54,9 @@ test('graphics position at zero sliders moves by exactly the base', () => {
 
 test('player wiring: the effective offset carries the base, the sliders do not', () => {
     assert.ok(appJs.includes('const LYRICS_BASE_OFFSET_MS'), 'app.js names the base constant');
-    assert.ok(appJs.includes('SyncLib.effectiveWithBaseMs(trackSyncOffsetMs(), systemSyncOffsetMs())'),
-        'effectiveSyncOffsetMs goes through the base-inclusive sum');
-    assert.ok(appJs.includes('LYRICS_BASE_OFFSET_MS + trackSyncOffsetMs() + systemSyncOffsetMs()'),
+    assert.ok(appJs.includes('SyncLib.effectiveTotalMs(trackSyncOffsetMs(), systemSyncOffsetMs(), deviceSyncTrimMs())'),
+        'effectiveSyncOffsetMs goes through the base-inclusive sum (base + track + system + device trim since Dec 20, 2026)');
+    assert.ok(appJs.includes('LYRICS_BASE_OFFSET_MS + trackSyncOffsetMs() + systemSyncOffsetMs() + deviceSyncTrimMs()'),
         'the no-lib fallback adds the base too');
     // The sliders still show only their own values: updateSyncUI
     // writes the track and system offsets, never the effective.

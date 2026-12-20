@@ -2,12 +2,25 @@
 // Pure logic, no DOM: works in the browser (window.KaraokeSync)
 // and in Node (require), like lib/cdg.js and lib/lrc.js.
 //
-// Three offsets combine:
+// Four offsets combine:
 //   track offset  - per library track, saved on the track record
 //                   as syncOffsetMs (persisted through the library
 //                   serialize / IndexedDB / server-backup path).
 //   system offset - one player-level setting (systemSyncOffsetMs),
 //                   persisted with the other player settings.
+//   device trim   - one offset per audio OUTPUT DEVICE, keyed by
+//                   the device's label (the name Chrome shows,
+//                   e.g. "Realtek USB2.0 Audio (0bda:402e)"), in
+//                   the deviceSyncTrimsMs player setting, persisted
+//                   with the other player settings exactly like
+//                   the system offset. Only the trim of the
+//                   currently selected output device applies; an
+//                   unlisted device trims by 0. (Dec 20, 2026:
+//                   Bruce's CDG sync test measured the graphics
+//                   running ~90 ms behind the audio in the room
+//                   on the Realtek USB output, a delay the
+//                   device's own reported latency did not cover,
+//                   so the USB device carries a -90 ms trim.)
 //   base offset   - a fixed +200 ms correction baked into the
 //                   render (BASE_OFFSET_MS below), measured on
 //                   Bruce's live setup: with both sliders at 0 the
@@ -16,8 +29,8 @@
 //                   is NOT a slider and never shows on one. The
 //                   System sync slider still starts at / displays
 //                   0; the base sits underneath it.
-// Effective offset = base + system + track. Each slider is
-// -3000..+3000 ms; the base is outside those clamps.
+// Effective offset = base + system + track + device trim. Each
+// slider is -3000..+3000 ms; the base is outside those clamps.
 //
 // Sign convention: a POSITIVE offset means the graphics are
 // rendered LATER relative to the audio. The graphics clock is
@@ -72,6 +85,43 @@
         return BASE_OFFSET_MS + effectiveOffsetMs(trackValue, systemValue);
     }
 
+    // Clean a stored per-device trim map: an object whose keys
+    // are output device labels and whose values are trim
+    // offsets. Anything that is not a plain object reads as an
+    // empty map; blank labels are dropped; every value passes
+    // through the slider clamp, so junk stored by anything else
+    // can never push a trim outside -3000..+3000.
+    function sanitiseDeviceSyncTrims(value) {
+        var out = {};
+        if (!value || typeof value !== 'object' || Array.isArray(value)) return out;
+        for (var label in value) {
+            if (!Object.prototype.hasOwnProperty.call(value, label)) continue;
+            var key = String(label).trim();
+            if (!key) continue;
+            out[key] = clampOffsetMs(value[label]);
+        }
+        return out;
+    }
+
+    // The trim saved for one output device label, or 0 when the
+    // device has no saved trim (the normal case: only a device
+    // Bruce has measured and trimmed appears in the map).
+    function deviceTrimMs(trims, label) {
+        if (!label || typeof label !== 'string') return 0;
+        var map = sanitiseDeviceSyncTrims(trims);
+        var key = label.trim();
+        if (!key || !Object.prototype.hasOwnProperty.call(map, key)) return 0;
+        return map[key];
+    }
+
+    // The full slider-side sum the renderer uses: the baked-in
+    // base plus the track, system, and selected-device offsets.
+    // Each slider value is clamped to its range; the sum is
+    // deliberately NOT clamped (same rule as effectiveOffsetMs).
+    function effectiveTotalMs(trackValue, systemValue, deviceTrimValue) {
+        return BASE_OFFSET_MS + effectiveOffsetMs(trackValue, systemValue) + clampOffsetMs(deviceTrimValue);
+    }
+
     // The position the graphics renderer should use for a given
     // audio position (both in seconds), for an effective offset
     // in milliseconds. Never negative: graphics cannot start
@@ -99,6 +149,9 @@
         trackOffsetMs: trackOffsetMs,
         effectiveOffsetMs: effectiveOffsetMs,
         effectiveWithBaseMs: effectiveWithBaseMs,
+        sanitiseDeviceSyncTrims: sanitiseDeviceSyncTrims,
+        deviceTrimMs: deviceTrimMs,
+        effectiveTotalMs: effectiveTotalMs,
         graphicsPositionSeconds: graphicsPositionSeconds,
         sliderValueForTrack: sliderValueForTrack
     };
