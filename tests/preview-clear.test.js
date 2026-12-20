@@ -2,8 +2,12 @@
 // (v3.9.39): the operator broadcasts an explicit idle state (and
 // the queue message already carried idle:true), and the display
 // must clear the CDG canvas back to the background graphic,
-// clear the singer/song, and stop re-asking for a song. A plain
-// pause (playing:false, no idle flag) must NOT clear the lyrics.
+// clear the singer/song state, and stop re-asking for a song.
+// A plain pause (playing:false, no idle flag) must NOT clear
+// the lyrics. Since Dec 20, 2026 the display has no title card
+// at all (see tests/singer-no-title-card.test.js), so the
+// singerName/songTitle elements are never populated in ANY
+// state; the assertions below pin that they stay empty.
 // Run with: npm test
 'use strict';
 const test = require('node:test');
@@ -115,7 +119,8 @@ test('an idle state after a song clears the CDG canvas and the singer/song', (t)
     const s = loadSinger();
     s.deliver(SONG);
     assert.strictEqual(s.el('cdgCanvas').style.display, 'block');
-    assert.strictEqual(s.el('singerName').textContent, 'Bruce');
+    assert.strictEqual(s.el('singerName').textContent, '', 'no title card: staging a song writes no singer name');
+    assert.strictEqual(s.el('songTitle').textContent, '', 'no title card: staging a song writes no song line');
     assert.strictEqual(s.singer().idle, false);
     s.deliver({ type: 'state', playing: true, position: 1, trackId: 't1' });
     assert.strictEqual(s.el('cdgCanvas').style.display, 'block');
@@ -144,7 +149,7 @@ test('a pause (playing:false, no idle flag) keeps the lyrics up', (t) => {
     s.deliver({ type: 'state', playing: false, position: 12, trackId: 't1' });
     assert.strictEqual(s.singer().idle, false);
     assert.strictEqual(s.el('cdgCanvas').style.display, 'block');
-    assert.strictEqual(s.el('singerName').textContent, 'Bruce');
+    assert.strictEqual(s.el('singerName').textContent, '', 'no title card: a pause writes no singer name either');
 });
 
 test('after going idle, a new song paints again', (t) => {
@@ -155,5 +160,6 @@ test('after going idle, a new song paints again', (t) => {
     s.deliver(Object.assign({}, SONG, { trackId: 't2', title: 'Next Song' }));
     assert.strictEqual(s.singer().idle, false);
     assert.strictEqual(s.el('cdgCanvas').style.display, 'block');
-    assert.strictEqual(s.el('songTitle').textContent, 'Sound Choice - Next Song');
+    assert.strictEqual(s.el('songTitle').textContent, '', 'no title card: the new song writes no song line');
+    assert.strictEqual(s.el('singerName').textContent, '', 'no title card: the new song writes no singer name');
 });

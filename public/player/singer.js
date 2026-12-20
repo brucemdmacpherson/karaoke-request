@@ -1,5 +1,8 @@
 // Singer display window (browser engine, Phase 1). Shows ONLY
-// the lyrics/video, the current singer, and the next singers.
+// the lyrics/video and the ticker: the current singer and the
+// next singers appear in the ticker only, and there is NO title
+// card (no singer name / song line above the stage) in any
+// state (Bruce's rule, restated Dec 20, 2026).
 // It follows the operator window over a BroadcastChannel and
 // decodes the same CDG packets from the same audio clock, so it
 // stays in sync without playing any audio. There is NO server
@@ -29,7 +32,8 @@
     var nextSingers = [];
     // The singer on stage now (v3.9.40): the ticker's "Singing Now
     // is ..." segment reads this, set from the song/state messages
-    // next to the #singerName text and cleared when idle.
+    // and cleared when idle. It is ticker data only: it is never
+    // rendered as a title card (Dec 20, 2026).
     var currentSinger = '';
     var lyrics = null;
     // Per-venue display settings (v3.9.8): the ticker, background,
@@ -79,8 +83,9 @@
     try { embed = new URLSearchParams(location.search).get('embed') === '1'; } catch (e) { embed = false; }
     // Whether the current song has a visual to show (v3.9.14).
     // A CDG with no graphics (cdgEmpty, from the operator, or an
-    // empty/failed fetch) has none, so the song title stays visible
-    // instead of a black canvas.
+    // empty/failed fetch) has none, so the stage stays on the
+    // background instead of a black canvas (there is no title
+    // card to fall back on since Dec 20, 2026).
     var cdgEmpty = false;
     // v3.9.23: how the CDG bytes arrived ('bytes' = in the song
     // message, 'fetch' = blob URL fetch, 'none' = not loaded).
@@ -111,74 +116,13 @@
     function updatePlayingClass() {
         document.body.classList.toggle('playing-visual', !!(playing && hasVisual()));
     }
-    // --- title card fit -------------------------------------------------
-    // The title card is #singerName + #songTitle (see singer.html).
-    // Their base sizes are viewport-relative, so a long
-    // artist/title, custom title card, or singer name wraps to
-    // more lines than the content area (above all the short
-    // embedded preview frame) has room for and overflows it
-    // (Dec 6-7, 2026: "Bop To The Top" in the dashboard preview).
-    // Measure-and-shrink: reset to the base sizes, measure the
-    // rendered card against the content area, and shrink both
-    // lines by the pure ratio from lib/titlecard.js, re-measuring
-    // until it fits (wrapping is not linear in font size, so one
-    // computed step is not trusted on its own). The loop is
-    // bounded (8 passes, TitleCard's pixel floor) and a card that
-    // already fits keeps scale 1: no inline size is set and it
-    // renders exactly as before. Runs on this page only, which is
-    // both surfaces (singer window and embedded preview mirror).
-    function computedFontPx(el) {
-        try {
-            if (!window.getComputedStyle) return 0;
-            var v = parseFloat(window.getComputedStyle(el).fontSize);
-            return (isFinite(v) && v > 0) ? v : 0;
-        } catch (e) { return 0; }
-    }
-    function fitTitleCard() {
-        var TC = window.TitleCard;
-        var nameEl = $('singerName');
-        var titleEl = $('songTitle');
-        var content = $('content');
-        if (!nameEl || !titleEl) return;
-        // Always reset first, even without the lib: a previous
-        // song's shrink must never carry into the next card.
-        nameEl.style.fontSize = '';
-        titleEl.style.fontSize = '';
-        if (!TC || !content) return;
-        if (!nameEl.textContent && !titleEl.textContent) return;
-        for (var iter = 0; iter < 8; iter++) {
-            var availW = content.clientWidth || 0;
-            var availH = content.clientHeight || 0;
-            if (!(availW > 0) || !(availH > 0)) return;
-            // Audio tracks share the content area with the lyrics
-            // box below the card; reserve its rendered height.
-            var lyricsBox = $('lyricsBox');
-            if (lyricsBox && lyricsBox.style.display !== 'none' && lyricsBox.clientHeight > 0) {
-                availH -= lyricsBox.clientHeight;
-            }
-            if (availH <= 0) return;
-            var lineW = Math.min(
-                nameEl.clientWidth || availW,
-                titleEl.clientWidth || availW);
-            var neededW = Math.max(nameEl.scrollWidth || 0, titleEl.scrollWidth || 0);
-            var neededH = (nameEl.clientHeight || 0) + (titleEl.clientHeight || 0);
-            var scale = TC.fitScale(neededW, lineW, neededH, availH);
-            if (scale >= 1) return;
-            var namePx = computedFontPx(nameEl);
-            var titlePx = computedFontPx(titleEl);
-            if (!namePx && !titlePx) return;
-            var changed = false;
-            if (namePx) {
-                var nextName = TC.scaledSize(namePx, scale);
-                if (nextName > 0 && nextName < namePx) { nameEl.style.fontSize = nextName + 'px'; changed = true; }
-            }
-            if (titlePx) {
-                var nextTitle = TC.scaledSize(titlePx, scale);
-                if (nextTitle > 0 && nextTitle < titlePx) { titleEl.style.fontSize = nextTitle + 'px'; changed = true; }
-            }
-            if (!changed) return; // at the floor: as small as it gets
-        }
-    }
+    // --- no title card -------------------------------------------------
+    // Dec 20, 2026: the singer name / song title card that used to
+    // sit above the stage is gone, in every state (Bruce's rule:
+    // it never shows). Nothing in this file writes a singer name
+    // or a song title to the DOM; the name and song appear only
+    // in the ticker text. The fit machinery that shrank the card
+    // (fitTitleCard here, lib/titlecard.js) went with it.
     // --- local clock -----------------------------------------------------
     // BC state messages arrive on operator actions, not continuously,
     // so the singer window keeps its own clock: wall time since the
@@ -511,9 +455,6 @@
         videoEl.style.display = 'none';
         videoEl.pause();
         $('lyricsBox').style.display = 'none';
-        $('singerName').textContent = '';
-        $('songTitle').textContent = '';
-        fitTitleCard(); // clears any shrink the last card needed
         // v3.9.52: idle shows NOTHING but the ticker. The old
         // idle screen listed the next singers separately and,
         // with an empty queue, showed a "Waiting for the next
@@ -629,10 +570,6 @@
     // strip and rebuilds it for the SAME text.
     if (typeof window !== 'undefined' && window.addEventListener) {
         window.addEventListener('resize', function () {
-            // A resize changes the content area the title card
-            // must fit (and the vh-based base sizes), so refit it
-            // even when the ticker bar itself did not move.
-            fitTitleCard();
             var bar = $('tickerBar');
             var w = (bar && bar.clientWidth) || window.innerWidth || 0;
             if (w && lastTickerBarWidth && w !== lastTickerBarWidth) {
@@ -707,9 +644,9 @@
         // v3.9.14: the operator says when the .cdg has no graphics;
         // the fetch below confirms it once the bytes arrive.
         cdgEmpty = !!msg.cdgEmpty;
+        // The singer name feeds the ticker only (Dec 20, 2026):
+        // no title card is written here, or anywhere.
         currentSinger = msg.singer ? msg.singer : '';
-        $('singerName').textContent = currentSinger;
-        $('songTitle').textContent = msg.titleCard ? msg.titleCard : ((msg.artist ? msg.artist + ' - ' : '') + msg.title);
         decoder.reset();
         lastPacket = 0;
         cdgData = null;
@@ -722,8 +659,8 @@
             // The operator broadcasts a blob URL for the .cdg file;
             // same origin, so it fetches directly. When the
             // operator already knows the file has no graphics
-            // (cdgEmpty), the canvas stays hidden and the song
-            // title stays up instead of a black screen.
+            // (cdgEmpty), the canvas stays hidden and the stage
+            // stays on the background instead of a black screen.
             canvas.style.display = cdgEmpty ? 'none' : 'block';
             // v3.9.23: the operator now sends the CDG bytes
             // themselves in the song message (msg.cdgData). Use
@@ -746,7 +683,7 @@
                 // transiently (the iframe asked before the operator
                 // finished writing it, or the first fetch raced a
                 // reload); a retry a moment later usually succeeds,
-                // and the title fallback stays for a genuinely bad
+                // and the background stays up for a genuinely bad
                 // file. Each attempt re-reads the same URL the
                 // operator broadcast for this song.
                 var cdgUrl = msg.cdgUrl;
@@ -757,8 +694,9 @@
                         cdgSource = 'fetch';
                         lastPacket = 0;
                         // No graphics in the file: no visual to show,
-                        // so the song title stays up instead of a black
-                        // canvas (the operator shows the same status).
+                        // so the stage stays on the background instead
+                        // of a black canvas (the operator shows the
+                        // same status).
                         if (window.CdgDecoder.countGraphicsPackets(cdgData) === 0) {
                             cdgEmpty = true;
                             canvas.style.display = 'none';
@@ -787,7 +725,6 @@
             canvas.style.display = 'none';
             loadLyrics(msg.lyricsText);
         }
-        fitTitleCard();
         updateTicker();
         updatePlayingClass();
     }
@@ -819,11 +756,15 @@
         // (the generic handling below just freezes the clock); a
         // Stop ends the song and resets it to 0, so the stage
         // clears: wipe the decoder, blank the canvas, and hide
-        // the stage surfaces, back to the background and the song
-        // title. The song itself stays loaded (kind and track id
-        // are kept), so when the operator presses Play the state
-        // below repaints it from the top. Not showIdle: the song
-        // has not left the stage, it has only been stopped.
+        // the stage surfaces, back to the background. The song
+        // itself stays loaded (kind and track id are kept), so
+        // when the operator presses Play the state below
+        // repaints it from the top. Not showIdle: the song has
+        // not left the stage, it has only been stopped.
+        // Dec 20, 2026: this branch used to return to "the
+        // background and the song title"; there is no title card
+        // anymore, so a stopped stage is background + ticker,
+        // like every other state.
         if (msg.stopped) {
             playing = false;
             lastBcPosition = 0;
@@ -847,14 +788,14 @@
         songPausedAt = playing ? null : Date.now();
         updatePlayingClass();
         if (msg.singer !== undefined) {
+            // Ticker data only, as in showSong (Dec 20, 2026).
             currentSinger = msg.singer ? msg.singer : '';
-            $('singerName').textContent = currentSinger;
-            fitTitleCard();
         }
         if (kind === 'cdg' && cdgData) {
             // v3.9.52: a Play after a Stop repaints the stage the
-            // stop cleared (a CDG with no graphics keeps the title
-            // up instead, as in showSong).
+            // stop cleared (a CDG with no graphics keeps the
+            // canvas hidden and the stage on the background, as
+            // in showSong).
             if (playing) canvas.style.display = cdgEmpty ? 'none' : 'block';
             var target = Math.floor(graphicsPosition(lastBcPosition) * decoder.packetsPerSecond);
             if (target < lastPacket) {
