@@ -1,5 +1,7 @@
 ## Unreleased
 
+- **Creator v0.8.24: package lyric font 21px to 19px (Dec 20, 2026).** Bruce's pick, made after measuring the Party Tyme karaoke videos he likes: their letters run about 78px tall on a 1080p frame, where the Creator's bold 21px Arial on the 288x192 CDG canvas scaled to about 85px, slightly bigger than the reference and wide enough in ALL CAPS that only about 18 to 20 characters fit a row before wrapping or squeezing. The one constant in the shared canvas word rasterizer (creator-service/public/pkgbuild.js, rasterizeWordCanvas) drops to bold 19px Arial, matching Party Tyme's on-screen height; roughly 20 caps characters now fit a row at natural size. That rasterizer is the single lettering source for every package build path (Title Card page, job Step 6, Sync Editor) and for the title card itself, so the one constant is the whole change: the 24-row canvas, the y=13 baseline, layout, wrapping, page scale, colours, and every other behaviour are untouched, and only newly built packages change (existing packages keep their 21px rendering). Nothing else in the repo pinned or derived from the 21px size (the Sync Editor's character guide derives from the renderer's block fallback rasterizer, not the canvas font). Live-unverified until Bruce builds a package and looks at the result.
+
 # Karaoke Request System v3.9.117 - Changes (2026-12-20)
 
 Change record: `2026-12-20 | Buddy | Muse | Muse Spark | v3.9.117: the singer display title card is removed in every state (Dec 20, 2026).`
