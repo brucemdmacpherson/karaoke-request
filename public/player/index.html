@@ -454,6 +454,21 @@
             <div class="output-device-controls">
                 <label>Output device <select id="karaokeOutputDeviceSel"></select></label>
                 <span class="hint" id="karaokeOutputDeviceNote">Karaoke tracks only; filler music keeps its own output.</span>
+                <!-- Device trim (Dec 20, 2026): a per-device sync
+                     offset, saved against the device above by its
+                     label and applied automatically while that
+                     device is selected, for delay the device's
+                     reported latency does not cover (Bruce's CDG
+                     sync test measured ~90 ms of it on the
+                     Realtek USB output). Styled like the other
+                     sync sliders; it names the device it belongs
+                     to and disables when that device is not
+                     connected. -->
+                <div class="sync-controls">
+                    <label>Device trim (<span id="deviceSyncDeviceName">System default</span>) <input type="range" id="deviceSyncSlider" min="-3000" max="3000" step="10" value="0"> <span id="deviceSyncValue" class="value">0 ms</span></label>
+                    <button id="deviceSyncResetBtn" type="button">Reset to 0</button>
+                    <span class="hint">Saved for this output device. Positive = graphics rendered later relative to audio.</span>
+                </div>
                 <!-- Device list unlock (Dec 9, 2026): Chrome only
                      lists the machine's audio output devices for
                      a page allowed to use the microphone, so

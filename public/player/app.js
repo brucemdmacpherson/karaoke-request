@@ -353,6 +353,11 @@ function paintOutputDeviceUI() {
             : 'This browser cannot choose an output device, so karaoke tracks and filler use the system default output.';
     }
     updateDeviceUnlockUI();
+    // The Device trim slider belongs to the selected device:
+    // repaint it whenever the dropdown is (re)painted, so a
+    // device switch or a refreshed list shows that device's
+    // saved trim (updateSyncUI reads the selection fresh).
+    updateSyncUI();
 }
 
 // Route the karaoke context to the saved device (or back to
@@ -1730,8 +1735,9 @@ function currentPosition() {
 // 2026; the lyrics ran 200 ms ahead of the audio on every
 // track with both sliders at 0) + the loaded track's saved
 // syncOffsetMs + the player systemSyncOffsetMs setting + the
-// chosen output device's reported latency (Dec 8, 2026; see
-// effectiveSyncOffsetMs). The
+// selected output device's saved trim (deviceSyncTrimsMs,
+// Dec 20, 2026) + the chosen output device's reported latency
+// (Dec 8, 2026; see effectiveSyncOffsetMs). The
 // base is not a slider and never shows on one: the System sync
 // slider still starts at / displays 0 with the base underneath
 // it. Positive = graphics later, so the graphics position is
@@ -1750,6 +1756,42 @@ function trackSyncOffsetMs() {
 function systemSyncOffsetMs() {
     return clampSyncMs(state.settings ? state.settings.systemSyncOffsetMs : 0);
 }
+// Per-output-device sync trims (Dec 20, 2026): a device can
+// add delay the sync base does not cover AND that the device's
+// own reported latency understates: Bruce's CDG sync test that
+// day measured the graphics running ~90 ms behind the audio in
+// the room through the Realtek USB output, with both sliders
+// at 0. The trim is saved per device, keyed by the device
+// label Chrome shows, in the deviceSyncTrimsMs setting (with
+// the other player settings, exactly like the system offset),
+// and applies only while that device is the selected output,
+// so switching devices re-aims the correction instead of the
+// host re-trimming the system slider per device.
+// The label the trim map keys the system default choice by:
+// the dropdown's own words for it.
+const SYSTEM_DEFAULT_DEVICE_LABEL = 'System default';
+// The label of the output device the karaoke path is set to
+// play through, or null when the saved device is not in the
+// enumerated list (not connected, or the list has not been
+// read yet): its label is then unknown, so no trim can be
+// read or written for it and the trim slider disables.
+function currentOutputDeviceLabel() {
+    const id = savedKaraokeOutputDeviceId();
+    if (!id) return SYSTEM_DEFAULT_DEVICE_LABEL;
+    const found = karaokeDeviceList.find(d => d.deviceId === id);
+    return found ? found.label : null;
+}
+function deviceSyncTrims() {
+    const raw = state.settings ? state.settings.deviceSyncTrimsMs : null;
+    return SyncLib ? SyncLib.sanitiseDeviceSyncTrims(raw)
+        : (raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {});
+}
+function deviceSyncTrimMs() {
+    const label = currentOutputDeviceLabel();
+    if (!label) return 0;
+    return SyncLib ? SyncLib.deviceTrimMs(deviceSyncTrims(), label)
+        : clampSyncMs(deviceSyncTrims()[label]);
+}
 function effectiveSyncOffsetMs() {
     // The baked-in base rides underneath both sliders (see the
     // section header): with track and system at 0 the graphics
@@ -1763,8 +1805,14 @@ function effectiveSyncOffsetMs() {
     // now follows the device, so the sliders stay fine trim on
     // top and keep their ranges; switching devices re-aims the
     // base instead of the host's slider.
-    const sliderPart = SyncLib ? SyncLib.effectiveWithBaseMs(trackSyncOffsetMs(), systemSyncOffsetMs())
-        : LYRICS_BASE_OFFSET_MS + trackSyncOffsetMs() + systemSyncOffsetMs();
+    // Dec 20, 2026: the selected device's saved trim rides in
+    // the same sum (deviceSyncTrimMs): the reported-latency
+    // fold-in above covers only what the device REPORTS, and
+    // Bruce's measured Realtek delay was larger than that, so
+    // the difference is a per-device hand trim that follows
+    // the device like the latency term does.
+    const sliderPart = SyncLib ? SyncLib.effectiveTotalMs(trackSyncOffsetMs(), systemSyncOffsetMs(), deviceSyncTrimMs())
+        : LYRICS_BASE_OFFSET_MS + trackSyncOffsetMs() + systemSyncOffsetMs() + deviceSyncTrimMs();
     return sliderPart + karaokeDeviceLatencyMs;
 }
 function graphicsPositionSeconds(audioPos) {
@@ -1780,6 +1828,18 @@ function updateSyncUI() {
     const tVal = $('trackSyncValue'); if (tVal) tVal.textContent = fmtSyncMs(trackVal);
     const sSlider = $('systemSyncSlider'); if (sSlider) sSlider.value = String(sysVal);
     const sVal = $('systemSyncValue'); if (sVal) sVal.textContent = fmtSyncMs(sysVal);
+    // The Device trim slider shows the SELECTED output
+    // device's saved trim and names that device; when the
+    // selected device's label is unknown (a saved device that
+    // is not connected) there is no key to read or write, so
+    // the slider and its reset disable rather than guess.
+    const devVal = deviceSyncTrimMs();
+    const dSlider = $('deviceSyncSlider'); if (dSlider) dSlider.value = String(devVal);
+    const dVal = $('deviceSyncValue'); if (dVal) dVal.textContent = fmtSyncMs(devVal);
+    const devLabel = currentOutputDeviceLabel();
+    const dName = $('deviceSyncDeviceName'); if (dName) dName.textContent = devLabel || 'the selected device (not connected)';
+    if (dSlider) dSlider.disabled = !devLabel;
+    const dReset = $('deviceSyncResetBtn'); if (dReset) dReset.disabled = !devLabel;
     // No library track on stage (nothing loaded, filler, or a
     // manually picked file): there is no record to save to.
     const hasTrack = !!(state.current && state.current.trackId && state.libraryById.get(state.current.trackId));
@@ -1884,6 +1944,16 @@ async function setSystemSyncOffsetMs(ms) {
     broadcastState();
     if (!state.playing) updateLyricsDisplay();
 }
+async function setDeviceSyncTrimMs(ms) {
+    const label = currentOutputDeviceLabel();
+    if (!label) return;
+    const map = Object.assign({}, deviceSyncTrims());
+    map[label] = clampSyncMs(ms);
+    await saveSetting('deviceSyncTrimsMs', map);
+    updateSyncUI();
+    broadcastState();
+    if (!state.playing) updateLyricsDisplay();
+}
 
 // --- broadcast to the singer window --------------------------------------
 function nextSingers(count) {
@@ -1943,7 +2013,8 @@ function broadcastSong() {
         cdgEmpty: !!c.cdgEmpty,
         syncOffsetMs: effectiveSyncOffsetMs(),
         trackSyncOffsetMs: trackSyncOffsetMs(),
-        systemSyncOffsetMs: systemSyncOffsetMs()
+        systemSyncOffsetMs: systemSyncOffsetMs(),
+        deviceSyncTrimMs: deviceSyncTrimMs()
     });
 }
 
@@ -1988,7 +2059,8 @@ function broadcastState() {
         trackId: c.trackId || (c.item && c.item.trackId ? c.item.trackId : null),
         syncOffsetMs: effectiveSyncOffsetMs(),
         trackSyncOffsetMs: trackSyncOffsetMs(),
-        systemSyncOffsetMs: systemSyncOffsetMs()
+        systemSyncOffsetMs: systemSyncOffsetMs(),
+        deviceSyncTrimMs: deviceSyncTrimMs()
     });
 }
 
@@ -2131,6 +2203,14 @@ const DEFAULT_SETTINGS = {
     // own syncOffsetMs to form the effective graphics offset
     // (lib/sync.js). Positive = graphics rendered later.
     systemSyncOffsetMs: 0,
+    // Per-output-device sync trims (Dec 20, 2026): a map from
+    // output device label (the name Chrome shows) to a trim in
+    // milliseconds, added to the effective graphics offset
+    // while that device is the selected karaoke output
+    // (lib/sync.js). A global setting like the output device
+    // choice itself: the delay belongs to the machine's
+    // hardware, not to a venue. Devices with no entry trim 0.
+    deviceSyncTrimsMs: {},
     // Karaoke output device (Dec 8, 2026): the deviceId of the
     // audio output the KARAOKE track path is routed to, chosen
     // in the player settings; '' is the system default. A
@@ -2154,7 +2234,7 @@ const DEFAULT_SETTINGS = {
 // filler volume, v3.9.28, and the overall karaoke volume),
 // because they are one machine's output levels, like the
 // folder, so the dashboard and the player always share them.
-const GLOBAL_SETTING_KEYS = { spotifyClientId: true, fillerFolderName: true, fillerVolume: true, volume: true, systemSyncOffsetMs: true, karaokeOutputDeviceId: true };
+const GLOBAL_SETTING_KEYS = { spotifyClientId: true, fillerFolderName: true, fillerVolume: true, volume: true, systemSyncOffsetMs: true, karaokeOutputDeviceId: true, deviceSyncTrimsMs: true };
 
 function venueSettingKey(name) {
     if (GLOBAL_SETTING_KEYS[name]) return 'settings:' + name;
@@ -12434,6 +12514,10 @@ function wireUI() {
     if (systemSyncSlider) systemSyncSlider.addEventListener('input', () => { setSystemSyncOffsetMs(Number(systemSyncSlider.value)); });
     const systemSyncResetBtn = $('systemSyncResetBtn');
     if (systemSyncResetBtn) systemSyncResetBtn.addEventListener('click', () => { setSystemSyncOffsetMs(0); });
+    const deviceSyncSlider = $('deviceSyncSlider');
+    if (deviceSyncSlider) deviceSyncSlider.addEventListener('input', () => { setDeviceSyncTrimMs(Number(deviceSyncSlider.value)); });
+    const deviceSyncResetBtn = $('deviceSyncResetBtn');
+    if (deviceSyncResetBtn) deviceSyncResetBtn.addEventListener('click', () => { setDeviceSyncTrimMs(0); });
     $('fileInput').addEventListener('change', async ev => {
         await loadManualFiles(ev.target.files);
         ev.target.value = '';
@@ -13166,7 +13250,7 @@ async function init() {
         loadOverlays, saveOverlays, migrateLogoOverlay, broadcastOverlays,
         resolveVenueId, migrateVenueSettings, updateSingerMirror,
         saveSetting, setFillerStatus, fadeOutFiller, autoMusicOn,
-        sync: { clampSyncMs, trackSyncOffsetMs, systemSyncOffsetMs, effectiveSyncOffsetMs, graphicsPositionSeconds, updateSyncUI, setTrackSyncOffsetMs, setSystemSyncOffsetMs, sanitiseTrack, baseOffsetMs: LYRICS_BASE_OFFSET_MS },
+        sync: { clampSyncMs, trackSyncOffsetMs, systemSyncOffsetMs, deviceSyncTrimMs, currentOutputDeviceLabel, effectiveSyncOffsetMs, graphicsPositionSeconds, updateSyncUI, setTrackSyncOffsetMs, setSystemSyncOffsetMs, setDeviceSyncTrimMs, sanitiseTrack, baseOffsetMs: LYRICS_BASE_OFFSET_MS },
         // Dec 8, 2026: the karaoke output device surface.
         outputDevice: {
             supported: karaokeOutputSupported, setDevice: setKaraokeOutputDevice,
