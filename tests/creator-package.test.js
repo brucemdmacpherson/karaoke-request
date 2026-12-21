@@ -697,6 +697,34 @@ test('renderer metrics: the editor line guide derives from the safe width and th
     assert.ok(spaced.width <= R.SAFE_TEXT_PX, 'and fits');
 });
 
+test('renderer metrics: the guide measured through the real 16px rasterizer is 27 characters', () => {
+    // v0.8.25 (Bruce, Dec 21, 2026): the Sync Editor's guide
+    // must reflect the font packages are actually built
+    // with — bold 16px Arial — not the block fallback's 8px
+    // cells (which understated the real font at every size:
+    // the same measurement at 19px gives 23, at 21px 21).
+    // lineCharLimit(rasterizer) is that measurement. The
+    // rasterizer below reproduces the package builder's
+    // canvas measureText at bold 16px Arial from MEASURED
+    // advances: Liberation Sans Bold's hmtx table (Arial
+    // Bold's metric-compatible twin), read with fontTools
+    // and cross-checked with PIL — average advance over
+    // the renderer's own character sample is 9.67px, and
+    // the builder's rasterizer ceils each character, so
+    // the measured average it sees is 9.98px and
+    // floor(276 / 9.98) = 27.
+    const ADV = { 'A': 11.555, 'B': 11.555, 'C': 11.555, 'D': 11.555, 'E': 10.672, 'F': 9.773, 'G': 12.445, 'H': 11.555, 'I': 4.445, 'J': 8.898, 'K': 11.555, 'L': 9.773, 'M': 13.328, 'N': 11.555, 'O': 12.445, 'P': 10.672, 'Q': 12.445, 'R': 11.555, 'S': 10.672, 'T': 9.773, 'U': 11.555, 'V': 10.672, 'W': 15.102, 'X': 10.672, 'Y': 10.672, 'Z': 9.773, 'a': 8.898, 'b': 9.773, 'c': 8.898, 'd': 9.773, 'e': 8.898, 'f': 5.328, 'g': 9.773, 'h': 9.773, 'i': 4.445, 'j': 4.445, 'k': 8.898, 'l': 4.445, 'm': 14.227, 'n': 9.773, 'o': 9.773, 'p': 9.773, 'q': 9.773, 'r': 6.227, 's': 8.898, 't': 5.328, 'u': 9.773, 'v': 8.898, 'w': 12.445, 'x': 8.898, 'y': 8.898, 'z': 8.000, '0': 8.898, '1': 8.898, '2': 8.898, '3': 8.898, '4': 8.898, '5': 8.898, '6': 8.898, '7': 8.898, '8': 8.898, '9': 8.898 };
+    const arial16 = (word) => ({
+        width: Math.max(1, Math.ceil(String(word || '').split('').reduce((sum, ch) => sum + (ADV[ch] || 9), 0))),
+        rows: []
+    });
+    const avg = R.measureAvgCharPx(arial16);
+    assert.ok(Math.abs(avg - 9.98) < 0.01, 'the measured average character width at bold 16px is 9.98px, got ' + avg);
+    assert.equal(R.lineCharLimit(arial16), 27, 'floor(276 / 9.98) = 27 characters fit the safe width at 16px');
+    assert.equal(R.lineCharLimit(null), R.LINE_CHAR_LIMIT, 'no rasterizer: the fallback figure stands');
+    assert.equal(R.lineCharLimit(() => ({ width: 0, rows: [] })), R.LINE_CHAR_LIMIT, 'a degenerate rasterizer falls back too');
+});
+
 test('package card validation: colours checked, placement clamped', () => {
     const card = validateCard({ bgColour: 'red', textColour: '#ABCDEF', logoX: -50, logoY: 9999, logoWidth: 5000 });
     assert.equal(card.bgColour, '#000000', 'a non-hex colour falls back');

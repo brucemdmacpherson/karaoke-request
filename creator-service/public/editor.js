@@ -142,11 +142,18 @@ function renderLineList() {
     const t = master.currentTime || 0;
     const playing = currentLineAt(t);
     // CDG line-length guide (v0.8.8): the renderer's shared
-    // limit (safe width / measured character width). Only a
-    // line OVER it is flagged, with its overage; the flag is
-    // a guide for splitting, never a block on editing or
+    // limit (safe width / measured character width). Since
+    // v0.8.25 the measurement runs through the package
+    // builder's own canvas rasterizer, so the guide reflects
+    // the shipped lyric font (bold 16px Arial: 27 characters
+    // fit the safe width); with no builder loaded it falls
+    // back to the renderer's built-in figure. Only a line
+    // OVER it is flagged, with its overage; the flag is a
+    // guide for splitting, never a block on editing or
     // saving — the compiled CDG wraps long lines regardless.
-    const lineLimit = (typeof CdgRender !== 'undefined' && CdgRender.LINE_CHAR_LIMIT) || 0;
+    const lineLimit = (typeof CdgRender !== 'undefined' && CdgRender.lineCharLimit)
+        ? CdgRender.lineCharLimit(typeof PkgBuild !== 'undefined' ? PkgBuild.rasterizeWordCanvas : null)
+        : 0;
     session.lines.forEach((line, li) => {
         const timing = E.lineTiming(session, li);
         const row = document.createElement('div');
@@ -222,7 +229,7 @@ function renderLineList() {
             const at = sel.line === li && sel.word > 0 ? sel.word : undefined;
             if (E.splitLine(session, li, at) >= 0) commitEdit();
         });
-        mkBtn('Reset line', 'Reset this line\'s timing to the draft', () => { E.restoreLineFromDraft(session, draft, li); commitEdit(); });
+        mkBtn('Reset line', 'Clear this line\'s timings (the words stay; nothing comes back from the draft)', () => { E.clearLineTimings(session, li); commitEdit(); });
         mkBtn('Delete', 'Delete this line', () => { E.deleteLine(session, li); sel = { line: -1, word: -1 }; commitEdit(); });
         mkBtn('Add above', 'Add a new line above this one', () => { const ni = E.addLineAbove(session, li, '', duration()); sel = { line: ni, word: -1 }; commitEdit(); });
         mkBtn('Add below', 'Add a new line below this one', () => { const ni = E.addLineBelow(session, li, '', duration()); sel = { line: ni, word: -1 }; commitEdit(); });
@@ -604,9 +611,10 @@ $('modeSel').onchange = () => { mode = $('modeSel').value; drawWave(); };
 // center of the block" — moving a word or line meant moving
 // the front edge, then the back edge). A press inside a block
 // that never travels is still a plain click: select + seek.
-// In Lines mode the start edge moves the whole line, the end
-// edge scales the whole line (every word proportionally,
-// down to a per-word floor).
+// In Lines mode either edge RESIZES the line: the words
+// re-fit the new span in equal shares, down to a per-word
+// floor (Bruce, Dec 21, 2026); the body drag is what moves
+// a whole line in that mode.
 let drag = null;
 let pendingMove = null;
 const MOVE_THRESHOLD_PX = 4;
@@ -734,8 +742,8 @@ $('wave').addEventListener('pointermove', (ev) => {
     const t = waveTime(ev);
     const { block, edge } = drag;
     if (mode === 'lines') {
-        if (edge === 'start') E.setLineStart(session, block.line, t);
-        else E.scaleLineEnd(session, block.line, t);
+        if (edge === 'start') E.fitLineStart(session, block.line, t);
+        else E.fitLineEnd(session, block.line, t);
     } else if (edge === 'pip') {
         E.moveCountInPip(session, block.line, block.word, t, duration());
     } else {

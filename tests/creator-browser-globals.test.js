@@ -154,6 +154,53 @@ test('sync editor page: every script loads as a browser script and the editor gl
         'editor.html: new CreatorEditor.EditHistory(100) does not produce a usable history');
 });
 
+test('sync editor page: the character guide measures 27 through the real rasterizer, browser way', () => {
+    // v0.8.25: public/editor.js asks CdgRender.lineCharLimit
+    // for the guide, passing PkgBuild.rasterizeWordCanvas —
+    // the package builder's own canvas lettering at bold
+    // 16px Arial. This drives that exact call the browser
+    // way: the page's real scripts in a vm context, with a
+    // canvas whose measureText returns MEASURED Arial Bold
+    // advances (Liberation Sans Bold's hmtx table, Arial's
+    // metric-compatible twin, read with fontTools and
+    // cross-checked with PIL). The rasterizer ceils each
+    // character, so the measured average over the
+    // renderer's sample is 9.98px and floor(276 / 9.98)
+    // = 27. A font constant change in pkgbuild.js that
+    // moved the real guide would fail here, not just in
+    // the Node-side derivation test.
+    const ADV = { 'A': 11.555, 'B': 11.555, 'C': 11.555, 'D': 11.555, 'E': 10.672, 'F': 9.773, 'G': 12.445, 'H': 11.555, 'I': 4.445, 'J': 8.898, 'K': 11.555, 'L': 9.773, 'M': 13.328, 'N': 11.555, 'O': 12.445, 'P': 10.672, 'Q': 12.445, 'R': 11.555, 'S': 10.672, 'T': 9.773, 'U': 11.555, 'V': 10.672, 'W': 15.102, 'X': 10.672, 'Y': 10.672, 'Z': 9.773, 'a': 8.898, 'b': 9.773, 'c': 8.898, 'd': 9.773, 'e': 8.898, 'f': 5.328, 'g': 9.773, 'h': 9.773, 'i': 4.445, 'j': 4.445, 'k': 8.898, 'l': 4.445, 'm': 14.227, 'n': 9.773, 'o': 9.773, 'p': 9.773, 'q': 9.773, 'r': 6.227, 's': 8.898, 't': 5.328, 'u': 9.773, 'v': 8.898, 'w': 12.445, 'x': 8.898, 'y': 8.898, 'z': 8.000, '0': 8.898, '1': 8.898, '2': 8.898, '3': 8.898, '4': 8.898, '5': 8.898, '6': 8.898, '7': 8.898, '8': 8.898, '9': 8.898 };
+    const sandbox = browserContext();
+    const fakeCanvas = () => ({
+        width: 0, height: 0,
+        getContext: () => ({
+            font: '',
+            measureText: (s) => ({ width: String(s).split('').reduce((sum, ch) => sum + (ADV[ch] || 9), 0) }),
+            fillText: () => {},
+            getImageData: (x, y, w, h) => ({ data: new Uint8ClampedArray(Math.max(0, w * h * 4)) })
+        })
+    });
+    sandbox.document.createElement = (tag) => (tag === 'canvas' ? fakeCanvas() : makeElement());
+    for (const src of pageScripts('editor.html')) {
+        vm.runInContext(fs.readFileSync(servedFile(src), 'utf8'), sandbox, { filename: src });
+    }
+    assert.strictEqual(typeof sandbox.PkgBuild.rasterizeWordCanvas, 'function',
+        'editor.html: PkgBuild.rasterizeWordCanvas missing');
+    assert.strictEqual(sandbox.CdgRender.lineCharLimit(sandbox.PkgBuild.rasterizeWordCanvas), 27,
+        'the exact call public/editor.js makes yields the measured 16px guide of 27 characters');
+    // The model functions the v0.8.25 buttons and lines-mode
+    // drag call must exist on the browser global too (the
+    // v0.8.21 lesson: Node-only coverage is not enough).
+    assert.strictEqual(typeof sandbox.CreatorEditor.fitLineEnd, 'function',
+        'editor.html: CreatorEditor.fitLineEnd missing in the browser branch');
+    assert.strictEqual(typeof sandbox.CreatorEditor.fitLineStart, 'function',
+        'editor.html: CreatorEditor.fitLineStart missing in the browser branch');
+    assert.strictEqual(typeof sandbox.CreatorEditor.clearLineTimings, 'function',
+        'editor.html: CreatorEditor.clearLineTimings missing in the browser branch');
+    assert.strictEqual(sandbox.CreatorEditor.scaleLineEnd, undefined,
+        'editor.html: the proportional scaler the fit replaced is gone');
+});
+
 test('landing page: every script loads as a browser script and the app globals resolve', () => {
     const sandbox = loadPage('index.html');
     assertGlobals(sandbox, 'index.html', [

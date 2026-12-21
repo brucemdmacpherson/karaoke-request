@@ -190,7 +190,8 @@ test('only lines over the CDG character guide are flagged, with the overage', ()
     // the shared value, the overage-only badge, its styling.
     assert.ok(EDITOR_HTML.includes('<script src="cdgrender-lib.js"></script>'), 'the editor page loads the renderer module');
     assert.ok(EDITOR_HTML.indexOf('cdgrender-lib.js') < EDITOR_HTML.indexOf('src="editor.js"'), 'the renderer loads before the editor script that reads it');
-    assert.ok(EDITOR_JS.includes('CdgRender.LINE_CHAR_LIMIT'), 'the page reads the shared limit, never a local copy');
+    assert.ok(EDITOR_JS.includes('CdgRender.lineCharLimit('), 'the page reads the shared limit, never a local copy');
+    assert.ok(EDITOR_JS.includes('PkgBuild.rasterizeWordCanvas'), 'the limit is measured through the package builder\'s rasterizer, so it tracks the shipped lyric font');
     assert.ok(EDITOR_JS.includes("const over = lineLimit ? (line.text || '').length - lineLimit : 0;"), 'the overage is text length minus the limit');
     assert.ok(EDITOR_JS.includes('if (over > 0)'), 'a line at or under the limit gets no flag');
     assert.ok(EDITOR_JS.includes("chars.textContent = over + ' over';"), 'the flag states the overage number');
@@ -239,17 +240,41 @@ test('count-in pips draw and hit-test as slim handles at their start, dragged as
     assert.ok(LIB.includes('function moveCountInPip(session, lineIdx, wordIdx, newStart, durationSec)'), 'the model has moveCountInPip');
 });
 
-test('the lines-mode end edge scales the whole line, not just the last word', () => {
-    // Bruce, Dec 10, 2026: "when shrinking or stretching whole
-    // lines in the editor, it only manipulates the last word
-    // chunk, so you can only shrink it so far." The model half
-    // (proportional remap, per-word floor) is covered in
-    // tests/creator-editor.test.js; this pins the page half:
-    // the end drag drives the scaler, and the old loop that
-    // hunted down the last timed word is gone.
-    assert.ok(LIB.includes('function scaleLineEnd(session, lineIdx, newEndSec)'), 'the scaling helper exists in the model');
+test('the lines-mode edges re-fit the line\'s words into equal shares', () => {
+    // Bruce, Dec 21, 2026: "when I size a line, it needs to
+    // automatically change the borders of the words to
+    // equally fit. Right now, it adjusts the words
+    // inconsistently." The model half (equal-share tiling,
+    // per-word floor) is covered in tests/creator-editor.test.js;
+    // this pins the page half: EITHER lines-mode edge drives
+    // its fit helper (the other edge anchors), the body drag
+    // is what moves a whole line, and the proportional
+    // scaler the fit replaced is gone from both files.
+    assert.ok(LIB.includes('function fitLineEnd(session, lineIdx, newEndSec)'), 'the end-edge fit helper exists in the model');
+    assert.ok(LIB.includes('function fitLineStart(session, lineIdx, newStartSec)'), 'the start-edge fit helper exists in the model');
     assert.ok(LIB.includes('MIN_WORD_SCALE_SEC = 0.15'), 'the per-word shrink floor is 0.15 s of real time, not screen space');
-    assert.ok(EDITOR_JS.includes('else E.scaleLineEnd(session, block.line, t);'), 'the lines-mode end drag calls the scaler');
-    assert.ok(!EDITOR_JS.includes("C.moveWordEdge(session, block.line, wi, 'end', t)"), 'the last-word-only end drag is gone');
-    assert.ok(EDITOR_JS.includes("if (edge === 'start') E.setLineStart(session, block.line, t);"), 'the start edge keeps its rigid whole-line shift');
+    assert.ok(EDITOR_JS.includes('E.fitLineEnd(session, block.line, t);'), 'the lines-mode end drag calls the end fit');
+    assert.ok(EDITOR_JS.includes('E.fitLineStart(session, block.line, t);'), 'the lines-mode start drag calls the start fit');
+    assert.ok(!EDITOR_JS.includes('scaleLineEnd') && !LIB.includes('function scaleLineEnd'), 'the proportional scaler is gone');
+    assert.ok(!EDITOR_JS.includes("C.moveWordEdge(session, block.line, wi, 'end', t)"), 'the last-word-only end drag stays gone');
+});
+
+test('reset line clears timings only; reset all lines clears every line; restore still restores', () => {
+    // Bruce, Dec 21, 2026: Reset line takes the line back
+    // to nothing, NOT back to what the sync produced, and
+    // a Reset All Lines button does the same for the whole
+    // song. The model half (clearLineTimings / clearTimings
+    // clear stamps and keep words) is covered in
+    // tests/creator-editor.test.js; this pins the page
+    // half: the per-line button calls the clear, never the
+    // draft restore; the toolbar button is labelled Reset
+    // All Lines and clears from line 0; and the separate
+    // Restore button keeps the draft-restore path.
+    assert.ok(EDITOR_JS.includes("mkBtn('Reset line'"), 'a per-line Reset line button exists');
+    assert.ok(EDITOR_JS.includes('E.clearLineTimings(session, li); commitEdit();'), 'reset line clears the line\'s timings through the model');
+    assert.ok(!EDITOR_JS.includes('E.restoreLineFromDraft(session, draft, li)'), 'reset line no longer restores the draft');
+    assert.ok(EDITOR_HTML.includes('id="resetAllBtn" class="red">Reset All Lines</button>'), 'the toolbar button is labelled Reset All Lines');
+    assert.ok(EDITOR_JS.includes("E.clearTimings(session, 0); commitEdit();"), 'reset all lines clears from the first line');
+    assert.ok(EDITOR_JS.includes('E.restoreFromDraft(session, draft, 0); commitEdit();'), 'the Restore button still restores the draft');
+    assert.ok(LIB.includes('function restoreLineFromDraft(session, draft, lineIdx)'), 'the model keeps the per-line draft restore behind Restore');
 });
