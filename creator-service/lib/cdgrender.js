@@ -188,6 +188,26 @@
     var AVG_CHAR_PX = measureAvgCharPx();
     var LINE_CHAR_LIMIT = Math.floor(SAFE_TEXT_PX / AVG_CHAR_PX);
 
+    // The same guide measured through a REAL rasterizer
+    // (v0.8.25): LINE_CHAR_LIMIT above is derived from the
+    // block fallback rasterizer's 8px cells, which never
+    // reflected the shipped lyric font at any size. The Sync
+    // Editor passes the package builder's own canvas
+    // rasterizer (PkgBuild.rasterizeWordCanvas, the lettering
+    // every package is actually built with), so the guide
+    // tracks the font constant in pkgbuild.js: at bold 16px
+    // Arial the sample's measured average is 9.98px per
+    // character (Arial Bold advances, cross-checked against
+    // Liberation Sans Bold, its metric-compatible twin), and
+    // floor(276 / 9.98) = 27 characters fit the safe width.
+    // With no rasterizer supplied (or a degenerate one) the
+    // fallback figure stands.
+    function lineCharLimit(rasterizeWord) {
+        if (!rasterizeWord) return LINE_CHAR_LIMIT;
+        var avg = measureAvgCharPx(rasterizeWord);
+        return avg > 0 ? Math.floor(SAFE_TEXT_PX / avg) : LINE_CHAR_LIMIT;
+    }
+
     // Lay a line's words out left to right. Returns the composed
     // 24-row bitmap plus each word's pixel span, so the sweep
     // can follow word timings. The composition is at NATURAL
@@ -738,6 +758,7 @@
         measureAvgCharPx: measureAvgCharPx,
         AVG_CHAR_PX: AVG_CHAR_PX,
         LINE_CHAR_LIMIT: LINE_CHAR_LIMIT,
+        lineCharLimit: lineCharLimit,
         ROWS_PER_PAGE: ROWS_PER_PAGE,
         sessionToRenderLines: sessionToRenderLines,
         defaultRasterizeWord: defaultRasterizeWord,

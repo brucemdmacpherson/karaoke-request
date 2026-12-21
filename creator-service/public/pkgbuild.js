@@ -13,7 +13,7 @@
     const rasterCache = new Map();
     function rasterizeWordCanvas(word) {
         if (rasterCache.has(word)) return rasterCache.get(word);
-        const font = 'bold 19px Arial, Helvetica, sans-serif';
+        const font = 'bold 16px Arial, Helvetica, sans-serif';
         const meas = document.createElement('canvas').getContext('2d');
         meas.font = font;
         const width = Math.max(1, Math.ceil(meas.measureText(String(word || '')).width));

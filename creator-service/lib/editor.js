@@ -374,6 +374,11 @@
         return moved;
     }
 
+    // One line back to nothing (v0.8.25): every word untimed,
+    // the words and text themselves untouched. This is the
+    // per-line Reset line button's whole action — it used to
+    // restore the draft's timings for the line, which is
+    // what the toolbar's Restore button is for.
     function clearLineTimings(session, lineIdx) {
         var line = session && session.lines[lineIdx];
         if (!line) return false;
@@ -382,7 +387,7 @@
     }
 
     // Clear timings from line `fromLine` to the end of the song
-    // (Reset All passes 0; Reset From Current passes the
+    // (Reset All Lines passes 0; Reset From Current passes the
     // selected/current line).
     function clearTimings(session, fromLine) {
         var from = Math.max(0, fromLine | 0);
@@ -477,63 +482,108 @@
         return t;
     }
 
-    // The shrink floor for line scaling, in seconds PER WORD:
-    // a line may not scale down past the point where its
-    // shortest timed word would end up shorter than this, so
-    // every word stays a grabbable chunk when Bruce switches
-    // to Words mode. (The timeline's own floors — blocks draw
-    // at >= 6 px with a 0.05 s span — are screen-space and
+    // The shrink floor for line fitting, in seconds PER
+    // WORD: a fitted line's span may not shrink below one
+    // of these per timed word, so every word's equal share
+    // stays a grabbable chunk when Bruce switches to Words
+    // mode. (The timeline's own floors — blocks draw at
+    // >= 6 px with a 0.05 s span — are screen-space and
     // shrink away as the zoom comes out; this floor is in
     // seconds, so it holds at any zoom.)
     var MIN_WORD_SCALE_SEC = 0.15;
 
-    // Lines mode end-edge drag (Bruce, Dec 10, 2026): "when
-    // shrinking or stretching whole lines in the editor, it
-    // only manipulates the last word chunk, so you can only
-    // shrink it so far." Scale the WHOLE line instead: the
-    // line's start anchors, and every timed word's start/end
-    // is remapped proportionally within the span, so positions
-    // and durations all scale by the one factor — down to the
-    // per-word floor above, where the drag clamps instead of
-    // crushing words below grabbable size. Words with no
-    // timing at all stay untimed. (The start edge keeps its
-    // rigid whole-line shift via setLineStart; only the span
-    // change needed the proportional treatment.) Returns the
-    // applied line end, or null when the line has no timing.
-    function scaleLineEnd(session, lineIdx, newEndSec) {
+    // Stamp a line's timed words across [start, end] in
+    // EQUAL shares (v0.8.25): timed word k of n takes
+    // [start + share*k, start + share*(k+1)], chained, so
+    // each word's end is the next word's start and the last
+    // word ends at `end` — the same equal-share model as
+    // Space pips evenly and the default timings. Untimed
+    // words are NOT stamped: they keep no timing and keep
+    // drawing as placeholders spread through the gaps,
+    // exactly as the editor already draws them. Count-in
+    // lines stamp through stampCountInLine instead, whose
+    // shares are weighted by dash character, the model
+    // every other count-in stamp uses (and stamping is
+    // what gives a count-in line its timing at all).
+    // Returns false when there is nothing to tile.
+    function tileLineWords(session, lineIdx, start, end) {
+        var line = session && session.lines[lineIdx];
+        if (!line || !line.words.length) return false;
+        if (isCountInLine(line.text)) {
+            return stampCountInLine(session, lineIdx, { start: roundCentis(start), end: roundCentis(end) });
+        }
+        var timedCount = 0;
+        line.words.forEach(function (w) {
+            if (w.start !== null && w.start !== undefined) timedCount++;
+        });
+        if (!timedCount) return false;
+        var share = (end - start) / timedCount;
+        var k = 0;
+        line.words.forEach(function (word) {
+            if (word.start === null || word.start === undefined) return;
+            word.start = roundCentis(start + share * k);
+            k++;
+            word.end = roundCentis(start + share * k);
+        });
+        return true;
+    }
+
+    // The tightest span a fit may leave a line: one floor
+    // unit per timed word, so no equal share drops below
+    // grabbable size. Count-in pips are handles, not spans,
+    // and carry no floor (spaceCountInEvenly has none
+    // either); the epsilon just keeps their window open.
+    function minTileSpan(line) {
+        if (isCountInLine(line.text)) return 0.01;
+        var n = 0;
+        line.words.forEach(function (w) {
+            if (w.start !== null && w.start !== undefined) n++;
+        });
+        return n * MIN_WORD_SCALE_SEC;
+    }
+
+    // Lines mode edge drags (v0.8.25, Bruce, Dec 21, 2026):
+    // sizing a line re-fits its words to the new span in
+    // equal shares — "when I size a line, it needs to
+    // automatically change the borders of the words to
+    // equally fit. Right now, it adjusts the words
+    // inconsistently." The proportional remap this replaces
+    // (v0.8.2's scaleLineEnd) preserved each word's relative
+    // width, so an uneven line stayed uneven however it was
+    // sized. Either edge may be the dragged one: fitLineEnd
+    // anchors the line's start and fits to the new end,
+    // fitLineStart anchors the end and fits from the new
+    // start; each clamps its own edge at the per-word
+    // floor. Moving a whole line unchanged is the body
+    // drag's job (moveLineBy), and setLineStart keeps its
+    // rigid shift for the Set start tool. Each returns the
+    // applied edge, or null when the line has no timing.
+    function fitLineEnd(session, lineIdx, newEndSec) {
         var line = session && session.lines[lineIdx];
         if (!line) return null;
         var timing = lineTiming(session, lineIdx);
         if (!timing) return null;
         var target = Number(newEndSec);
         if (!isFinite(target)) return null;
-        var start = timing.start, end = timing.end;
-        var span = end - start;
-        if (span <= 0) return end; // a point line has nothing to scale
-        var timed = line.words.filter(function (w) { return w.start !== null && w.start !== undefined; });
-        var minDur = Infinity;
-        timed.forEach(function (w) {
-            var d = (w.end !== null && w.end !== undefined ? w.end : w.start) - w.start;
-            if (d > 0 && d < minDur) minDur = d;
-        });
-        // The tightest factor the floor allows comes from the
-        // shortest real duration; a line of bare start points
-        // (no durations at all) instead keeps enough total
-        // span for every point to stay a chunk of its own.
-        var minSpan = isFinite(minDur)
-            ? span * (MIN_WORD_SCALE_SEC / minDur)
-            : timed.length * MIN_WORD_SCALE_SEC;
-        var newEnd = Math.max(target, start + minSpan);
-        var factor = (newEnd - start) / span;
-        line.words.forEach(function (word) {
-            if (word.start === null || word.start === undefined) return;
-            word.start = roundCentis(start + (word.start - start) * factor);
-            if (word.end !== null && word.end !== undefined) {
-                word.end = roundCentis(start + (word.end - start) * factor);
-            }
-        });
+        var start = timing.start;
+        var newEnd = Math.max(target, start + minTileSpan(line));
+        if (!tileLineWords(session, lineIdx, start, newEnd)) return null;
         var applied = lineTiming(session, lineIdx);
         return applied ? applied.end : roundCentis(newEnd);
+    }
+
+    function fitLineStart(session, lineIdx, newStartSec) {
+        var line = session && session.lines[lineIdx];
+        if (!line) return null;
+        var timing = lineTiming(session, lineIdx);
+        if (!timing) return null;
+        var target = Number(newStartSec);
+        if (!isFinite(target)) return null;
+        var end = timing.end;
+        var newStart = Math.max(0, Math.min(target, end - minTileSpan(line)));
+        if (!tileLineWords(session, lineIdx, newStart, end)) return null;
+        var applied = lineTiming(session, lineIdx);
+        return applied ? applied.start : roundCentis(newStart);
     }
 
     // The zoom control is a PERCENTAGE of the opening fit
@@ -1019,7 +1069,8 @@
         restoreLineFromDraft: restoreLineFromDraft,
         restoreFromDraft: restoreFromDraft,
         setLineStart: setLineStart,
-        scaleLineEnd: scaleLineEnd,
+        fitLineEnd: fitLineEnd,
+        fitLineStart: fitLineStart,
         MIN_WORD_SCALE_SEC: MIN_WORD_SCALE_SEC,
         zoomPxPerSec: zoomPxPerSec,
         clampZoomMaxPercent: clampZoomMaxPercent,

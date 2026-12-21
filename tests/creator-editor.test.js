@@ -288,6 +288,34 @@ test('editor: line edits split, set start, edit text, add and delete', () => {
     assert.equal(Editor.lineTiming(s, 1), null);
 });
 
+test('editor: reset line clears the line\'s timings only, words and text stay', () => {
+    // Bruce, Dec 21, 2026: Reset line takes the line back
+    // to NOTHING. It no longer restores what the sync
+    // produced — restoring the draft is the toolbar
+    // Restore's job, and restoreFromDraft keeps doing it
+    // (covered by its own test above).
+    const s = timedSession();
+    assert.equal(Editor.clearLineTimings(s, 0), true);
+    assert.equal(Editor.lineTiming(s, 0), null, 'the line has no timing left');
+    assert.deepEqual(s.lines[0].words.map((w) => [w.text, w.start, w.end]),
+        [['FIRST', null, null], ['LINE', null, null], ['HERE', null, null]],
+        'every word is untimed and every word is still there');
+    assert.equal(s.lines[0].text, 'FIRST LINE HERE', 'the line text is untouched');
+    assert.equal(s.lines[2].words[0].start, 5.0, 'other lines keep their timings');
+});
+
+test('editor: reset all lines clears every line\'s timings, words and text stay', () => {
+    const s = timedSession();
+    Editor.clearTimings(s, 0);
+    s.lines.forEach((line, li) => {
+        assert.equal(Editor.lineTiming(s, li), null, 'line ' + li + ' is untimed');
+        line.words.forEach((w) => assert.deepEqual([w.start, w.end], [null, null]));
+    });
+    assert.equal(s.lines[0].text, 'FIRST LINE HERE');
+    assert.equal(s.lines[2].text, 'SECOND LINE');
+    assert.equal(s.lines[0].words.length, 3, 'no words were removed');
+});
+
 test('editor: setLineStart on an untimed line births a span ending at the next line', () => {
     const s = timedSession();
     // Line 1 is the untimed count-in line; line 2 starts at 5.0.
@@ -343,51 +371,92 @@ function evenLineSession() {
     return n;
 }
 
-test('editor: scaleLineEnd stretches every word of the line proportionally', () => {
+test('editor: fitLineEnd re-tiles the line\'s words into equal shares of the new span', () => {
+    // Bruce, Dec 21, 2026: sizing a line must change the
+    // words' borders to EQUALLY fit the new span. The old
+    // proportional scaler kept an uneven line's words uneven
+    // (durations [0.3, 0.25, 0.35] would have stayed in
+    // proportion); the fit replaces them with equal shares.
     const s = timedSession();
     // Line 0 spans 1.0..2.0: words [1.0,1.3] [1.35,1.6] [1.65,2.0].
-    const applied = Editor.scaleLineEnd(s, 0, 3.0); // factor 2
-    assert.equal(applied, 3.0);
+    const applied = Editor.fitLineEnd(s, 0, 4.0);
+    assert.equal(applied, 4.0);
     assert.deepEqual(s.lines[0].words.map((w) => [w.start, w.end]),
-        [[1.0, 1.6], [1.7, 2.2], [2.3, 3.0]],
-        'positions and durations all double around the anchored start');
+        [[1.0, 2.0], [2.0, 3.0], [3.0, 4.0]],
+        'every word takes an equal third of the new span, chained end to start');
     assert.equal(s.lines[2].words[0].start, 5.0, 'other lines are untouched');
 });
 
-test('editor: scaleLineEnd shrinks every word proportionally, not just the last', () => {
+test('editor: fitLineEnd shrinks the line into equal shares too', () => {
     const s = evenLineSession();
-    const applied = Editor.scaleLineEnd(s, 0, 2.6); // factor 0.5
+    const applied = Editor.fitLineEnd(s, 0, 2.6);
     assert.equal(applied, 2.6);
     assert.deepEqual(s.lines[0].words.map((w) => [w.start, w.end]),
         [[2.0, 2.2], [2.2, 2.4], [2.4, 2.6]],
-        'the first words shrink too — the old wiring only moved the last word\'s end');
+        'the whole span re-tiles, not just the last word\'s end');
 });
 
-test('editor: scaleLineEnd clamps the shrink at the per-word floor', () => {
+test('editor: fitLineEnd clamps the shrink at the per-word floor', () => {
     const s = evenLineSession();
-    // Each word is 0.4 s; the floor keeps each at >= 0.15 s,
-    // so the tightest factor is 0.375 and the 1.2 s span can
-    // go no lower than 0.45 s, however far the drag travels.
-    const applied = Editor.scaleLineEnd(s, 0, 2.1);
+    // Three timed words at the 0.15 s floor each: the span
+    // can go no lower than 0.45 s, however far the drag
+    // travels, so every equal share stays grabbable.
+    const applied = Editor.fitLineEnd(s, 0, 2.1);
     assert.equal(applied, 2.45);
     assert.deepEqual(s.lines[0].words.map((w) => [w.start, w.end]),
         [[2.0, 2.15], [2.15, 2.3], [2.3, 2.45]],
-        'every word keeps a grabbable 0.15 s at the floor');
+        'every word keeps an equal 0.15 s share at the floor');
 });
 
-test('editor: scaleLineEnd leaves untimed words untimed and refuses an untimed line', () => {
+test('editor: fitLineEnd leaves untimed words untimed and refuses an untimed line', () => {
     const s = Creator.createWordSession('One two three');
     const n = Editor.normalizeSession(s);
     n.lines[0].words[0].start = 2.0; n.lines[0].words[0].end = 2.4;
     n.lines[0].words[2].start = 2.8; n.lines[0].words[2].end = 3.2;
-    const applied = Editor.scaleLineEnd(n, 0, 4.4); // factor 2 over span 2.0..3.2
+    const applied = Editor.fitLineEnd(n, 0, 4.4);
     assert.equal(applied, 4.4);
     assert.deepEqual(n.lines[0].words.map((w) => [w.start, w.end]),
-        [[2.0, 2.8], [null, null], [3.6, 4.4]],
-        'the timed words scale around the gap; the untimed word stays untimed');
+        [[2.0, 3.2], [null, null], [3.2, 4.4]],
+        'the two timed words split the new span evenly; the untimed word is not stamped');
     const s2 = timedSession();
-    assert.equal(Editor.scaleLineEnd(s2, 1, 9.0), null, 'the untimed count-in line has nothing to scale');
+    assert.equal(Editor.fitLineEnd(s2, 1, 9.0), null, 'the untimed count-in line has nothing to fit');
     assert.equal(s2.lines[1].words[0].start, null);
+});
+
+test('editor: fitLineStart re-tiles from the new start with the end anchored', () => {
+    const s = evenLineSession();
+    // Line spans 2.0..3.2; fitting from 1.0 leaves the end
+    // at 3.2 and shares the 2.2 s span three equal ways.
+    const applied = Editor.fitLineStart(s, 0, 1.0);
+    assert.equal(applied, 1.0);
+    assert.deepEqual(s.lines[0].words.map((w) => [w.start, w.end]),
+        [[1.0, 1.73], [1.73, 2.47], [2.47, 3.2]],
+        'equal shares chained from the new start up to the anchored end');
+    assert.equal(Editor.lineTiming(s, 0).end, 3.2, 'the end never moved');
+});
+
+test('editor: fitLineStart clamps at zero and at the per-word floor', () => {
+    const s = evenLineSession();
+    const applied = Editor.fitLineStart(s, 0, 3.1);
+    assert.equal(applied, 2.75, 'the start can come no closer than 3 x 0.15 s to the end');
+    assert.deepEqual(s.lines[0].words.map((w) => [w.start, w.end]),
+        [[2.75, 2.9], [2.9, 3.05], [3.05, 3.2]]);
+    const s2 = evenLineSession();
+    assert.equal(Editor.fitLineStart(s2, 0, -5), 0, 'the start clamps at zero');
+    assert.equal(Editor.lineTiming(s2, 0).end, 3.2);
+});
+
+test('editor: fitting a count-in line re-stamps its pips across the new span', () => {
+    const s = timedSession();
+    // Time the count-in line unevenly by hand first.
+    s.lines[1].words[0].start = 3.0; s.lines[1].words[0].end = 3.1;
+    s.lines[1].words[1].start = 3.9; s.lines[1].words[1].end = 4.0;
+    s.lines[1].words[2].start = 4.0; s.lines[1].words[2].end = 4.05;
+    const applied = Editor.fitLineEnd(s, 1, 4.5);
+    assert.equal(applied, 4.5);
+    assert.deepEqual(s.lines[1].words.map((w) => [w.start, w.end]),
+        [[3.0, 3.5], [3.5, 4.0], [4.0, 4.5]],
+        'three dashes share the fitted span evenly, chained');
 });
 
 test('editor: zoomPxPerSec maps the slider percent onto the opening fit zoom', () => {
@@ -853,13 +922,13 @@ test('editor: line-mode drags still overlap freely (no word border rule on lines
     assert.equal(norm.lines[1].words[0].start, 2.2);
     assert.ok(norm.lines[1].words[0].start < norm.lines[0].words[1].end,
         'the moved line\'s first word now overlaps the previous line — line drags stay free');
-    // scaleLineEnd stretches line 1 forward over line 2's
+    // fitLineEnd stretches line 1 forward over line 2's
     // territory just as freely.
     const before = norm.lines[0].words.map(w => [w.start, w.end]);
-    Editor.scaleLineEnd(norm, 0, 6.0);
+    Editor.fitLineEnd(norm, 0, 6.0);
     assert.ok(norm.lines[0].words[1].end > norm.lines[1].words[0].start,
-        'the scaled line\'s last word now ends after the next line starts — still allowed');
-    assert.notDeepEqual(norm.lines[0].words.map(w => [w.start, w.end]), before, 'the scale actually moved words');
+        'the fitted line\'s last word now ends after the next line starts — still allowed');
+    assert.notDeepEqual(norm.lines[0].words.map(w => [w.start, w.end]), before, 'the fit actually moved words');
 });
 
 test('editor: moveLineBy shifts every timed word of a line by the same delta', () => {
