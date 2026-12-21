@@ -243,6 +243,112 @@ test('sync editor page: Words mode tiles a stretched-first-word line inside its 
     }
 });
 
+test('sync editor page: grabbing a stretched word\'s edge stamps its tiling group first, browser way', async () => {
+    // v0.8.27 regression, driven through the page's REAL
+    // pointer handlers. v0.8.26 drew WELL, one share wide
+    // (28.8 to 29.46) while its stored end stayed 33.42, so
+    // a first end-edge drag on the real job
+    // (cj-mxwdnzuy-a702ee) clamped the stored end down to
+    // LET's drawn start, collapsed the line's window to
+    // the first share, and the pointer-up commit saved all
+    // seven words crushed into 0.66s. This loads the
+    // editor page with a DOM just real enough for the wave
+    // canvas (the wave element records its listeners, the
+    // api answers with the WELL, session), then dispatches
+    // pointerdown on WELL,'s drawn end edge, a small
+    // pointermove to 29.6, and pointerup — the exact
+    // sequence a drag arrives as.
+    const sandbox = browserContext();
+    sandbox.devicePixelRatio = 1;
+    // A canvas good enough for the package builder's
+    // rasterizer (which renderLineList consults for the
+    // character guide): fixed 10px per character, blank
+    // image data of the requested size.
+    sandbox.document.createElement = (tag) => {
+        if (tag !== 'canvas') return makeElement();
+        return {
+            width: 0, height: 0,
+            getContext: () => ({
+                font: '', measureText: (s) => ({ width: String(s).length * 10 }),
+                fillText: () => {},
+                getImageData: (x, y, w, h) => ({ data: new Uint8ClampedArray(Math.max(0, w * h * 4)) })
+            })
+        };
+    };
+    const waveHandlers = {};
+    const waveEl = {
+        clientWidth: 1120, clientHeight: 80, width: 0, height: 0, style: {},
+        getBoundingClientRect: () => ({ left: 0, top: 0, width: 1120, height: 80 }),
+        getContext: () => makeElement(),
+        setPointerCapture: () => {},
+        addEventListener: (type, fn) => { (waveHandlers[type] = waveHandlers[type] || []).push(fn); },
+        removeEventListener: () => {}
+    };
+    const audioEl = () => ({
+        duration: 0, currentTime: 0, paused: true, src: '', playbackRate: 1, volume: 1,
+        addEventListener: () => {}, removeEventListener: () => {}, play: () => {}, pause: () => {}
+    });
+    const elements = new Map();
+    sandbox.document.getElementById = (id) => {
+        if (!elements.has(id)) {
+            elements.set(id, id === 'wave' ? waveEl
+                : (id === 'instAudio' || id === 'vocAudio') ? audioEl() : makeElement());
+        }
+        return elements.get(id);
+    };
+    // Load every page script except the editor's own, with
+    // the never-settling fetch: nothing can load yet, but
+    // the browser globals exist to build the session with.
+    const srcs = pageScripts('editor.html');
+    for (const src of srcs) {
+        if (src === 'editor.js') continue;
+        vm.runInContext(fs.readFileSync(servedFile(src), 'utf8'), sandbox, { filename: src });
+    }
+    const E = sandbox.CreatorEditor;
+    const raw = sandbox.KaraokeCreator.createWordSession(
+        'HAVE YOU EVER FELT LIKE NOBODY WAS THERE?\n' +
+        'WELL, LET THAT LONELY FEELING WASH AWAY\n' +
+        'MAYBE THERE IS A REASON');
+    const built = E.normalizeSession(raw);
+    built.lines[0].words.forEach((w, i) => { w.start = 20 + i; w.end = 21 + i; });
+    built.lines[1].words[0].start = 28.8; built.lines[1].words[0].end = 33.42;
+    built.lines[2].words[0].start = 35.5; built.lines[2].words[0].end = 36;
+    const timings = JSON.parse(JSON.stringify(built));
+    sandbox.fetch = (url) => {
+        const payload = String(url).includes('/waveform')
+            ? { peaks: [], duration: 224 }
+            : {
+                job: { artist: 'Test', title: 'Grab Stamp', files: {} },
+                draft: null, timings, restoreLabel: 'Restore', hasStems: false, draftSource: 'test'
+            };
+        return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(payload) });
+    };
+    vm.runInContext(fs.readFileSync(servedFile('editor.js'), 'utf8'), sandbox, { filename: 'editor.js' });
+    assert.strictEqual(typeof E.stampTilingGroup, 'function',
+        'editor.html: CreatorEditor.stampTilingGroup missing in the browser branch');
+    for (let i = 0; i < 200; i++) {
+        await new Promise((r) => setImmediate(r));
+        if (vm.runInContext('session !== null && waveDuration > 0', sandbox)) break;
+    }
+    assert.ok(vm.runInContext('session !== null', sandbox), 'the page load() completed against the stub api');
+    // Frame the line on screen: WELL, is drawn 28.8 to
+    // 29.46, so at viewStart 20 and 100px/s its end edge
+    // sits at clientX 946; the drag moves to 960 (29.6s).
+    vm.runInContext('viewStart = 20; pxPerSec = 100;', sandbox);
+    const fire = (type, ev) => { for (const fn of waveHandlers[type] || []) fn(ev); };
+    fire('pointerdown', { clientX: 946, pointerId: 1 });
+    fire('pointermove', { clientX: 960, pointerId: 1 });
+    fire('pointerup', { pointerId: 1 });
+    const words = JSON.parse(vm.runInContext('JSON.stringify(session.lines[1].words)', sandbox));
+    assert.ok(words.every((w) => w.start !== null && w.end !== null),
+        'every word of the line is real after the grab: ' + JSON.stringify(words));
+    assert.deepEqual(words.map((w) => [w.start, w.end]),
+        [[28.8, 29.46], [29.46, 30.12], [30.12, 30.78], [30.78, 31.44], [31.44, 32.1], [32.1, 32.76], [32.76, 33.42]],
+        'the group was stamped at its drawn tiling and the drag moved only the grabbed edge');
+    assert.deepEqual(JSON.parse(vm.runInContext('JSON.stringify(CreatorEditor.lineTiming(session, 1))', sandbox)),
+        { start: 28.8, end: 33.42 }, 'the line keeps its span through the whole drag');
+});
+
 test('landing page: every script loads as a browser script and the app globals resolve', () => {
     const sandbox = loadPage('index.html');
     assertGlobals(sandbox, 'index.html', [
