@@ -653,6 +653,115 @@ test('editor: Words mode gives an untimed run caught between overlapping timed w
     assert.deepEqual(positions[0][1], { start: 11, end: 12 });
 });
 
+test('editor: stampTilingGroup reconciles the WELL, line at grab time, and the drag that wrecked it now behaves', () => {
+    // Regression, Dec 21, 2026 (Bruce, live-checking
+    // v0.8.26): the tiling fix drew WELL, one share wide
+    // (28.8 to 29.46) but its stored end stayed 33.42, so
+    // the first end-edge drag clamped the stored end down
+    // to LET's drawn start, the line's window collapsed to
+    // the first share, and the commit saved all seven words
+    // crushed into 0.66s. The grab-time stamp reconciles
+    // the whole tiling group to what is drawn, first.
+    const s = Creator.createWordSession(
+        'HAVE YOU EVER FELT LIKE NOBODY WAS THERE?\n' +
+        'WELL, LET THAT LONELY FEELING WASH AWAY\n' +
+        'MAYBE THERE IS A REASON');
+    const n = Editor.normalizeSession(s);
+    n.lines[0].words.forEach((w, i) => { w.start = 20 + i; w.end = 21 + i; });
+    n.lines[1].words[0].start = 28.8; n.lines[1].words[0].end = 33.42;
+    n.lines[2].words[0].start = 35.5; n.lines[2].words[0].end = 36;
+    // Before any grab, the stored timings are the raw
+    // extraction shape: only WELL, timed, stretched.
+    assert.equal(Editor.stampTilingGroup(n, 1, 0, 224), 7, 'the whole group stamps');
+    const words = n.lines[1].words;
+    assert.ok(words.every((w) => w.start !== null && w.end !== null), 'every word of the line is now timed');
+    assert.equal(words[0].start, 28.8);
+    assert.equal(words[6].end, 33.42, 'AWAY still ends the line where the line always ended');
+    assert.deepEqual(Editor.lineTiming(n, 1), { start: 28.8, end: 33.42 },
+        'the line span is identical before and after the stamp');
+    for (let i = 1; i < words.length; i++) assert.equal(words[i].start, words[i - 1].end, 'shares chain end to start');
+    const shares = words.map((w) => Math.round((w.end - w.start) * 100));
+    assert.ok(Math.max(...shares) - Math.min(...shares) <= 1,
+        'shares are equal to the centisecond: ' + shares.join(','));
+    // No placeholders remain on the line, so the border
+    // snapshot the page takes after the stamp is empty for
+    // it and the drag runs on real timings alone.
+    assert.equal(Editor.placeholderPositions(n, 224)[1], undefined);
+    // The drag that used to wreck the line: end edge of
+    // WELL, toward 29.6. It clamps at LET's now-real start
+    // (29.46) instead of snapping the stored end down from
+    // 33.42, and the line keeps its span.
+    const end = Creator.moveWordEdge(n, 1, 0, 'end', 29.6, Editor.placeholderPositions(n, 224));
+    assert.equal(end, 29.46);
+    assert.equal(n.lines[1].words[0].end, 29.46);
+    assert.equal(n.lines[1].words[6].end, 33.42);
+    assert.deepEqual(Editor.lineTiming(n, 1), { start: 28.8, end: 33.42 });
+    // A second grab on the reconciled line is a no-op:
+    // drawn and stored now agree everywhere on it.
+    assert.equal(Editor.stampTilingGroup(n, 1, 3, 224), 0);
+});
+
+test('editor: stampTilingGroup stamps the whole group whichever member is grabbed', () => {
+    const s = Creator.createWordSession('WELL, LET THAT LONELY FEELING WASH AWAY\nNEXT LINE HERE');
+    const n = Editor.normalizeSession(s);
+    n.lines[0].words[0].start = 28.8; n.lines[0].words[0].end = 33.42;
+    n.lines[1].words[0].start = 35.5; n.lines[1].words[0].end = 36;
+    // Grabbing a middle follower (FEELING, word 4) stamps
+    // the same seven words to the same tiling.
+    assert.equal(Editor.stampTilingGroup(n, 0, 4, 224), 7);
+    assert.deepEqual(n.lines[0].words.map((w) => [w.start, w.end]),
+        [[28.8, 29.46], [29.46, 30.12], [30.12, 30.78], [30.78, 31.44], [31.44, 32.1], [32.1, 32.76], [32.76, 33.42]]);
+});
+
+test('editor: stampTilingGroup reconciles a tiled middle-gap group', () => {
+    // The v0.8.26 sibling shape: ONE's stored end (12.5)
+    // reaches past THREE's start (12), so ONE and TWO tile
+    // the segment [10, 12] on screen while ONE's stored
+    // span says 10 to 12.5.
+    const s = Creator.createWordSession('ONE TWO THREE');
+    const n = Editor.normalizeSession(s);
+    n.lines[0].words[0].start = 10; n.lines[0].words[0].end = 12.5;
+    n.lines[0].words[2].start = 12; n.lines[0].words[2].end = 13;
+    assert.equal(Editor.stampTilingGroup(n, 0, 0, 30), 2, 'ONE and TWO stamp; THREE was already real');
+    assert.deepEqual(n.lines[0].words.map((w) => [w.start, w.end]), [[10, 11], [11, 12], [12, 13]]);
+    assert.deepEqual(Editor.lineTiming(n, 0), { start: 10, end: 13 }, 'the line span is preserved');
+    // And the group behaves under a drag afterwards: ONE's
+    // end clamps at TWO's real start, not at its old span.
+    const end = Creator.moveWordEdge(n, 0, 0, 'end', 11.4, Editor.placeholderPositions(n, 30));
+    assert.equal(end, 11);
+    assert.equal(n.lines[0].words[2].end, 13);
+});
+
+test('editor: stampTilingGroup writes nothing where drawn and stored already agree', () => {
+    // A fully timed line: no group, no writes, whichever
+    // word is grabbed.
+    const s = Creator.createWordSession('FULLY TIMED LINE HERE');
+    const n = Editor.normalizeSession(s);
+    n.lines[0].words.forEach((w, i) => { w.start = 5 + i * 1.3; w.end = 6 + i * 1.3; });
+    const before = JSON.stringify(n);
+    for (let wi = 0; wi < 4; wi++) assert.equal(Editor.stampTilingGroup(n, 0, wi, 30), 0);
+    assert.equal(JSON.stringify(n), before, 'the session is byte-identical after the grabs');
+    // A timed word whose followers spread across a REAL gap
+    // is drawn at its stored span, so it is not a tiling
+    // group either — and neither is its follower: the
+    // follower keeps the page's single-word stamp, so the
+    // helper leaves it untimed.
+    const s2 = Creator.createWordSession('AAA BBB CCC');
+    const n2 = Editor.normalizeSession(s2);
+    n2.lines[0].words[0].start = 10; n2.lines[0].words[0].end = 11;
+    n2.lines[0].words[2].start = 13; n2.lines[0].words[2].end = 14;
+    assert.equal(Editor.stampTilingGroup(n2, 0, 0, 30), 0);
+    assert.equal(Editor.stampTilingGroup(n2, 0, 1, 30), 0);
+    assert.equal(n2.lines[0].words[1].start, null, 'the gap follower is still untimed after the helper');
+    // Count-in lines are excluded outright: pips have their
+    // own drag path and the helper never touches them.
+    const s3 = Creator.createWordSession('- - - -\nLYRIC LINE HERE');
+    const n3 = Editor.normalizeSession(s3);
+    n3.lines[1].words[0].start = 10; n3.lines[1].words[0].end = 11;
+    assert.equal(Editor.stampTilingGroup(n3, 0, 0, 30), 0);
+    assert.ok(n3.lines[0].words.every((w) => w.start === null), 'the pips stay untimed');
+});
+
 test('editor: displayBlocksForSession spreads a fully untimed session across the song duration', () => {
     const s = Editor.normalizeSession(Creator.createWordSession('One two\nThree four'));
     const blocks = Editor.displayBlocksForSession(s, 'words', 40);

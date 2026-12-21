@@ -659,6 +659,21 @@ $('wave').addEventListener('pointerdown', (ev) => {
     if (hit) {
         sel = { line: hit.block.line, word: hit.block.word };
         if (hit.edge) {
+            // Grabbing a word in an equal-share tiling group
+            // stamps the whole group's drawn spans real first
+            // (v0.8.27): v0.8.26 draws the group tiled, but
+            // the timed word's stored span can be far wider
+            // than its drawn share, and the edge move below
+            // works on the stored span against the followers'
+            // drawn borders — the first move clamped the
+            // stored end down to the first share and
+            // collapsed the line. Lines mode and pip drags
+            // carry no tiling groups and skip this.
+            if (mode === 'words' && hit.edge !== 'pip') {
+                E.stampTilingGroup(session, hit.block.line, hit.block.word, duration());
+                const gw = session.lines[hit.block.line].words[hit.block.word];
+                if (hit.block.placeholder && gw && gw.start !== null) hit.block.placeholder = false;
+            }
             // Grabbing a PLACEHOLDER block's edge makes it
             // real: stamp the word with the placeholder's
             // span first, so the edge move below has a timing
@@ -699,9 +714,20 @@ $('wave').addEventListener('pointermove', (ev) => {
         const t = waveTime(ev);
         if (!pm.active) {
             if (Math.abs(ev.clientX - pm.downX) < MOVE_THRESHOLD_PX) return;
-            // The move takes over. A PLACEHOLDER block is
-            // stamped real first, exactly like an edge grab,
-            // so there is a timing to move.
+            // The move takes over. A word in an equal-share
+            // tiling group stamps its whole group real first
+            // (v0.8.27), exactly like an edge grab: the body
+            // move below clamps against the same borders, and
+            // the group's timed word could otherwise only
+            // move backward, dragging its stored span with it.
+            if (mode === 'words' && pm.block.word >= 0) {
+                E.stampTilingGroup(session, pm.block.line, pm.block.word, duration());
+                const gw = session.lines[pm.block.line].words[pm.block.word];
+                if (pm.block.placeholder && gw && gw.start !== null) pm.block.placeholder = false;
+            }
+            // A PLACEHOLDER block is stamped real first,
+            // exactly like an edge grab, so there is a timing
+            // to move.
             if (pm.block.placeholder && pm.block.word >= 0) {
                 const w = session.lines[pm.block.line].words[pm.block.word];
                 if (w && w.start === null) { w.start = pm.block.start; w.end = pm.block.end; }

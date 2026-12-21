@@ -1085,6 +1085,87 @@
         return positions;
     }
 
+    // --- Grab-time reconciliation (Words mode) ------------------
+    // v0.8.26 draws an equal-share TILING GROUP — a timed word
+    // plus the untimed followers tiled with it (a line's tail,
+    // or a run caught in a closed middle gap) — with the timed
+    // word one share wide, but the word's STORED span can be
+    // far wider: the extraction's stretched first word (job
+    // cj-mxwdnzuy-a702ee line 5: WELL, stored 28.8 to 33.42,
+    // drawn 28.8 to 29.46). The drag machinery works on stored
+    // spans with borders taken from the followers' drawn
+    // positions, so the first edge drag on that word clamped
+    // its stored end straight down to the next follower's
+    // drawn start: the line's window, derived from its only
+    // timed word, collapsed to the first share, every word
+    // crushed into 0.66s, and the pointer-up commit saved the
+    // wreck (Bruce, Dec 21, 2026, live-checking v0.8.26).
+    //
+    // The page calls this when a word is first grabbed in
+    // Words mode (edge grab on pointerdown, body-drag
+    // activation): if the grabbed word belongs to a tiling
+    // group whose drawn blocks disagree with the stored
+    // timings, the WHOLE group's drawn spans are stamped as
+    // the real timings first, and the drag then proceeds
+    // against the reconciled state. It is the editor's
+    // standing rule — grabbing a placeholder makes it real —
+    // extended to the group, so the line's span survives:
+    // after the stamp the group tiles exactly the span the
+    // user saw, every word of it timed. Groups are read off
+    // the display blocks themselves (a non-placeholder block
+    // whose drawn span differs from its word's stored span,
+    // plus the placeholder blocks tiled immediately after
+    // it), so what is stamped can never diverge from what
+    // was drawn. Words already drawn at their stored span —
+    // fully timed lines, and timed words whose followers
+    // spread across a real gap — are not in a tiling group:
+    // a grab there writes nothing, and a follower in a real
+    // gap keeps the page's single-word stamp. Count-in lines
+    // are excluded: their words are pips with their own drag
+    // path (moveCountInPip). Returns how many words were
+    // stamped.
+    function stampTilingGroup(session, lineIdx, wordIdx, durationSec) {
+        var lines = (session && session.lines) || [];
+        var line = lines[lineIdx];
+        if (!line || !line.words || !line.words.length) return 0;
+        if (typeof wordIdx !== 'number' || wordIdx < 0 || wordIdx >= line.words.length) return 0;
+        if (isCountInLine(line.text)) return 0;
+        var win = estimateLineWindows(session, durationSec)[lineIdx];
+        var blocks = displayWordBlocks(session, line, lineIdx, win);
+        function storedEnd(w) { return w.end !== null && w.end !== undefined ? w.end : w.start; }
+        var i = 0;
+        while (i < blocks.length) {
+            var head = blocks[i];
+            if (head.placeholder) { i++; continue; }
+            var j = i + 1;
+            while (j < blocks.length && blocks[j].placeholder) j++;
+            var headWord = line.words[head.word];
+            var differs = !!headWord && headWord.start !== null && headWord.start !== undefined &&
+                (headWord.start !== head.start || storedEnd(headWord) !== head.end);
+            if (j > i + 1 && differs) {
+                var inGroup = wordIdx === head.word;
+                for (var k = i + 1; k < j && !inGroup; k++) {
+                    if (blocks[k].word === wordIdx) inGroup = true;
+                }
+                if (inGroup) {
+                    var stamped = 0;
+                    for (var m = i; m < j; m++) {
+                        var w = line.words[blocks[m].word];
+                        if (!w) continue;
+                        if (w.start !== blocks[m].start || w.end !== blocks[m].end) {
+                            w.start = blocks[m].start;
+                            w.end = blocks[m].end;
+                            stamped++;
+                        }
+                    }
+                    return stamped;
+                }
+            }
+            i = j;
+        }
+        return 0;
+    }
+
     // --- Undo / redo -------------------------------------------------
     // Snapshot history for the editor: commit() after every
     // mutation, undo()/redo() return the session to apply (a
@@ -1173,6 +1254,7 @@
         blocksForSession: blocksForSession,
         displayBlocksForSession: displayBlocksForSession,
         placeholderPositions: placeholderPositions,
+        stampTilingGroup: stampTilingGroup,
         estimateLineWindows: estimateLineWindows,
         EditHistory: EditHistory
     };
