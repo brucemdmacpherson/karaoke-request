@@ -796,11 +796,14 @@
     // page's view of the same timeline: every word of every
     // line is represented. Untimed words get PLACEHOLDER blocks
     // (placeholder: true) distributed across the line's window —
-    // the span between the timed words around them, extended
-    // out to the neighbouring lines' edges — and dragging a
-    // placeholder's edge stamps the real timing (the page
-    // stamps the word from the block, then the normal edge
-    // move applies). Lines mode delegates to blocksForSession
+    // the span between the timed words around them; words
+    // before the first timed word reach back toward the
+    // previous line's end, but words after the first timed
+    // word never leave the line's own span (see
+    // displayWordBlocks) — and dragging a placeholder's edge
+    // stamps the real timing (the page stamps the word from
+    // the block, then the normal edge move applies). Lines
+    // mode delegates to blocksForSession
     // unchanged: a line block already stands for the whole
     // line, timed or not (untimed lines still draw nothing
     // there, as before).
@@ -893,8 +896,44 @@
     // words keep their real blocks; each run of untimed words
     // splits the gap it sits in (before the first timed word:
     // from leadFrom or an estimate back from the first start;
-    // between timed words: the gap between them; after the
-    // last: out to trailTo or an estimate forward).
+    // between timed words: the gap between them).
+    //
+    // Untimed words after the first timed word never leave
+    // the line's own span [spanStart, spanEnd] (v0.8.26). The
+    // extraction can leave a line with only its first word
+    // timed and that word's end stretched across the whole
+    // line (job cj-mxwdnzuy-a702ee, "You Will Be Found",
+    // Dec 21, 2026: WELL, timed 28.8 to 33.42, six followers
+    // untimed); the old trailing spread ran from that word's
+    // end out to the next line's start, drawing the followers
+    // in the gap between the lines — outside the block Lines
+    // mode draws for the same line, which is what Bruce saw
+    // flipping between the modes. So the tail of the line —
+    // the last timed word plus any untimed followers — tiles
+    // the span from that word's start to the span end in
+    // equal shares (the fitLineEnd/fitLineStart model of
+    // v0.8.25): the timed word keeps its real start and is
+    // drawn one share wide, the followers tile the remaining
+    // shares. With no followers the tiling is the identity:
+    // one share is the word's real span.
+    //
+    // The same tiling covers an untimed run caught between
+    // two timed words whose spans already meet or overlap
+    // (the earlier word's end at or past the next word's
+    // start): the gap is not a gap, so the run and the word
+    // before it tile the segment from that word's start to
+    // the next word's start in equal shares, instead of the
+    // run getting no block at all. When even that segment is
+    // inverted (the next word starts at or before this one),
+    // the run draws as zero-width placeholders at the next
+    // word's start — present, inside the line, honestly
+    // degenerate like the data.
+    //
+    // Leading untimed words keep the reach-back above: they
+    // precede the line's own span (the span starts at the
+    // first timed word's start), so there is no room for
+    // them inside it; their window is the reach-back
+    // estimateLineWindows documents.
     function displayWordBlocks(session, line, li, win) {
         var out = [];
         var words = line.words || [];
@@ -919,8 +958,16 @@
             if (win) spread(win.start, win.end, words.map(function (w, wi) { return wi; }));
             return out;
         }
-        // Leading untimed words.
+        function wordEnd(w) { return w.end !== null && w.end !== undefined ? w.end : w.start; }
         var first = timed[0];
+        var last = timed[timed.length - 1];
+        // The line's own span: the window estimateLineWindows
+        // derived from these words (first timed start, last
+        // timed end). win is set for every timed line when
+        // the estimator ran; fall back to the words when a
+        // caller bypassed it.
+        var spanEnd = win && typeof win.end === 'number' ? win.end : wordEnd(words[last]);
+        // Leading untimed words.
         if (first > 0) {
             var leadIdx = [];
             for (var i = 0; i < first; i++) leadIdx.push(i);
@@ -931,30 +978,67 @@
                 : Math.max(0, firstStart - leadIdx.length * avg);
             spread(leadFrom, firstStart, leadIdx);
         }
+        // Trailing followers tile the tail with the last
+        // timed word; precompute the share so the word's own
+        // block below is drawn with it too.
+        var trailIdx = [];
+        for (var t = last + 1; t < words.length; t++) trailIdx.push(t);
+        var tailShare = null;
+        if (trailIdx.length) {
+            var tailEnd = spanEnd;
+            if (!(tailEnd > words[last].start)) {
+                // The last timed word has no usable end (its
+                // end is its start), so the span ends where
+                // the tail begins: estimate the tail at the
+                // line's average timed-word span per word
+                // rather than stacking the followers on the
+                // one instant.
+                tailEnd = words[last].start + (trailIdx.length + 1) * avgTimedWordSpan(words, timed);
+            }
+            tailShare = (tailEnd - words[last].start) / (trailIdx.length + 1);
+        }
         // Timed words and the gaps between them.
         timed.forEach(function (wi, k) {
             var w = words[wi];
-            pushBlock(wi, w.start, w.end !== null && w.end !== undefined ? w.end : w.start, false);
             var nextWi = timed[k + 1];
+            var gapIdx = [];
             if (nextWi !== undefined && nextWi > wi + 1) {
-                var gapIdx = [];
                 for (var g = wi + 1; g < nextWi; g++) gapIdx.push(g);
-                var gapFrom = w.end !== null && w.end !== undefined ? w.end : w.start;
-                spread(gapFrom, words[nextWi].start, gapIdx);
+            }
+            var blockEnd = wordEnd(w);
+            var gapMode = null, gapShare = 0;
+            if (gapIdx.length) {
+                var nextStart = words[nextWi].start;
+                if (blockEnd < nextStart) {
+                    gapMode = 'spread';
+                } else if (nextStart > w.start) {
+                    gapMode = 'tile';
+                    gapShare = (nextStart - w.start) / (gapIdx.length + 1);
+                    blockEnd = w.start + gapShare;
+                } else {
+                    gapMode = 'point';
+                }
+            }
+            if (wi === last && tailShare !== null) blockEnd = w.start + tailShare;
+            pushBlock(wi, w.start, blockEnd, false);
+            if (gapMode === 'spread') {
+                spread(wordEnd(w), words[nextWi].start, gapIdx);
+            } else if (gapMode === 'tile') {
+                gapIdx.forEach(function (g2, gi) {
+                    pushBlock(g2, w.start + gapShare * (gi + 1), w.start + gapShare * (gi + 2), true);
+                });
+            } else if (gapMode === 'point') {
+                gapIdx.forEach(function (g3) {
+                    pushBlock(g3, words[nextWi].start, words[nextWi].start, true);
+                });
             }
         });
-        // Trailing untimed words.
-        var last = timed[timed.length - 1];
-        if (last < words.length - 1) {
-            var trailIdx = [];
-            for (var j = last + 1; j < words.length; j++) trailIdx.push(j);
-            var lastWord = words[last];
-            var trailFrom = lastWord.end !== null && lastWord.end !== undefined ? lastWord.end : lastWord.start;
-            var avg2 = avgTimedWordSpan(words, timed);
-            var trailTo = win && win.trailTo !== null && win.trailTo !== undefined
-                ? win.trailTo
-                : trailFrom + trailIdx.length * avg2;
-            spread(trailFrom, trailTo, trailIdx);
+        // Trailing untimed words: the remaining tail shares.
+        if (tailShare !== null) {
+            var lastStart = words[last].start;
+            trailIdx.forEach(function (g4, gi) {
+                pushBlock(g4, lastStart + tailShare * (gi + 1), lastStart + tailShare * (gi + 2), true);
+            });
         }
         return out;
     }

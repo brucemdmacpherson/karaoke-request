@@ -554,12 +554,20 @@ test('editor: displayBlocksForSession represents every word; untimed words are p
     const blocks = Editor.displayBlocksForSession(n, 'words', 30);
     assert.equal(blocks.length, 9, 'every word of every line has a block');
     const byLine = (li) => blocks.filter((b) => b.line === li);
-    // The timed word keeps its real block; the rest of line 0
-    // are placeholders spread after it, before line 2 starts.
+    // Line 0's tail (the timed word plus its untimed
+    // followers) tiles the line's own span [10, 10.4] in
+    // equal shares (v0.8.26): the timed word keeps its real
+    // start, drawn one share wide, and the followers are
+    // placeholders inside the span — never spread past the
+    // line's end toward the next line.
     assert.equal(byLine(0)[0].placeholder, false);
-    assert.deepEqual([byLine(0)[0].start, byLine(0)[0].end], [10, 10.4]);
+    assert.equal(byLine(0)[0].start, 10);
+    assert.ok(byLine(0).every((b) => b.start >= 10 && b.end <= 10.4),
+        'every line 0 block lies inside the line span');
     assert.ok(byLine(0).slice(1).every((b) => b.placeholder === true));
-    assert.ok(byLine(0)[1].start >= 10.4 && byLine(0)[2].end <= 20);
+    const shares0 = byLine(0).map((b) => Math.round((b.end - b.start) * 100));
+    assert.ok(Math.max(...shares0) - Math.min(...shares0) <= 1,
+        'line 0 shares are equal to the centisecond: ' + shares0.join(','));
     // The wholly untimed line's placeholders fill the gap
     // between the timed lines around it, in order.
     const l1 = byLine(1);
@@ -572,6 +580,77 @@ test('editor: displayBlocksForSession represents every word; untimed words are p
     assert.equal(Editor.blocksForSession(n, 'words').length, 3);
     // Lines mode delegates unchanged.
     assert.deepEqual(Editor.displayBlocksForSession(n, 'lines', 30), Editor.blocksForSession(n, 'lines'));
+});
+
+test('editor: Words mode tiles a stretched-first-word line inside its own block (You Will Be Found shape)', () => {
+    // Regression, Dec 21, 2026 (Bruce, flipping between
+    // Lines and Words on job cj-mxwdnzuy-a702ee): the
+    // extraction left most lines with only the first word
+    // timed and its end stretched across the whole line.
+    // Lines mode drew the line block correctly; Words mode
+    // drew that word as one giant block and spread the
+    // untimed followers past the line's end, into the gap
+    // before the next line — "all messed up and not in the
+    // Lines block".
+    const s = Creator.createWordSession(
+        'HAVE YOU EVER FELT LIKE NOBODY WAS THERE?\n' +
+        'WELL, LET THAT LONELY FEELING WASH AWAY\n' +
+        'MAYBE THERE IS A REASON');
+    const n = Editor.normalizeSession(s);
+    n.lines[0].words.forEach((w, i) => { w.start = 20 + i; w.end = 21 + i; });
+    // The real line 5 timings from the job.
+    n.lines[1].words[0].start = 28.8; n.lines[1].words[0].end = 33.42;
+    n.lines[2].words[0].start = 35.5; n.lines[2].words[0].end = 36;
+    const blocks = Editor.displayBlocksForSession(n, 'words', 224);
+    const line = blocks.filter((b) => b.line === 1);
+    assert.equal(line.length, 7, 'every word of the line has a block');
+    // The Lines-mode block for the same line, for comparison.
+    assert.deepEqual(Editor.lineTiming(n, 1), { start: 28.8, end: 33.42 });
+    assert.ok(line.every((b) => b.start >= 28.8 && b.end <= 33.42),
+        'every word block lies within the Lines block [28.8, 33.42]: ' +
+        line.map((b) => b.text + ' ' + b.start + '-' + b.end).join(' | '));
+    // Equal shares: the timed word keeps its real start and
+    // one share; the followers tile the rest.
+    assert.equal(line[0].placeholder, false);
+    assert.equal(line[0].start, 28.8);
+    assert.ok(line.slice(1).every((b) => b.placeholder === true));
+    const shares = line.map((b) => Math.round((b.end - b.start) * 100));
+    assert.ok(Math.max(...shares) - Math.min(...shares) <= 1,
+        'shares are equal to the centisecond: ' + shares.join(','));
+    // The stored timings are untouched (display-only fix).
+    assert.equal(n.lines[1].words[0].end, 33.42);
+    assert.equal(n.lines[1].words[1].start, null);
+    // placeholderPositions stays exactly consistent with
+    // what is drawn (the word-drag border rule consumes it).
+    const positions = Editor.placeholderPositions(n, 224);
+    for (const b of line) {
+        if (!b.placeholder) continue;
+        assert.deepEqual(positions[1][b.word], { start: b.start, end: b.end },
+            'placeholder position for ' + b.text + ' matches its drawn block');
+    }
+});
+
+test('editor: Words mode gives an untimed run caught between overlapping timed words blocks inside the line', () => {
+    // Sibling case in the same code: ONE's end (12.5) is at
+    // or past THREE's start (12.0), so the old gap spread
+    // had nowhere to go and TWO got no block at all.
+    const s = Creator.createWordSession('ONE TWO THREE');
+    const n = Editor.normalizeSession(s);
+    n.lines[0].words[0].start = 10; n.lines[0].words[0].end = 12.5;
+    n.lines[0].words[2].start = 12; n.lines[0].words[2].end = 13;
+    const blocks = Editor.displayBlocksForSession(n, 'words', 30);
+    assert.equal(blocks.length, 3, 'every word has a block, TWO included');
+    const byWord = (wi) => blocks.find((b) => b.word === wi);
+    // ONE and TWO tile the segment [10, 12] in equal shares;
+    // THREE keeps its real block.
+    assert.deepEqual([byWord(0).start, byWord(0).end], [10, 11]);
+    assert.deepEqual([byWord(1).start, byWord(1).end], [11, 12]);
+    assert.equal(byWord(1).placeholder, true);
+    assert.deepEqual([byWord(2).start, byWord(2).end], [12, 13]);
+    assert.ok(blocks.every((b) => b.start >= 10 && b.end <= 13),
+        'every block lies within the line span [10, 13]');
+    const positions = Editor.placeholderPositions(n, 30);
+    assert.deepEqual(positions[0][1], { start: 11, end: 12 });
 });
 
 test('editor: displayBlocksForSession spreads a fully untimed session across the song duration', () => {

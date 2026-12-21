@@ -201,6 +201,48 @@ test('sync editor page: the character guide measures 27 through the real rasteri
         'editor.html: the proportional scaler the fit replaced is gone');
 });
 
+test('sync editor page: Words mode tiles a stretched-first-word line inside its block, browser way', () => {
+    // v0.8.26 regression, driven the way the page drives
+    // it: the real editor.html scripts in a vm context, the
+    // session built through the browser globals, and
+    // CreatorEditor.displayBlocksForSession — the exact
+    // call public/editor.js renders Words mode from. The
+    // shape is job cj-mxwdnzuy-a702ee's line 5 ("You Will
+    // Be Found", Dec 21, 2026): only WELL, timed, its end
+    // stretched across the whole line (28.8 to 33.42), the
+    // six followers untimed. Before the fix the followers
+    // were drawn past 33.42, in the gap before the next
+    // line at 35.5 — outside the block Lines mode draws.
+    const sandbox = loadPage('editor.html');
+    const E = sandbox.CreatorEditor;
+    assert.strictEqual(typeof E.displayBlocksForSession, 'function',
+        'editor.html: CreatorEditor.displayBlocksForSession missing in the browser branch');
+    assert.strictEqual(typeof E.placeholderPositions, 'function',
+        'editor.html: CreatorEditor.placeholderPositions missing in the browser branch');
+    const s = sandbox.KaraokeCreator.createWordSession(
+        'WELL, LET THAT LONELY FEELING WASH AWAY\nMAYBE THERE IS A REASON');
+    const n = E.normalizeSession(s);
+    n.lines[0].words[0].start = 28.8; n.lines[0].words[0].end = 33.42;
+    n.lines[1].words[0].start = 35.5; n.lines[1].words[0].end = 36;
+    const line = E.displayBlocksForSession(n, 'words', 224).filter((b) => b.line === 0);
+    assert.equal(line.length, 7, 'every word of the line has a block');
+    assert.ok(line.every((b) => b.start >= 28.8 && b.end <= 33.42),
+        'every word block lies within the Lines block [28.8, 33.42]: ' +
+        line.map((b) => b.text + ' ' + b.start + '-' + b.end).join(' | '));
+    assert.equal(line[0].placeholder, false);
+    assert.equal(line[0].start, 28.8, 'the timed word keeps its real start');
+    assert.ok(line.slice(1).every((b) => b.placeholder === true));
+    const shares = line.map((b) => Math.round((b.end - b.start) * 100));
+    assert.ok(Math.max(...shares) - Math.min(...shares) <= 1,
+        'shares are equal to the centisecond: ' + shares.join(','));
+    const positions = E.placeholderPositions(n, 224);
+    for (const b of line) {
+        if (!b.placeholder) continue;
+        assert.deepEqual(positions[0][b.word], { start: b.start, end: b.end },
+            'placeholder position for ' + b.text + ' matches its drawn block');
+    }
+});
+
 test('landing page: every script loads as a browser script and the app globals resolve', () => {
     const sandbox = loadPage('index.html');
     assertGlobals(sandbox, 'index.html', [
