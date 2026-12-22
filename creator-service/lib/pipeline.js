@@ -36,6 +36,24 @@ function spawnCapture(bin, argv, { env, timeoutMs = 30 * 60 * 1000, maxBytes = 4
     });
 }
 
+// The yt-dlp argument lists for the two user-URL fetches
+// (the metadata probe and the download itself), built in
+// one place so the tests can pin them: both carry
+// --no-playlist, the belt to canonicalWatchUrl's braces —
+// even a URL that somehow still names a playlist fetches
+// only the single video in front of it, never the list.
+function ytdlpProbeArgs(url) {
+    return ['--js-runtimes', 'node:' + process.execPath, '--dump-json', '--no-warnings', '--no-playlist', url];
+}
+
+function ytdlpDownloadArgs(outTemplate, url) {
+    return [
+        '--js-runtimes', 'node:' + process.execPath,
+        '-f', 'bv*+ba/b', '--no-warnings', '--no-playlist', '--force-overwrites',
+        '-o', outTemplate, url
+    ];
+}
+
 class Pipeline {
     constructor({ store, bins, venvDir, modelDir, alignRunnerPath, ocrBoundary, decodePcm }) {
         this.store = store;
@@ -138,10 +156,25 @@ class Pipeline {
     async downloadToPrefix(job, url, prefix) {
         const dir = this.dir(job);
         const log = this.stageLog(job);
-        if (!Creator.isYouTubeUrl(url)) throw new Error('That does not look like a YouTube link.');
+        // A pasted link is reduced to the ONE video it names
+        // before yt-dlp ever sees it: a watch link can carry
+        // a playlist along (a radio mix: list=RD...&
+        // start_radio=1), and on Dec 21, 2026 such a paste
+        // made the download stage fetch a 557-item mix one
+        // song at a time, each overwriting the last, while
+        // the wizard sat on "Getting the Audio". A playlist
+        // link with no video in it has no one song to fetch:
+        // fail here, with that said plainly, instead of
+        // handing the list to yt-dlp.
+        if (!Creator.isYouTubeUrl(url)) {
+            if (Creator.isPlaylistOnlyUrl(url)) throw new Error('That link is a playlist, not a single video. Paste the link to the one video you want.');
+            throw new Error('That does not look like a YouTube link.');
+        }
+        const fetchUrl = Creator.canonicalWatchUrl(url);
+        if (fetchUrl !== String(url).trim()) log('that link also carried a playlist; fetching just the one video it names');
         let meta = null;
         try {
-            const jsonOut = await spawnCapture(this.bins.ytdlp, ['--js-runtimes', 'node:' + process.execPath, '--dump-json', '--no-warnings', url], { timeoutMs: 120000, maxBytes: 2 * 1024 * 1024 });
+            const jsonOut = await spawnCapture(this.bins.ytdlp, ytdlpProbeArgs(fetchUrl), { timeoutMs: 120000, maxBytes: 2 * 1024 * 1024 });
             meta = JSON.parse(jsonOut.split('\n').filter(Boolean).pop());
         } catch (e) { log('metadata probe failed (continuing): ' + e.message); }
         // A download run ALWAYS fetches fresh. The output
@@ -159,11 +192,9 @@ class Pipeline {
         if (removed.length) {
             log('replaced previous ' + (prefix === 'source' ? '' : prefix + ' ') + 'source (' + removed.join(', ') + ')');
         }
-        await spawnCapture(this.bins.ytdlp, [
-            '--js-runtimes', 'node:' + process.execPath,
-            '-f', 'bv*+ba/b', '--no-warnings', '--force-overwrites',
-            '-o', path.join(dir, prefix + '.%(ext)s'), url
-        ], { timeoutMs: 20 * 60 * 1000, onLine: log });
+        await spawnCapture(this.bins.ytdlp,
+            ytdlpDownloadArgs(path.join(dir, prefix + '.%(ext)s'), fetchUrl),
+            { timeoutMs: 20 * 60 * 1000, onLine: log });
         const video = this.pickVideoFile(dir, prefix);
         if (!video) throw new Error('The download produced no media file.');
         await this.extractAudio(job, video, prefix + '.mp3');
@@ -698,4 +729,4 @@ class Pipeline {
     }
 }
 
-module.exports = { Pipeline, spawnCapture };
+module.exports = { Pipeline, spawnCapture, ytdlpProbeArgs, ytdlpDownloadArgs };

@@ -549,6 +549,85 @@ test('multipart: a truncated body is rejected and its partial file removed (revi
     assert.deepEqual(fs.readdirSync(root).filter(f => f.startsWith('upload-')), [], 'the partial upload file is cleaned up');
 });
 
+// Dec 21, 2026: Bruce pasted a watch link that carried a
+// YouTube radio mix (list=RD...&start_radio=1) as a job's
+// audio source. The download stage handed the link to
+// yt-dlp exactly as pasted, yt-dlp expanded the mix into a
+// 557-item playlist, and the stage downloaded song after
+// song, each overwriting the last, while the wizard sat on
+// "Getting the Audio". The fix has two layers, both pinned
+// here: the pasted link is reduced to the canonical watch
+// URL of the one video it names before yt-dlp sees it, and
+// every yt-dlp fetch carries --no-playlist.
+test('watch and youtu.be links resolve to the same canonical single-video URL', () => {
+    const { ytdlpProbeArgs, ytdlpDownloadArgs } = require('../creator-service/lib/pipeline.js');
+    const canonical = 'https://www.youtube.com/watch?v=nf6-410RAys';
+    assert.equal(Creator.canonicalWatchUrl('https://www.youtube.com/watch?v=nf6-410RAys&list=RDnf6-410RAys&start_radio=1'), canonical,
+        'the offending mix-carrying paste reduces to the one video it names');
+    assert.equal(Creator.canonicalWatchUrl('https://www.youtube.com/watch?v=nf6-410RAys'), canonical, 'a clean watch link is unchanged');
+    assert.equal(Creator.canonicalWatchUrl('https://youtu.be/nf6-410RAys'), canonical, 'a youtu.be short link resolves to the same URL');
+    assert.equal(Creator.canonicalWatchUrl('https://youtu.be/nf6-410RAys?list=RDnf6-410RAys'), canonical, 'a short link carrying a list drops it too');
+    assert.equal(Creator.canonicalWatchUrl('https://www.youtube.com/playlist?list=RDnf6-410RAys'), '', 'a bare playlist names no video');
+    assert.equal(Creator.isPlaylistOnlyUrl('https://www.youtube.com/playlist?list=RDnf6-410RAys'), true);
+    assert.equal(Creator.isPlaylistOnlyUrl('https://www.youtube.com/watch?list=RDnf6-410RAys'), true, 'a watch link whose only payload is a list is playlist-only');
+    assert.equal(Creator.isPlaylistOnlyUrl('https://www.youtube.com/watch?v=nf6-410RAys&list=RDnf6-410RAys&start_radio=1'), false, 'a video plus a list is the video');
+    assert.equal(Creator.isPlaylistOnlyUrl('https://www.youtube.com/watch?v=nf6-410RAys'), false);
+    assert.equal(Creator.isPlaylistOnlyUrl('https://example.com/playlist?list=RDnf6-410RAys'), false, 'not a YouTube link at all');
+    assert.ok(ytdlpProbeArgs('URL').includes('--no-playlist'), 'the metadata probe carries --no-playlist');
+    assert.ok(ytdlpDownloadArgs('OUT', 'URL').includes('--no-playlist'), 'the download carries --no-playlist');
+    assert.equal(ytdlpProbeArgs('URL').at(-1), 'URL', 'the URL stays the last probe argument');
+    assert.equal(ytdlpDownloadArgs('OUT', 'URL').at(-1), 'URL', 'the URL stays the last download argument');
+});
+
+test('a mix-carrying paste downloads only the one video it names (mode 1 and mode 2)', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'creator-pipe-mix-'));
+    const store = new JobStore(path.join(root, 'jobs'));
+    const bins = fakeBins(root);
+    const yt = fakeYtdlp(root, bins);
+    const pipeline = new Pipeline({
+        store, bins, venvDir: path.join(root, 'venv'),
+        modelDir: path.join(root, 'models'), alignRunnerPath: fakeAlignRunner(root)
+    });
+    const mixUrl = 'https://www.youtube.com/watch?v=nf6-410RAys&list=RDnf6-410RAys&start_radio=1';
+    const canonical = 'https://www.youtube.com/watch?v=nf6-410RAys';
+
+    const job1 = store.create({ mode: 1 });
+    await pipeline.download(store.get(job1.id), mixUrl);
+    assert.equal(store.get(job1.id).status, 'sourced');
+
+    const job2 = store.create({ mode: 2 });
+    await pipeline.downloadSource(store.get(job2.id), 'audio', mixUrl);
+    assert.equal(store.get(job2.id).status, 'sourced');
+
+    const log = yt.argvLog();
+    const urlArgs = log.split('\n').filter(l => l.startsWith('http'));
+    assert.equal(urlArgs.length, 4, 'probe + download for each of the two fetches:\n' + log);
+    assert.ok(urlArgs.every(l => l === canonical), 'every yt-dlp call got the canonical single-video URL:\n' + log);
+    assert.equal(log.split('\n').filter(l => l === '--no-playlist').length, 4, 'every yt-dlp call carried --no-playlist:\n' + log);
+    assert.ok(!log.includes('list='), 'the playlist parameters never reached yt-dlp:\n' + log);
+    assert.ok(store.get(job1.id).stage.log.some(l => l.includes('fetching just the one video')),
+        'the stage log says the playlist was ignored: ' + store.get(job1.id).stage.log.join(' | '));
+});
+
+test('a bare playlist link fails fast with the single-video error and never reaches yt-dlp', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'creator-pipe-playlist-'));
+    const store = new JobStore(path.join(root, 'jobs'));
+    const job = store.create({ mode: 1 });
+    const bins = fakeBins(root);
+    fakeYtdlp(root, bins);
+    const pipeline = new Pipeline({
+        store, bins, venvDir: path.join(root, 'venv'),
+        modelDir: path.join(root, 'models'), alignRunnerPath: fakeAlignRunner(root)
+    });
+    await assert.rejects(
+        pipeline.download(store.get(job.id), 'https://www.youtube.com/playlist?list=RDnf6-410RAys'),
+        /That link is a playlist, not a single video\. Paste the link to the one video you want\./);
+    const fresh = store.get(job.id);
+    assert.match(fresh.stage.error, /playlist, not a single video/, 'the stage error carries the message');
+    assert.equal(fs.existsSync(path.join(path.dirname(bins.ytdlp), 'ytdlp-argv.log')), false, 'yt-dlp never ran');
+    assert.notEqual(fresh.status, 'sourced');
+});
+
 test('multipart: an oversize header block is rejected (review 3.5)', async () => {
     const { Readable } = require('node:stream');
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'creator-mp-'));
