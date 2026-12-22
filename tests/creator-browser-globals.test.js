@@ -349,6 +349,131 @@ test('sync editor page: grabbing a stretched word\'s edge stamps its tiling grou
         { start: 28.8, end: 33.42 }, 'the line keeps its span through the whole drag');
 });
 
+// Loads the editor page against the line-44 session (job
+// cj-mxwdnzuy-a702ee's YOU ARE NOT ALONE: YOU and ARE
+// untimed, NOT carrying a lone 0.03s stamp at 178.67 to
+// 178.70, ALONE untimed; the next line timed from 185),
+// framed at viewStart 170 and 100px/s, and returns the
+// sandbox plus a pointer-event firer for the wave canvas.
+// Shared by the two v0.8.29 grab tests below.
+async function loadLine44Page() {
+    const sandbox = browserContext();
+    sandbox.devicePixelRatio = 1;
+    sandbox.document.createElement = (tag) => {
+        if (tag !== 'canvas') return makeElement();
+        return {
+            width: 0, height: 0,
+            getContext: () => ({
+                font: '', measureText: (s) => ({ width: String(s).length * 10 }),
+                fillText: () => {},
+                getImageData: (x, y, w, h) => ({ data: new Uint8ClampedArray(Math.max(0, w * h * 4)) })
+            })
+        };
+    };
+    const waveHandlers = {};
+    const waveEl = {
+        clientWidth: 1120, clientHeight: 80, width: 0, height: 0, style: {},
+        getBoundingClientRect: () => ({ left: 0, top: 0, width: 1120, height: 80 }),
+        getContext: () => makeElement(),
+        setPointerCapture: () => {},
+        addEventListener: (type, fn) => { (waveHandlers[type] = waveHandlers[type] || []).push(fn); },
+        removeEventListener: () => {}
+    };
+    const audioEl = () => ({
+        duration: 0, currentTime: 0, paused: true, src: '', playbackRate: 1, volume: 1,
+        addEventListener: () => {}, removeEventListener: () => {}, play: () => {}, pause: () => {}
+    });
+    const elements = new Map();
+    sandbox.document.getElementById = (id) => {
+        if (!elements.has(id)) {
+            elements.set(id, id === 'wave' ? waveEl
+                : (id === 'instAudio' || id === 'vocAudio') ? audioEl() : makeElement());
+        }
+        return elements.get(id);
+    };
+    const srcs = pageScripts('editor.html');
+    for (const src of srcs) {
+        if (src === 'editor.js') continue;
+        vm.runInContext(fs.readFileSync(servedFile(src), 'utf8'), sandbox, { filename: src });
+    }
+    const E = sandbox.CreatorEditor;
+    const raw = sandbox.KaraokeCreator.createWordSession('YOU ARE NOT ALONE\nEVEN WHEN YOU ARE NOT ALONE');
+    const built = E.normalizeSession(raw);
+    built.lines[0].words[2].start = 178.67; built.lines[0].words[2].end = 178.7;
+    built.lines[1].words.forEach((w, i) => { w.start = 185 + i; w.end = 186 + i; });
+    const timings = JSON.parse(JSON.stringify(built));
+    sandbox.fetch = (url) => {
+        const payload = String(url).includes('/waveform')
+            ? { peaks: [], duration: 224 }
+            : {
+                job: { artist: 'Test', title: 'Line 44', files: {} },
+                draft: null, timings, restoreLabel: 'Restore', hasStems: false, draftSource: 'test'
+            };
+        return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(payload) });
+    };
+    vm.runInContext(fs.readFileSync(servedFile('editor.js'), 'utf8'), sandbox, { filename: 'editor.js' });
+    assert.strictEqual(typeof E.retileLineWords, 'function',
+        'editor.html: CreatorEditor.retileLineWords missing in the browser branch');
+    for (let i = 0; i < 200; i++) {
+        await new Promise((r) => setImmediate(r));
+        if (vm.runInContext('session !== null && waveDuration > 0', sandbox)) break;
+    }
+    assert.ok(vm.runInContext('session !== null', sandbox), 'the page load() completed against the stub api');
+    vm.runInContext('viewStart = 170; pxPerSec = 100;', sandbox);
+    const fire = (type, ev) => { for (const fn of waveHandlers[type] || []) fn(ev); };
+    return { sandbox, fire };
+}
+
+test('sync editor page: grabbing a word on the line-44 pattern re-tiles the whole line first, browser way', async () => {
+    // v0.8.29 regression, driven through the page's REAL
+    // pointer handlers. The line's drawn blocks at
+    // viewStart 170, 100px/s: YOU 861-867, ARE 864-870,
+    // NOT 867-873, ALONE 869-875 (the geometry floors
+    // widen the slivers), so ALONE's end edge sits at
+    // clientX 875. Before the fix, that grab stamped
+    // ALONE alone off its placeholder sliver (178.69 to
+    // 178.70) and left YOU and ARE blank; the first grab
+    // now re-tiles the whole line into chained equal
+    // shares of its drawn window (178.61 to 178.70), and
+    // the drag then moves a real word.
+    const { sandbox, fire } = await loadLine44Page();
+    fire('pointerdown', { clientX: 875, pointerId: 1 });
+    fire('pointermove', { clientX: 900, pointerId: 1 });
+    fire('pointerup', { pointerId: 1 });
+    const words = JSON.parse(vm.runInContext('JSON.stringify(session.lines[0].words)', sandbox));
+    assert.ok(words.every((w) => w.start !== null && w.end !== null),
+        'every word of the line is real after the grab: ' + JSON.stringify(words));
+    assert.deepEqual(words.map((w) => [w.start, w.end]),
+        [[178.61, 178.63], [178.63, 178.66], [178.66, 178.68], [178.68, 179]],
+        'the line re-tiled into equal shares and the drag moved only ALONE\'s end, to 179');
+    assert.deepEqual(JSON.parse(vm.runInContext('JSON.stringify(CreatorEditor.lineTiming(session, 0))', sandbox)),
+        { start: 178.61, end: 179 }, 'the line starts where its drawn window always started');
+});
+
+test('sync editor page: a Lines-mode edge grab on the line-44 pattern re-tiles before the fit, browser way', async () => {
+    // The same line grabbed in LINES mode: its line block
+    // is the lone stamp's span (178.67 to 178.70, drawn
+    // 867 to 873 with the geometry floor), so its end edge
+    // sits at clientX 873. Before the fix the fit that
+    // followed tiled only NOT, the one timed word, and
+    // left the rest blank; the grab now re-tiles the
+    // whole line first, so the fit to 179.5 (clientX 950,
+    // past the fit's 0.6s floor for four words) lands on
+    // four real words starting at the drawn window's
+    // start.
+    const { sandbox, fire } = await loadLine44Page();
+    vm.runInContext("mode = 'lines';", sandbox);
+    fire('pointerdown', { clientX: 873, pointerId: 1 });
+    fire('pointermove', { clientX: 950, pointerId: 1 });
+    fire('pointerup', { pointerId: 1 });
+    const words = JSON.parse(vm.runInContext('JSON.stringify(session.lines[0].words)', sandbox));
+    assert.ok(words.every((w) => w.start !== null && w.end !== null),
+        'every word of the line is real after the Lines-mode grab: ' + JSON.stringify(words));
+    assert.equal(words[0].start, 178.61, 'the first word starts at the drawn window\'s start, not the lone stamp\'s');
+    assert.equal(words[3].end, 179.5, 'the fit moved the line\'s end to the drag point');
+    for (let i = 1; i < words.length; i++) assert.equal(words[i].start, words[i - 1].end, 'the fitted shares chain');
+});
+
 test('landing page: every script loads as a browser script and the app globals resolve', () => {
     const sandbox = loadPage('index.html');
     assertGlobals(sandbox, 'index.html', [
