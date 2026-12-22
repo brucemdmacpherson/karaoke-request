@@ -659,6 +659,19 @@ $('wave').addEventListener('pointerdown', (ev) => {
     if (hit) {
         sel = { line: hit.block.line, word: hit.block.word };
         if (hit.edge) {
+            // A line with at most one timed word is re-tiled
+            // whole on the grab (v0.8.29): every word takes a
+            // chained equal share of the line's drawn window
+            // first, so the drag below runs on real borders.
+            // In Lines mode too — an untimed line's edge drag
+            // otherwise had no timing for the fit to fit, and
+            // a one-timed-word line fit only that word. Lines
+            // with two or more timed words are never re-tiled
+            // (their hand timings stand), and pip drags are
+            // count-in business: both skip this.
+            if (hit.edge !== 'pip') {
+                E.retileLineWords(session, hit.block.line, duration());
+            }
             // Grabbing a word in an equal-share tiling group
             // stamps the whole group's drawn spans real first
             // (v0.8.27): v0.8.26 draws the group tiled, but
@@ -714,12 +727,20 @@ $('wave').addEventListener('pointermove', (ev) => {
         const t = waveTime(ev);
         if (!pm.active) {
             if (Math.abs(ev.clientX - pm.downX) < MOVE_THRESHOLD_PX) return;
-            // The move takes over. A word in an equal-share
-            // tiling group stamps its whole group real first
-            // (v0.8.27), exactly like an edge grab: the body
-            // move below clamps against the same borders, and
-            // the group's timed word could otherwise only
-            // move backward, dragging its stored span with it.
+            // The move takes over. A line with at most one
+            // timed word is re-tiled whole first (v0.8.29),
+            // exactly like an edge grab, in Lines mode too:
+            // the body move below shifts timed words only,
+            // so an untimed line could not move at all and a
+            // one-timed-word line moved just its anchor word,
+            // leaving the rest blank.
+            E.retileLineWords(session, pm.block.line, duration());
+            // A word in an equal-share tiling group stamps
+            // its whole group real first (v0.8.27), exactly
+            // like an edge grab: the body move below clamps
+            // against the same borders, and the group's
+            // timed word could otherwise only move backward,
+            // dragging its stored span with it.
             if (mode === 'words' && pm.block.word >= 0) {
                 E.stampTilingGroup(session, pm.block.line, pm.block.word, duration());
                 const gw = session.lines[pm.block.line].words[pm.block.word];

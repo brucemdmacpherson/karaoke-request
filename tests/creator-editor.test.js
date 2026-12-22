@@ -184,10 +184,14 @@ test('editor: a count-in line added above or below arrives with every pip stampe
     const s2 = timedSession();
     const nb = Editor.addLineBelow(s2, 0, '- -');
     assert.deepEqual(s2.lines[nb].words.map((w) => [w.start, w.end]), [[2, 3.5], [3.5, 5]]);
-    // A lyric line added the same way stays untimed.
+    // A lyric line added the same way is born real too
+    // (v0.8.29): its words take chained equal shares of
+    // its window — here [2, 3.2], the new line's
+    // 2-of-5-words share of the 2..5 gap it splits with
+    // the untimed count-in line after it.
     const s3 = timedSession();
     const nl = Editor.addLineBelow(s3, 0, 'Brand new');
-    assert.equal(s3.lines[nl].words[0].start, null);
+    assert.deepEqual(s3.lines[nl].words.map((w) => [w.start, w.end]), [[2, 2.6], [2.6, 3.2]]);
 });
 
 test('editor: typing dashes into a fresh line stamps its pips; a timed line is never re-stamped', () => {
@@ -280,7 +284,9 @@ test('editor: line edits split, set start, edit text, add and delete', () => {
     assert.equal(s.lines[0].words[1].text, 'verse');
     const added = Editor.addLineBelow(s, 0, 'Brand new');
     assert.equal(s.lines[added].text, 'Brand new');
-    assert.equal(s.lines[added].words[0].start, null);
+    // Born real (v0.8.29): equal shares of the window
+    // between the line above (ends 1.6) and HERE (3.5).
+    assert.deepEqual(s.lines[added].words.map((w) => [w.start, w.end]), [[1.6, 2.55], [2.55, 3.5]]);
     assert.equal(Editor.deleteLine(s, added), true);
     assert.equal(s.lines[1].text, 'HERE');
     Editor.clearTimings(s, 1);
@@ -760,6 +766,201 @@ test('editor: stampTilingGroup writes nothing where drawn and stored already agr
     n3.lines[1].words[0].start = 10; n3.lines[1].words[0].end = 11;
     assert.equal(Editor.stampTilingGroup(n3, 0, 0, 30), 0);
     assert.ok(n3.lines[0].words.every((w) => w.start === null), 'the pips stay untimed');
+});
+
+test('editor: retileLineWords gives the line-44 pattern real equal shares on first grab', () => {
+    // Regression, Dec 21, 2026 (Bruce, on the "You Will Be
+    // Found" job cj-mxwdnzuy-a702ee): line 44, YOU ARE NOT
+    // ALONE, carries exactly one timed word — NOT, a 0.03s
+    // stamp in the middle of the line (178.67 to 178.70) —
+    // with YOU and ARE untimed before it and ALONE untimed
+    // after. It belongs to no tiling group (the leading
+    // words precede the line's span; the timed word heads
+    // no group), so stampTilingGroup returns 0 and the
+    // words stay blank estimates in a 178.61 to 178.70
+    // sliver. Bruce's rule: the timestamps come from the
+    // equal distribution rule, determined by the line
+    // block. The first grab re-tiles the whole line.
+    const s = Creator.createWordSession('YOU ARE NOT ALONE\nEVEN WHEN YOU ARE NOT ALONE');
+    const n = Editor.normalizeSession(s);
+    n.lines[0].words[2].start = 178.67; n.lines[0].words[2].end = 178.7;
+    n.lines[1].words.forEach((w, i) => { w.start = 185 + i; w.end = 186 + i; });
+    // The drawn window the re-tile must respect: the
+    // leading words reach back from NOT's start by the
+    // line's average timed span, 178.61 to 178.70.
+    const drawn = Editor.displayBlocksForSession(n, 'words', 224).filter((b) => b.line === 0);
+    assert.deepEqual(drawn.map((b) => [b.start, b.end]),
+        [[178.61, 178.64], [178.64, 178.67], [178.67, 178.69], [178.69, 178.7]]);
+    assert.equal(Editor.stampTilingGroup(n, 0, 0, 224), 0, 'the group stamp owns nothing here');
+    assert.equal(Editor.retileLineWords(n, 0, 224), 4, 'all four words are stamped');
+    const words = n.lines[0].words;
+    assert.deepEqual(words.map((w) => [w.start, w.end]),
+        [[178.61, 178.63], [178.63, 178.66], [178.66, 178.68], [178.68, 178.7]],
+        'chained equal shares across the drawn window');
+    assert.deepEqual(Editor.lineTiming(n, 0), { start: 178.61, end: 178.7 },
+        'the line span is the drawn window, unchanged');
+    const shares = words.map((w) => Math.round((w.end - w.start) * 100));
+    assert.ok(Math.max(...shares) - Math.min(...shares) <= 1,
+        'shares are equal to the centisecond: ' + shares.join(','));
+    // Drawn and stored now agree: the display draws the
+    // real words, no placeholders remain on the line.
+    const after = Editor.displayBlocksForSession(n, 'words', 224).filter((b) => b.line === 0);
+    assert.ok(after.every((b) => !b.placeholder));
+    assert.deepEqual(after.map((b) => [b.start, b.end]), words.map((w) => [w.start, w.end]));
+    assert.equal(Editor.placeholderPositions(n, 224)[0], undefined);
+    // A subsequent edge drag behaves like a normal word
+    // drag: NOT's end toward 178.69 clamps at ALONE's now
+    // real start (178.68) instead of the old sliver math.
+    const end = Creator.moveWordEdge(n, 0, 2, 'end', 178.69, Editor.placeholderPositions(n, 224));
+    assert.equal(end, 178.68);
+    assert.deepEqual(Editor.lineTiming(n, 0), { start: 178.61, end: 178.7 });
+    // And a second grab writes nothing: the line is fully
+    // timed now, out of the re-tile's scope.
+    const before = JSON.stringify(n);
+    assert.equal(Editor.retileLineWords(n, 0, 224), 0);
+    assert.equal(JSON.stringify(n), before);
+});
+
+test('editor: retileLineWords reproduces the v0.8.27 tiling on the stretched-head line', () => {
+    // The WELL, pattern (one timed word stretched across
+    // the line, followers untimed) qualifies for the
+    // whole-line re-tile too, and must land on exactly the
+    // tiling stampTilingGroup produced in v0.8.27.
+    const build = () => {
+        const s = Creator.createWordSession(
+            'HAVE YOU EVER FELT LIKE NOBODY WAS THERE?\n' +
+            'WELL, LET THAT LONELY FEELING WASH AWAY\n' +
+            'MAYBE THERE IS A REASON');
+        const n = Editor.normalizeSession(s);
+        n.lines[0].words.forEach((w, i) => { w.start = 20 + i; w.end = 21 + i; });
+        n.lines[1].words[0].start = 28.8; n.lines[1].words[0].end = 33.42;
+        n.lines[2].words[0].start = 35.5; n.lines[2].words[0].end = 36;
+        return n;
+    };
+    const viaGroup = build();
+    assert.equal(Editor.stampTilingGroup(viaGroup, 1, 0, 224), 7);
+    const viaRetile = build();
+    assert.equal(Editor.retileLineWords(viaRetile, 1, 224), 7, 'the whole line re-tiles');
+    assert.deepEqual(viaRetile.lines[1].words, viaGroup.lines[1].words,
+        'the re-tile lands on the same seven chained shares as the group stamp');
+    assert.deepEqual(viaRetile.lines[1].words.map((w) => [w.start, w.end]),
+        [[28.8, 29.46], [29.46, 30.12], [30.12, 30.78], [30.78, 31.44], [31.44, 32.1], [32.1, 32.76], [32.76, 33.42]]);
+    assert.deepEqual(Editor.lineTiming(viaRetile, 1), { start: 28.8, end: 33.42 },
+        'the line span is identical before and after');
+});
+
+test('editor: retileLineWords stamps a wholly untimed line across its estimated window', () => {
+    // A line with no timed word at all: its window is its
+    // share of the gap between the timed lines around it
+    // (here the whole gap, 14 to 20), and the first grab
+    // makes that estimate real in equal shares.
+    const s = Creator.createWordSession('FIRST LINE IS TIMED\nBRAND NEW LINE HERE\nSECOND LINE IS TIMED');
+    const n = Editor.normalizeSession(s);
+    n.lines[0].words.forEach((w, i) => { w.start = 10 + i; w.end = 11 + i; });
+    n.lines[2].words.forEach((w, i) => { w.start = 20 + i; w.end = 21 + i; });
+    assert.equal(Editor.retileLineWords(n, 1, 224), 4);
+    assert.deepEqual(n.lines[1].words.map((w) => [w.start, w.end]),
+        [[14, 15.5], [15.5, 17], [17, 18.5], [18.5, 20]]);
+    assert.deepEqual(Editor.lineTiming(n, 1), { start: 14, end: 20 });
+});
+
+test('editor: retileLineWords never touches a line with two or more timed words', () => {
+    // The hard scope rule: three properly hand-timed words
+    // (uneven, deliberate) plus two untimed followers. The
+    // re-tile must write nothing — the hand timings are
+    // Bruce's — while the v0.8.27 group stamp keeps owning
+    // the tail exactly as before.
+    const s = Creator.createWordSession('AAA BBB CCC DDD EEE');
+    const n = Editor.normalizeSession(s);
+    n.lines[0].words[0].start = 10; n.lines[0].words[0].end = 10.4;
+    n.lines[0].words[1].start = 10.4; n.lines[0].words[1].end = 11.9;
+    n.lines[0].words[2].start = 12.5; n.lines[0].words[2].end = 13;
+    const before = JSON.stringify(n);
+    assert.equal(Editor.retileLineWords(n, 0, 30), 0);
+    assert.equal(JSON.stringify(n), before, 'the session is byte-identical after the re-tile attempt');
+    assert.equal(Editor.stampTilingGroup(n, 0, 4, 30), 3,
+        'the group stamp still reconciles the tail for this line');
+    assert.deepEqual(n.lines[0].words.slice(0, 3).map((w) => [w.start, w.end]),
+        [[10, 10.4], [10.4, 11.9], [12.5, 12.67]],
+        'the hand-timed words kept their starts; only the group head\'s drawn share moved its end');
+});
+
+test('editor: retileLineWords writes nothing on fully timed and count-in lines', () => {
+    // Fully timed, uneven on purpose: nothing to re-tile.
+    const s = Creator.createWordSession('FULLY TIMED LINE HERE');
+    const n = Editor.normalizeSession(s);
+    n.lines[0].words.forEach((w, i) => { w.start = 5 + i * 1.3; w.end = 6 + i * 1.3; });
+    const before = JSON.stringify(n);
+    assert.equal(Editor.retileLineWords(n, 0, 30), 0);
+    assert.equal(JSON.stringify(n), before, 'byte-identical after the grab');
+    // One word, timed, alone in its line: the re-tile
+    // across its own span is the identity.
+    const s1 = Creator.createWordSession('SOLO\nNEXT LINE HERE');
+    const n1 = Editor.normalizeSession(s1);
+    n1.lines[0].words[0].start = 7; n1.lines[0].words[0].end = 8.25;
+    n1.lines[1].words[0].start = 10; n1.lines[1].words[0].end = 11;
+    const before1 = JSON.stringify(n1);
+    assert.equal(Editor.retileLineWords(n1, 0, 30), 0);
+    assert.equal(JSON.stringify(n1), before1);
+    // Count-in lines are excluded outright, timed pip or
+    // not: their stamp and drag paths are their own.
+    const s2 = Creator.createWordSession('- - - -\nLYRIC LINE HERE');
+    const n2 = Editor.normalizeSession(s2);
+    n2.lines[1].words[0].start = 10; n2.lines[1].words[0].end = 11;
+    assert.equal(Editor.retileLineWords(n2, 0, 30), 0);
+    assert.ok(n2.lines[0].words.every((w) => w.start === null), 'the pips stay untimed');
+    n2.lines[0].words[1].start = 3; n2.lines[0].words[1].end = 4;
+    assert.equal(Editor.retileLineWords(n2, 0, 30), 0, 'even a single timed pip keeps the line excluded');
+});
+
+test('editor: lines added through the add flows are born real', () => {
+    // Bruce, Dec 21, 2026: lines he added in the Sync
+    // Editor arrived with blank word borders and messed
+    // with the editing. A line created through the add
+    // flow now carries real equal-share timings from
+    // creation, across the window its position gives it
+    // (the gap between the timed lines around it).
+    const build = () => {
+        const s = Creator.createWordSession('FIRST LINE IS TIMED\nSECOND LINE IS TIMED');
+        const n = Editor.normalizeSession(s);
+        n.lines[0].words.forEach((w, i) => { w.start = 10 + i; w.end = 11 + i; });
+        n.lines[1].words.forEach((w, i) => { w.start = 20 + i; w.end = 21 + i; });
+        return n;
+    };
+    // Added with its text (the model path): stamped at
+    // insertion, chained equal shares across 14 to 20.
+    const n = build();
+    const ni = Editor.addLineBelow(n, 0, 'BRAND NEW LINE', 224);
+    assert.equal(ni, 1);
+    assert.ok(n.lines[ni].words.every((w) => w.start !== null && w.end !== null),
+        'every word of the added line is timed at creation');
+    assert.deepEqual(n.lines[ni].words.map((w) => [w.start, w.end]),
+        [[14, 16], [16, 18], [18, 20]]);
+    // The page's real sequence — Add inserts an EMPTY line
+    // and the words are born when the text is typed into
+    // it (editLineText): born real the same way.
+    const n2 = build();
+    const ni2 = Editor.addLineBelow(n2, 0, '', 224);
+    assert.equal(n2.lines[ni2].words.length, 0, 'the inserted line starts empty, as the page makes it');
+    Editor.editLineText(n2, ni2, 'TYPED WORDS HERE', 224);
+    assert.deepEqual(n2.lines[ni2].words.map((w) => [w.start, w.end]),
+        [[14, 16], [16, 18], [18, 20]],
+        'typing the text into the fresh line stamps its words across the same window');
+    // Typing into a TIMED line keeps its positional
+    // timings exactly (the typo-fix path is untouched).
+    const n3 = build();
+    Editor.editLineText(n3, 0, 'FIRST LINE WAS TIMED', 224);
+    assert.deepEqual(n3.lines[0].words.map((w) => [w.start, w.end]),
+        [[10, 11], [11, 12], [12, 13], [13, 14]]);
+    // A count-in line added the same way keeps its own
+    // arrival: pips stamped by the dash-weighted stamp
+    // across its count-in window, and the re-tile never
+    // touches it afterwards.
+    const n4 = build();
+    const ni4 = Editor.addLineBelow(n4, 0, '- - - -', 224);
+    assert.deepEqual(n4.lines[ni4].words.map((w) => [w.start, w.end]),
+        [[14, 15.5], [15.5, 17], [17, 18.5], [18.5, 20]]);
+    assert.equal(Editor.retileLineWords(n4, ni4, 224), 0);
 });
 
 test('editor: displayBlocksForSession spreads a fully untimed session across the song duration', () => {

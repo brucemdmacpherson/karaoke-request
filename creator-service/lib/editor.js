@@ -656,8 +656,12 @@
     // a hand-made count-in: add a line, then type its
     // dashes) is a count-in line being created, so its pips
     // are stamped with the default window, the same rule
-    // applyCountInDefaults uses at open. A timed line's
-    // positional timings are never re-stamped.
+    // applyCountInDefaults uses at open. The same goes for
+    // a lyric line in that state (v0.8.29): the add flow
+    // types its text into a fresh line here, so its words
+    // are stamped with equal shares of its window instead
+    // of landing blank. A timed line's positional timings
+    // are never re-stamped.
     function editLineText(session, lineIdx, text, durationSec) {
         var line = session && session.lines[lineIdx];
         if (!line) return false;
@@ -671,6 +675,17 @@
         if (isCountInLine(line.text) && !lineTiming(session, lineIdx)) {
             var win = countInWindow(session, lineIdx, durationSec);
             if (win) stampCountInLine(session, lineIdx, win);
+        } else if (!lineTiming(session, lineIdx)) {
+            // The lyric counterpart of the count-in rule
+            // above (v0.8.29): the page's Add above / Add
+            // below flow inserts an empty line and the words
+            // are born HERE, when the text is typed into it,
+            // so a line whose words were (re)built while it
+            // carries no timing at all is born real — equal
+            // shares of its window, never blank borders. A
+            // line with any timing keeps the positional
+            // timings rebuilt above, untouched.
+            retileLineWords(session, lineIdx, durationSec);
         }
         return true;
     }
@@ -683,12 +698,22 @@
 
     // Insert a fresh line at index, inheriting the singer tag
     // of the line at singerIdx (the line the add was invoked
-    // on). A lyric line arrives untimed; a count-in line
-    // arrives already stamped — its pips take the default
-    // window for its position, evenly shared and chained, so
-    // a hand-made count-in never lands as untimed or
-    // zero-width blocks (Bruce, Dec 15, 2026). Returns the
-    // new line's index.
+    // on). A count-in line arrives already stamped — its pips
+    // take the default window for its position, evenly shared
+    // and chained, so a hand-made count-in never lands as
+    // untimed or zero-width blocks (Bruce, Dec 15, 2026). A
+    // lyric line arrives stamped too (v0.8.29, Bruce, Dec 21,
+    // 2026: added lines' words "don't have timestamps and
+    // therefore mess with the editing... they can be
+    // determined by the line block"): its words take chained
+    // equal shares of the window the display estimates for
+    // its position (retileLineWords), so a new line never
+    // exists with blank word borders. It stays untimed only
+    // when no window can be derived at all (no timed line
+    // anywhere and no song duration) — and a line inserted
+    // with no text has no words to stamp until its text is
+    // typed, which editLineText covers the same way. Returns
+    // the new line's index.
     function insertLine(session, index, text, singerIdx, durationSec) {
         if (!session || !Array.isArray(session.lines) || !session.lines.length) return -1;
         var at = Math.max(0, Math.min(session.lines.length, index));
@@ -702,6 +727,8 @@
         if (isCountInLine(session.lines[at].text)) {
             var win = countInWindow(session, at, durationSec);
             if (win) stampCountInLine(session, at, win);
+        } else {
+            retileLineWords(session, at, durationSec);
         }
         return at;
     }
@@ -1166,6 +1193,94 @@
         return 0;
     }
 
+    // --- Born-real lines (whole-line re-tile) ------------------
+    // Bruce's rule (Dec 21, 2026): a line's words should
+    // carry the timestamps the equal distribution rule gives
+    // them from the line block — "the border of the words
+    // shouldn't be blank. They can be determined by the line
+    // block." Two shapes in his "You Will Be Found" job broke
+    // it. Lines he added arrived with their words untimed
+    // (insertLine left lyric lines blank; the text he typed
+    // into them rebuilt the words untimed in editLineText),
+    // so Words mode showed estimates and every edit fought
+    // them. And line 44 (YOU ARE NOT ALONE) had exactly one
+    // timed word — NOT, a 0.03s stamp in the middle of the
+    // line (178.67 to 178.70) — with the words around it
+    // untimed: it belongs to no tiling group (the leading
+    // words precede the line's span, the timed word heads no
+    // group), stampTilingGroup returned 0 for it, and its
+    // drawn window was the 178.61 to 178.70 sliver around
+    // that one stamp.
+    //
+    // retileLineWords is the whole-line counterpart of the
+    // group stamp, called by the page on the first grab of a
+    // line (Words-mode edge grab and body-drag activation,
+    // and Lines-mode grabs too — an untimed line's edge drag
+    // there had nothing for fitLineEnd/fitLineStart to fit,
+    // and a one-timed-word line fit only that word) and by
+    // the add-line flows at creation. When the line
+    // QUALIFIES, every word is stamped in chained equal
+    // shares across the line's current drawn window — the
+    // extent of the blocks displayWordBlocks draws for it,
+    // derived from the same display machinery, so the stamp
+    // is the tiling the user already sees: for the
+    // stretched-head and wholly untimed shapes those blocks
+    // ARE equal shares of the window, so the result is
+    // identical to what stampTilingGroup and the placeholder
+    // spread produce; for the one-anchored-word shape the
+    // anchor is replaced by its equal share like every other
+    // word, which is the equal distribution rule itself. The
+    // line's span (first share's start, last share's end)
+    // is the drawn window's, unchanged.
+    //
+    // QUALIFYING — the scope is the protection for Bruce's
+    // hand-timed work, and it is hard: a line with TWO OR
+    // MORE timed words is never re-tiled (return 0;
+    // stampTilingGroup's group behaviour owns those lines,
+    // exactly as in v0.8.27), a count-in line is never
+    // re-tiled (its pips keep their own stamp and drag
+    // path), and a fully timed line writes nothing (one
+    // timed word alone in its line re-tiles across its own
+    // span, the identity). Only lines with zero timed words,
+    // or exactly one — where the single timing is an anchor
+    // the extraction or a stray click left, not a sync —
+    // are re-tiled. Returns how many words' timings changed.
+    function retileLineWords(session, lineIdx, durationSec) {
+        var lines = (session && session.lines) || [];
+        var line = lines[lineIdx];
+        if (!line || !line.words || !line.words.length) return 0;
+        if (isCountInLine(line.text)) return 0;
+        var timedCount = 0;
+        line.words.forEach(function (w) {
+            if (w.start !== null && w.start !== undefined) timedCount++;
+        });
+        if (timedCount >= 2) return 0;
+        var win = estimateLineWindows(session, durationSec)[lineIdx];
+        var blocks = displayWordBlocks(session, line, lineIdx, win);
+        if (blocks.length !== line.words.length) return 0;
+        var seen = {};
+        var start = null, end = null;
+        for (var i = 0; i < blocks.length; i++) {
+            if (seen[blocks[i].word]) return 0;
+            seen[blocks[i].word] = true;
+            if (start === null || blocks[i].start < start) start = blocks[i].start;
+            if (end === null || blocks[i].end > end) end = blocks[i].end;
+        }
+        if (start === null || !(end > start)) return 0;
+        var share = (end - start) / line.words.length;
+        var changed = 0;
+        line.words.forEach(function (w, wi) {
+            var ws = roundCentis(start + share * wi);
+            var we = roundCentis(start + share * (wi + 1));
+            if (w.start !== ws || w.end !== we) {
+                w.start = ws;
+                w.end = we;
+                changed++;
+            }
+        });
+        return changed;
+    }
+
     // --- Undo / redo -------------------------------------------------
     // Snapshot history for the editor: commit() after every
     // mutation, undo()/redo() return the session to apply (a
@@ -1255,6 +1370,7 @@
         displayBlocksForSession: displayBlocksForSession,
         placeholderPositions: placeholderPositions,
         stampTilingGroup: stampTilingGroup,
+        retileLineWords: retileLineWords,
         estimateLineWindows: estimateLineWindows,
         EditHistory: EditHistory
     };
