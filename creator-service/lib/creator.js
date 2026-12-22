@@ -44,6 +44,35 @@
         return parseYouTubeId(text) !== '';
     }
 
+    // The canonical watch URL for the single video a link
+    // names, with every other parameter dropped: a watch
+    // link can carry a playlist along with it (list=,
+    // start_radio=, index=, ...), and the download must
+    // fetch the one video, never the list it rode in on.
+    // '' when the link names no video.
+    function canonicalWatchUrl(text) {
+        var id = parseYouTubeId(text);
+        return id ? 'https://www.youtube.com/watch?v=' + id : '';
+    }
+
+    // True when the link is a YouTube playlist with NO
+    // single video in it: a /playlist link, or a watch link
+    // whose only payload is a list=. There is no one song
+    // to fetch from such a link, and handing it to yt-dlp
+    // makes it download the whole list (Dec 21, 2026: a
+    // pasted radio mix link, list=RD...&start_radio=1,
+    // expanded to 557 items and the fetch ran away,
+    // overwriting the job's audio source with each next
+    // song). A link that names a video AND a list is not
+    // playlist-only: the video wins and canonicalWatchUrl
+    // drops the list.
+    function isPlaylistOnlyUrl(text) {
+        var s = String(text || '').trim();
+        if (!/(?:^|\/\/)(?:[a-z]+\.)?youtube\.com\//i.test(s)) return false;
+        if (parseYouTubeId(s)) return false;
+        return /\/playlist(?:[?#]|$)/i.test(s) || /[?&]list=[A-Za-z0-9_-]+/.test(s);
+    }
+
     // --- Metadata guesses ----------------------------------------------
 
     // Video titles are messy: "Journey - Don't Stop Believin'
@@ -667,6 +696,8 @@
     return {
         parseYouTubeId: parseYouTubeId,
         isYouTubeUrl: isYouTubeUrl,
+        canonicalWatchUrl: canonicalWatchUrl,
+        isPlaylistOnlyUrl: isPlaylistOnlyUrl,
         cleanVideoTitle: cleanVideoTitle,
         guessArtistTitle: guessArtistTitle,
         lyricsUsable: lyricsUsable,
