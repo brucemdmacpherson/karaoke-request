@@ -27,7 +27,10 @@
 // lib/cdgpackets.js (Dec 14, 2026 consolidation, Phase 4; the
 // Creator-side twin of the player's lib/cdgpackets.js), also
 // consumed by the legacy writer; this file keeps only its
-// palette building and paging policy.
+// palette building and paging policy. It also carries the
+// frame player (v0.8.30): a decoder for compiled streams,
+// so the Sync Editor's preview can paint the exact frame a
+// compiled .cdg shows at any second.
 (function (root, factory) {
     if (typeof module !== 'undefined' && module.exports) module.exports = factory();
     else root.CdgRender = factory();
@@ -744,8 +747,220 @@
         return out;
     }
 
+    // --- Frame player (v0.8.30) --------------------------------
+    // Decode a compiled stream back to the screen it shows at
+    // a given second. The Sync Editor's preview paints exactly
+    // this frame, so what Bruce spaces and splits lines
+    // against is the compiled file itself: the preview runs
+    // the live session through the same compile the package
+    // build uses (PkgBuild.compileLines over buildCdg) and
+    // decodes THOSE bytes. There is no second layout anywhere
+    // in the path — wrapping, page composition, row positions,
+    // singer colours, the per-word sweep and the draw-ahead
+    // slips are whatever buildCdg put in the stream.
+    //
+    // The decode semantics mirror the player's decoder
+    // (public/player/lib/cdg.js) packet for packet: memory
+    // and border presets, tile blocks and XOR tiles, scroll
+    // presets and copies, CLUT loads, the standard colour
+    // layout. The two decoders are twins in the cdgpackets
+    // sense, and tests/creator-cdg-preview.test.js pins them
+    // to identical frames on fixture streams so the copies
+    // cannot drift silently.
+    //
+    // The screen is the full CDG raster: 300x216 palette
+    // indices (the 288x192 canvas buildCdg composes onto sits
+    // inside it at tile offset 1,1, the border ring around it
+    // carried by the border preset).
+    var FRAME_W = 300, FRAME_H = 216, FRAME_COLS = 50, FRAME_ROWS = 18;
+
+    // The player's decodeColor: one 12-bit CDG colour packed
+    // in 2 bytes, channels scaled to 8-bit by *17.
+    function frameDecodeColor(b0, b1) {
+        var r = (b0 & 0x3C) >> 2;
+        var g = ((b0 & 0x03) << 2) | ((b1 & 0x30) >> 4);
+        var b = b1 & 0x0F;
+        return [r * 17, g * 17, b * 17];
+    }
+
+    function createFramePlayer(bytes) {
+        var data = bytes || new Uint8Array(0);
+        var totalPackets = Math.floor(data.length / PACKET_BYTES);
+        var pixels = new Uint8Array(FRAME_W * FRAME_H);
+        var palette = [];
+        for (var i = 0; i < 16; i++) palette.push([0, 0, 0]);
+        var cursor = 0; // packets applied so far
+        var dirty = true;
+
+        function setPixel(x, y, color) {
+            if (x < 0 || x >= FRAME_W || y < 0 || y >= FRAME_H) return;
+            pixels[y * FRAME_W + x] = color & 0x0F;
+        }
+
+        function fill(color) {
+            pixels.fill(color & 0x0F);
+            dirty = true;
+        }
+
+        function fillBorder(color) {
+            // Outer 6px ring around the inner area, as the
+            // player's decoder paints it.
+            for (var x = 0; x < FRAME_W; x++) {
+                for (var y = 0; y < 6; y++) setPixel(x, y, color);
+                for (var yy = FRAME_H - 6; yy < FRAME_H; yy++) setPixel(x, yy, color);
+            }
+            for (var y2 = 0; y2 < FRAME_H; y2++) {
+                for (var xx = 0; xx < 6; xx++) setPixel(xx, y2, color);
+                for (var xx2 = FRAME_W - 6; xx2 < FRAME_W; xx2++) setPixel(xx2, y2, color);
+            }
+            dirty = true;
+        }
+
+        // d is the byte offset of the packet's 16 data bytes.
+        function drawTile(d, xor) {
+            var color0 = data[d] & 0x0F;
+            var color1 = data[d + 1] & 0x0F;
+            var row = data[d + 2] & 0x1F;
+            var col = data[d + 3] & 0x3F;
+            if (row >= FRAME_ROWS || col >= FRAME_COLS) return;
+            var baseX = col * TILE_W, baseY = row * TILE_H;
+            for (var y = 0; y < TILE_H; y++) {
+                var bits = data[d + 4 + y] & 0x3F;
+                for (var x = 0; x < TILE_W; x++) {
+                    var bit = (bits >> (5 - x)) & 1;
+                    var px = baseX + x, py = baseY + y;
+                    if (px >= FRAME_W || py >= FRAME_H) continue;
+                    var idx = py * FRAME_W + px;
+                    if (xor) pixels[idx] = (pixels[idx] ^ (bit ? color1 : color0)) & 0x0F;
+                    else pixels[idx] = bit ? color1 : color0;
+                }
+            }
+            dirty = true;
+        }
+
+        function scroll(d, copy) {
+            var color = data[d] & 0x0F;
+            var h = data[d + 1], v = data[d + 2];
+            var hCmd = h & 0x03, vCmd = v & 0x03;
+            var hCopy = copy || (h & 0x10) !== 0;
+            var vCopy = copy || (v & 0x10) !== 0;
+            var dx = hCmd === 1 ? TILE_W : (hCmd === 2 ? -TILE_W : 0);
+            var dy = vCmd === 1 ? TILE_H : (vCmd === 2 ? -TILE_H : 0);
+            if (!dx && !dy) return;
+            var next = new Uint8Array(FRAME_W * FRAME_H);
+            if (!hCopy && !vCopy) next.fill(color);
+            for (var y = 0; y < FRAME_H; y++) {
+                for (var x = 0; x < FRAME_W; x++) {
+                    var sx = x - dx, sy = y - dy;
+                    if (sx >= 0 && sx < FRAME_W && sy >= 0 && sy < FRAME_H) {
+                        next[y * FRAME_W + x] = pixels[sy * FRAME_W + sx];
+                    } else if (hCopy || vCopy) {
+                        var wx = ((sx % FRAME_W) + FRAME_W) % FRAME_W;
+                        var wy = ((sy % FRAME_H) + FRAME_H) % FRAME_H;
+                        next[y * FRAME_W + x] = pixels[wy * FRAME_W + wx];
+                    }
+                }
+            }
+            pixels.set(next);
+            dirty = true;
+        }
+
+        function loadClut(d, high) {
+            var base = high ? 8 : 0;
+            for (var i = 0; i < 8; i++) {
+                palette[base + i] = frameDecodeColor(data[d + i * 2], data[d + i * 2 + 1]);
+            }
+            dirty = true;
+        }
+
+        function processPacketAt(off) {
+            if (data[off] !== 0x09) return; // not a graphics packet
+            var inst = data[off + 1] & 0x3F;
+            var d = off + 4;
+            // Instruction values per the CD+G spec, the same
+            // numbering the player's decoder switches on.
+            switch (inst) {
+                case 1: fill(data[d]); break;                    // memory preset
+                case 2: fillBorder(data[d] & 0x0F); break;       // border preset
+                case 6: drawTile(d, false); break;               // tile block
+                case 20: scroll(d, false); break;                // scroll preset
+                case 24: scroll(d, true); break;                 // scroll copy
+                case 28: break;                                  // transparent colour: no index change
+                case 30: loadClut(d, false); break;              // CLUT low (0-7)
+                case 31: loadClut(d, true); break;               // CLUT high (8-15)
+                case 38: drawTile(d, true); break;               // tile block XOR
+                default: break;                                  // unknown: ignore
+            }
+        }
+
+        function reset() {
+            pixels.fill(0);
+            for (var i = 0; i < 16; i++) palette[i] = [0, 0, 0];
+            cursor = 0;
+            dirty = true;
+        }
+
+        function frame() {
+            return { pixels: pixels, palette: palette, width: FRAME_W, height: FRAME_H };
+        }
+
+        // Advance the screen to time t (seconds since the
+        // stream's start) and return the frame. Packets apply
+        // in stream order up to the packet slot t falls in:
+        // incrementally while time moves forward (a handful
+        // of packets per animation frame), and a seek back
+        // resets and replays from the top, exactly as a CDG
+        // player rides the same stream.
+        function advanceTo(t) {
+            var target = Math.floor(Math.max(0, t || 0) * PACKETS_PER_SECOND);
+            if (target > totalPackets) target = totalPackets;
+            if (target < cursor) reset();
+            while (cursor < target) { processPacketAt(cursor * PACKET_BYTES); cursor++; }
+            return frame();
+        }
+
+        // Paint the frame at time t into a 2d context whose
+        // canvas is FRAME_W x FRAME_H (CSS scales it up; the
+        // editor's canvas asks for pixelated rendering so it
+        // reads like the real output). Returns false when the
+        // screen has not changed since the last paint.
+        function renderTo(ctx, t) {
+            advanceTo(t);
+            if (!dirty) return false;
+            var img = ctx.createImageData(FRAME_W, FRAME_H);
+            var out = img.data;
+            for (var i = 0; i < pixels.length; i++) {
+                var c = palette[pixels[i]];
+                out[i * 4] = c[0];
+                out[i * 4 + 1] = c[1];
+                out[i * 4 + 2] = c[2];
+                out[i * 4 + 3] = 255;
+            }
+            ctx.putImageData(img, 0, 0);
+            dirty = false;
+            return true;
+        }
+
+        return {
+            advanceTo: advanceTo,
+            frame: frame,
+            renderTo: renderTo,
+            packetCount: totalPackets,
+            durationSec: totalPackets / PACKETS_PER_SECOND
+        };
+    }
+
+    // One-shot: the frame a compiled stream shows at time t.
+    function renderFrameAt(bytes, t) {
+        return createFramePlayer(bytes).advanceTo(t);
+    }
+
     return {
         buildCdg: buildCdg,
+        createFramePlayer: createFramePlayer,
+        renderFrameAt: renderFrameAt,
+        FRAME_W: FRAME_W,
+        FRAME_H: FRAME_H,
         buildPalette: buildPalette,
         composeTitleTiles: composeTitleTiles,
         createCanvas: createCanvas,

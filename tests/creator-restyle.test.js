@@ -55,7 +55,15 @@ test('the editor canvas and preview use the reference colour scheme', () => {
     assert.ok(EDITOR_JS.includes("'rgba(167,139,250,0.85)'"), 'the waveform is purple');
     assert.ok(EDITOR_JS.includes("'rgba(124,58,237,0.35)'"), 'the minimap bed is purple');
     assert.ok(EDITOR_JS.includes("ctx.strokeStyle = '#f8fafc';"), 'the playhead is white');
-    assert.ok(EDITOR_JS.includes("wi < currentWord ? '#22c55e' : wi === currentWord ? '#facc15'"), 'preview: sung green, current word yellow');
+    // v0.8.30: the preview paints no scheme of its own — it
+    // is a canvas showing the compiled CDG frame, whose
+    // colours are the package palette's (the singer pairs
+    // pinned in the renderer). The span scheme this pin used
+    // to hold (sung green, current word yellow) is gone with
+    // the spans it coloured.
+    assert.ok(EDITOR_JS.includes('CdgRender.createFramePlayer'), 'preview: the frame comes from the renderer frame player over the compiled bytes');
+    assert.ok(EDITOR_JS.includes('PkgBuild.compileLines'), 'preview: the live session compiles through the package build assembly');
+    assert.ok(!EDITOR_JS.includes("wi < currentWord ? '#22c55e'"), 'the span preview scheme is gone');
     assert.ok(!EDITOR_JS.includes('#38bdf8'), 'the old sky-blue block colour is gone');
     assert.ok(!EDITOR_JS.includes('#475569'), 'the old slate waveform colour is gone');
 });
