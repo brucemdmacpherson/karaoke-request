@@ -30,10 +30,28 @@ const CdgRender = require('./cdgrender.js');
 const { spawnCapture } = require('./pipeline.js');
 const { atomicWriteJson } = require('./atomic.js');
 
+// The package font (v0.8.31): one family and size for the
+// whole package, lyrics and the baked-in title card alike,
+// saved on the job's card. The browser side keeps the twin
+// of this list in public/pkgbuild.js (FONT_FAMILIES), which
+// drives the shared canvas rasterizer; the two are pinned
+// to agreement by tests/creator-package-font.test.js, the
+// cdgpackets twin rule. Every family is standard on both
+// macOS and Windows, since the rasterizer renders in the
+// browser on Bruce's machine. The default is Arial 16, the
+// font the rasterizer hard-coded before the setting
+// existed, so a job with nothing saved renders exactly as
+// it always has.
+const PACKAGE_FONT_FAMILIES = ['Arial', 'Arial Black', 'Verdana', 'Tahoma', 'Trebuchet MS', 'Impact', 'Courier New'];
+const PACKAGE_FONT_DEFAULT = { family: 'Arial', sizePx: 16 };
+const PACKAGE_FONT_SIZE_MIN = 10;
+const PACKAGE_FONT_SIZE_MAX = 28;
+
 const DEFAULT_CARD = {
     title: '', artist: '', extraLine: '',
     bgColour: '#000000', textColour: '#ffffff',
-    logoX: 96, logoY: 8, logoWidth: 96, useLogo: true
+    logoX: 96, logoY: 8, logoWidth: 96, useLogo: true,
+    fontFamily: PACKAGE_FONT_DEFAULT.family, fontSizePx: PACKAGE_FONT_DEFAULT.sizePx
 };
 
 function isHexColour(v) {
@@ -61,6 +79,8 @@ function validateCard(input, base) {
     if (src.logoY !== undefined) out.logoY = clamp(src.logoY, 0, 191, out.logoY);
     if (src.logoWidth !== undefined) out.logoWidth = clamp(src.logoWidth, 8, 288, out.logoWidth);
     if (src.useLogo !== undefined) out.useLogo = !!src.useLogo;
+    if (src.fontFamily !== undefined && PACKAGE_FONT_FAMILIES.includes(src.fontFamily)) out.fontFamily = src.fontFamily;
+    if (src.fontSizePx !== undefined) out.fontSizePx = clamp(src.fontSizePx, PACKAGE_FONT_SIZE_MIN, PACKAGE_FONT_SIZE_MAX, out.fontSizePx);
     return out;
 }
 
@@ -241,4 +261,4 @@ class Packager {
     }
 }
 
-module.exports = { Packager, validateCard, firstTimedStart, DEFAULT_CARD };
+module.exports = { Packager, validateCard, firstTimedStart, DEFAULT_CARD, PACKAGE_FONT_FAMILIES, PACKAGE_FONT_DEFAULT };
