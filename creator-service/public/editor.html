@@ -115,6 +115,13 @@
             <div id="lineList"></div>
         </div>
         <div class="card col grow">
+            <div class="row" style="margin-bottom:8px">
+                <span class="muted">Package font</span>
+                <select id="fontFamilySel" title="One font for the whole package: the lyrics and the baked-in title card"></select>
+                <input id="fontSizeInput" type="number" min="10" max="28" step="1" style="width:70px" title="Package font size, px (10 to 28)">
+                <span class="muted">px</span>
+                <span id="fontNote" class="muted"></span>
+            </div>
             <canvas id="preview" width="300" height="216"></canvas>
         </div>
     </div>

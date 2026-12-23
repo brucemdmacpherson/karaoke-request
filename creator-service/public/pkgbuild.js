@@ -9,30 +9,85 @@
 'use strict';
 
 (function () {
+    // --- Package font (v0.8.31) ---------------------------------
+    // One font for the whole package: a family plus a size in
+    // px, saved on the job's title card (lib/package.js
+    // validates against the twin of this list) and applied
+    // here, to the one rasterizer every build path shares, so
+    // the lyrics and the baked-in title card letter in the
+    // same face and the Sync Editor preview (which compiles
+    // through the same rasterizer) shows what will bake in.
+    // The default is Arial 16, exactly the hard-coded font
+    // this replaces: a job with no saved setting renders
+    // byte-identically to before.
+    const FONT_FAMILIES = ['Arial', 'Arial Black', 'Verdana', 'Tahoma', 'Trebuchet MS', 'Impact', 'Courier New'];
+    const FONT_SIZE_MIN = 10, FONT_SIZE_MAX = 28;
+    const DEFAULT_FONT = { family: 'Arial', sizePx: 16 };
+    let packageFont = { family: DEFAULT_FONT.family, sizePx: DEFAULT_FONT.sizePx };
+
+    function sanitizeFont(spec) {
+        const out = { family: DEFAULT_FONT.family, sizePx: DEFAULT_FONT.sizePx };
+        if (spec && FONT_FAMILIES.includes(spec.family)) out.family = spec.family;
+        const n = spec ? Number(spec.sizePx) : NaN;
+        if (isFinite(n)) out.sizePx = Math.min(FONT_SIZE_MAX, Math.max(FONT_SIZE_MIN, Math.round(n)));
+        return out;
+    }
+
+    // Set the active package font (sanitized); returns the
+    // font actually applied.
+    function setPackageFont(spec) {
+        packageFont = sanitizeFont(spec);
+        return getPackageFont();
+    }
+
+    function getPackageFont() {
+        return { family: packageFont.family, sizePx: packageFont.sizePx };
+    }
+
+    // The canvas font string for the active package font.
+    // The default family spells the fallback chain exactly
+    // as the rasterizer always had it ('bold 16px Arial,
+    // Helvetica, sans-serif' at 16); other families are
+    // quoted (several carry spaces) with Arial behind them.
+    function packageFontString() {
+        if (packageFont.family === DEFAULT_FONT.family) {
+            return 'bold ' + packageFont.sizePx + 'px Arial, Helvetica, sans-serif';
+        }
+        return 'bold ' + packageFont.sizePx + 'px "' + packageFont.family + '", Arial, Helvetica, sans-serif';
+    }
+
+    // The word canvas height for the active size: 24px at
+    // 16px, the geometry the renderer was built around,
+    // scaling at 1.5x the font size. The baseline sits a
+    // pixel below the middle, as it did at 24px (y=13).
+    function wordCanvasHeight() { return Math.round(packageFont.sizePx * 1.5); }
+
     // --- Canvas word rasterizer (real lettering) ---------------
     const rasterCache = new Map();
     function rasterizeWordCanvas(word) {
-        if (rasterCache.has(word)) return rasterCache.get(word);
-        const font = 'bold 16px Arial, Helvetica, sans-serif';
+        const font = packageFontString();
+        const height = wordCanvasHeight();
+        const key = font + '\n' + String(word || '');
+        if (rasterCache.has(key)) return rasterCache.get(key);
         const meas = document.createElement('canvas').getContext('2d');
         meas.font = font;
         const width = Math.max(1, Math.ceil(meas.measureText(String(word || '')).width));
         const c = document.createElement('canvas');
-        c.width = width; c.height = 24;
+        c.width = width; c.height = height;
         const ctx = c.getContext('2d', { willReadFrequently: true });
         ctx.font = font;
         ctx.textBaseline = 'middle';
         ctx.fillStyle = '#fff';
-        ctx.fillText(String(word || ''), 0, 13);
-        const data = ctx.getImageData(0, 0, width, 24).data;
+        ctx.fillText(String(word || ''), 0, Math.round(height / 2) + 1);
+        const data = ctx.getImageData(0, 0, width, height).data;
         const rows = [];
-        for (let y = 0; y < 24; y++) {
+        for (let y = 0; y < height; y++) {
             const row = new Uint8Array(width);
             for (let x = 0; x < width; x++) if (data[(y * width + x) * 4 + 3] > 100) row[x] = 1;
             rows.push(row);
         }
         const out = { width, rows };
-        rasterCache.set(word, out);
+        rasterCache.set(key, out);
         return out;
     }
 
@@ -107,6 +162,13 @@
     async function loadCardRender(jobId, api) {
         const tc = await api('GET', 'api/jobs/' + encodeURIComponent(jobId) + '/titlecard');
         const card = tc.card;
+        // The card carries the package font (v0.8.31): apply
+        // it to the shared rasterizer before anything is
+        // composed or compiled, so this build letters in the
+        // job's font — and, in the Sync Editor, so does the
+        // preview behind it, until Bruce changes the font
+        // there.
+        setPackageFont({ family: card.fontFamily, sizePx: card.fontSizePx });
         let logoSample = null;
         if (card.useLogo) {
             const img = await loadLogoImage();
@@ -122,7 +184,7 @@
             rasterizeWord: rasterizeWordCanvas,
             spacePx: 6
         });
-        return { card, palette, titleTiles };
+        return { card, palette, titleTiles, logoSample };
     }
 
     // Compile render lines to .cdg bytes with the package's
@@ -183,5 +245,8 @@
         return msg;
     }
 
-    window.PkgBuild = { buildPackage, describe, rasterizeWordCanvas, sampleLogoImage, loadCardRender, compileLines };
+    window.PkgBuild = {
+        buildPackage, describe, rasterizeWordCanvas, sampleLogoImage, loadCardRender, compileLines,
+        setPackageFont, getPackageFont, FONT_FAMILIES, DEFAULT_FONT
+    };
 })();
