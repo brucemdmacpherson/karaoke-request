@@ -432,6 +432,22 @@
             return data;
         }
 
+        // The backup's saved-at stamp and size only
+        // (v3.9.119), for the three-copy comparison the app
+        // runs at start and at link time: downloading the
+        // whole backup just to learn its date would pull
+        // ~185 MB on every start. Resolves with
+        // { updatedAt, libraryVersion, count }, or null when
+        // the server cannot be reached, answers an error, or
+        // holds no backup (a null updatedAt): the caller
+        // treats all of those as "the server copy cannot
+        // win", which is the drive copy's cue.
+        async function fetchBackupStamp() {
+            var res = await adminFetch(venuePath('/player-backup-stamp'), { method: 'GET' });
+            if (res.status !== 200 || !res.data || !res.data.updatedAt) return null;
+            return res.data;
+        }
+
         // v3.9.44: report one track's measured duration to the
         // server, so the dashboard Time column fills in for a
         // track whose XML had no duration_ms. Returns
@@ -620,6 +636,7 @@
             pushTrack: pushTrack,
             appendSongbook: appendSongbook,
             fetchBackup: fetchBackup,
+            fetchBackupStamp: fetchBackupStamp,
             adminFetch: adminFetch
         };
     }

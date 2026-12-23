@@ -40,6 +40,7 @@ const AudioEndLib = window.KaraokeAudioEnd || null;
 const AddTracks = window.KaraokeAddTracks;
 const AnalysisLib = window.KaraokeAnalysis || null;
 const StallWatchLib = window.KaraokeStallWatch || null;
+const DriveLibrary = window.KaraokeDriveLibrary;
 
 // --- state -------------------------------------------------------------
 const state = {
@@ -2644,6 +2645,14 @@ function attachFolder(handle, name) {
     // touch, so its idle spin-down timer never accumulates
     // during the show (see driveKeepAliveTick below).
     startDriveKeepAlive();
+    // v3.9.119: a folder just became linked (pick, reconnect
+    // or the boot restore all funnel through here), so its
+    // drive copy joins the three-copy library check. The
+    // check is guarded and async; at boot the show link is
+    // usually not up yet, so that run weighs the drive and
+    // browser copies, and the link-ready run re-checks with
+    // the server in the picture.
+    syncLibraryFromMaster().catch(() => {});
 }
 
 async function restoreFolder() {
@@ -8690,6 +8699,8 @@ function handleBackupDeltaPushed(job) {
     setBackupStatus(state.backupDirty
         ? 'Backup saved. Newer library changes are waiting to back up.'
         : 'Library backup saved to the server.');
+    // The drive copy refreshes off the same ack (v3.9.119).
+    syncDriveCopyAfterPush(false).catch(() => {});
 }
 function handleBackupDeltaNeedsFull() {
     backupFullDue = true;
@@ -8730,6 +8741,11 @@ async function backupNow() {
     const res = await state.link.pushBackupNow();
     if (res.ok && res.skipped && res.inFlight) setBackupStatus('A backup is already running. Another will follow.');
     else if (!res.ok) setBackupStatus('Backup failed: ' + (res.error || 'server error'));
+    // The manual backup also refreshes the drive copy right
+    // away, so the file on the drive matches the master the
+    // button just wrote (v3.9.119). A backup already in
+    // flight refreshes it through its own push ack instead.
+    if (res.ok && !res.inFlight) syncDriveCopyAfterPush(true).catch(() => {});
 }
 
 function setBackupStatus(text) {
@@ -11370,6 +11386,40 @@ function makeRestoreProgress() {
     };
 }
 
+// Replace the whole local library with a backup-shaped
+// object ({ library: [...] }), reporting the write phase
+// through the restore progress reporter. Shared by the
+// manual restore, the drive load and the server-master
+// sync (v3.9.119): whichever copy wins, the local library
+// becomes that copy, and the copy's saved-at stamp is
+// recorded in the DB meta as the stamp of what the browser
+// now holds, which is what the three-copy comparison reads
+// next time. Restored records go through sanitiseTrack
+// like every other IndexedDB write, so a server-shaped
+// record (zipVerified instead of zipUnverified, notes/key
+// fields on old backups) is normalised on the way in
+// instead of riding raw into the local library.
+// Throws when the write fails; callers report it.
+async function applyLibraryBackup(backup, progress) {
+    const tracks = backup.library.map(t => sanitiseTrack(healTrackSource(Object.assign({}, t))));
+    await DB.clearTracks();
+    setStatus('Writing the library: 0 of ' + tracks.length + ' tracks.');
+    await DB.putTracks(tracks, progress ? progress.write : undefined);
+    state.library = tracks;
+    indexLibrary();
+    await stampLibrarySavedAt(DriveLibrary.stampOf(backup));
+    state.backupDirty = false;
+    // The local library IS the loaded copy now: any delta
+    // entries owed from before the swap describe a library
+    // that no longer exists here, so the dirty set starts
+    // over empty.
+    backupDirtyMap.clear();
+    backupFullDue = false;
+    saveBackupDirtyNow();
+    try { await searchLibrary(''); } catch (e) {}
+    return tracks.length;
+}
+
 // Replace the local library with the server backup (the recovery
 // path when this browser's IndexedDB library is lost).
 async function restoreBackup() {
@@ -11394,34 +11444,260 @@ async function restoreBackup() {
         setStatus('No library backup on the server yet.');
         return;
     }
-    // Phase 3: restored records go through sanitiseTrack like
-    // every other IndexedDB write, so a server-shaped record
-    // (zipVerified instead of zipUnverified, notes/key fields
-    // on old backups) is normalised on the way in instead of
-    // riding raw into the local library.
-    const tracks = backup.library.map(t => sanitiseTrack(healTrackSource(Object.assign({}, t))));
+    let count = 0;
     try {
-        await DB.clearTracks();
-        setStatus('Writing the library: 0 of ' + tracks.length + ' tracks.');
-        await DB.putTracks(tracks, progress.write);
+        count = await applyLibraryBackup(backup, progress);
     } catch (e) {
         setStatus('Could not restore the backup: ' + e.message);
         return;
     }
-    state.library = tracks;
-    indexLibrary();
     // A restore IS a refresh from the server source: stamp
     // the picker's weekly fallback sync (Phase 4).
     stampPickerFallbackSync();
-    state.backupDirty = false;
-    // The local library IS the server's now: any delta entries
-    // owed from before the restore describe a library that no
-    // longer exists here, so the dirty set starts over empty.
-    backupDirtyMap.clear();
-    backupFullDue = false;
-    saveBackupDirtyNow();
-    await searchLibrary('');
-    setStatus('Restored ' + tracks.length + ' tracks from the server backup. Re-import to re-check the files against the folder.');
+    setStatus('Restored ' + count + ' tracks from the server backup. Re-import to re-check the files against the folder.');
+    // The restore just made this browser match the master
+    // copy; write it through to the drive too, so the drive
+    // copy agrees (v3.9.119).
+    if (folderAttached && rootHandle) await writeDriveLibrary(DriveLibrary.stampOf(backup) || undefined);
+}
+
+// --- drive copy + server-master sync (v3.9.119) ---------
+// Bruce's rule (Dec 22, 2026): the SERVER backup is the
+// master copy of the library, because a change made during
+// a show on any machine lands there for sure. The drive
+// copy (karaoke-library.json in the picked folder's root)
+// is the library's home on the drive, and IndexedDB holds
+// the browser's working copy. At player start and whenever
+// a folder or the show link becomes ready, the three
+// copies' saved-at stamps are compared (the pure decision
+// lives in lib/drivelibrary.js): the server newest means
+// download it, load it, and rewrite the drive copy to
+// match; the server unreachable and the drive newer than
+// the browser copy means load from the drive; neither newer
+// means do nothing. A swap never lands while a track is on
+// stage (the same guard as the weekly fallback sync): it
+// waits, says so on the status line, and applies when the
+// stage goes idle. Every server backup push also refreshes
+// the drive copy when a folder is linked, which is what
+// keeps the server the master in practice.
+
+// The saved-at stamp of the copy this browser currently
+// holds ('' before anything records one). Recorded by
+// applyLibraryBackup for every swap and by the push sync
+// when the server acks a push of what is already local.
+async function librarySavedAt() {
+    try { return String(await DB.getMeta('librarySavedAt') || ''); } catch (e) { return ''; }
+}
+async function stampLibrarySavedAt(stamp) {
+    try { await DB.setMeta('librarySavedAt', String(stamp || '')); } catch (e) {}
+}
+
+// Read the drive copy. Never throws: the result says
+// whether there is a usable file, so a missing, unreadable
+// or corrupt file falls back to whatever the browser has
+// and never blocks the player.
+async function readDriveLibrary() {
+    if (!folderAttached || !rootHandle) return { status: 'absent' };
+    let handle = null;
+    try { handle = await rootHandle.getFileHandle(DriveLibrary.FILE_NAME); }
+    catch (e) { return { status: (e && e.name === 'NotFoundError') ? 'absent' : 'unreadable', error: e }; }
+    let text = '';
+    try { text = await (await handle.getFile()).text(); }
+    catch (e) { return { status: 'unreadable', error: e }; }
+    let data = null;
+    try { data = JSON.parse(text); } catch (e) { return { status: 'corrupt', error: e }; }
+    if (!data || !Array.isArray(data.library)) return { status: 'corrupt' };
+    return { status: 'ok', backup: data };
+}
+
+let driveWriteInFlight = false;
+let driveWriteQueued = false;
+// Write the current library to the drive copy. The stamp
+// defaults to the write time; callers mirroring another
+// copy (a server download, a restore) pass that copy's
+// stamp so the drive file compares equal to its source
+// instead of looking newer than the master it mirrors.
+// A failure shows on the Show Link status line but never
+// fails whatever triggered the write (least of all the
+// server backup). Resolves true when the file landed.
+async function writeDriveLibrary(stamp) {
+    if (!folderAttached || !rootHandle) return false;
+    if (driveWriteInFlight) { driveWriteQueued = true; return false; }
+    driveWriteInFlight = true;
+    try {
+        try { await rootHandle.requestPermission({ mode: 'readwrite' }); } catch (e) {}
+        const payload = DriveLibrary.buildPayload({
+            venueId: state.venueId || '',
+            libraryVersion: state.backupVersion,
+            library: state.library.map(t => sanitiseTrack(t)),
+            stamp: stamp || ''
+        });
+        const handle = await rootHandle.getFileHandle(DriveLibrary.FILE_NAME, { create: true });
+        const writable = await handle.createWritable();
+        await writable.write(JSON.stringify(payload));
+        await writable.close();
+        await stampLibrarySavedAt(payload.updatedAt);
+        return true;
+    } catch (e) {
+        setBackupStatus('The drive copy (' + DriveLibrary.FILE_NAME + ') could not be written: ' + (e && e.message ? e.message : e));
+        return false;
+    } finally {
+        driveWriteInFlight = false;
+        if (driveWriteQueued) {
+            driveWriteQueued = false;
+            writeDriveLibrary().catch(() => {});
+        }
+    }
+}
+
+// After a library backup lands on the server (any push
+// path), refresh the drive copy to match and record the
+// server's stamp as the local copy's stamp. The server is
+// asked for its stamp first, so the drive file carries the
+// master's stamp rather than this machine's clock. Throttled
+// like the full push (at most once a minute) with a trailing
+// retry, so a burst of edits writes the drive once, a little
+// later, with the final state; the manual backup forces it.
+let lastDriveSyncAt = 0;
+let driveSyncTimer = null;
+async function syncDriveCopyAfterPush(force) {
+    const now = Date.now();
+    if (!force && now - lastDriveSyncAt < 60000) {
+        if (!driveSyncTimer) {
+            driveSyncTimer = setTimeout(() => {
+                driveSyncTimer = null;
+                syncDriveCopyAfterPush(true).catch(() => {});
+            }, 65000);
+        }
+        return;
+    }
+    lastDriveSyncAt = now;
+    let stamp = '';
+    if (state.link && typeof state.link.fetchBackupStamp === 'function') {
+        try {
+            const s = await state.link.fetchBackupStamp();
+            if (s && s.updatedAt) stamp = String(s.updatedAt);
+        } catch (e) {}
+    }
+    if (folderAttached && rootHandle) {
+        await writeDriveLibrary(stamp || undefined);
+    } else if (stamp) {
+        await stampLibrarySavedAt(stamp);
+    }
+}
+
+// The three-copy check. Runs at player start (once the
+// show link is up), whenever a folder becomes linked, and
+// again from the poll while a deferred swap is waiting for
+// the stage to go idle. Fully guarded: a check must never
+// break the player, so the worst outcome is a status line.
+let librarySyncInFlight = false;
+let librarySyncWaiting = false;
+async function syncLibraryFromMaster() {
+    if (librarySyncInFlight) return;
+    librarySyncInFlight = true;
+    try {
+        const localStamp = await librarySavedAt();
+        let serverStamp = '';
+        let serverCount = null;
+        if (state.link && state.linkAuthed && typeof state.link.fetchBackupStamp === 'function') {
+            try {
+                const s = await state.link.fetchBackupStamp();
+                if (s && s.updatedAt) { serverStamp = String(s.updatedAt); serverCount = s.count; }
+            } catch (e) { /* unreachable reads as no server copy */ }
+        }
+        let drive = { status: 'absent' };
+        if (folderAttached && rootHandle) {
+            drive = await readDriveLibrary();
+            if (drive.status === 'corrupt' || drive.status === 'unreadable') {
+                setStatus('The drive copy (' + DriveLibrary.FILE_NAME + ') could not be read, so the library already in this browser stays in charge.');
+                drive = { status: 'absent' };
+            }
+        }
+        const decision = DriveLibrary.decideSync({
+            serverStamp: serverStamp,
+            serverCount: serverCount,
+            driveStamp: drive.status === 'ok' ? DriveLibrary.stampOf(drive.backup) : '',
+            driveCount: drive.status === 'ok' ? drive.backup.library.length : null,
+            localStamp: localStamp,
+            localCount: state.library.length
+        });
+        if (decision === 'none') { librarySyncWaiting = false; return; }
+        if (karaokeBusy()) {
+            if (!librarySyncWaiting) setStatus('A newer library is waiting and will load when the stage is idle.');
+            librarySyncWaiting = true;
+            return;
+        }
+        librarySyncWaiting = false;
+        const progress = makeRestoreProgress();
+        if (decision === 'server') {
+            setStatus('Updating the library from the server, the master copy...');
+            let backup = null;
+            try { backup = await state.link.fetchBackup(progress.download); }
+            catch (e) { setStatus('Could not download the server backup: ' + (e && e.message ? e.message : e) + '. The local library was not changed.'); return; }
+            if (!backup || !Array.isArray(backup.library) || !backup.library.length) { setStatus('No library backup on the server yet.'); return; }
+            try { await applyLibraryBackup(backup, progress); }
+            catch (e) { setStatus('Could not load the server backup: ' + e.message); return; }
+            stampPickerFallbackSync();
+            setStatus('Library updated from the server: ' + backup.library.length + ' tracks, saved ' + (DriveLibrary.stampOf(backup) || 'undated') + '.');
+            // Write it through to the drive, so all three
+            // copies agree.
+            if (folderAttached && rootHandle) await writeDriveLibrary(DriveLibrary.stampOf(backup) || undefined);
+        } else {
+            try { await applyLibraryBackup(drive.backup, progress); }
+            catch (e) { setStatus('Could not load the library from the drive: ' + (e && e.message ? e.message : e)); return; }
+            setStatus('Loaded the library from the drive: ' + drive.backup.library.length + ' tracks, saved ' + (DriveLibrary.stampOf(drive.backup) || 'undated') + '.');
+        }
+    } catch (e) {
+        // A sync check must never break the player.
+    } finally {
+        librarySyncInFlight = false;
+    }
+}
+
+// "Download server backup" (Show Link section): fetch the
+// master copy and store it as the drive file. With a folder
+// picked it lands in the folder root; without one (or if
+// the folder write fails) it falls back to a plain browser
+// download of the same file.
+async function downloadServerBackup() {
+    if (!state.link) { setStatus('Link the player to the show first.'); return; }
+    const progress = makeRestoreProgress();
+    setStatus('Fetching the server backup...');
+    let backup = null;
+    try { backup = await state.link.fetchBackup(progress.download); }
+    catch (e) { setStatus('Could not download the server backup: ' + (e && e.message ? e.message : e) + '.'); return; }
+    if (!backup || !Array.isArray(backup.library) || !backup.library.length) { setStatus('No library backup on the server yet.'); return; }
+    const payload = DriveLibrary.buildPayload({
+        venueId: backup.venueId || state.venueId || '',
+        libraryVersion: backup.libraryVersion || 0,
+        library: backup.library,
+        stamp: DriveLibrary.stampOf(backup)
+    });
+    const text = JSON.stringify(payload);
+    if (folderAttached && rootHandle) {
+        try {
+            try { await rootHandle.requestPermission({ mode: 'readwrite' }); } catch (e) {}
+            const handle = await rootHandle.getFileHandle(DriveLibrary.FILE_NAME, { create: true });
+            const writable = await handle.createWritable();
+            await writable.write(text);
+            await writable.close();
+            setStatus('Saved the server backup to the drive as ' + DriveLibrary.FILE_NAME + ' (' + backup.library.length + ' tracks). The player loads it from the drive on this machine.');
+            return;
+        } catch (e) {
+            setStatus('Could not write ' + DriveLibrary.FILE_NAME + ' to the folder (' + (e && e.message ? e.message : e) + '), so it is downloading as a file instead.');
+        }
+    }
+    const blob = new Blob([text], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = DriveLibrary.FILE_NAME;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => { try { URL.revokeObjectURL(url); } catch (e) {} }, 5000);
+    setStatus('Downloaded the server backup as ' + DriveLibrary.FILE_NAME + ' (' + backup.library.length + ' tracks). Put it in the root of your karaoke folder and the player will load it from there.');
 }
 
 // Start the show link: figure out the venue, get an admin token
@@ -11473,6 +11749,10 @@ async function initServerLink() {
             // one poll of a dashboard accept or dismiss.
             updateNewRequestIndicator(inbox.requests || []);
             const requestIds = await applyServerRequests(inbox.requests || []);
+            // A library swap deferred for a busy stage
+            // applies on a later poll, once the stage is
+            // idle (v3.9.119).
+            if (librarySyncWaiting && !karaokeBusy()) syncLibraryFromMaster().catch(() => {});
             return { requestIds: requestIds, commandIds: commandIds, libraryUpsertIds: libraryUpsertIds };
         },
         getBackup: backupForPush,
@@ -11496,6 +11776,11 @@ async function initServerLink() {
             state.backupDirty = (version !== state.backupVersion) || backupDirtyMap.size > 0 || backupFullDue;
             DB.setMeta('backupPushedAt', new Date().toISOString()).catch(() => {});
             setBackupStatus(state.backupDirty ? 'Backup saved. Newer library changes are waiting to back up.' : 'Library backup saved to the server.');
+            // The drive copy refreshes off the same ack
+            // (v3.9.119): the push just made the server copy
+            // the newest, and the drive copy is written to
+            // match it.
+            syncDriveCopyAfterPush(false).catch(() => {});
         },
         getBackupDelta: backupDeltaForPush,
         onBackupDeltaPushed: handleBackupDeltaPushed,
@@ -11538,6 +11823,9 @@ async function initServerLink() {
         await adoptServerQueueState(link);
         link.start();
         flushHistoryOutbox();
+        // The show is linked: run the three-copy library
+        // check (server master, drive, browser) (v3.9.119).
+        syncLibraryFromMaster().catch(() => {});
     } else {
         showServerLogin(true);
         setLinkStatus('Log in to link this player to the show.');
@@ -11575,6 +11863,7 @@ async function initServerLink() {
                     await adoptServerQueueState(state.link);
                     state.link.start();
                     flushHistoryOutbox();
+                    syncLibraryFromMaster().catch(() => {});
                 }
                 return fresh;
             } catch (e) {
@@ -12661,6 +12950,7 @@ function wireUI() {
             showServerLogin(false);
             setLinkStatus('Linked to the show. Syncing...');
             state.link.start();
+            syncLibraryFromMaster().catch(() => {});
         } catch (e) {
             if (errEl) {
                 errEl.textContent = e && e.message ? e.message : 'Login failed.';
@@ -12672,6 +12962,8 @@ function wireUI() {
     if (backupBtn) backupBtn.addEventListener('click', backupNow);
     const restoreBtn = $('restoreBackupBtn');
     if (restoreBtn) restoreBtn.addEventListener('click', restoreBackup);
+    const downloadBtn = $('downloadBackupBtn');
+    if (downloadBtn) downloadBtn.addEventListener('click', downloadServerBackup);
     const xmlBtn = $('writeBackBtn');
     if (xmlBtn) xmlBtn.addEventListener('click', writeBackXml);
 }
