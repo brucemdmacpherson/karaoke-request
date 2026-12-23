@@ -45,6 +45,7 @@ function readCard() {
         bgColour: $('tcBg').value, textColour: $('tcText').value,
         logoWidth: Number($('tcLogoWidth').value),
         useLogo: $('tcUseLogo').checked,
+        fontFamily: $('tcFontFamily').value, fontSizePx: Number($('tcFontSize').value),
         logoX: card ? card.logoX : 96, logoY: card ? card.logoY : 8
     };
 }
@@ -52,6 +53,15 @@ function readCard() {
 function rebuild() {
     if (!card) return;
     card = Object.assign({}, card, readCard());
+    // The package font (v0.8.31) lives on the card and
+    // drives PkgBuild's shared rasterizer: applying it here,
+    // before the tiles compose, keeps this page's preview
+    // and build (and every build of this job) lettering in
+    // the card's font. The applied (sanitized) values are
+    // what the card carries from here.
+    const appliedFont = window.PkgBuild.setPackageFont({ family: card.fontFamily, sizePx: card.fontSizePx });
+    card.fontFamily = appliedFont.family;
+    card.fontSizePx = appliedFont.sizePx;
     $('tcLogoWidthVal').textContent = card.logoWidth + ' px';
     palette = CdgRender.buildPalette({
         bgHex: card.bgColour, titleHex: card.textColour,
@@ -141,6 +151,15 @@ async function init() {
     $('tcText').value = card.textColour || '#ffffff';
     $('tcLogoWidth').value = card.logoWidth || 96;
     $('tcUseLogo').checked = card.useLogo !== false;
+    const fontSel = $('tcFontFamily');
+    for (const f of window.PkgBuild.FONT_FAMILIES) {
+        const opt = document.createElement('option');
+        opt.value = f;
+        opt.textContent = f;
+        fontSel.appendChild(opt);
+    }
+    fontSel.value = card.fontFamily || window.PkgBuild.DEFAULT_FONT.family;
+    $('tcFontSize').value = String(card.fontSizePx || window.PkgBuild.DEFAULT_FONT.sizePx);
     $('pkgBase').textContent = 'Custom - ' + (card.artist || 'Artist') + ' - ' + (card.title || 'Title');
     if (out.intro && out.intro.warn) {
         const w = $('introWarn');
@@ -149,7 +168,7 @@ async function init() {
             's, so this card gets under two seconds on screen and may not be readable. It will still be baked in.';
     }
     if (out.package) showPackage(out.package);
-    ['tcArtist', 'tcTitle', 'tcExtra', 'tcBg', 'tcText', 'tcUseLogo'].forEach((id) =>
+    ['tcArtist', 'tcTitle', 'tcExtra', 'tcBg', 'tcText', 'tcUseLogo', 'tcFontFamily', 'tcFontSize'].forEach((id) =>
         $(id).addEventListener('input', rebuild));
     $('tcLogoWidth').addEventListener('input', () => { if (card) { card.logoWidth = Number($('tcLogoWidth').value); sampleLogo(); } });
     rebuild();

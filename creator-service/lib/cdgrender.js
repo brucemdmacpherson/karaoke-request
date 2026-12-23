@@ -212,12 +212,16 @@
     }
 
     // Lay a line's words out left to right. Returns the composed
-    // 24-row bitmap plus each word's pixel span, so the sweep
-    // can follow word timings. The composition is at NATURAL
+    // bitmap plus each word's pixel span, so the sweep can
+    // follow word timings. The composition is at NATURAL
     // width (rows run past CANVAS_W when the line does): the
     // caller decides what to clip or squeeze (buildCdg fits
     // each page to SAFE_TEXT_PX; the title card's draw clips
-    // at the canvas edge, as it always has).
+    // at the canvas edge, as it always has). The bitmap is 24
+    // rows tall for the standard rasterizers; a taller word
+    // bitmap (a package font above 16px, v0.8.31) grows it,
+    // and a shorter one centres in the 24 rows, so one
+    // package's lettering sits consistently in its rows.
     function layoutLine(words, rasterizeWord, spacePx) {
         var rasterize = rasterizeWord || defaultRasterizeWord;
         var space = typeof spacePx === 'number' ? spacePx : 8;
@@ -225,15 +229,18 @@
         var natural = 0;
         bmps.forEach(function (bmp, wi) { if (wi > 0) natural += space; natural += bmp.width; });
         var rowW = Math.max(CANVAS_W, natural);
+        var height = 24;
+        bmps.forEach(function (bmp) { if (bmp.rows && bmp.rows.length > height) height = bmp.rows.length; });
         var rows = [];
-        for (var y = 0; y < 24; y++) rows.push(new Uint8Array(rowW));
+        for (var y = 0; y < height; y++) rows.push(new Uint8Array(rowW));
         var spans = [], x = 0;
         bmps.forEach(function (bmp, wi) {
             if (wi > 0) x += space;
-            for (var ry = 0; ry < 24; ry++) {
+            var yOff = Math.max(0, Math.floor((24 - bmp.rows.length) / 2));
+            for (var ry = 0; ry < bmp.rows.length; ry++) {
                 var src = bmp.rows[ry];
                 if (!src) continue;
-                for (var px = 0; px < bmp.width; px++) if (src[px]) rows[ry][x + px] = 1;
+                for (var px = 0; px < bmp.width; px++) if (src[px]) rows[ry + yOff][x + px] = 1;
             }
             spans.push({ x0: x, x1: x + bmp.width });
             x += bmp.width;
@@ -261,11 +268,33 @@
         return { width: outW, rows: rows, spans: spans };
     }
 
-    // Slice a composed line bitmap (24 rows x CANVAS_W of 0/1)
+    // Slice a composed line bitmap (rows x CANVAS_W of 0/1)
     // into tile blocks at a screen position: the shared slicer
     // (lib/cdgpackets.js), scanning the full canvas width.
+    // The shared slicer scans exactly two tile rows (the 24px
+    // line geometry); a taller bitmap (a package font above
+    // 16px, v0.8.31) slices its extra tile rows the same way
+    // here and appends them in the same tile-row order.
     function lineTiles(rows, row, col) {
-        return Packets.lineTiles(rows, row, col, Math.ceil(CANVAS_W / TILE_W));
+        var tilesWide = Math.ceil(CANVAS_W / TILE_W);
+        var out = Packets.lineTiles(rows, row, col, tilesWide);
+        for (var t = 2; t * TILE_H < rows.length; t++) {
+            for (var tc = 0; tc < tilesWide; tc++) {
+                var block = [], any = false;
+                for (var y = 0; y < TILE_H; y++) {
+                    var brow = [];
+                    for (var x = 0; x < TILE_W; x++) {
+                        var srcRow = rows[t * TILE_H + y];
+                        var v = (srcRow && srcRow[tc * TILE_W + x]) ? 1 : 0;
+                        brow.push(v);
+                        if (v) any = true;
+                    }
+                    block.push(brow);
+                }
+                if (any) out.push({ row: row + t, col: col + tc, block: block });
+            }
+        }
+        return out;
     }
 
     // --- Title card canvas ------------------------------------
@@ -438,12 +467,15 @@
     // bitmap. A word wider than the safe width sits alone on
     // its row and overflows it; the page scale in buildCdg
     // is the backstop for that row. A line that would wrap
-    // past ROWS_PER_PAGE rows is NOT wrapped at all: it stays
-    // whole on a single (over-wide) row and the same backstop
-    // shrinks it, because a source line never splits across
-    // pages and a page cannot hold it either way.
-    function wrapLineRows(line, rasterizeWord, spacePx) {
+    // past the page's row budget (ROWS_PER_PAGE at the
+    // standard line height, less under a tall package font)
+    // is NOT wrapped at all: it stays whole on a single
+    // (over-wide) row and the same backstop shrinks it,
+    // because a source line never splits across pages and a
+    // page cannot hold it either way.
+    function wrapLineRows(line, rasterizeWord, spacePx, maxRows) {
         var rasterize = rasterizeWord || defaultRasterizeWord;
+        var rowBudget = typeof maxRows === 'number' ? maxRows : ROWS_PER_PAGE;
         var words = line.words && line.words.length ? line.words : [{ text: line.text, start: line.start, end: line.end }];
         var full = layoutLine(words, rasterize, spacePx);
         var groups = [], a = 0;
@@ -454,7 +486,7 @@
             }
         }
         groups.push([a, words.length]);
-        if (groups.length > ROWS_PER_PAGE) groups = [[0, words.length]];
+        if (groups.length > rowBudget) groups = [[0, words.length]];
         return groups.map(function (g) {
             var subset = words.slice(g[0], g[1]);
             return { words: subset, laid: layoutLine(subset, rasterize, spacePx) };
@@ -475,11 +507,33 @@
     // (each with the screen row it draws at).
     function planPages(lines, rasterizeWord, spacePx) {
         var timed = (lines || []).filter(function (l) { return l && typeof l.start === 'number'; });
+        // Page geometry follows the rasterizer's word height
+        // (v0.8.31): at the standard 24px the stride and the
+        // four-row page are exactly what they have always
+        // been; a taller word bitmap (a package font above
+        // 16px) takes a stride that fits it (its tile rows
+        // plus a one-tile gap) and a page holds only as many
+        // display rows as still fit the canvas, so bigger
+        // fonts simply fit fewer lines per screen.
+        var rasterize = rasterizeWord || defaultRasterizeWord;
+        var linePx = 24;
+        if (timed.length) {
+            var probe = rasterize('M');
+            if (probe && probe.rows && probe.rows.length > linePx) linePx = probe.rows.length;
+        }
+        var stride = LINE_STRIDE_ROWS, capacity = ROWS_PER_PAGE;
+        if (linePx > 24) {
+            var bandTiles = Math.ceil(linePx / TILE_H);
+            stride = bandTiles + 1;
+            var fit = 0;
+            while (FIRST_LINE_ROW + fit * stride + bandTiles <= CANVAS_ROW + CANVAS_H / TILE_H) fit++;
+            capacity = Math.max(1, Math.min(ROWS_PER_PAGE, fit));
+        }
         var pages = [];
         var page = null;
         timed.forEach(function (line) {
-            var rows = wrapLineRows(line, rasterizeWord, spacePx);
-            if (!page || page.rows.length + rows.length > ROWS_PER_PAGE) {
+            var rows = wrapLineRows(line, rasterizeWord, spacePx, capacity);
+            if (!page || page.rows.length + rows.length > capacity) {
                 var prevEnd = pages.length ? pages[pages.length - 1].lines[pages[pages.length - 1].lines.length - 1].end : 0;
                 var showAt = Math.max(0, prevEnd + 0.05, line.start - PAGE_LEAD_IN_S);
                 if (pages.length && showAt < prevEnd) showAt = prevEnd;
@@ -489,7 +543,7 @@
             rows.forEach(function (row) {
                 page.rows.push({
                     line: line, words: row.words, laid: row.laid,
-                    row: FIRST_LINE_ROW + page.rows.length * LINE_STRIDE_ROWS
+                    row: FIRST_LINE_ROW + page.rows.length * stride
                 });
             });
             page.lines.push(line);

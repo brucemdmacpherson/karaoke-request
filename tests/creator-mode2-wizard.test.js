@@ -77,7 +77,7 @@ test('Build package is a real compile in Step 6 and in the Sync Editor, via the 
     assert.ok(APP.includes('PkgBuild.buildPackage(currentJobId, api)'), 'Step 6 runs the shared build');
     assert.ok(EDITOR_HTML.includes('id="buildPkgBtn" class="green">Build package</button>'), 'the editor toolbar carries Build package');
     assert.ok(EDITOR_JS.includes('PkgBuild.buildPackage(jobId, api)'), 'the editor runs the shared build');
-    assert.ok(EDITOR_JS.includes("await api('PUT', 'api/jobs/' + encodeURIComponent(jobId) + '/timings', { session });\n        const pkg = await PkgBuild.buildPackage(jobId, api);"), 'the editor saves its session before building');
+    assert.ok(EDITOR_JS.includes("await api('PUT', 'api/jobs/' + encodeURIComponent(jobId) + '/timings', { session });\n        // A changed package font saves before the build, so\n        // the build (which reads the saved card) bakes the\n        // font the preview is showing.\n        await saveFontIfDirty();\n        const pkg = await PkgBuild.buildPackage(jobId, api);"), 'the editor saves its session (and a changed package font, v0.8.31) before building');
     assert.ok(PKGBUILD.includes("'/package', { cdgBase64: btoa(bin) }"), 'the shared build posts the rendered CDG to the same package endpoint');
     assert.ok(PKGBUILD.includes("'/titlecard'") && PKGBUILD.includes("'/editor'"), 'the shared build renders from the saved card and saved timings');
     assert.ok(SERVER.includes("p === '/pkgbuild.js'"), 'the service serves the shared build script');

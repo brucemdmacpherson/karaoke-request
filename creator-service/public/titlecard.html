@@ -17,6 +17,7 @@
     label { display: block; font-size: 13px; color: #a1a1aa; margin: 10px 0 4px; }
     input[type="text"] { width: 100%; box-sizing: border-box; padding: 8px; border-radius: 6px; border: 1px solid #2e2e3a; background: #101016; color: #f4f4f5; }
     input[type="color"] { width: 64px; height: 34px; border: 1px solid #2e2e3a; border-radius: 6px; background: #101016; padding: 2px; }
+    select, input[type="number"] { box-sizing: border-box; padding: 8px; border-radius: 6px; border: 1px solid #2e2e3a; background: #101016; color: #f4f4f5; }
     input[type="range"] { width: 220px; vertical-align: middle; accent-color: #7c3aed; }
     button { background: #7c3aed; color: #fff; border: 0; border-radius: 6px; padding: 8px 14px; cursor: pointer; font-size: 14px; font-weight: 600; }
     button.secondary { background: #26262e; border: 1px solid #3f3f46; }
@@ -52,6 +53,10 @@
                 <input type="color" id="tcBg" value="#000000">
                 <label for="tcText">Text colour</label>
                 <input type="color" id="tcText" value="#ffffff">
+                <label for="tcFontFamily">Package font (the lyrics and this card)</label>
+                <select id="tcFontFamily"></select>
+                <label for="tcFontSize">Font size (px)</label>
+                <input type="number" id="tcFontSize" min="10" max="28" step="1" style="width:80px">
                 <label for="tcLogoFile">Logo (shared asset)</label>
                 <input type="file" id="tcLogoFile" accept="image/*">
                 <label for="tcLogoWidth">Logo width <span class="muted" id="tcLogoWidthVal"></span></label>

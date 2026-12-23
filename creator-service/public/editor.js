@@ -136,6 +136,72 @@ function renderPreview() {
     previewPlayer.renderTo(previewCtx, master.currentTime || 0);
 }
 
+// --- Package font (v0.8.31) --------------------------------------
+// One font for the whole package (lyrics and the baked-in
+// title card), saved on the job's title card. The dropdown
+// and size box beside the preview drive PkgBuild's shared
+// rasterizer, so the preview recompiles in the new font the
+// moment it changes — what shows is what bakes in. A change
+// marks the font dirty; the editor's Save (and Build
+// package, which saves first) writes it to the card, the
+// same save the timings take.
+let fontDirty = false;
+
+function syncFontControls() {
+    const sel = $('fontFamilySel');
+    if (!sel.options.length) {
+        for (const f of PkgBuild.FONT_FAMILIES) {
+            const opt = document.createElement('option');
+            opt.value = f;
+            opt.textContent = f;
+            sel.appendChild(opt);
+        }
+    }
+    const font = PkgBuild.getPackageFont();
+    sel.value = font.family;
+    $('fontSizeInput').value = String(font.sizePx);
+}
+
+function applyFontControls() {
+    const applied = PkgBuild.setPackageFont({
+        family: $('fontFamilySel').value,
+        sizePx: parseFloat($('fontSizeInput').value)
+    });
+    $('fontFamilySel').value = applied.family;
+    $('fontSizeInput').value = String(applied.sizePx);
+    fontDirty = true;
+    $('fontNote').textContent = 'Whole package. Saves with Save.';
+    // The preview's title card was composed in the old font:
+    // recompose it from the loaded card so the card on screen
+    // letters in the new font too.
+    if (previewCard) {
+        previewCard.titleTiles = CdgRender.composeTitleTiles({
+            card: previewCard.card,
+            logo: previewCard.logoSample ? { width: previewCard.logoSample.width, height: previewCard.logoSample.height, indices: previewCard.logoSample.indices } : null,
+            rasterizeWord: PkgBuild.rasterizeWordCanvas,
+            spacePx: 6
+        });
+    }
+    markPreviewStale();
+    renderLineList();
+    renderPreview();
+}
+$('fontFamilySel').addEventListener('change', applyFontControls);
+$('fontSizeInput').addEventListener('change', applyFontControls);
+
+// Write a changed package font to the job's title card (a
+// read-modify-write of the card, the font fields only).
+// Clears the dirty flag on success; throws with the reason.
+async function saveFontIfDirty() {
+    if (!fontDirty) return;
+    const font = PkgBuild.getPackageFont();
+    const tc = await api('GET', 'api/jobs/' + encodeURIComponent(jobId) + '/titlecard');
+    const card = Object.assign({}, tc.card, { fontFamily: font.family, fontSizePx: font.sizePx });
+    await api('PUT', 'api/jobs/' + encodeURIComponent(jobId) + '/titlecard', { card });
+    fontDirty = false;
+    $('fontNote').textContent = '';
+}
+
 // --- Line list ---------------------------------------------------
 function renderLineList() {
     const list = $('lineList');
@@ -295,8 +361,17 @@ $('saveBtn').onclick = async () => {
     $('saveNote').textContent = 'Saving…';
     try {
         const out = await api('PUT', 'api/jobs/' + encodeURIComponent(jobId) + '/timings', { session });
-        $('saveNote').textContent = 'Saved ' + new Date().toLocaleTimeString() +
+        let note = 'Saved ' + new Date().toLocaleTimeString() +
             (out.dropped ? ' (' + out.dropped + ' untimed line(s) left out of the LRC)' : '');
+        if (fontDirty) {
+            try {
+                await saveFontIfDirty();
+                note += ' Package font saved.';
+            } catch (e) {
+                note += ' The package font did NOT save: ' + e.message;
+            }
+        }
+        $('saveNote').textContent = note;
     } catch (e) {
         $('saveNote').textContent = e.message;
     }
@@ -313,6 +388,10 @@ $('buildPkgBtn').onclick = async () => {
     $('pkgStatus').textContent = 'Saving, then rendering and packaging…';
     try {
         await api('PUT', 'api/jobs/' + encodeURIComponent(jobId) + '/timings', { session });
+        // A changed package font saves before the build, so
+        // the build (which reads the saved card) bakes the
+        // font the preview is showing.
+        await saveFontIfDirty();
         const pkg = await PkgBuild.buildPackage(jobId, api);
         $('pkgStatus').textContent = PkgBuild.describe(pkg);
         const dl = $('pkgDownload');
@@ -843,6 +922,7 @@ async function load() {
         history.reset(session);
         refreshEditButtons();
         renderLineList();
+        syncFontControls();
         // The CDG preview renders the job's saved card, the
         // way the package build does. A card that will not
         // load leaves the preview on the renderer's default
@@ -850,6 +930,9 @@ async function load() {
         try {
             previewCard = await PkgBuild.loadCardRender(jobId, api);
             markPreviewStale();
+            // loadCardRender applied the card's package font
+            // to the shared rasterizer; the controls show it.
+            syncFontControls();
         } catch (e) { /* the fallback above stands */ }
         try {
             const wave = await api('GET', 'api/jobs/' + encodeURIComponent(jobId) + '/waveform');
