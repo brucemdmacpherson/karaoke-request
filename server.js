@@ -3001,6 +3001,27 @@ function loadEffectivePlayerBackup(venue) {
         library
     };
 }
+
+// The effective backup's saved-at stamp and size, WITHOUT
+// folding the journal into the library (Dec 22, 2026): the
+// player compares the three library copies (server, drive,
+// browser) by stamp at start and at link time, and the full
+// effective backup is ~185 MB, far too much to download
+// just to learn its date. The stamp is the same max(base,
+// journal) the effective backup itself carries; the count
+// is the base file's (the journal's few entries do not
+// change which copy is newest, and the download that
+// follows a "server wins" decision reports its own count).
+function playerBackupStamp(venue) {
+    const base = loadPlayerBackup(venue);
+    if (!base) return null;
+    const journal = loadPlayerJournal(venue);
+    return {
+        updatedAt: (journal.updatedAt && String(journal.updatedAt) > String(base.updatedAt || '')) ? journal.updatedAt : (base.updatedAt || null),
+        libraryVersion: base.libraryVersion || 0,
+        count: Array.isArray(base.library) ? base.library.length : 0
+    };
+}
 // Fold the journal into the base file and start the journal
 // over empty. All file work here is synchronous, like every
 // other handler in this file, so a compaction can never
@@ -3916,6 +3937,16 @@ app.get('/api/admin/venues/:id/player-backup', requireAdmin, (req, res) => {
     const found = ownPlayerVenue(req, res);
     if (!found) return;
     res.json(loadEffectivePlayerBackup(found.venue) || { library: null });
+});
+
+// The backup's stamp only (Dec 22, 2026): the player checks
+// this at start and at link time to decide whether the
+// server copy is the newest of the three library copies,
+// before committing to the full download above.
+app.get('/api/admin/venues/:id/player-backup-stamp', requireAdmin, (req, res) => {
+    const found = ownPlayerVenue(req, res);
+    if (!found) return;
+    res.json(playerBackupStamp(found.venue) || { updatedAt: null, libraryVersion: 0, count: 0 });
 });
 
 // --- ADMIN: player link management (the venue must belong to

@@ -166,7 +166,8 @@ test('fallbacksync wiring: refresh-on-open-when-stale, stage-safe, stamped on re
     const open = APP_JS.match(/function openChangeFileDialog\(item\) \{[\s\S]*?\n\}/);
     assert.ok(open && open[0].includes('maybeRefreshPickerFallback();'),
         'opening the change-file dialog triggers the check');
-    assert.ok(APP_JS.includes('stampPickerFallbackSync();\n    state.backupDirty = false;'),
+    const restore = APP_JS.match(/async function restoreBackup\(\) \{[\s\S]*?\n\}/);
+    assert.ok(restore && restore[0].includes('stampPickerFallbackSync();'),
         'a backup restore stamps the sync (a restore is a refresh)');
     assert.ok(APP_JS.includes('FallbackSync.mergeServerTracks(state.library, serverTracks, protectedIds)'),
         'the refresh merges through the pinned policy');

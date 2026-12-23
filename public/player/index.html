@@ -643,9 +643,10 @@
         <div class="row" style="margin-top:12px">
             <button id="backupNowBtn" type="button">Back up library now</button>
             <button id="restoreBackupBtn" type="button">Restore library from server backup</button>
+            <button id="downloadBackupBtn" type="button">Download server backup</button>
             <button id="writeBackBtn" type="button" class="primary">Sync changes to LYRX XML</button>
         </div>
-        <p class="hint" id="backupStatus">The library backs up to the server automatically when it changes (metadata only, never the song files). The backup is what restores the library if this browser's data is lost.</p>
+        <p class="hint" id="backupStatus">The server backup is the master copy of the library (metadata only, never the song files): a change made on any machine lands there, so the drive copy (karaoke-library.json in your karaoke folder) and this browser's copy refresh from it automatically when it is newer. The drive copy also covers the player when there is no internet. Backups run automatically when the library changes.</p>
         <progress id="backupProgress" value="0" max="1" style="display:none; width:100%"></progress>
         <p class="hint">Sync changes to LYRX XML writes your edited tracks back into the local database.xml (a timestamped backup is kept first). The dashboard drives this player, and singer requests arrive here, once it is linked.</p>
     </section>
@@ -832,6 +833,7 @@
 <script src="lib/escapehtml.js"></script>
 <script src="lib/pickerui.js"></script>
 <script src="lib/fallbacksync.js"></script>
+<script src="lib/drivelibrary.js"></script>
 <script src="lib/queue.js"></script>
 <script src="lib/files.js"></script>
 <script src="lib/resolve.js"></script>

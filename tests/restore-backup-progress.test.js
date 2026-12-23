@@ -176,7 +176,7 @@ test('a 401 the refresh cannot cure rejects as a sign-in failure and surfaces on
 test('app.js restore wiring: progress on both phases, and a download failure is named as one', () => {
     const src = fs.readFileSync(path.join(__dirname, '..', 'public', 'player', 'app.js'), 'utf8');
     assert.match(src, /state\.link\.fetchBackup\(progress\.download\)/, 'the restore passes the download progress callback');
-    assert.match(src, /DB\.putTracks\(tracks, progress\.write\)/, 'the restore passes the write progress callback');
+    assert.match(src, /DB\.putTracks\(tracks, progress \? progress\.write : undefined\)/, 'the shared apply step passes the write progress callback');
     assert.match(src, /Could not download the server backup:/, 'a failed download gets its own status message');
     assert.match(src, /Downloading the server backup:/, 'the download readout names its phase');
     assert.match(src, /Writing the library:/, 'the write readout names its phase');
