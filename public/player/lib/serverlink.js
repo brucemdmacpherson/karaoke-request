@@ -343,10 +343,93 @@
             }
         }
 
-        async function fetchBackup() {
-            var res = await adminFetch(venuePath('/player-backup'), { method: 'GET' });
-            if (res.status !== 200) return null;
-            return res.data || null;
+        // One raw download attempt for fetchBackup: resolves
+        // with the Response so the body can be streamed chunk
+        // by chunk. fetch only rejects on a network failure,
+        // which is exactly the "download failed" signal the
+        // fetchBackup contract below is built on.
+        function downloadBackupOnce(url, token) {
+            var headers = {};
+            if (token) headers['Authorization'] = 'Bearer ' + token;
+            return fetch(url, { method: 'GET', headers: headers });
+        }
+
+        // Fetch the stored library backup. The body is
+        // streamed and reassembled here so a large backup (the
+        // full library runs to ~185 MB of JSON) can report
+        // download progress: onProgress, when given, is called
+        // with { received, total } as chunks arrive, total
+        // being the Content-Length (0 when the server sent
+        // none, in which case received is a running byte
+        // count). Resolves with the backup object, or null
+        // when the server genuinely has no backup stored (its
+        // answer to that is 200 with a null library). A FAILED
+        // download (network error, a non-200 answer, a body
+        // that does not parse, or a 401 the token refresh
+        // could not cure) THROWS with the reason instead of
+        // returning null, so a caller can tell "the download
+        // failed" from "there is no backup": this used to
+        // return null for both, and the restore flow then
+        // wrongly announced that no backup existed yet. The
+        // token handling mirrors adminFetch (one refresh and
+        // one retry on a 401, then onUnauthorized). The other
+        // caller, the picker's fallback refresh, already
+        // catches and logs, so the throw is safe there.
+        async function fetchBackup(onProgress) {
+            var url = venuePath('/player-backup');
+            var res = await downloadBackupOnce(url, getToken());
+            if (res.status === 401 && refreshToken) {
+                var fresh = null;
+                try { fresh = await refreshToken(getToken()); } catch (e) { fresh = null; }
+                if (fresh && String(fresh) !== String(getToken() || '')) {
+                    setToken(String(fresh));
+                    try {
+                        if (res.body && typeof res.body.cancel === 'function') {
+                            var cancelled = res.body.cancel();
+                            if (cancelled && typeof cancelled.catch === 'function') cancelled.catch(function () {});
+                        }
+                    } catch (e) {}
+                    res = await downloadBackupOnce(url, getToken());
+                }
+            }
+            if (res.status === 401) {
+                onUnauthorized();
+                throw new Error('the player is not signed in to the show');
+            }
+            if (res.status !== 200) {
+                throw new Error('the server answered ' + res.status);
+            }
+            var total = 0;
+            try { total = Number(res.headers.get('Content-Length')) || 0; } catch (e) { total = 0; }
+            var text;
+            if (res.body && typeof res.body.getReader === 'function') {
+                var reader = res.body.getReader();
+                var chunks = [];
+                var received = 0;
+                for (;;) {
+                    var step = await reader.read();
+                    if (step.done) break;
+                    chunks.push(step.value);
+                    received += step.value.byteLength;
+                    if (onProgress) { try { onProgress({ received: received, total: total }); } catch (e) {} }
+                }
+                var joined = new Uint8Array(received);
+                var offset = 0;
+                for (var i = 0; i < chunks.length; i++) {
+                    joined.set(chunks[i], offset);
+                    offset += chunks[i].byteLength;
+                }
+                text = new TextDecoder('utf-8').decode(joined);
+            } else {
+                text = await res.text();
+                if (onProgress) { try { onProgress({ received: text.length, total: total }); } catch (e) {} }
+            }
+            var data = null;
+            try { data = JSON.parse(text); } catch (e) {
+                throw new Error('the downloaded backup could not be read (it may be incomplete)');
+            }
+            if (!data || !Array.isArray(data.library) || !data.library.length) return null;
+            return data;
         }
 
         // v3.9.44: report one track's measured duration to the

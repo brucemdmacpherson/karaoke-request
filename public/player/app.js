@@ -11338,14 +11338,58 @@ async function writeBackXml() {
     }
 }
 
+// Progress readouts for a library restore (v3.9.118): a
+// full-library backup is ~185 MB down and then 373k records
+// into IndexedDB, and with only the old "Fetching..." line
+// the restore looked dead for minutes (Bruce, Dec 22, 2026,
+// restoring on a fresh Windows Chrome). Both phases report
+// into the status line through this reporter, throttled to
+// about four updates a second so the line does not repaint
+// per chunk.
+function makeRestoreProgress() {
+    let lastAt = 0;
+    const say = (msg) => {
+        const now = Date.now();
+        if (now - lastAt < 250) return;
+        lastAt = now;
+        setStatus(msg);
+    };
+    const mb = (bytes) => (bytes / 1048576).toFixed(1) + ' MB';
+    return {
+        download: (p) => {
+            if (p.total > 0) {
+                say('Downloading the server backup: ' + mb(p.received) + ' of ' + mb(p.total) +
+                    ' (' + Math.floor(p.received / p.total * 100) + '%).');
+            } else {
+                say('Downloading the server backup: ' + mb(p.received) + ' so far.');
+            }
+        },
+        write: (p) => {
+            say('Writing the library: ' + p.done + ' of ' + p.total + ' tracks.');
+        }
+    };
+}
+
 // Replace the local library with the server backup (the recovery
 // path when this browser's IndexedDB library is lost).
 async function restoreBackup() {
     if (!state.link) { setStatus('Link the player to the show first.'); return; }
     if (!(await askPlayerConfirm('Replace the local library with the server backup? The library in this browser will be replaced.'))) return;
+    const progress = makeRestoreProgress();
     setStatus('Fetching the server backup...');
     let backup = null;
-    try { backup = await state.link.fetchBackup(); } catch (e) {}
+    try {
+        backup = await state.link.fetchBackup(progress.download);
+    } catch (e) {
+        // v3.9.118: a failed download is reported as a failed
+        // download. The old code swallowed the error and fell
+        // through to "No library backup on the server yet.",
+        // which sent Bruce looking for a backup that was
+        // there all along.
+        setStatus('Could not download the server backup: ' + (e && e.message ? e.message : e) +
+            '. The local library was not changed.');
+        return;
+    }
     if (!backup || !Array.isArray(backup.library) || !backup.library.length) {
         setStatus('No library backup on the server yet.');
         return;
@@ -11358,7 +11402,8 @@ async function restoreBackup() {
     const tracks = backup.library.map(t => sanitiseTrack(healTrackSource(Object.assign({}, t))));
     try {
         await DB.clearTracks();
-        await DB.putTracks(tracks);
+        setStatus('Writing the library: 0 of ' + tracks.length + ' tracks.');
+        await DB.putTracks(tracks, progress.write);
     } catch (e) {
         setStatus('Could not restore the backup: ' + e.message);
         return;
