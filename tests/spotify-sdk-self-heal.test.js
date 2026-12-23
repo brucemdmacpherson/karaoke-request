@@ -349,6 +349,7 @@ function makeHealHarness(behaviours, stateExtra) {
         spotifyClient: () => client,
         refreshSpotifyProfile: async () => {},
         spotifyPremiumOk: () => true,
+        spotifyPlanState: () => 'premium',
         spotifyPlaylistName: () => '',
         shuffleArray: (a) => a,
         spotifyFillerStatus: (text) => statuses.push(text),

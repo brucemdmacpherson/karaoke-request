@@ -443,6 +443,7 @@ test('spotify staging runs every step except the play call; firing is the play c
         spotifyClient: () => client,
         ensureSpotifyPlayer: async () => 'dev1',
         spotifyPremiumOk: () => true,
+        spotifyPlanState: () => 'premium',
         refreshSpotifyProfile: async () => {},
         lastSpotifyFillerTrackUri: '',
         fillerLog: () => {},

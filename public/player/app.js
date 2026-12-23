@@ -74,6 +74,7 @@ const state = {
     // --- Spotify filler (v3.9.6, PKCE, no secret) ------------------
     spotifyTokens: null,     // {accessToken, refreshToken, expiresAt} from IndexedDB ('meta' store)
     spotifyProfile: null,    // {displayName, email, product} from the Web API
+    spotifyProfileError: '', // why the last profile read failed (v3.9.120), for the log and the filler gate's reason
     spotifyPlayer: null,     // KaraokeSpotify SDK wrapper (null until connected)
     spotifyDeviceId: null,
     spotifyFillerPlaying: false,  // a Spotify track is the current filler
@@ -1026,7 +1027,14 @@ function fillerStartBlocker(atTrackEnd) {
     if (!atTrackEnd && state.fillerStopLatch) return 'the host stopped the filler in this gap (stop latch)';
     if ((state.settings && state.settings.fillerSource) === 'spotify') {
         if (!state.spotifyTokens) return 'Spotify is not linked';
-        if (!spotifyPremiumOk()) return 'Spotify Premium is not confirmed for the linked account';
+        // v3.9.120: the two blocking plan states name
+        // themselves separately (the old single phrase
+        // lumped them, the same lumping that hid the
+        // unreported-plan misread). An unreported plan is
+        // not a blocker at all: the SDK judges it.
+        const plan = spotifyPlanState();
+        if (plan === 'free') return 'Spotify reports the linked account as free (playback needs Premium)';
+        if (plan === 'unknown') return 'the Spotify profile could not be read';
         return '';
     }
     if (!(fillerFolderAttached && fillerHandle)) return 'no filler folder is attached';
@@ -10300,8 +10308,40 @@ async function spotifySaveTokens(tokens) {
     try { await DB.setMeta('spotifyTokens', tokens || null); } catch (e) {}
 }
 
+// The linked account's plan, in the four shapes the
+// profile can actually take (v3.9.120). Spotify's February
+// 2026 API changes removed product, email and country from
+// GET /me for Development Mode apps created after the
+// change, and Bruce's developer app was created Dec 3,
+// 2026, so his profile will never carry a product field:
+// the old gate read that absence as "free" and blocked a
+// genuinely Premium account forever (his account line read
+// "free account (playback needs Premium)" with no email,
+// the /me read having succeeded with display_name only).
+// So: 'premium' when Spotify reports Premium; 'free' only
+// when Spotify reports a plan that is present and not
+// Premium (an explicit report is believed); 'unreported'
+// when the profile read fine but carries no plan (do not
+// call it free, do not block: the Web Playback SDK refuses
+// genuinely free accounts itself, so it is the judge);
+// 'unknown' when the profile could not be read at all
+// (state.spotifyProfile null), which keeps blocking, with
+// its own reason.
+function spotifyPlanState() {
+    const profile = state.spotifyProfile;
+    if (!profile) return 'unknown';
+    const product = String(profile.product || '').trim().toLowerCase();
+    if (product === 'premium') return 'premium';
+    if (product) return 'free';
+    return 'unreported';
+}
+
+// May the Spotify filler attempt playback? Premium yes;
+// unreported yes (the SDK judges); explicitly free and
+// unread-profile no.
 function spotifyPremiumOk() {
-    return !!(state.spotifyProfile && state.spotifyProfile.product === 'premium');
+    const plan = spotifyPlanState();
+    return plan === 'premium' || plan === 'unreported';
 }
 
 function updateSpotifyUI() {
@@ -10313,9 +10353,16 @@ function updateSpotifyUI() {
     const sel = $('spotifyPlaylistSel');
     if (line) {
         if (linked && profile) {
+            // v3.9.120: the plan suffix names what Spotify
+            // actually reported. A blank product is NOT a
+            // free account (see spotifyPlanState): it is
+            // Spotify not reporting a plan at all.
+            const plan = spotifyPlanState();
             line.textContent = 'Linked as ' + (profile.displayName || profile.email || 'Spotify user') +
                 (profile.email && profile.displayName ? ' (' + profile.email + ')' : '') +
-                ' - ' + (profile.product === 'premium' ? 'Premium' : 'free account (playback needs Premium)');
+                ' - ' + (plan === 'premium' ? 'Premium'
+                    : plan === 'free' ? 'free account (playback needs Premium)'
+                    : 'Spotify did not report a plan');
         } else if (linked) {
             line.textContent = 'Spotify is linked.';
         } else {
@@ -10332,9 +10379,22 @@ async function refreshSpotifyProfile() {
         const client = spotifyClient();
         const me = await client.getProfile();
         state.spotifyProfile = { displayName: me.display_name || '', email: me.email || '', product: me.product || '' };
+        state.spotifyProfileError = '';
         await DB.setMeta('spotifyProfile', state.spotifyProfile);
+        // v3.9.120: the outcome goes in the player log, so a
+        // plan problem is diagnosable from the log alone:
+        // the product Spotify reported, or that it reported
+        // none (the February 2026 Development Mode shape),
+        // or, below, that the read failed and why.
+        if (state.spotifyProfile.product) {
+            loadLog('spotify profile', 'read ok; product=' + state.spotifyProfile.product);
+        } else {
+            loadLog('spotify profile', 'read ok; product not reported by Spotify, so the plan is unconfirmed and the playback SDK will judge');
+        }
     } catch (e) {
         state.spotifyProfile = null;
+        state.spotifyProfileError = e && e.message ? e.message : String(e);
+        loadLog('spotify profile', 'read failed: ' + state.spotifyProfileError);
     }
     updateSpotifyUI();
 }
@@ -10686,7 +10746,18 @@ async function ensureSpotifyPlayer() {
             fillerLog('sdk not ready', 'device dropped, will reconnect on next start; device=' + droppedId);
         },
         onStateChange: onSpotifyPlayerState,
-        onError: (msg) => { spotifySetStatus('Spotify player: ' + msg); }
+        onError: (msg) => {
+            spotifySetStatus('Spotify player: ' + msg);
+            // v3.9.120: an account_error is Spotify refusing
+            // playback on account grounds. Since an
+            // unreported plan now reaches the SDK as the
+            // judge (see spotifyPlanState), that refusal is
+            // a real verdict and is logged plainly as one,
+            // with the plan state that let the start proceed.
+            if (String(msg).indexOf('account_error') === 0) {
+                fillerLog('playback refused', 'reason=Spotify refused playback on account grounds (' + msg + '); plan=' + spotifyPlanState() + '; filler=spotify');
+            }
+        }
     });
     const deviceId = await sdk.connect();
     state.spotifyPlayer = sdk;
@@ -10733,12 +10804,29 @@ async function stageSpotifyFiller(forPreload, forLoadWindow, startGen) {
     // a reload after an update does not block the filler on a
     // stale load-time failure.
     if (!state.spotifyProfile) await refreshSpotifyProfile();
-    if (!spotifyPremiumOk()) {
+    // v3.9.120: the gate splits by plan state, and the log
+    // never lumps the reasons again (the old line read "not
+    // Premium (or the profile could not be read)"). An
+    // explicitly free account blocks as before; a profile
+    // that could not be read blocks with the read error
+    // named; an unreported plan proceeds and lets the Web
+    // Playback SDK judge (it refuses genuinely free
+    // accounts itself), with the attempt logged as such.
+    const plan = spotifyPlanState();
+    if (plan === 'free' || plan === 'unknown') {
         if (!forPreload) {
-            fillerLog('start skipped', 'reason=Spotify account is not Premium (or the profile could not be read); source=' + fillerSourceForLog() + '; filler=spotify');
-            spotifyFillerStatus('Spotify playback needs a Premium account.');
+            if (plan === 'free') {
+                fillerLog('start skipped', 'reason=Spotify reports a free account (playback needs Premium); source=' + fillerSourceForLog() + '; filler=spotify');
+                spotifyFillerStatus('Spotify playback needs a Premium account.');
+            } else {
+                fillerLog('start skipped', 'reason=Spotify profile could not be read' + (state.spotifyProfileError ? ': ' + state.spotifyProfileError : '') + '; source=' + fillerSourceForLog() + '; filler=spotify');
+                spotifyFillerStatus('The Spotify profile could not be read, so the filler cannot start yet.');
+            }
         }
         return null;
+    }
+    if (plan === 'unreported' && !forPreload) {
+        fillerLog('start proceeding', 'note=Spotify did not report a plan for the linked account; the playback SDK will judge; source=' + fillerSourceForLog() + '; filler=spotify');
     }
     // v3.9.41: remember which track the filler stopped on before
     // this start plays anything. A plain play of the same playlist
@@ -13682,6 +13770,7 @@ async function init() {
             link: linkSpotify, unlink: unlinkSpotify,
             startFiller: startSpotifyFiller, pauseFiller: pauseSpotifyFiller,
             refreshPlaylists: refreshSpotifyPlaylists,
+            refreshProfile: refreshSpotifyProfile,
             getTokens: () => state.spotifyTokens,
             getProfile: () => state.spotifyProfile,
             isPremium: spotifyPremiumOk,

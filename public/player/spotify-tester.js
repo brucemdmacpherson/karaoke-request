@@ -730,7 +730,12 @@
         if (!linked) { plan.textContent = '-'; plan.className = ''; }
         else if (!profile) { plan.textContent = 'unknown (hit "Refresh account")'; plan.className = ''; }
         else if (profile.product === 'premium') { plan.textContent = 'Premium'; plan.className = 'good'; }
-        else { plan.textContent = (profile.product || 'free') + ' - playback needs Premium'; plan.className = 'bad'; }
+        else if (profile.product) { plan.textContent = profile.product + ' - playback needs Premium'; plan.className = 'bad'; }
+        // v3.9.120: a blank product is Spotify not reporting
+        // a plan (the February 2026 Development Mode shape),
+        // not a free account; the old fallback printed
+        // "free" for exactly the accounts it could not see.
+        else { plan.textContent = 'not reported by Spotify (the SDK will judge)'; plan.className = ''; }
         $('statClientId').textContent = clientId ? clientId.slice(0, 8) + '...' + ' (saved in player settings)' : 'MISSING - enter it in the player settings first';
         $('statClientId').className = clientId ? '' : 'bad';
         $('statToken').textContent = linked ? 'present' : 'absent';
