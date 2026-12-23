@@ -244,10 +244,21 @@ test('the Spotify branch names not-linked and not-Premium separately', async () 
     await engine.saveSetting('fillerSource', 'spotify');
     assert.strictEqual(blocker(false), 'Spotify is not linked');
     engine.spotify.setTokensForTest({ access_token: 'x', refresh_token: 'y' });
-    assert.strictEqual(blocker(false), 'Spotify Premium is not confirmed for the linked account');
-    engine.spotify.setProfileForTest({ product: 'free' });
-    assert.strictEqual(blocker(false), 'Spotify Premium is not confirmed for the linked account');
+    // v3.9.120: the two blocking plan states have separate
+    // phrases (the old single "Premium is not confirmed"
+    // lumped them). No profile at all: the read failed.
+    assert.strictEqual(blocker(false), 'the Spotify profile could not be read');
     assert.strictEqual(engine.fillerLooksStartable(), false);
+    // An explicitly reported free plan blocks as free.
+    engine.spotify.setProfileForTest({ product: 'free' });
+    assert.strictEqual(blocker(false), 'Spotify reports the linked account as free (playback needs Premium)');
+    assert.strictEqual(engine.fillerLooksStartable(), false);
+    // A profile with no plan reported (Spotify's February
+    // 2026 Development Mode shape) is NOT free and does not
+    // block: the playback SDK judges it.
+    engine.spotify.setProfileForTest({ displayName: 'Bruce', email: '', product: '' });
+    assert.strictEqual(blocker(false), '');
+    assert.strictEqual(engine.fillerLooksStartable(), true);
     engine.spotify.setProfileForTest({ product: 'premium' });
     assert.strictEqual(blocker(false), '');
     assert.strictEqual(engine.fillerLooksStartable(), true);
