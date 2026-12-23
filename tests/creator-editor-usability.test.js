@@ -78,21 +78,27 @@ test('the birth span lives in the model, guarded against stomping real ends', ()
     assert.ok(LIB.includes('timing.end - timing.start > SLIVER_SEC'), 'a line with a real end is left alone');
 });
 
-test('preview words are separated by flex column-gap, not by any text space', () => {
-    // Pin the MECHANISM in the stylesheet, not a JS string:
-    // flex layout drops whitespace-only text nodes between
-    // items (v0.7.0's failure) AND trims trailing whitespace
-    // inside an item (v0.7.1's in-span space, which failed
-    // live the same way). A column-gap is layout space, not
-    // text, so there is no whitespace for flex to collapse.
+test('the preview is the CDG canvas at the graphics resolution, not word spans (v0.8.30)', () => {
+    // Bruce, Dec 22, 2026: the preview must reflect what the
+    // actual CDG file will look like, so he can space the
+    // lines the way he wants. The word-span preview this test
+    // used to pin (and the whole flex whitespace saga it
+    // carried: v0.7.0's dropped text nodes, v0.7.1's trimmed
+    // in-span space, the column-gap mechanism) is replaced
+    // by a canvas at the CDG graphics resolution painting
+    // the compiled frame at the playhead. The frame-level
+    // agreement with the compiled file is proven in
+    // tests/creator-cdg-preview.test.js; this pins the page
+    // wiring.
+    assert.ok(EDITOR_HTML.includes('<canvas id="preview" width="300" height="216"></canvas>'), 'the preview is a 300x216 canvas');
     const m = EDITOR_HTML.match(/#preview\s*\{([^}]*)\}/);
     assert.ok(m, 'the #preview rule exists');
-    assert.ok(/column-gap:\s*0\.3em/.test(m[1]), '#preview separates its word items with a real column-gap');
-    assert.ok(/display:\s*flex/.test(m[1]), 'the preview is still the flex row the gap applies to');
-    assert.ok(EDITOR_JS.includes('span.textContent = word.text;'), 'word spans carry the bare word text');
-    assert.ok(!EDITOR_JS.includes("word.text + (wi < line.words.length - 1 ? ' ' : '')"), 'the failed in-span space is gone');
-    assert.ok(!EDITOR_JS.includes("createTextNode(' ')"), 'no whitespace-only text nodes are appended between words');
-    assert.ok(EDITOR_HTML.includes('flex-wrap: wrap'), 'the preview still wraps long lines between words');
+    assert.ok(/image-rendering:\s*pixelated/.test(m[1]), 'the scaled frame renders pixelated, like the real output');
+    assert.ok(!/column-gap/.test(m[1]), 'the flex word-gap mechanism is gone with the spans');
+    assert.ok(EDITOR_JS.includes('previewPlayer.renderTo(previewCtx, master.currentTime || 0)'), 'the pane paints the frame at the playhead');
+    assert.ok(EDITOR_JS.includes('PkgBuild.compileLines'), 'the preview compiles the live session through the package assembly');
+    assert.ok(EDITOR_JS.includes('PkgBuild.loadCardRender'), 'the preview renders the job card through the shared card assembly');
+    assert.ok(!EDITOR_JS.includes('span.textContent = word.text;'), 'no word spans are built for the preview');
 });
 
 test('the minimap click seeks the audio, not just the window', () => {

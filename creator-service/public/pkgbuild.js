@@ -98,13 +98,13 @@
         }
     }
 
-    // Build the package for a job from its saved title card and
-    // saved timings, exactly as the Title Card page's build does
-    // after saving: compose the card, render the CDG here in the
-    // page, post the bytes to the same /package endpoint (the
-    // service re-encodes the audio, zips and registers).
-    // Resolves with the package record; throws with the reason.
-    async function buildPackage(jobId, api) {
+    // Assemble the render inputs a compile needs from the
+    // job's saved title card: the palette and the composed
+    // title tiles (the logo sampled when the card uses it).
+    // Shared by buildPackage and the Sync Editor's CDG-true
+    // preview (v0.8.30), so the package and the preview
+    // render the same card the same way.
+    async function loadCardRender(jobId, api) {
         const tc = await api('GET', 'api/jobs/' + encodeURIComponent(jobId) + '/titlecard');
         const card = tc.card;
         let logoSample = null;
@@ -122,6 +122,30 @@
             rasterizeWord: rasterizeWordCanvas,
             spacePx: 6
         });
+        return { card, palette, titleTiles };
+    }
+
+    // Compile render lines to .cdg bytes with the package's
+    // own rasterizer and word spacing: the one call the
+    // package build and the Sync Editor preview share, so
+    // for the same lines the preview's bytes are the
+    // package's bytes.
+    function compileLines(input) {
+        return CdgRender.buildCdg({
+            lines: input.lines, durationSec: input.durationSec,
+            palette: input.palette, titleTiles: input.titleTiles,
+            rasterizeWord: rasterizeWordCanvas, spacePx: 6
+        });
+    }
+
+    // Build the package for a job from its saved title card and
+    // saved timings, exactly as the Title Card page's build does
+    // after saving: compose the card, render the CDG here in the
+    // page, post the bytes to the same /package endpoint (the
+    // service re-encodes the audio, zips and registers).
+    // Resolves with the package record; throws with the reason.
+    async function buildPackage(jobId, api) {
+        const { palette, titleTiles } = await loadCardRender(jobId, api);
         const ed = await api('GET', 'api/jobs/' + encodeURIComponent(jobId) + '/editor');
         let duration = null;
         try {
@@ -135,10 +159,7 @@
             ? ed.timings : (ed.draft || ed.timings);
         const lines = CdgRender.sessionToRenderLines(session, duration);
         if (!lines.length) throw new Error('This job has no timed lyrics yet.');
-        const cdg = CdgRender.buildCdg({
-            lines, durationSec: duration, palette,
-            titleTiles, rasterizeWord: rasterizeWordCanvas, spacePx: 6
-        });
+        const cdg = compileLines({ lines, durationSec: duration, palette, titleTiles });
         let bin = '';
         const bytes = new Uint8Array(cdg);
         for (let i = 0; i < bytes.length; i += 0x8000) {
@@ -162,5 +183,5 @@
         return msg;
     }
 
-    window.PkgBuild = { buildPackage, describe, rasterizeWordCanvas, sampleLogoImage };
+    window.PkgBuild = { buildPackage, describe, rasterizeWordCanvas, sampleLogoImage, loadCardRender, compileLines };
 })();

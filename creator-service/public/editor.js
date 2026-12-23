@@ -20,7 +20,6 @@ let job = null;
 let draft = null;
 let session = null;
 let restoreLabel = 'Restore AI Sync';
-let colourPairs = E.SINGER_COLOUR_PAIRS;
 let hasStems = false;
 const history = new E.EditHistory(100);
 let sel = { line: -1, word: -1 };
@@ -80,59 +79,61 @@ function currentLineAt(t) {
 }
 
 // --- Preview ---------------------------------------------------
-// The karaoke rendering of the current line, painted in the
-// reference editor's scheme (sung green, current word yellow,
-// upcoming in the singer's unswept colour). Count-in lines
-// render as markers lighting in sequence across the line's
-// window, in the singer's colour pair.
+// CDG-true preview (v0.8.30, Bruce's ask): the pane is a
+// 300x216 canvas painting the frame the compiled .cdg shows
+// at the playhead — the whole screen the file puts up at
+// that moment (every line on the page, wrapped exactly as
+// the compiler wraps it, at its real row), in the real
+// singer colour pairs, with the sweep where the file has it
+// at that instant, count-in markers included. So lines are
+// spaced and split against the real output, not against a
+// one-line approximation.
+//
+// The path is the package's own, end to end: the LIVE
+// session converts through CdgRender.sessionToRenderLines
+// and compiles through PkgBuild.compileLines — the assembly
+// factored out of PkgBuild.buildPackage, over the job's
+// saved card (PkgBuild.loadCardRender) — and CdgRender's
+// frame player decodes those exact bytes to the frame at
+// the playhead. There is no second layout implementation
+// for the preview to drift from.
+//
+// A compile is a package build's worth of work, so it runs
+// debounced off the edit stream: every mutation marks the
+// preview stale, and the compile lands once the edits have
+// been quiet for PREVIEW_RECOMPILE_MS. Between compiles the
+// frame player advances packet by packet with the playhead
+// (and replays from the top on a seek back, as a CDG player
+// does), so playback and scrubbing stay cheap.
+let previewCard = null;      // { palette, titleTiles } from the job's saved card
+let previewPlayer = null;    // CdgRender frame player over the latest compile
+let previewCtx = null;
+let previewStale = true;
+let previewStaleAt = 0;
+const PREVIEW_RECOMPILE_MS = 250;
+
+function markPreviewStale() {
+    previewStale = true;
+    previewStaleAt = Date.now();
+}
+
+function compilePreview() {
+    previewStale = false;
+    const lines = CdgRender.sessionToRenderLines(session, duration());
+    const bytes = PkgBuild.compileLines({
+        lines, durationSec: duration(),
+        palette: previewCard ? previewCard.palette : undefined,
+        titleTiles: previewCard ? previewCard.titleTiles : null
+    });
+    previewPlayer = CdgRender.createFramePlayer(bytes);
+}
+
 function renderPreview() {
-    const t = master.currentTime || 0;
-    const li = currentLineAt(t);
-    const box = $('preview');
-    box.innerHTML = '';
-    if (li < 0 || !session.lines[li]) {
-        box.innerHTML = '<span class="muted">Press play; the current line renders here.</span>';
-        return;
-    }
-    const line = session.lines[li];
-    const pair = colourPairs[E.singerTagOf(line)] || colourPairs.both;
-    if (E.isCountInLine(line.text)) {
-        const markers = E.countInMarkers(session, li, duration());
-        if (!markers.length) { box.textContent = line.text; return; }
-        for (const mk of markers) {
-            const span = document.createElement('span');
-            span.className = 'marker';
-            span.textContent = '●';
-            span.style.color = t >= mk.at ? pair.swept : pair.unswept;
-            box.appendChild(span);
-        }
-        return;
-    }
-    // Reference preview scheme (MyKaraoke Video editor): sung
-    // words green, the word sounding now yellow, the rest in
-    // the singer's unswept colour. The CDG singer pairs are
-    // untouched — this is only how the preview pane paints.
-    let currentWord = -1;
-    line.words.forEach((word, wi) => {
-        if (word.start !== null && t >= word.start) currentWord = wi;
-    });
-    line.words.forEach((word, wi) => {
-        const span = document.createElement('span');
-        span.className = 'w';
-        // The space between words is NOT text at all: #preview
-        // is a flex row, and flex layout eats whitespace both
-        // between items (whitespace-only text nodes are
-        // dropped) and inside them (a trailing space inside a
-        // flex item is trimmed — the v0.7.1 in-span space
-        // failed live for exactly that reason). The separation
-        // is the flex container's column-gap (editor.html),
-        // which is layout space, not text, so there is no
-        // whitespace for flex to collapse.
-        span.textContent = word.text;
-        span.style.color = wi < currentWord ? '#22c55e' : wi === currentWord ? '#facc15' : pair.unswept;
-        if (sel.line === li && sel.word === wi) span.style.textDecoration = 'underline';
-        box.appendChild(span);
-    });
+    if (!session) return;
+    if (previewStale && Date.now() - previewStaleAt >= PREVIEW_RECOMPILE_MS) compilePreview();
+    if (!previewPlayer) return;
+    if (!previewCtx) previewCtx = $('preview').getContext('2d');
+    previewPlayer.renderTo(previewCtx, master.currentTime || 0);
 }
 
 // --- Line list ---------------------------------------------------
@@ -263,6 +264,7 @@ function ensureVisible(t) {
 function commitEdit() {
     history.commit(session);
     refreshEditButtons();
+    markPreviewStale();
     renderLineList();
     renderPreview();
     drawWave();
@@ -273,8 +275,8 @@ function refreshEditButtons() {
     $('redoBtn').disabled = !history.canRedo();
 }
 
-$('undoBtn').onclick = () => { const s = history.undo(); if (s) { session = s; refreshEditButtons(); renderLineList(); renderPreview(); drawWave(); } };
-$('redoBtn').onclick = () => { const s = history.redo(); if (s) { session = s; refreshEditButtons(); renderLineList(); renderPreview(); drawWave(); } };
+$('undoBtn').onclick = () => { const s = history.undo(); if (s) { session = s; refreshEditButtons(); markPreviewStale(); renderLineList(); renderPreview(); drawWave(); } };
+$('redoBtn').onclick = () => { const s = history.redo(); if (s) { session = s; refreshEditButtons(); markPreviewStale(); renderLineList(); renderPreview(); drawWave(); } };
 $('resetAllBtn').onclick = () => { E.clearTimings(session, 0); commitEdit(); };
 $('resetFromBtn').onclick = () => {
     const from = sel.line >= 0 ? sel.line : Math.max(0, currentLineAt(master.currentTime || 0));
@@ -386,7 +388,7 @@ document.addEventListener('keydown', (ev) => {
         ev.preventDefault();
         if (!ev.repeat) {
             const pos = C.wordTapDown(session, master.currentTime);
-            if (pos) { sel = { line: pos.line, word: pos.word }; renderPreview(); }
+            if (pos) { sel = { line: pos.line, word: pos.word }; markPreviewStale(); renderPreview(); }
         }
         return;
     }
@@ -398,6 +400,7 @@ document.addEventListener('keydown', (ev) => {
         E.clearLineTimings(session, current);
         if (now - lastBackspaceAt < 900 && current > 0) E.clearLineTimings(session, current - 1);
         lastBackspaceAt = now;
+        markPreviewStale();
         renderLineList(); renderPreview(); drawWave();
         return;
     }
@@ -409,6 +412,7 @@ document.addEventListener('keyup', (ev) => {
     if (!syncOn || ev.code !== 'Space') return;
     ev.preventDefault();
     C.wordTapUp(session, master.currentTime);
+    markPreviewStale();
     renderPreview();
     drawWave();
 });
@@ -822,7 +826,6 @@ async function load() {
         draft = data.draft;
         session = data.timings;
         restoreLabel = data.restoreLabel;
-        colourPairs = data.singerColourPairs || colourPairs;
         hasStems = data.hasStems;
         $('restoreBtn').textContent = restoreLabel;
         $('restoreBtn').disabled = !draft;
@@ -840,6 +843,14 @@ async function load() {
         history.reset(session);
         refreshEditButtons();
         renderLineList();
+        // The CDG preview renders the job's saved card, the
+        // way the package build does. A card that will not
+        // load leaves the preview on the renderer's default
+        // palette with no title card; the lyrics stay exact.
+        try {
+            previewCard = await PkgBuild.loadCardRender(jobId, api);
+            markPreviewStale();
+        } catch (e) { /* the fallback above stands */ }
         try {
             const wave = await api('GET', 'api/jobs/' + encodeURIComponent(jobId) + '/waveform');
             peaks = wave.peaks;
