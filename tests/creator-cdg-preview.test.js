@@ -38,10 +38,10 @@ const SERVICE_DIR = path.join(__dirname, '..', 'creator-service');
 const PKGBUILD_JS = fs.readFileSync(path.join(SERVICE_DIR, 'public', 'pkgbuild.js'), 'utf8');
 
 // The fixture: a count-in (its window derives from the
-// first sung line: dashes at 2, 3, 4, 5), a singer1 line
-// long enough to wrap onto a second row, a singer2 line
-// completing the first page's four rows, and a "both" line
-// on the second page.
+// first sung line: dashes at 2, 3, 4, 5), three lines
+// long enough to wrap onto a second row each (singer1,
+// singer2, singer1) filling the first page's seven rows
+// (v0.8.34), and a "both" line on the second page.
 const SESSION = { lines: [
     { text: '- - - -', singer: 'both', words: [] },
     { text: 'Hello world again this is a longer line to wrap around', singer: 'singer1', words: [
@@ -49,10 +49,17 @@ const SESSION = { lines: [
         { text: 'this', start: 7.7, end: 8 }, { text: 'is', start: 8.1, end: 8.3 }, { text: 'a', start: 8.4, end: 8.5 },
         { text: 'longer', start: 8.6, end: 9.1 }, { text: 'line', start: 9.2, end: 9.6 }, { text: 'to', start: 9.7, end: 9.9 },
         { text: 'wrap', start: 10, end: 10.4 }, { text: 'around', start: 10.5, end: 11.2 }] },
-    { text: 'Second line here', singer: 'singer2', words: [
-        { text: 'Second', start: 12, end: 12.5 }, { text: 'line', start: 12.6, end: 13 }, { text: 'here', start: 13.1, end: 13.8 }] },
+    { text: 'Second line here with enough words to wrap as well', singer: 'singer2', words: [
+        { text: 'Second', start: 12, end: 12.2 }, { text: 'line', start: 12.25, end: 12.45 }, { text: 'here', start: 12.5, end: 12.7 },
+        { text: 'with', start: 12.75, end: 12.9 }, { text: 'enough', start: 12.95, end: 13.15 }, { text: 'words', start: 13.2, end: 13.4 },
+        { text: 'to', start: 13.45, end: 13.55 }, { text: 'wrap', start: 13.6, end: 13.8 }, { text: 'as', start: 13.85, end: 13.95 },
+        { text: 'well', start: 14, end: 14.2 }] },
+    { text: 'One more line before the final one sings out', singer: 'singer1', words: [
+        { text: 'One', start: 14.5, end: 14.65 }, { text: 'more', start: 14.7, end: 14.85 }, { text: 'line', start: 14.9, end: 15.05 },
+        { text: 'before', start: 15.1, end: 15.3 }, { text: 'the', start: 15.35, end: 15.45 }, { text: 'final', start: 15.5, end: 15.7 },
+        { text: 'one', start: 15.75, end: 15.85 }, { text: 'sings', start: 15.9, end: 16.05 }, { text: 'out', start: 16.1, end: 16.25 }] },
     { text: 'Final line now', singer: 'both', words: [
-        { text: 'Final', start: 16, end: 16.5 }, { text: 'line', start: 16.6, end: 17 }, { text: 'now', start: 17.1, end: 17.8 }] }
+        { text: 'Final', start: 17, end: 17.5 }, { text: 'line', start: 17.6, end: 18 }, { text: 'now', start: 18.1, end: 18.8 }] }
 ] };
 const DURATION = 30;
 const TIMES = [0, 0.5, 1, 2.35, 2.5, 4, 5.9, 6.25, 7, 9.5, 11.3, 12.3, 13.9, 14.5, 16.8, 18.5, 29.9];
@@ -163,11 +170,12 @@ test('frame semantics: title card first, count-in markers in sequence, the sweep
     const mid = frameCounts(R.renderFrameAt(bytes, 6.25));
     assert.ok((mid[4] || 0) > 0 && (mid[12] || 0) > 0, 'the singer1 pair shows both colours mid-word');
     // The wrapped line occupies two row bands of the page:
-    // its rows sit at tile rows 5 and 8 (y 60..83 and
-    // 96..119), below the count-in's band.
+    // its rows sit at tile rows 4 and 6 (y 48..71 and
+    // 72..95), directly below the count-in's band (the
+    // stride is the band itself since v0.8.34).
     const singing = R.renderFrameAt(bytes, 10);
-    const row1 = bandCounts(singing, 60, 84);
-    const row2 = bandCounts(singing, 96, 120);
+    const row1 = bandCounts(singing, 48, 72);
+    const row2 = bandCounts(singing, 72, 96);
     assert.ok(((row1[4] || 0) + (row1[12] || 0)) > 0, 'the wrapped line has glyphs on its first row');
     assert.ok(((row2[4] || 0) + (row2[12] || 0)) > 0, 'the wrapped line has glyphs on its second row');
     // After the line ends (11.2s) every glyph of it has
@@ -175,11 +183,11 @@ test('frame semantics: title card first, count-in markers in sequence, the sweep
     const done = frameCounts(R.renderFrameAt(bytes, 11.3));
     assert.strictEqual(done[4] || 0, 0, 'no unswept singer1 pixels remain after the line');
     assert.ok((done[12] || 0) > 0, 'the swept singer1 pixels are on screen');
-    // The second page replaces the first: at 14.5s the
+    // The second page replaces the first: at 17.2s the
     // final line is drawn (unswept "both", palette 7) and
     // the first page's swept singer2 pixels are gone.
-    const page2 = frameCounts(R.renderFrameAt(bytes, 14.5));
-    assert.ok((page2[7] || 0) > 0, 'the second page line is drawn at 14.5s');
+    const page2 = frameCounts(R.renderFrameAt(bytes, 17.2));
+    assert.ok((page2[7] || 0) > 0, 'the second page line is drawn at 17.2s');
     assert.strictEqual(page2[13] || 0, 0, 'the first page was cleared by the second page preset');
 });
 
@@ -368,8 +376,8 @@ test('sync editor page, browser way: the preview compiles through PkgBuild and i
     const mid = frameCounts(frameAt(6.25));
     assert.ok((mid[4] || 0) > 0 && (mid[12] || 0) > 0, 'browser way: the singer1 pair shows both colours mid-word');
     const singing = frameAt(10);
-    const row1 = bandCounts(singing, 60, 84);
-    const row2 = bandCounts(singing, 96, 120);
+    const row1 = bandCounts(singing, 48, 72);
+    const row2 = bandCounts(singing, 72, 96);
     assert.ok(((row1[4] || 0) + (row1[12] || 0)) > 0, 'browser way: the wrapped line has glyphs on its first row');
     assert.ok(((row2[4] || 0) + (row2[12] || 0)) > 0, 'browser way: the wrapped line has glyphs on its second row');
 });

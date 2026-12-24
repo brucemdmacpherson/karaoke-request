@@ -4,6 +4,10 @@
 // size (was 1.5x) and the baseline sits at the canvas's
 // true middle; the tighter geometry is pinned in
 // creator-line-spacing.test.js.
+// Creator v0.8.34: planPages strides rows at the band
+// itself (24px pitch at the standard height, up to seven
+// rows per page); the geometry pins below follow, and the
+// full pin set lives in creator-sc-pitch.test.js.
 //
 // Bruce, Dec 22, 2026: a dropdown of CDG-compatible font
 // styles and a size box — not per line, one font and one
@@ -22,9 +26,9 @@
 //   - the card validation (defaults, keep, clamp, reject)
 //     and the family list's twin agreement between
 //     lib/package.js and public/pkgbuild.js;
-//   - the renderer's page geometry under a tall rasterizer
-//     (stride and page capacity follow the word height;
-//     the standard geometry is untouched);
+//   - the renderer's page geometry (stride and page
+//     capacity follow the word height: the band itself is
+//     the stride at every height since v0.8.34);
 //   - browser way (the v0.8.21 style): at the v0.8.32
 //     default the rasterizer uses the Tahoma 20 font string
 //     and a 24px canvas (20px at 1.2x since v0.8.33); with
@@ -108,23 +112,23 @@ function tallRasterizer(word) {
     return { width: w, rows };
 }
 
-test('renderer geometry: the standard line height keeps the standing stride and page capacity', () => {
+test('renderer geometry: the standard line height strides at the band itself and fits seven rows', () => {
     const pages = R.planPages(mkLines(6, 5));
-    assert.deepEqual(pages.map((p) => p.rows.length), [4, 2], 'four rows to a page, as ever');
-    assert.deepEqual(pages[0].rows.map((r) => r.row), [2, 5, 8, 11], 'rows at the standing stride of 3 tiles');
+    assert.deepEqual(pages.map((p) => p.rows.length), [6], 'six one-row lines share one page (seven fit, v0.8.34)');
+    assert.deepEqual(pages[0].rows.map((r) => r.row), [2, 4, 6, 8, 10, 12], 'rows at a stride of 2 tiles: the 24px band itself, no separator row');
 });
 
 test('renderer geometry: a tall package font widens the stride and fits fewer lines per page', () => {
     const pages = R.planPages(mkLines(6, 5), tallRasterizer, 6);
     assert.deepEqual(pages.map((p) => p.rows.length), [3, 3], 'a 42px line fits three rows to a page');
-    assert.deepEqual(pages[0].rows.map((r) => r.row), [2, 7, 12], 'rows at a stride of 5 tiles (4 tile rows plus the gap)');
+    assert.deepEqual(pages[0].rows.map((r) => r.row), [2, 6, 10], 'rows at a stride of 4 tiles (the 42px band\'s own tile rows, no gap)');
     // And the tall compile paints all three bands: the
-    // third line's band (tile row 12, y 144+) carries glyphs
+    // third line's band (tile row 10, y 120+) carries glyphs
     // once its group has drawn.
     const bytes = R.buildCdg({ lines: mkLines(3, 5), durationSec: 30, palette: R.buildPalette({}), rasterizeWord: tallRasterizer, spacePx: 6 });
     const f = R.renderFrameAt(bytes, 12);
     let low = 0;
-    for (let y = 144; y < 216; y++) for (let x = 0; x < 300; x++) if (f.pixels[y * 300 + x] === 7 || f.pixels[y * 300 + x] === 10) low++;
+    for (let y = 120; y < 216; y++) for (let x = 0; x < 300; x++) if (f.pixels[y * 300 + x] === 7 || f.pixels[y * 300 + x] === 10) low++;
     assert.ok(low > 0, 'the third tall line paints in its own low band');
 });
 

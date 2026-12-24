@@ -214,14 +214,14 @@ test('pips: a compiled pip is born sung, sweeps to the background, and is gone',
     assert.strictEqual(rectCount(bytes, 12.5, rect, 10), 0, 'the pip is gone after its window');
     assert.ok(frameCount(bytes, 12.5, 7) + frameCount(bytes, 12.5, 10) > 0, 'the lyric glyphs are still on screen');
     // The plain line carries no pip: it draws ahead at
-    // ~17.5s on the same page's second row (tile row 5,
-    // y 60..83) and its first sweep is at 20s, so at 19s
-    // its band holds unsung glyphs and NO sung pixels —
-    // nothing wears the sung colour ahead of its sweep
-    // where no "-" was typed.
+    // ~17.5s on the same page's second row (tile row 4
+    // since v0.8.34, y 48..71) and its first sweep is at
+    // 20s, so at 19s its band holds unsung glyphs and NO
+    // sung pixels — nothing wears the sung colour ahead
+    // of its sweep where no "-" was typed.
     const f19 = R.renderFrameAt(bytes, 19);
     let bandSung = 0, bandUnsung = 0;
-    for (let y = 60; y < 84; y++) {
+    for (let y = 48; y < 72; y++) {
         for (let x = 0; x < f19.width; x++) {
             if (f19.pixels[y * f19.width + x] === 10) bandSung++;
             if (f19.pixels[y * f19.width + x] === 7) bandUnsung++;
