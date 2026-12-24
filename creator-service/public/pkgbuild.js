@@ -66,9 +66,9 @@
     // The word canvas height for the active size (v0.8.33):
     // 1.2x the font size, so the 20px default rasterizes
     // into 24-row word bitmaps and cdgrender's planPages
-    // packs pages at a 36px line pitch with four lines per
-    // page, toward the Sound Choice reference stack (about
-    // a 24px pitch). 1.2x is the smallest multiplier the
+    // strides rows at the band itself (v0.8.34), packing
+    // pages at the Sound Choice pitch of 24px with up to
+    // seven lines per page. 1.2x is the smallest multiplier the
     // ink measurements clear: glyph ink in every package
     // family hangs below the em-box middle (deepest for the
     // high-centre faces, Tahoma/Verdana/Arial Black), and

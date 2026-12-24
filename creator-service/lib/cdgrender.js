@@ -47,7 +47,7 @@
     var PACKET_BYTES = Packets.PACKET_BYTES, PACKETS_PER_SECOND = Packets.PACKETS_PER_SECOND;
     var TILE_W = Packets.TILE_W, TILE_H = Packets.TILE_H, COLS = 50, ROWS = 18;
     var CANVAS_W = 288, CANVAS_H = 192, CANVAS_COL = 1, CANVAS_ROW = 1;
-    var LINE_STRIDE_ROWS = 3, FIRST_LINE_ROW = 2, TEXT_COL = 1;
+    var FIRST_LINE_ROW = 2, TEXT_COL = 1;
     var MAX_TEXT_PX = 288, PAGE_LEAD_IN_S = 2.5, TITLE_AT_S = 0.3;
     // A set title card ALWAYS opens the package: it emits at
     // TITLE_AT_S and holds TITLE_HOLD_S seconds before the
@@ -64,13 +64,15 @@
     // whole because it would wrap past the page's row
     // budget).
     var SAFE_TEXT_PX = CANVAS_W - 2 * TILE_W, MIN_PAGE_SCALE = 0.5;
-    // A page holds at most this many DISPLAY ROWS (the canvas
-    // geometry fits exactly four: FIRST_LINE_ROW plus three
-    // LINE_STRIDE_ROWS steps). Pages are packed by rows, not
-    // by source lines, and a source line never splits across
-    // pages — so a page often shows 2 or 3 source lines when
-    // wrapping is heavy, which Bruce explicitly accepted.
-    var ROWS_PER_PAGE = 4;
+    // A page holds at most this many DISPLAY ROWS: seven,
+    // the Sound Choice count, as a hard cap — planPages
+    // fits as many rows as the visible canvas honestly
+    // holds (see its fit rule) and never more than this.
+    // Pages are packed by rows, not by source lines, and
+    // a source line never splits across pages — so a page
+    // often shows 2 or 3 source lines when wrapping is
+    // heavy, which Bruce explicitly accepted.
+    var ROWS_PER_PAGE = 7;
     // Draw-ahead scheduling (v0.8.10): a draw is a burst
     // of packets (memory preset + tiles) that the stream
     // can only carry at PACKETS_PER_SECOND, so the burst
@@ -358,6 +360,12 @@
     // line geometry); a taller bitmap (a package font above
     // 16px, v0.8.31) slices its extra tile rows the same way
     // here and appends them in the same tile-row order.
+    // Either way the emitted tiles span exactly the bitmap's
+    // own tile rows — ceil(height / TILE_H) of them, the
+    // band planPages strides by (v0.8.34) — so with adjacent
+    // bands sharing an edge, a line's draw still writes only
+    // inside its own band and can never smear into the line
+    // above or below it.
     function lineTiles(rows, row, col) {
         var tilesWide = Math.ceil(CANVAS_W / TILE_W);
         var out = Packets.lineTiles(rows, row, col, tilesWide);
@@ -555,12 +563,13 @@
     // bitmap. A word wider than the safe width sits alone on
     // its row and overflows it; the page scale in buildCdg
     // is the backstop for that row. A line that would wrap
-    // past the page's row budget (ROWS_PER_PAGE at the
-    // standard line height, less under a tall package font)
-    // is NOT wrapped at all: it stays whole on a single
-    // (over-wide) row and the same backstop shrinks it,
-    // because a source line never splits across pages and a
-    // page cannot hold it either way.
+    // past the page's row budget (planPages' fit capacity:
+    // ROWS_PER_PAGE at the standard line height, less under
+    // a tall package font) is NOT wrapped at all: it stays
+    // whole on a single (over-wide) row and the same
+    // backstop shrinks it, because a source line never
+    // splits across pages and a page cannot hold it
+    // either way.
     function wrapLineRows(line, rasterizeWord, spacePx, maxRows) {
         var rasterize = rasterizeWord || defaultRasterizeWord;
         var rowBudget = typeof maxRows === 'number' ? maxRows : ROWS_PER_PAGE;
@@ -583,7 +592,7 @@
 
     // Group render lines into pages of display ROWS: pack
     // lines into a page until the next line's wrapped rows
-    // would exceed the ROWS_PER_PAGE budget, then start a
+    // would exceed the page's fit capacity, then start a
     // new page. The showAt computed here is the starting
     // point (the old writer's rule: PAGE_LEAD_IN_S before
     // the first line sings, never before the previous
@@ -596,27 +605,41 @@
     function planPages(lines, rasterizeWord, spacePx) {
         var timed = (lines || []).filter(function (l) { return l && typeof l.start === 'number'; });
         // Page geometry follows the rasterizer's word height
-        // (v0.8.31): at the standard 24px the stride and the
-        // four-row page are exactly what they have always
-        // been; a taller word bitmap (a package font above
-        // 16px) takes a stride that fits it (its tile rows
-        // plus a one-tile gap) and a page holds only as many
-        // display rows as still fit the canvas, so bigger
-        // fonts simply fit fewer lines per screen.
+        // (v0.8.31): the line band is the word bitmap's
+        // height floored at the standard 24px (layoutLine
+        // centres a shorter bitmap in that band, so the
+        // band never shrinks below it). The stride IS the
+        // band's own tile rows at every font size (v0.8.34):
+        // the one-tile separator row every earlier geometry
+        // carried is gone, so adjacent lines touch and the
+        // pitch is the band itself — 24px at the standard
+        // height, the Sound Choice pitch Bruce asked to
+        // match exactly, and a taller bitmap's own height
+        // rounded up to whole tiles above that (a 34-row
+        // bitmap strides 3 tiles, 36px). Capacity is by
+        // fit: a display row counts only while its whole
+        // band ends at or above the canvas's last tile row
+        // (CANVAS_ROW + CANVAS_H / TILE_H - 1), so bands
+        // keep the same one-tile margin at the bottom of
+        // the visible canvas that FIRST_LINE_ROW keeps at
+        // the top, and no band ever sits flush against the
+        // border or reaches into it — the pre-v0.8.34 fit
+        // let a low band end on the canvas's bottom edge
+        // at big sizes, and the four-row cap hid how much
+        // room the fit actually had. The fit count is
+        // capped at ROWS_PER_PAGE (seven, the SC count).
         var rasterize = rasterizeWord || defaultRasterizeWord;
         var linePx = 24;
         if (timed.length) {
             var probe = rasterize('M');
             if (probe && probe.rows && probe.rows.length > linePx) linePx = probe.rows.length;
         }
-        var stride = LINE_STRIDE_ROWS, capacity = ROWS_PER_PAGE;
-        if (linePx > 24) {
-            var bandTiles = Math.ceil(linePx / TILE_H);
-            stride = bandTiles + 1;
-            var fit = 0;
-            while (FIRST_LINE_ROW + fit * stride + bandTiles <= CANVAS_ROW + CANVAS_H / TILE_H) fit++;
-            capacity = Math.max(1, Math.min(ROWS_PER_PAGE, fit));
-        }
+        var bandTiles = Math.ceil(linePx / TILE_H);
+        var stride = bandTiles;
+        var lastBandEnd = CANVAS_ROW + CANVAS_H / TILE_H - 1;
+        var fit = 0;
+        while (FIRST_LINE_ROW + fit * stride + bandTiles <= lastBandEnd) fit++;
+        var capacity = Math.max(1, Math.min(ROWS_PER_PAGE, fit));
         var pages = [];
         var page = null;
         timed.forEach(function (line) {

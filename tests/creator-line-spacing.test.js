@@ -26,6 +26,19 @@
 // 24-row band as before). Per-job stored settings do
 // not change.
 //
+// v0.8.34 note (Dec 23, 2026): the page-geometry pin in
+// this file was re-based when the stride became the band
+// itself (see tests/creator-sc-pitch.test.js for the full
+// pin set). At this file's default the pitch is now the
+// band's own 24px and a page fits seven lines; the 30-row
+// contrast stub below now strides at its own 3-tile band
+// (36px, four per page by fit) — the geometry v0.8.33
+// shipped at the default. Everything else in this file
+// (the 1.2x derivation, the baseline, the no-clip pins)
+// is untouched by that change: the bitmap heights did
+// not move, only the stride and capacity derived from
+// them.
+//
 // Why 1.2x is the smallest safe multiplier (measured, not
 // guessed — the measurements behind this build):
 //   - Canvas 'middle' baseline centres the font's em box
@@ -72,10 +85,10 @@
 //     range, browser way, and the default's ink sits
 //     centred in its 24 rows (the true-middle baseline);
 //   - page geometry at the default through the real
-//     rasterizer: 4 lines per page at rows [2,5,8,11]
-//     (36px pitch), against the v0.8.32 geometry (30-row
-//     stub: the same 4 per page at [2,6,10,14], 48px
-//     pitch — the tightening is the pitch);
+//     rasterizer: 7 lines per page at rows [2,4,6,...]
+//     (the band's own 24px pitch, v0.8.34), against the
+//     30-row stub (4 per page at [2,5,8,11], a 36px
+//     pitch — the stride is the band at every height);
 //   - no clip, browser way: representative strings (caps
 //     lyric lines, mixed case with descenders, parens)
 //     keep clear of the canvas edge rows for every family
@@ -288,18 +301,21 @@ test('the baseline sits at the true middle: the default ink is centred in its 24
     assert.deepEqual([ink[0], ink[ink.length - 1]], [5, 19], 'the glyph box sits centred in the canvas, not a pixel low');
 });
 
-test('page geometry at the default: four lines per page at a 36px pitch, against the same four at 48px before', () => {
+test('page geometry at the default: seven lines per page at the band\'s own 24px pitch (v0.8.34)', () => {
     const sandbox = browserContext([]);
     loadEditorScripts(sandbox);
     const rast = bridge(sandbox);
     const pages = R.planPages(mkLines(9, 5), rast, 6);
-    assert.deepEqual(pages.map((p) => p.rows.length), [4, 4, 1], 'four lines per page at the Tahoma 20 default (the renderer cap, as before)');
-    assert.deepEqual(pages[0].rows.map((r) => r.row), [2, 5, 8, 11], 'rows at a stride of 3 tiles (36px pitch, was 4 tiles / 48px)');
+    assert.deepEqual(pages.map((p) => p.rows.length), [7, 2], 'seven lines per page at the Tahoma 20 default (the SC count, by fit)');
+    assert.deepEqual(pages[0].rows.map((r) => r.row), [2, 4, 6, 8, 10, 12, 14], 'rows at a stride of 2 tiles: the 24px band itself, no separator row');
 
-    // The v0.8.32 geometry, for contrast: a 30-row word
-    // bitmap (20px at 1.5x) also fit four lines per page,
-    // but pitched them 4 tiles apart — the airy stack
-    // Bruce pointed at. The tightening is the pitch.
+    // The 30-row bitmap of the 1.5x era (v0.8.32 and
+    // before), for contrast: it strides at its own band
+    // too now — 3 tiles, a 36px pitch, four per page by
+    // fit — which is exactly the geometry v0.8.33 shipped
+    // at the 24-row default. The separator row is gone at
+    // every height; what the height still decides is the
+    // band, and the band decides the pitch.
     const stub30 = (word) => {
         const w = Math.max(1, String(word).length * 11);
         const rows = [];
@@ -307,8 +323,8 @@ test('page geometry at the default: four lines per page at a 36px pitch, against
         return { width: w, rows };
     };
     const before = R.planPages(mkLines(9, 5), stub30, 6);
-    assert.deepEqual(before.map((p) => p.rows.length), [4, 4, 1], 'the 1.5x geometry also fit four lines per page');
-    assert.deepEqual(before[0].rows.map((r) => r.row), [2, 6, 10, 14], 'the 1.5x geometry pitched rows 4 tiles apart (48px)');
+    assert.deepEqual(before.map((p) => p.rows.length), [4, 4, 1], 'a 30-row bitmap fits four lines per page by fit');
+    assert.deepEqual(before[0].rows.map((r) => r.row), [2, 5, 8, 11], 'a 30-row bitmap strides at its own 3-tile band (36px pitch)');
 });
 
 // --- No clip -------------------------------------------------

@@ -28,6 +28,25 @@
 // blocks (drawn in the sung colour, swept to the
 // background) instead of hyphen glyphs. The writer.*
 // hashes are untouched: the legacy writer did not change.
+//
+// RE-BASELINED AGAIN for Creator v0.8.34 (Dec 23, 2026),
+// the approved format change that matched Sound Choice's
+// line spacing exactly: planPages strides display rows at
+// the line band itself (no separator tile row) and fits up
+// to seven rows per page, so the render.* hashes moved for
+// the geometry only. Confinement, proven against the
+// v0.8.33 encoder before re-baselining: a dash-free
+// three-line fixture that pages identically under both
+// geometries produces streams differing in exactly 228
+// bytes, every one of them the row byte of a tile packet
+// (display rows moving 5->4, 6->5, 8->6, 9->7), with an
+// identical render report; and this gate's own fixtures
+// carry identical packet-payload multisets old vs new
+// once tile row bytes and packet slots are set aside —
+// the only other difference is one fewer memory preset
+// (the fixture's pages pack [3,4,1] -> [7,1]). The
+// writer.* hashes are untouched again: the legacy writer
+// keeps its own geometry and did not change.
 'use strict';
 const test = require('node:test');
 const assert = require('node:assert');
@@ -149,17 +168,17 @@ function renderFixtures() {
 }
 
 // Golden hashes: writer.* from the pre-Phase-4 encoders,
-// render.* re-baselined at v0.8.32 (see header).
+// render.* re-baselined at v0.8.34 (see header).
 const GOLDEN = {
     'writer.defaultRaster': '0538df8edd63d64cb469a33f50ef20278356731f47140d063a77a9918d43d52b',
     'writer.variedRaster': 'a9320477aaba6dfda30467a83a344e876a2b91560a991632e9fe5e9c05cabd45',
     'writer.noTitle': 'c8207a4b9f16ca79e4365b1fba9a23a9aa73ebc169e1ce54c47cb17e76c5e026',
     'writer.empty': 'a7483cec3a6276ad92f87994fed387899426fee921be89b700f0d64a2068bfb1',
-    'render.full': '2cedc7165f28eec5a02987cee639b233786ff5406529dc4ae07cff828449c74a',
-    'render.variedRaster': '5b5fed8b0d2cef81db1af8f7b5a9fe562089c2756fb9ae367bdca99d52e1e81d',
-    'render.noCard': '480e42d3b20fbadf9f927fdbfff4dc135af9fb86b5f6e61e7ba75cf65fb9c55d',
-    'render.withReport': '2cedc7165f28eec5a02987cee639b233786ff5406529dc4ae07cff828449c74a',
-    'render.reportJson': 'c635a2514dbcc4592c974d14059eff90e2659930fa65d7a5133edd98ae029bb1'
+    'render.full': 'bb92e59a54c70c3621d1d8edad4e7b4685fceedba6ea66b3215dec149d7abea1',
+    'render.variedRaster': '7815e7ce687c25fdf6419cd8280aba9cd8e42f94d8489e5792bbf2024c4a7496',
+    'render.noCard': '1c1aef4e3db19b4ae14e2e6f16256c28f46f5cb6c61161f626b91af654f7df46',
+    'render.withReport': 'bb92e59a54c70c3621d1d8edad4e7b4685fceedba6ea66b3215dec149d7abea1',
+    'render.reportJson': '0c944d399e411dddb9866662d188ff96c4900fe73c3484f00bd5d7576f416685'
 };
 
 test('cdg gate: the legacy writer output is byte-identical to the pre-Phase-4 encoder', () => {
