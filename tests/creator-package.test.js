@@ -35,8 +35,8 @@ test('package palette: card colours, pinned singer pairs, logo slots', () => {
     const pal = R.buildPalette({ bgHex: '#102030', titleHex: '#ffffff', logoColours: [[255, 0, 0], '#00ff00'] });
     assert.deepEqual(pal[0], [1, 2, 3], 'background at index 0, 4-bit quantized');
     assert.deepEqual(pal[3], [15, 15, 15], 'title text colour at index 3');
-    assert.deepEqual(pal[7], [15, 15, 15], 'both unswept #f8fafc');
-    assert.deepEqual(pal[10], [15, 12, 1], 'both swept #facc15');
+    assert.deepEqual(pal[7], [15, 15, 15], 'both unswept #ffffff');
+    assert.deepEqual(pal[10], [15, 7, 0], 'both swept #ff7700 (v0.8.32)');
     assert.deepEqual(pal[4], [11, 13, 15], 'singer1 unswept #bfdbfe');
     assert.deepEqual(pal[12], [3, 8, 15], 'singer1 swept #3b82f6');
     assert.deepEqual(pal[5], [15, 12, 14], 'singer2 unswept #fbcfe8');
@@ -355,7 +355,19 @@ test('package cdg: an over-wide count-in line wraps too', () => {
     const palette = R.buildPalette({ bgHex: '#000000', titleHex: '#ffffff', logoColours: [] });
     // 16 dashes: 13 fit a row (13 x 12 + 12 x 10 = 276), the
     // remaining 3 wrap to a second row; the sung line takes
-    // the page's third row. No scaling anywhere.
+    // the page's third row. No scaling anywhere. Since
+    // v0.8.32 the dashes are pips: under wideRaster a pip
+    // cell is max(its 12px dash advance, its 12px cap
+    // band) = 12px, the same word width the glyph had, so
+    // the wrap lands where it always did. The frame is
+    // read at 0.3s: the group's draw burst has landed by
+    // then (the packer serialises the first row's sweep
+    // packets ahead of the second row's tiles), and the
+    // first pip's disappearance has not yet eaten into
+    // the first row's extent (by 0.35s its leftmost block
+    // is partly gone) — a pip disappears as its window
+    // runs, so the rows' full extent is only visible in
+    // that early plateau.
     const session = { lines: [
         { text: '- - - - - - - - - - - - - - - -', singer: 'both', words: [] },
         { text: 'Hello world', singer: 'both', words: [
@@ -366,7 +378,7 @@ test('package cdg: an over-wide count-in line wraps too', () => {
     const cdg = R.buildCdg({ lines, durationSec: 12, palette, rasterizeWord: wideRaster, spacePx: 10, report });
     assert.deepEqual(report.pageScales, [1], 'the count-in wrapped: no squeeze');
     assert.deepEqual(report.pageRows, [3], 'two count-in rows plus the sung line');
-    const dec = decodeAt(cdg, 3);
+    const dec = decodeAt(cdg, 0.3);
     const [c1y0, c1y1] = rowBand(0);
     const first = bandInk(dec, [7, 10], c1y0, c1y1);
     assert.equal(first.width, R.SAFE_TEXT_PX, 'the first count-in row fills the safe width exactly');
@@ -727,7 +739,7 @@ test('renderer metrics: the guide measured through the real 16px rasterizer is 2
 
 test('package card validation: colours checked, placement clamped', () => {
     const card = validateCard({ bgColour: 'red', textColour: '#ABCDEF', logoX: -50, logoY: 9999, logoWidth: 5000 });
-    assert.equal(card.bgColour, '#000000', 'a non-hex colour falls back');
+    assert.equal(card.bgColour, '#111111', 'a non-hex colour falls back');
     assert.equal(card.textColour, '#abcdef', 'a hex colour is kept, lowercased');
     assert.equal(card.logoX, 0);
     assert.equal(card.logoY, 191);

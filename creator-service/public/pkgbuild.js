@@ -17,12 +17,15 @@
     // the lyrics and the baked-in title card letter in the
     // same face and the Sync Editor preview (which compiles
     // through the same rasterizer) shows what will bake in.
-    // The default is Arial 16, exactly the hard-coded font
-    // this replaces: a job with no saved setting renders
-    // byte-identically to before.
+    // The default is Tahoma 20 (v0.8.32), the Sound Choice
+    // lyric look Bruce picked, chosen by measuring his
+    // reference disc against the candidate families; in
+    // v0.8.31 it was Arial 16, the hard-coded font this
+    // replaced. A job with an explicit font saved keeps it;
+    // only a job with nothing saved takes the new default.
     const FONT_FAMILIES = ['Arial', 'Arial Black', 'Verdana', 'Tahoma', 'Trebuchet MS', 'Impact', 'Courier New'];
     const FONT_SIZE_MIN = 10, FONT_SIZE_MAX = 28;
-    const DEFAULT_FONT = { family: 'Arial', sizePx: 16 };
+    const DEFAULT_FONT = { family: 'Tahoma', sizePx: 20 };
     let packageFont = { family: DEFAULT_FONT.family, sizePx: DEFAULT_FONT.sizePx };
 
     function sanitizeFont(spec) {
@@ -49,8 +52,12 @@
     // as the rasterizer always had it ('bold 16px Arial,
     // Helvetica, sans-serif' at 16); other families are
     // quoted (several carry spaces) with Arial behind them.
+    // Arial keeps the legacy spelling at every size, so a
+    // job with Arial saved explicitly (the v0.8.31 default)
+    // renders byte-identically to before even though Arial
+    // is no longer the default family.
     function packageFontString() {
-        if (packageFont.family === DEFAULT_FONT.family) {
+        if (packageFont.family === 'Arial') {
             return 'bold ' + packageFont.sizePx + 'px Arial, Helvetica, sans-serif';
         }
         return 'bold ' + packageFont.sizePx + 'px "' + packageFont.family + '", Arial, Helvetica, sans-serif';

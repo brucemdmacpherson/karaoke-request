@@ -1,4 +1,5 @@
 // Creator v0.8.31: package-wide font controls.
+// Creator v0.8.32: the default font is Tahoma 20.
 //
 // Bruce, Dec 22, 2026: a dropdown of CDG-compatible font
 // styles and a size box — not per line, one font and one
@@ -6,9 +7,12 @@
 // job's saved title card (lib/package.js validates it) and
 // drives PkgBuild's shared canvas rasterizer, so the
 // lyrics, the baked-in title card, the Sync Editor preview
-// and the character guide all follow it. The default is
-// Arial 16, the font the rasterizer hard-coded before the
-// setting existed.
+// and the character guide all follow it. In v0.8.31 the
+// default was Arial 16, the font the rasterizer hard-coded
+// before the setting existed; v0.8.32 makes Tahoma 20 the
+// default (the Sound Choice lyric look, measured against
+// Bruce's reference disc), and only a job with an explicit
+// font saved is untouched by the change.
 //
 // Pins here:
 //   - the card validation (defaults, keep, clamp, reject)
@@ -17,13 +21,16 @@
 //   - the renderer's page geometry under a tall rasterizer
 //     (stride and page capacity follow the word height;
 //     the standard geometry is untouched);
-//   - browser way (the v0.8.21 style): at the default the
-//     rasterizer uses exactly the old font string, canvas
-//     height and baseline, and a compile through
-//     PkgBuild.compileLines is BYTE-IDENTICAL to a compile
-//     driven by a frozen copy of the v0.8.30 rasterizer;
-//     at a non-default font the rasterization measurably
-//     differs and the character limit re-measures smaller;
+//   - browser way (the v0.8.21 style): at the v0.8.32
+//     default the rasterizer uses the Tahoma 20 font string
+//     and a 30px canvas; with Arial 16 set explicitly (the
+//     v0.8.31 default) the rasterizer uses exactly the old
+//     font string, canvas height and baseline, and a
+//     compile through PkgBuild.compileLines is
+//     BYTE-IDENTICAL to a compile driven by a frozen copy
+//     of the v0.8.30 rasterizer; at a non-default font the
+//     rasterization measurably differs and the character
+//     limit re-measures smaller;
 //   - the Sync Editor wiring, driven through the page's
 //     real load and handlers against a stub api: the
 //     controls open on the job's saved font, a change
@@ -48,19 +55,19 @@ const SPEC_FAMILIES = ['Arial', 'Arial Black', 'Verdana', 'Tahoma', 'Trebuchet M
 
 // --- Card validation -------------------------------------------
 
-test('card validation: the package font defaults to Arial 16 and is kept, clamped and rejected sanely', () => {
+test('card validation: the package font defaults to Tahoma 20 and is kept, clamped and rejected sanely', () => {
     assert.deepEqual(PACKAGE_FONT_FAMILIES, SPEC_FAMILIES, 'the server family list is the spec list');
-    assert.deepEqual(PACKAGE_FONT_DEFAULT, { family: 'Arial', sizePx: 16 }, 'the default is Arial 16');
+    assert.deepEqual(PACKAGE_FONT_DEFAULT, { family: 'Tahoma', sizePx: 20 }, 'the default is Tahoma 20 (v0.8.32)');
     const blank = validateCard({});
-    assert.strictEqual(blank.fontFamily, 'Arial', 'a card with no font saved defaults the family');
-    assert.strictEqual(blank.fontSizePx, 16, 'a card with no font saved defaults the size');
+    assert.strictEqual(blank.fontFamily, 'Tahoma', 'a card with no font saved defaults the family');
+    assert.strictEqual(blank.fontSizePx, 20, 'a card with no font saved defaults the size');
     const kept = validateCard({ fontFamily: 'Impact', fontSizePx: 22 });
     assert.strictEqual(kept.fontFamily, 'Impact', 'a listed family is kept');
     assert.strictEqual(kept.fontSizePx, 22, 'an in-range size is kept');
-    assert.strictEqual(validateCard({ fontFamily: 'Comic Sans MS' }).fontFamily, 'Arial', 'an unlisted family falls back to the default');
+    assert.strictEqual(validateCard({ fontFamily: 'Comic Sans MS' }).fontFamily, 'Tahoma', 'an unlisted family falls back to the default');
     assert.strictEqual(validateCard({ fontSizePx: 99 }).fontSizePx, 28, 'the size clamps to 28');
     assert.strictEqual(validateCard({ fontSizePx: 4 }).fontSizePx, 10, 'the size clamps to 10');
-    assert.strictEqual(validateCard({ fontSizePx: 'big' }).fontSizePx, 16, 'a non-numeric size falls back to the default');
+    assert.strictEqual(validateCard({ fontSizePx: 'big' }).fontSizePx, 20, 'a non-numeric size falls back to the default');
     const based = validateCard({}, { fontFamily: 'Verdana', fontSizePx: 20 });
     assert.strictEqual(based.fontFamily, 'Verdana', 'a base card font carries through validation');
     assert.strictEqual(based.fontSizePx, 20, 'a base card size carries through validation');
@@ -260,7 +267,7 @@ const SESSION = { lines: [
 // A frozen copy of the v0.8.30 rasterizer (the hard-coded
 // font string, the 24px canvas, the y=13 baseline), run
 // over the same stub document: the byte-identity baseline
-// for a job with no saved font.
+// for a job with Arial 16 saved explicitly.
 function frozenRasterizer(doc) {
     const cache = new Map();
     return function (word) {
@@ -289,25 +296,37 @@ function frozenRasterizer(doc) {
     };
 }
 
-test('browser way: the family lists agree, and a job with no saved font compiles byte-identical to v0.8.30', () => {
+test('browser way: the family lists agree, the default is Tahoma 20, and explicit Arial 16 compiles byte-identical to v0.8.30', () => {
     const canvases = [];
     const sandbox = browserContext(canvases);
     loadEditorScripts(sandbox);
     assert.deepEqual(Array.from(sandbox.PkgBuild.FONT_FAMILIES), SPEC_FAMILIES, 'the browser family list is the spec list');
     assert.deepEqual(Array.from(sandbox.PkgBuild.FONT_FAMILIES), PACKAGE_FONT_FAMILIES, 'the browser and server family lists agree (the twin pin)');
-    assert.deepEqual(JSON.parse(JSON.stringify(sandbox.PkgBuild.getPackageFont())), { family: 'Arial', sizePx: 16 },
-        'the rasterizer starts on the default font');
+    assert.deepEqual(JSON.parse(JSON.stringify(sandbox.PkgBuild.getPackageFont())), { family: 'Tahoma', sizePx: 20 },
+        'the rasterizer starts on the v0.8.32 default font');
 
     const word = vm.runInContext('PkgBuild.rasterizeWordCanvas("HELLO")', sandbox);
-    assert.strictEqual(word.rows.length, 24, 'the default word canvas is 24px tall');
+    assert.strictEqual(word.rows.length, 30, 'the default word canvas is 30px tall (20px at 1.5x)');
     const used = new Set();
     for (const cv of canvases) for (const f of cv.fontsUsed) used.add(f);
-    assert.deepEqual([...used], ['bold 16px Arial, Helvetica, sans-serif'],
-        'the only font string used at the default is the exact v0.8.30 string');
+    assert.deepEqual([...used], ['bold 20px "Tahoma", Arial, Helvetica, sans-serif'],
+        'the only font string used at the default is the Tahoma 20 string');
 
-    // Byte identity: the shared compile at the default vs
-    // the same compile driven by the frozen rasterizer.
-    const lines = R.sessionToRenderLines(SESSION, 30);
+    // Byte identity for an explicit setting: Arial 16 was
+    // the v0.8.31 default, so a job that saved it (or picks
+    // it now) keeps the exact v0.8.30 string, canvas and
+    // baseline, and a compile through the shared assembly
+    // is byte-identical to a compile driven by the frozen
+    // rasterizer. The session carries no dash words: a "-"
+    // word is a pip now (v0.8.32), a rendering change of
+    // its own, pinned in creator-sc-style.test.js.
+    vm.runInContext('PkgBuild.setPackageFont({ family: "Arial", sizePx: 16 })', sandbox);
+    vm.runInContext('PkgBuild.rasterizeWordCanvas("WORLD")', sandbox);
+    const usedAfter = new Set();
+    for (const cv of canvases) for (const f of cv.fontsUsed) usedAfter.add(f);
+    assert.ok(usedAfter.has('bold 16px Arial, Helvetica, sans-serif'),
+        'explicit Arial 16 uses the exact v0.8.30 font string');
+    const lines = R.sessionToRenderLines({ lines: SESSION.lines.slice(1) }, 30);
     const palette = R.buildPalette({ bgHex: '#102030', titleHex: '#ffffff' });
     const frozen = frozenRasterizer(sandbox.document);
     const tiles = R.composeTitleTiles({ card: { artist: 'Test Artist', title: 'Test Title', extraLine: '' }, rasterizeWord: frozen, spacePx: 6 });
@@ -318,7 +337,7 @@ test('browser way: the family lists agree, and a job with no saved font compiles
         'Array.from(PkgBuild.compileLines({ lines: __lines, durationSec: 30, palette: __palette, titleTiles: __tiles }))', sandbox));
     const bytesOld = R.buildCdg({ lines, durationSec: 30, palette, titleTiles: tiles, rasterizeWord: frozen, spacePx: 6 });
     assert.ok(Buffer.from(bytesNew).equals(Buffer.from(bytesOld)),
-        'a no-saved-font compile through the shared assembly is byte-identical to the v0.8.30 rasterizer compile');
+        'an explicit Arial 16 compile through the shared assembly is byte-identical to the v0.8.30 rasterizer compile');
 });
 
 test('browser way: a non-default font rasterizes measurably differently and the character limit re-measures', () => {
@@ -326,12 +345,12 @@ test('browser way: a non-default font rasterizes measurably differently and the 
     loadEditorScripts(sandbox);
     const base = vm.runInContext('PkgBuild.rasterizeWordCanvas("HELLO")', sandbox);
     const baseLimit = vm.runInContext('CdgRender.lineCharLimit(PkgBuild.rasterizeWordCanvas)', sandbox);
-    assert.strictEqual(baseLimit, 30, 'the guide at Arial 16 under the stub metrics (9px average characters)');
+    assert.strictEqual(baseLimit, 25, 'the guide at the Tahoma 20 default under the stub metrics (11px average characters)');
 
     vm.runInContext('PkgBuild.setPackageFont({ family: "Courier New", sizePx: 20 })', sandbox);
     const changed = vm.runInContext('PkgBuild.rasterizeWordCanvas("HELLO")', sandbox);
     assert.strictEqual(changed.rows.length, 30, 'the word canvas height follows the size (20px -> 30px)');
-    assert.notStrictEqual(changed.width, base.width, 'the word width differs from the Arial 16 baseline');
+    assert.notStrictEqual(changed.width, base.width, 'the word width differs from the Tahoma 20 baseline');
     assert.strictEqual(changed.width, 60, 'Courier New at 20px measures 12px per character under the stub metrics');
     assert.deepEqual(JSON.parse(vm.runInContext('JSON.stringify(PkgBuild.getPackageFont())', sandbox)),
         { family: 'Courier New', sizePx: 20 }, 'the applied font reads back');
@@ -343,7 +362,7 @@ test('browser way: a non-default font rasterizes measurably differently and the 
 
     assert.deepEqual(JSON.parse(vm.runInContext(
         'JSON.stringify(PkgBuild.setPackageFont({ family: "Bogus", sizePx: 99 }))', sandbox)),
-        { family: 'Arial', sizePx: 28 }, 'an unlisted family falls back and the size clamps, in the browser sanitizer too');
+        { family: 'Tahoma', sizePx: 28 }, 'an unlisted family falls back and the size clamps, in the browser sanitizer too');
 });
 
 // --- Editor wiring, driven through the real page -----------------
