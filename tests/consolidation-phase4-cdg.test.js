@@ -15,6 +15,19 @@
 // (public/player/lib/cdg.js) to the expected palette and
 // pixels. If a hash ever changes on purpose, the change is a
 // format change, not a refactor, and needs its own approval.
+//
+// RE-BASELINED for Creator v0.8.32 (Dec 23, 2026), the
+// approved format change that made the Sound Choice lyric
+// look the default package style: the render.* hashes moved
+// for exactly the two approved reasons — the 'both' singer
+// pair's swept colour (#facc15 -> #ff7700; the unswept
+// #f8fafc -> #ffffff quantizes identically, and a dash-free
+// fixture differs from the old encoder in exactly one
+// packet, the high CLUT load carrying palette index 10)
+// and the fixture's '----' words now rendering as pip
+// blocks (drawn in the sung colour, swept to the
+// background) instead of hyphen glyphs. The writer.*
+// hashes are untouched: the legacy writer did not change.
 'use strict';
 const test = require('node:test');
 const assert = require('node:assert');
@@ -135,17 +148,18 @@ function renderFixtures() {
     };
 }
 
-// Golden hashes from the pre-Phase-4 encoders (see header).
+// Golden hashes: writer.* from the pre-Phase-4 encoders,
+// render.* re-baselined at v0.8.32 (see header).
 const GOLDEN = {
     'writer.defaultRaster': '0538df8edd63d64cb469a33f50ef20278356731f47140d063a77a9918d43d52b',
     'writer.variedRaster': 'a9320477aaba6dfda30467a83a344e876a2b91560a991632e9fe5e9c05cabd45',
     'writer.noTitle': 'c8207a4b9f16ca79e4365b1fba9a23a9aa73ebc169e1ce54c47cb17e76c5e026',
     'writer.empty': 'a7483cec3a6276ad92f87994fed387899426fee921be89b700f0d64a2068bfb1',
-    'render.full': 'b764f43b277bbbbb6d39ca4feb453c339fc9f4c89681da4d763b10e97b5d5962',
-    'render.variedRaster': '0940f47db840a8ca8df9b4c6bb44924062630648e9b035b2a48a8516b847a323',
-    'render.noCard': '1ac8b5f599bccf06bb1f2011c96e1e29e1ab94242bb718bb16e7dbf87bf824fe',
-    'render.withReport': 'b764f43b277bbbbb6d39ca4feb453c339fc9f4c89681da4d763b10e97b5d5962',
-    'render.reportJson': '590cd75fa69c897d506eb5162bc78978522f8252629df3bc730e587413fe50b7'
+    'render.full': '2cedc7165f28eec5a02987cee639b233786ff5406529dc4ae07cff828449c74a',
+    'render.variedRaster': '5b5fed8b0d2cef81db1af8f7b5a9fe562089c2756fb9ae367bdca99d52e1e81d',
+    'render.noCard': '480e42d3b20fbadf9f927fdbfff4dc135af9fb86b5f6e61e7ba75cf65fb9c55d',
+    'render.withReport': '2cedc7165f28eec5a02987cee639b233786ff5406529dc4ae07cff828449c74a',
+    'render.reportJson': 'c635a2514dbcc4592c974d14059eff90e2659930fa65d7a5133edd98ae029bb1'
 };
 
 test('cdg gate: the legacy writer output is byte-identical to the pre-Phase-4 encoder', () => {

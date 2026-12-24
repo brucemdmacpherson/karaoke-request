@@ -98,8 +98,14 @@
     var LOGO_SLOTS = [1, 2, 6, 8, 9, 11, 14, 15];
     // The Sync Editor's singer pairs (lib/editor.js
     // SINGER_COLOUR_PAIRS), as hex; indices are pinned there.
+    // The 'both' pair carries the default package style
+    // (v0.8.32): white unsung sweeping to orange #ff7700,
+    // the Sound Choice lyric look Bruce picked from his
+    // SC10098-05 disc, measured in the analysis notes
+    // (white in, orange out, on the #111111 background the
+    // card now defaults to). The duet pairs are unchanged.
     var SINGER_HEX = {
-        both: { unswept: '#f8fafc', swept: '#facc15', paletteUnswept: 7, paletteSwept: 10 },
+        both: { unswept: '#ffffff', swept: '#ff7700', paletteUnswept: 7, paletteSwept: 10 },
         singer1: { unswept: '#bfdbfe', swept: '#3b82f6', paletteUnswept: 4, paletteSwept: 12 },
         singer2: { unswept: '#fbcfe8', swept: '#ec4899', paletteUnswept: 5, paletteSwept: 13 }
     };
@@ -123,7 +129,7 @@
         opts = opts || {};
         var pal = [];
         for (var i = 0; i < 16; i++) pal.push([0, 0, 0]);
-        pal[0] = hexToCdg(opts.bgHex || '#000000');
+        pal[0] = hexToCdg(opts.bgHex || '#111111');
         pal[TITLE_COLOUR] = hexToCdg(opts.titleHex || '#ffffff');
         Object.keys(SINGER_HEX).forEach(function (k) {
             var p = SINGER_HEX[k];
@@ -211,6 +217,64 @@
         return avg > 0 ? Math.floor(SAFE_TEXT_PX / avg) : LINE_CHAR_LIMIT;
     }
 
+    // --- Pip words (v0.8.32) ----------------------------------
+    // A word of only dashes is Bruce's pip character: in a
+    // compiled package it renders as a filled square block,
+    // the Sound Choice pip, instead of hyphen glyphs. The
+    // block is a square of the active font's cap height,
+    // sitting in the cap band, one block per dash, each in a
+    // cell at least the dash's own advance wide. The block
+    // pixels travel on their own layer (pipRows alongside
+    // rows) because their colour behaviour is the reverse
+    // of a glyph's: buildCdg draws them in the line's SUNG
+    // colour and the sweep XORs them to the background, so
+    // a pip disappears when its moment passes, exactly as
+    // the SC count-in blocks do. A dash inside a longer word
+    // ("WELL-KNOWN") is not a pip word and keeps its hyphen
+    // glyph. The editor's own display never sees any of
+    // this; only the compiled rendering changes.
+    var PIP_WORD_RE = /^-+$/;
+    function isPipWord(text) { return PIP_WORD_RE.test(String(text || '').trim()); }
+
+    // Measure the active rasterizer: the cap band (the
+    // filled rows of an 'H') and the dash advance. Returns
+    // null when the rasterizer draws nothing measurable, in
+    // which case a pip word falls back to its glyphs.
+    function pipProbes(rasterize) {
+        var cap = rasterize('H');
+        if (!cap || !cap.rows || !cap.rows.length || !cap.width) return null;
+        var top = -1, bottom = -1;
+        for (var y = 0; y < cap.rows.length; y++) {
+            var row = cap.rows[y], any = false;
+            for (var x = 0; x < cap.width; x++) if (row[x]) { any = true; break; }
+            if (any) { if (top < 0) top = y; bottom = y; }
+        }
+        if (top < 0) return null;
+        var dash = rasterize('-');
+        return {
+            height: cap.rows.length, top: top, side: bottom - top + 1,
+            adv: dash && dash.width > 0 ? dash.width : 0
+        };
+    }
+
+    // The pip word's two layers: empty glyph rows (the word
+    // still takes its width and its span) and the block(s)
+    // on the pip layer.
+    function pipBitmap(word, probes) {
+        var n = String(word).trim().length;
+        var cellW = Math.max(probes.adv, probes.side, 1);
+        var width = cellW * n;
+        var rows = [], pipRows = [];
+        for (var y = 0; y < probes.height; y++) { rows.push(new Uint8Array(width)); pipRows.push(new Uint8Array(width)); }
+        for (var i = 0; i < n; i++) {
+            var x0 = i * cellW + Math.floor((cellW - probes.side) / 2);
+            for (var yy = probes.top; yy < probes.top + probes.side; yy++) {
+                for (var xx = x0; xx < x0 + probes.side; xx++) pipRows[yy][xx] = 1;
+            }
+        }
+        return { width: width, rows: rows, pipRows: pipRows };
+    }
+
     // Lay a line's words out left to right. Returns the composed
     // bitmap plus each word's pixel span, so the sweep can
     // follow word timings. The composition is at NATURAL
@@ -222,17 +286,27 @@
     // bitmap (a package font above 16px, v0.8.31) grows it,
     // and a shorter one centres in the 24 rows, so one
     // package's lettering sits consistently in its rows.
+    // Pip words (above) compose onto the parallel pipRows
+    // layer and their spans carry pip: true.
     function layoutLine(words, rasterizeWord, spacePx) {
         var rasterize = rasterizeWord || defaultRasterizeWord;
         var space = typeof spacePx === 'number' ? spacePx : 8;
-        var bmps = (words || []).map(function (w) { return rasterize(w.text); });
+        var probes = null, probesDone = false;
+        var bmps = (words || []).map(function (w) {
+            if (isPipWord(w.text)) {
+                if (!probesDone) { probes = pipProbes(rasterize); probesDone = true; }
+                if (probes) return pipBitmap(w.text, probes);
+            }
+            var bmp = rasterize(w.text);
+            return { width: bmp.width, rows: bmp.rows, pipRows: null };
+        });
         var natural = 0;
         bmps.forEach(function (bmp, wi) { if (wi > 0) natural += space; natural += bmp.width; });
         var rowW = Math.max(CANVAS_W, natural);
         var height = 24;
         bmps.forEach(function (bmp) { if (bmp.rows && bmp.rows.length > height) height = bmp.rows.length; });
-        var rows = [];
-        for (var y = 0; y < height; y++) rows.push(new Uint8Array(rowW));
+        var rows = [], pipRows = [];
+        for (var y = 0; y < height; y++) { rows.push(new Uint8Array(rowW)); pipRows.push(new Uint8Array(rowW)); }
         var spans = [], x = 0;
         bmps.forEach(function (bmp, wi) {
             if (wi > 0) x += space;
@@ -242,10 +316,17 @@
                 if (!src) continue;
                 for (var px = 0; px < bmp.width; px++) if (src[px]) rows[ry + yOff][x + px] = 1;
             }
-            spans.push({ x0: x, x1: x + bmp.width });
+            if (bmp.pipRows) {
+                for (var py = 0; py < bmp.pipRows.length; py++) {
+                    var psrc = bmp.pipRows[py];
+                    if (!psrc) continue;
+                    for (var ppx = 0; ppx < bmp.width; ppx++) if (psrc[ppx]) pipRows[py + yOff][x + ppx] = 1;
+                }
+            }
+            spans.push({ x0: x, x1: x + bmp.width, pip: !!bmp.pipRows });
             x += bmp.width;
         });
-        return { width: natural, rows: rows, spans: spans };
+        return { width: natural, rows: rows, pipRows: pipRows, spans: spans };
     }
 
     // Squeeze a laid-out line horizontally by `scale` (< 1):
@@ -254,18 +335,20 @@
     // Output rows are CANVAS_W wide again.
     function scaleLaidLine(laid, scale) {
         var outW = Math.max(1, Math.min(SAFE_TEXT_PX, Math.round(laid.width * scale)));
-        var rows = laid.rows.map(function (row) {
-            var out = new Uint8Array(CANVAS_W);
-            for (var x = 0; x < outW; x++) {
-                var sx = Math.min(laid.width - 1, Math.floor(x / scale));
-                if (sx >= 0 && row[sx]) out[x] = 1;
-            }
-            return out;
-        });
+        function scaleRows(srcRows) {
+            return (srcRows || []).map(function (row) {
+                var out = new Uint8Array(CANVAS_W);
+                for (var x = 0; x < outW; x++) {
+                    var sx = Math.min(laid.width - 1, Math.floor(x / scale));
+                    if (sx >= 0 && row[sx]) out[x] = 1;
+                }
+                return out;
+            });
+        }
         var spans = laid.spans.map(function (span) {
-            return { x0: Math.round(span.x0 * scale), x1: Math.round(span.x1 * scale) };
+            return { x0: Math.round(span.x0 * scale), x1: Math.round(span.x1 * scale), pip: !!span.pip };
         });
-        return { width: outW, rows: rows, spans: spans };
+        return { width: outW, rows: scaleRows(laid.rows), pipRows: laid.pipRows ? scaleRows(laid.pipRows) : null, spans: spans };
     }
 
     // Slice a composed line bitmap (rows x CANVAS_W of 0/1)
@@ -378,7 +461,12 @@
             var words = s.split(/\s+/).map(function (w) { return { text: w }; });
             var laid = layoutLine(words, rasterize, opts.spacePx);
             // Rebuild a bitmap object from the laid-out rows.
-            drawBitmap(canvas, { width: laid.width, rows: laid.rows }, Math.max(0, Math.round((CANVAS_W - laid.width) / 2)), y, TITLE_COLOUR);
+            var lx = Math.max(0, Math.round((CANVAS_W - laid.width) / 2));
+            drawBitmap(canvas, { width: laid.width, rows: laid.rows }, lx, y, TITLE_COLOUR);
+            // A dash-only word on the card draws its pip
+            // blocks in the title colour too (the pip layer
+            // carries no glyph pixels of its own).
+            if (laid.pipRows) drawBitmap(canvas, { width: laid.width, rows: laid.pipRows }, lx, y, TITLE_COLOUR);
         }
         centredLine(card.artist, 30);
         centredLine(card.title, 78);
@@ -622,7 +710,11 @@
             var prepared = page.rows.map(function (row) {
                 var laid = scale < 1 ? scaleLaidLine(row.laid, scale) : row.laid;
                 var offsetTiles = Math.max(0, Math.floor((CANVAS_W - laid.width) / 2 / TILE_W));
-                return { row: row, laid: laid, offsetTiles: offsetTiles, tiles: lineTiles(laid.rows, row.row, TEXT_COL) };
+                return {
+                    row: row, laid: laid, offsetTiles: offsetTiles,
+                    tiles: lineTiles(laid.rows, row.row, TEXT_COL),
+                    pipTiles: laid.pipRows ? lineTiles(laid.pipRows, row.row, TEXT_COL) : []
+                };
             });
             // Staggered per-line draw (v0.8.11; see
             // DRAW_AHEAD_MARGIN_S): group the page's rows by
@@ -661,7 +753,7 @@
                     groups.push(g);
                 }
                 g.rows.push(p);
-                g.drawPackets += p.tiles.length;
+                g.drawPackets += p.tiles.length + p.pipTiles.length;
             });
             groups[0].drawPackets += 1; // the memory preset
             var pageFloor;
@@ -731,19 +823,33 @@
                 tiles.forEach(function (tile) {
                     emit(g.drawAt, tilePacket(false, 0, line.unsung, tile.row, tile.col + p.offsetTiles, tile.block));
                 });
+                // Pip blocks draw with the line group too, in
+                // the line's SUNG colour (v0.8.32): a pip is
+                // born sung and its sweep below takes it to
+                // the background, the Sound Choice behaviour.
+                p.pipTiles.forEach(function (tile) {
+                    emit(g.drawAt, tilePacket(false, 0, line.sung, tile.row, tile.col + p.offsetTiles, tile.block));
+                });
                 // Per-word sweep: within each word's own
                 // window, walk the front across its pixel span
                 // in 2px steps, XORing newly covered glyph
                 // pixels (unsung ^ sung flips them). The spans
                 // are this ROW's words, so a wrapped line's
                 // sweep simply continues onto its next row.
+                // A pip span sweeps its own tile layer with
+                // (sung ^ background): background is palette
+                // index 0 by construction, so the XOR colour
+                // is the sung index itself, and a swept pip
+                // pixel lands on the background and disappears.
                 var xorColour = (line.unsung ^ line.sung) & 0x0F;
                 var spans = row.words.map(function (w, wi) {
                     var span = laid.spans[wi] || { x0: 0, x1: laid.width };
-                    return { x0: span.x0, x1: span.x1, start: w.start, end: w.end };
+                    return { x0: span.x0, x1: span.x1, start: w.start, end: w.end, pip: !!span.pip };
                 });
                 spans.forEach(function (span) {
                     if (!(span.x1 > span.x0) || !(span.end > span.start)) return;
+                    var spanTiles = span.pip ? p.pipTiles : tiles;
+                    var spanXor = span.pip ? (line.sung & 0x0F) : xorColour;
                     for (var x = span.x0 + 2; x < span.x1 + 2; x += 2) {
                         var sweepX = Math.min(x, span.x1);
                         var t = span.start + (span.end - span.start) * ((sweepX - span.x0) / (span.x1 - span.x0));
@@ -756,7 +862,7 @@
                         // draw, the word simply lands already
                         // sung.
                         if (t < g.drawAt) t = g.drawAt;
-                        tiles.forEach(function (tile) {
+                        spanTiles.forEach(function (tile) {
                             var tileX = (tile.col - TEXT_COL) * TILE_W;
                             if (sweepX <= tileX || x - 2 >= tileX + TILE_W) return;
                             var block = tile.block.map(function (brow, by) {
@@ -766,7 +872,7 @@
                                 });
                             });
                             if (block.some(function (brow) { return brow.some(Boolean); })) {
-                                emit(t, tilePacket(true, 0, xorColour, tile.row, tile.col + p.offsetTiles, block));
+                                emit(t, tilePacket(true, 0, spanXor, tile.row, tile.col + p.offsetTiles, block));
                             }
                         });
                     }
@@ -1033,6 +1139,7 @@
         defaultRasterizeWord: defaultRasterizeWord,
         hexToCdg: hexToCdg,
         isCountInText: isCountInText,
+        isPipWord: isPipWord,
         TITLE_COLOUR: TITLE_COLOUR,
         TITLE_AT_S: TITLE_AT_S,
         TITLE_HOLD_S: TITLE_HOLD_S,

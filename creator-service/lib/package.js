@@ -38,18 +38,23 @@ const { atomicWriteJson } = require('./atomic.js');
 // to agreement by tests/creator-package-font.test.js, the
 // cdgpackets twin rule. Every family is standard on both
 // macOS and Windows, since the rasterizer renders in the
-// browser on Bruce's machine. The default is Arial 16, the
-// font the rasterizer hard-coded before the setting
-// existed, so a job with nothing saved renders exactly as
-// it always has.
+// browser on Bruce's machine. The default is Tahoma 20
+// (v0.8.32), chosen by measuring the reference disc Bruce
+// supplied (SC10098-05): its lyric cap height and average
+// advance land closest to Tahoma 20 among these families
+// (see CHANGES.md). In v0.8.31 the default was Arial 16,
+// the font the rasterizer hard-coded before the setting
+// existed; a job with an explicit font saved keeps that
+// font untouched, and only a job with nothing saved takes
+// the new default.
 const PACKAGE_FONT_FAMILIES = ['Arial', 'Arial Black', 'Verdana', 'Tahoma', 'Trebuchet MS', 'Impact', 'Courier New'];
-const PACKAGE_FONT_DEFAULT = { family: 'Arial', sizePx: 16 };
+const PACKAGE_FONT_DEFAULT = { family: 'Tahoma', sizePx: 20 };
 const PACKAGE_FONT_SIZE_MIN = 10;
 const PACKAGE_FONT_SIZE_MAX = 28;
 
 const DEFAULT_CARD = {
     title: '', artist: '', extraLine: '',
-    bgColour: '#000000', textColour: '#ffffff',
+    bgColour: '#111111', textColour: '#ffffff',
     logoX: 96, logoY: 8, logoWidth: 96, useLogo: true,
     fontFamily: PACKAGE_FONT_DEFAULT.family, fontSizePx: PACKAGE_FONT_DEFAULT.sizePx
 };

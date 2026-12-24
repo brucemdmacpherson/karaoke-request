@@ -147,7 +147,7 @@ async function init() {
     $('tcArtist').value = card.artist || '';
     $('tcTitle').value = card.title || '';
     $('tcExtra').value = card.extraLine || '';
-    $('tcBg').value = card.bgColour || '#000000';
+    $('tcBg').value = card.bgColour || '#111111';
     $('tcText').value = card.textColour || '#ffffff';
     $('tcLogoWidth').value = card.logoWidth || 96;
     $('tcUseLogo').checked = card.useLogo !== false;

@@ -62,9 +62,10 @@
     // CDG palette the package renderer will build; the hex
     // values are the same colours for the editor preview, so
     // what Bruce sees while editing is what the .cdg draws.
-    // Both/default keeps the standard pair (white -> yellow).
+    // Both/default keeps the standard pair (white -> orange
+    // #ff7700, the v0.8.32 default package style).
     var SINGER_COLOUR_PAIRS = {
-        both: { unswept: '#f8fafc', swept: '#facc15', paletteUnswept: 7, paletteSwept: 10 },
+        both: { unswept: '#ffffff', swept: '#ff7700', paletteUnswept: 7, paletteSwept: 10 },
         singer1: { unswept: '#bfdbfe', swept: '#3b82f6', paletteUnswept: 4, paletteSwept: 12 },
         singer2: { unswept: '#fbcfe8', swept: '#ec4899', paletteUnswept: 5, paletteSwept: 13 }
     };

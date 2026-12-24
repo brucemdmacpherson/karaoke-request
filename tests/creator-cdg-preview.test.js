@@ -142,14 +142,21 @@ test('frame semantics: title card first, count-in markers in sequence, the sweep
     const card = frameCounts(R.renderFrameAt(bytes, 1));
     assert.ok((card[3] || 0) > 0, 'title card text (palette 3) is on screen at 1s');
     assert.strictEqual(card[7] || 0, 0, 'no lyric pixels at 1s');
-    // Count-in: the dashes draw at the top row band (tile
-    // rows 2-3, y 24..47) and light in sequence — the first
-    // dash is mid-sweep at 2.5s (both colours of the pair
-    // present), and more of the band is swept by 5.9s.
+    // Count-in: the dashes are pips (v0.8.32) — filled
+    // blocks at the top row band (tile rows 2-3, y 24..47)
+    // drawn in the SUNG colour (10) from the start, never
+    // the unsung colour, and each block's sweep takes it
+    // to the background, so the band empties in sequence:
+    // blocks are present at 2.5s (the first mid-disappear),
+    // fewer remain at 5.9s, and none are left once the
+    // count-in window has passed.
     const early = bandCounts(R.renderFrameAt(bytes, 2.5), 24, 48);
-    assert.ok((early[7] || 0) > 0 && (early[10] || 0) > 0, 'the first count-in dash is mid-sweep at 2.5s');
+    assert.ok((early[10] || 0) > 0, 'the count-in pips are on screen in the sung colour at 2.5s');
+    assert.strictEqual(early[7] || 0, 0, 'no unsung-colour pixels in the pip band: pips are born sung');
     const late = bandCounts(R.renderFrameAt(bytes, 5.9), 24, 48);
-    assert.ok((late[10] || 0) > (early[10] || 0), 'more markers are lit at 5.9s than at 2.5s');
+    assert.ok((late[10] || 0) < (early[10] || 0), 'fewer pips remain at 5.9s: they disappear in sequence');
+    const gone = bandCounts(R.renderFrameAt(bytes, 6.5), 24, 48);
+    assert.strictEqual(gone[10] || 0, 0, 'every pip has swept away to the background after the count-in');
     // Mid-word sweep on the singer1 line: at 6.25s "Hello"
     // (6.0 to 6.5) is half swept, so its pair shows both
     // the unswept (4) and swept (12) colours.
@@ -313,6 +320,12 @@ test('sync editor page, browser way: the preview compiles through PkgBuild and i
     sandbox.__session = SESSION;
     const bytes = Uint8Array.from(vm.runInContext(`
         (function () {
+            // Pin the package font to Arial 16 (the size
+            // this test's row-band geometry was written
+            // for); the v0.8.32 default is Tahoma 20, whose
+            // taller lettering pages differently — that
+            // geometry is pinned in creator-package-font.
+            PkgBuild.setPackageFont({ family: 'Arial', sizePx: 16 });
             const lines = CdgRender.sessionToRenderLines(__session, ${DURATION});
             const palette = CdgRender.buildPalette({ bgHex: '#102030', titleHex: '#ffffff' });
             const titleTiles = CdgRender.composeTitleTiles({
@@ -342,14 +355,16 @@ test('sync editor page, browser way: the preview compiles through PkgBuild and i
     }
 
     // And the browser-compiled frames carry the same story
-    // as the Node-compiled ones: card first, count-in
-    // markers lighting in sequence, a mid-word sweep in the
-    // singer1 pair, the long line wrapped over two rows.
+    // as the Node-compiled ones: card first, count-in pips
+    // born in the sung colour and disappearing in sequence,
+    // a mid-word sweep in the singer1 pair, the long line
+    // wrapped over two rows.
     const frameAt = (t) => JSON.parse(vm.runInContext('__frameJson(' + t + ')', sandbox));
     const cardF = frameAt(1);
     assert.ok((frameCounts(cardF)[3] || 0) > 0, 'browser way: the title card is on screen at 1s');
     const early = bandCounts(frameAt(2.5), 24, 48);
-    assert.ok((early[7] || 0) > 0 && (early[10] || 0) > 0, 'browser way: the first count-in dash is mid-sweep at 2.5s');
+    assert.ok((early[10] || 0) > 0, 'browser way: the count-in pips are on screen in the sung colour at 2.5s');
+    assert.strictEqual(early[7] || 0, 0, 'browser way: no unsung-colour pixels in the pip band');
     const mid = frameCounts(frameAt(6.25));
     assert.ok((mid[4] || 0) > 0 && (mid[12] || 0) > 0, 'browser way: the singer1 pair shows both colours mid-word');
     const singing = frameAt(10);

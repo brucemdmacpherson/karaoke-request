@@ -157,9 +157,12 @@ test('sync editor page: every script loads as a browser script and the editor gl
 test('sync editor page: the character guide measures 27 through the real rasterizer, browser way', () => {
     // v0.8.25: public/editor.js asks CdgRender.lineCharLimit
     // for the guide, passing PkgBuild.rasterizeWordCanvas —
-    // the package builder's own canvas lettering at bold
-    // 16px Arial. This drives that exact call the browser
-    // way: the page's real scripts in a vm context, with a
+    // the package builder's own canvas lettering. This
+    // drives that exact call the browser way at Arial 16
+    // set explicitly (the v0.8.31 default; since v0.8.32
+    // the default is Tahoma 20, whose guide under the real
+    // rasterizer is pinned in creator-sc-style.test.js):
+    // the page's real scripts in a vm context, with a
     // canvas whose measureText returns MEASURED Arial Bold
     // advances (Liberation Sans Bold's hmtx table, Arial's
     // metric-compatible twin, read with fontTools and
@@ -186,6 +189,7 @@ test('sync editor page: the character guide measures 27 through the real rasteri
     }
     assert.strictEqual(typeof sandbox.PkgBuild.rasterizeWordCanvas, 'function',
         'editor.html: PkgBuild.rasterizeWordCanvas missing');
+    sandbox.PkgBuild.setPackageFont({ family: 'Arial', sizePx: 16 });
     assert.strictEqual(sandbox.CdgRender.lineCharLimit(sandbox.PkgBuild.rasterizeWordCanvas), 27,
         'the exact call public/editor.js makes yields the measured 16px guide of 27 characters');
     // The model functions the v0.8.25 buttons and lines-mode
