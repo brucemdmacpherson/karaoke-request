@@ -1,5 +1,9 @@
 // Creator v0.8.31: package-wide font controls.
 // Creator v0.8.32: the default font is Tahoma 20.
+// Creator v0.8.33: the word canvas height is 1.2x the font
+// size (was 1.5x) and the baseline sits at the canvas's
+// true middle; the tighter geometry is pinned in
+// creator-line-spacing.test.js.
 //
 // Bruce, Dec 22, 2026: a dropdown of CDG-compatible font
 // styles and a size box — not per line, one font and one
@@ -23,14 +27,18 @@
 //     the standard geometry is untouched);
 //   - browser way (the v0.8.21 style): at the v0.8.32
 //     default the rasterizer uses the Tahoma 20 font string
-//     and a 30px canvas; with Arial 16 set explicitly (the
-//     v0.8.31 default) the rasterizer uses exactly the old
-//     font string, canvas height and baseline, and a
-//     compile through PkgBuild.compileLines is
-//     BYTE-IDENTICAL to a compile driven by a frozen copy
-//     of the v0.8.30 rasterizer; at a non-default font the
-//     rasterization measurably differs and the character
-//     limit re-measures smaller;
+//     and a 24px canvas (20px at 1.2x since v0.8.33); with
+//     Arial 16 set explicitly (the v0.8.31 default) the
+//     rasterizer keeps exactly the old font string, while
+//     the canvas geometry follows the global v0.8.33
+//     derivation (19 rows at 16px), so a compile is no
+//     longer byte-identical to the frozen v0.8.30
+//     rasterizer — what survives is the ink: same widths,
+//     same glyph pixels, same page geometry, same stream
+//     length, with the lettering seated one row higher in
+//     its band; at a non-default font the rasterization
+//     measurably differs and the character limit
+//     re-measures smaller;
 //   - the Sync Editor wiring, driven through the page's
 //     real load and handlers against a stub api: the
 //     controls open on the job's saved font, a change
@@ -266,8 +274,12 @@ const SESSION = { lines: [
 
 // A frozen copy of the v0.8.30 rasterizer (the hard-coded
 // font string, the 24px canvas, the y=13 baseline), run
-// over the same stub document: the byte-identity baseline
-// for a job with Arial 16 saved explicitly.
+// over the same stub document: the geometry reference for
+// a job with Arial 16 saved explicitly. Up to v0.8.32 an
+// explicit Arial 16 compile was byte-identical to this;
+// v0.8.33 tightens the canvas derivation globally, so the
+// test below pins what survives instead (the font string,
+// the ink, the page geometry, the stream length).
 function frozenRasterizer(doc) {
     const cache = new Map();
     return function (word) {
@@ -296,7 +308,7 @@ function frozenRasterizer(doc) {
     };
 }
 
-test('browser way: the family lists agree, the default is Tahoma 20, and explicit Arial 16 compiles byte-identical to v0.8.30', () => {
+test('browser way: the family lists agree, the default is Tahoma 20, and explicit Arial 16 keeps its font string under the v0.8.33 geometry', () => {
     const canvases = [];
     const sandbox = browserContext(canvases);
     loadEditorScripts(sandbox);
@@ -306,29 +318,41 @@ test('browser way: the family lists agree, the default is Tahoma 20, and explici
         'the rasterizer starts on the v0.8.32 default font');
 
     const word = vm.runInContext('PkgBuild.rasterizeWordCanvas("HELLO")', sandbox);
-    assert.strictEqual(word.rows.length, 30, 'the default word canvas is 30px tall (20px at 1.5x)');
+    assert.strictEqual(word.rows.length, 24, 'the default word canvas is 24px tall (20px at 1.2x, v0.8.33)');
     const used = new Set();
     for (const cv of canvases) for (const f of cv.fontsUsed) used.add(f);
     assert.deepEqual([...used], ['bold 20px "Tahoma", Arial, Helvetica, sans-serif'],
         'the only font string used at the default is the Tahoma 20 string');
 
-    // Byte identity for an explicit setting: Arial 16 was
-    // the v0.8.31 default, so a job that saved it (or picks
-    // it now) keeps the exact v0.8.30 string, canvas and
-    // baseline, and a compile through the shared assembly
-    // is byte-identical to a compile driven by the frozen
-    // rasterizer. The session carries no dash words: a "-"
-    // word is a pip now (v0.8.32), a rendering change of
-    // its own, pinned in creator-sc-style.test.js.
+    // An explicit setting keeps its font string exactly:
+    // Arial 16 was the v0.8.31 default, so a job that saved
+    // it (or picks it now) renders with the exact v0.8.30
+    // string. The canvas geometry is global, though:
+    // v0.8.33 derives 19 rows at 16px (was 24) with the
+    // baseline at the true middle, so the compile is no
+    // longer byte-identical to the frozen v0.8.30
+    // rasterizer. What the tightening must not touch is
+    // the ink itself: same word widths, same glyph pixel
+    // count per word (nothing clipped), same page geometry
+    // (a 19-row bitmap still pages at the standard stride,
+    // centred in the 24-row band), same stream length.
+    // The session carries no dash words: a "-" word is a
+    // pip now (v0.8.32), a rendering change of its own,
+    // pinned in creator-sc-style.test.js.
     vm.runInContext('PkgBuild.setPackageFont({ family: "Arial", sizePx: 16 })', sandbox);
-    vm.runInContext('PkgBuild.rasterizeWordCanvas("WORLD")', sandbox);
+    const world = vm.runInContext('PkgBuild.rasterizeWordCanvas("WORLD")', sandbox);
+    assert.strictEqual(world.rows.length, 19, 'explicit Arial 16 rasterizes into 19 rows under the 1.2x derivation');
     const usedAfter = new Set();
     for (const cv of canvases) for (const f of cv.fontsUsed) usedAfter.add(f);
     assert.ok(usedAfter.has('bold 16px Arial, Helvetica, sans-serif'),
         'explicit Arial 16 uses the exact v0.8.30 font string');
+    const frozen = frozenRasterizer(sandbox.document);
+    const frozenWorld = frozen('WORLD');
+    assert.strictEqual(world.width, frozenWorld.width, 'the word width is unchanged by the tighter canvas');
+    const inkOf = (bmp) => bmp.rows.reduce((n, row) => n + row.reduce((a, v) => a + v, 0), 0);
+    assert.strictEqual(inkOf(world), inkOf(frozenWorld), 'no glyph ink is lost to the tighter canvas (nothing clipped)');
     const lines = R.sessionToRenderLines({ lines: SESSION.lines.slice(1) }, 30);
     const palette = R.buildPalette({ bgHex: '#102030', titleHex: '#ffffff' });
-    const frozen = frozenRasterizer(sandbox.document);
     const tiles = R.composeTitleTiles({ card: { artist: 'Test Artist', title: 'Test Title', extraLine: '' }, rasterizeWord: frozen, spacePx: 6 });
     sandbox.__lines = lines;
     sandbox.__palette = palette;
@@ -336,8 +360,10 @@ test('browser way: the family lists agree, the default is Tahoma 20, and explici
     const bytesNew = Uint8Array.from(vm.runInContext(
         'Array.from(PkgBuild.compileLines({ lines: __lines, durationSec: 30, palette: __palette, titleTiles: __tiles }))', sandbox));
     const bytesOld = R.buildCdg({ lines, durationSec: 30, palette, titleTiles: tiles, rasterizeWord: frozen, spacePx: 6 });
-    assert.ok(Buffer.from(bytesNew).equals(Buffer.from(bytesOld)),
-        'an explicit Arial 16 compile through the shared assembly is byte-identical to the v0.8.30 rasterizer compile');
+    assert.ok(!Buffer.from(bytesNew).equals(Buffer.from(bytesOld)),
+        'the v0.8.33 geometry moves the lettering, so the bytes differ from the v0.8.30 rasterizer compile on purpose');
+    assert.strictEqual(bytesNew.length, bytesOld.length,
+        'the tighter canvas changes no packet counts: same pages, same tiles, same sweeps');
 });
 
 test('browser way: a non-default font rasterizes measurably differently and the character limit re-measures', () => {
@@ -349,7 +375,7 @@ test('browser way: a non-default font rasterizes measurably differently and the 
 
     vm.runInContext('PkgBuild.setPackageFont({ family: "Courier New", sizePx: 20 })', sandbox);
     const changed = vm.runInContext('PkgBuild.rasterizeWordCanvas("HELLO")', sandbox);
-    assert.strictEqual(changed.rows.length, 30, 'the word canvas height follows the size (20px -> 30px)');
+    assert.strictEqual(changed.rows.length, 24, 'the word canvas height follows the size (20px -> 24px at 1.2x, v0.8.33)');
     assert.notStrictEqual(changed.width, base.width, 'the word width differs from the Tahoma 20 baseline');
     assert.strictEqual(changed.width, 60, 'Courier New at 20px measures 12px per character under the stub metrics');
     assert.deepEqual(JSON.parse(vm.runInContext('JSON.stringify(PkgBuild.getPackageFont())', sandbox)),
