@@ -63,11 +63,29 @@
         return 'bold ' + packageFont.sizePx + 'px "' + packageFont.family + '", Arial, Helvetica, sans-serif';
     }
 
-    // The word canvas height for the active size: 24px at
-    // 16px, the geometry the renderer was built around,
-    // scaling at 1.5x the font size. The baseline sits a
-    // pixel below the middle, as it did at 24px (y=13).
-    function wordCanvasHeight() { return Math.round(packageFont.sizePx * 1.5); }
+    // The word canvas height for the active size (v0.8.33):
+    // 1.2x the font size, so the 20px default rasterizes
+    // into 24-row word bitmaps and cdgrender's planPages
+    // packs pages at a 36px line pitch with four lines per
+    // page, toward the Sound Choice reference stack (about
+    // a 24px pitch). 1.2x is the smallest multiplier the
+    // ink measurements clear: glyph ink in every package
+    // family hangs below the em-box middle (deepest for the
+    // high-centre faces, Tahoma/Verdana/Arial Black), and
+    // at 1.2x the measured ink spans of the exact metric
+    // twins (Liberation Sans Bold for Arial, Liberation
+    // Mono Bold for Courier New), rendered at this
+    // rasterizer's own alpha threshold, fit the canvas at
+    // every size 10-28 for caps, lowercase bodies, digits,
+    // descenders and parentheses; the published metrics of
+    // the other five families bound the same fit to within
+    // a sub-pixel control-point overshoot on descender and
+    // parenthesis tips. The baseline sits at the canvas's
+    // true middle (it sat a pixel below it up to v0.8.32,
+    // a 24px-era offset; at the tightened height that
+    // pixel was the difference between descenders fitting
+    // and their bottom tip row clipping).
+    function wordCanvasHeight() { return Math.round(packageFont.sizePx * 1.2); }
 
     // --- Canvas word rasterizer (real lettering) ---------------
     const rasterCache = new Map();
@@ -85,7 +103,7 @@
         ctx.font = font;
         ctx.textBaseline = 'middle';
         ctx.fillStyle = '#fff';
-        ctx.fillText(String(word || ''), 0, Math.round(height / 2) + 1);
+        ctx.fillText(String(word || ''), 0, Math.round(height / 2));
         const data = ctx.getImageData(0, 0, width, height).data;
         const rows = [];
         for (let y = 0; y < height; y++) {
