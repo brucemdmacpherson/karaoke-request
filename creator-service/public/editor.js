@@ -42,7 +42,7 @@ try {
     if (isFinite(storedZoomMax)) zoomMaxPercent = E.clampZoomMaxPercent(storedZoomMax);
 } catch (e) { /* storage unavailable: the 800% default stands */ }
 let basePxPerSec = 40;
-let mode = 'words';
+let mode = 'lines';
 let syncOn = false;
 let lastBackspaceAt = 0;
 
@@ -221,8 +221,27 @@ function renderLineList() {
     const lineLimit = (typeof CdgRender !== 'undefined' && CdgRender.lineCharLimit)
         ? CdgRender.lineCharLimit(typeof PkgBuild !== 'undefined' ? PkgBuild.rasterizeWordCanvas : null)
         : 0;
+    // Page break divider (v0.8.35): a visible marker row
+    // in the gap above line li wherever a break sits
+    // (either side of the gap can carry it), with its own
+    // remove button. li may be one past the last line for
+    // a trailing break-after.
+    const breakDivider = (li) => {
+        const d = document.createElement('div');
+        d.className = 'pageBreakRow';
+        const label = document.createElement('span');
+        label.textContent = '— Page break —';
+        const rm = document.createElement('button');
+        rm.textContent = 'Remove break';
+        rm.title = 'Remove this page break';
+        rm.onclick = () => { E.setPageBreak(session, li, false); if (li > 0) E.setPageBreakAfter(session, li - 1, false); commitEdit(); };
+        d.appendChild(label);
+        d.appendChild(rm);
+        return d;
+    };
     session.lines.forEach((line, li) => {
         const timing = E.lineTiming(session, li);
+        if (E.pageBreakBefore(session.lines, li)) list.appendChild(breakDivider(li));
         const row = document.createElement('div');
         row.className = 'lineRow' + (sel.line === li ? ' selected' : '') + (playing === li ? ' playing' : '');
         const head = document.createElement('div');
@@ -300,6 +319,15 @@ function renderLineList() {
         mkBtn('Delete', 'Delete this line', () => { E.deleteLine(session, li); sel = { line: -1, word: -1 }; commitEdit(); });
         mkBtn('Add above', 'Add a new line above this one', () => { const ni = E.addLineAbove(session, li, '', duration()); sel = { line: ni, word: -1 }; commitEdit(); });
         mkBtn('Add below', 'Add a new line below this one', () => { const ni = E.addLineBelow(session, li, '', duration()); sel = { line: ni, word: -1 }; commitEdit(); });
+        const aboveBtn = mkBtn('Break above', 'Start a new CDG page at this line, however much room the page has left (click again to remove the break)', () => { E.setPageBreak(session, li, !line.pageBreak); commitEdit(); });
+        if (line.pageBreak) aboveBtn.classList.add('on');
+        const belowOn = li + 1 < session.lines.length ? !!session.lines[li + 1].pageBreak : !!line.pageBreakAfter;
+        const belowBtn = mkBtn('Break below', 'Start a new CDG page after this line, however much room the page has left (click again to remove the break)', () => {
+            if (li + 1 < session.lines.length) E.setPageBreak(session, li + 1, !session.lines[li + 1].pageBreak);
+            else E.setPageBreakAfter(session, li, !line.pageBreakAfter);
+            commitEdit();
+        });
+        if (belowOn) belowBtn.classList.add('on');
         mkBtn('Move up', 'Move this line up one', () => { if (E.moveLine(session, li, -1)) { sel = { line: li - 1, word: -1 }; commitEdit(); } });
         mkBtn('Move down', 'Move this line down one', () => { if (E.moveLine(session, li, 1)) { sel = { line: li + 1, word: -1 }; commitEdit(); } });
         if (E.isCountInLine(line.text)) {
@@ -310,6 +338,9 @@ function renderLineList() {
         row.appendChild(textEdit);
         list.appendChild(row);
     });
+    if (session.lines.length && session.lines[session.lines.length - 1].pageBreakAfter) {
+        list.appendChild(breakDivider(session.lines.length));
+    }
 }
 
 function selectLine(li, wi) {

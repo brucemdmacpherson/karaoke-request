@@ -67,6 +67,12 @@
     .lineTools { display: none; gap: 6px; margin-top: 6px; flex-wrap: wrap; }
     .lineRow:hover .lineTools, .lineRow.selected .lineTools { display: flex; }
     .lineTools button { background: #26262e; padding: 4px 8px; font-size: 12px; }
+    /* Page break divider (v0.8.35): the marker row the
+       line list shows in the gap where a hand-placed page
+       break sits, dashed purple rules around the label so
+       it cannot be mistaken for a lyric line. */
+    .pageBreakRow { display: flex; gap: 8px; align-items: center; justify-content: center; margin: 6px 0; padding: 4px 8px; border-top: 2px dashed #7c3aed; border-bottom: 2px dashed #7c3aed; color: #c4b5fd; font-size: 12px; font-weight: 700; letter-spacing: .04em; }
+    .pageBreakRow button { background: #26262e; padding: 2px 8px; font-size: 12px; }
     .lineEdit { display: none; gap: 6px; margin-top: 6px; }
     .lineEdit.open { display: flex; }
     .tagSel { width: auto; padding: 3px 6px; font-size: 12px; }
@@ -151,7 +157,7 @@
             <span class="muted">Timeline</span>
             <select id="modeSel">
                 <option value="words">Words</option>
-                <option value="lines">Lines</option>
+                <option value="lines" selected>Lines</option>
             </select>
             <span style="border-left:1px solid #3f3f46;height:22px"></span>
             <span class="muted">Shift All</span>

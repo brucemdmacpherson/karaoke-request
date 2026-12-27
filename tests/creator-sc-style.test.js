@@ -214,14 +214,15 @@ test('pips: a compiled pip is born sung, sweeps to the background, and is gone',
     assert.strictEqual(rectCount(bytes, 12.5, rect, 10), 0, 'the pip is gone after its window');
     assert.ok(frameCount(bytes, 12.5, 7) + frameCount(bytes, 12.5, 10) > 0, 'the lyric glyphs are still on screen');
     // The plain line carries no pip: it draws ahead at
-    // ~17.5s on the same page's second row (tile row 4
-    // since v0.8.34, y 48..71) and its first sweep is at
-    // 20s, so at 19s its band holds unsung glyphs and NO
-    // sung pixels — nothing wears the sung colour ahead
-    // of its sweep where no "-" was typed.
+    // ~17.5s on the same page's second row (tile rows
+    // 9-10 since v0.8.35 centred the two-line page, y
+    // 108..131) and its first sweep is at 20s, so at 19s
+    // its band holds unsung glyphs and NO sung pixels —
+    // nothing wears the sung colour ahead of its sweep
+    // where no "-" was typed.
     const f19 = R.renderFrameAt(bytes, 19);
     let bandSung = 0, bandUnsung = 0;
-    for (let y = 48; y < 72; y++) {
+    for (let y = 108; y < 132; y++) {
         for (let x = 0; x < f19.width; x++) {
             if (f19.pixels[y * f19.width + x] === 10) bandSung++;
             if (f19.pixels[y * f19.width + x] === 7) bandUnsung++;
@@ -250,11 +251,12 @@ test('pips: a count-in line disappears block by block, and only where dashes wer
     assert.ok(frameCount(bytes, 5.9, 10) < 3 * 144, 'the blocks disappear in sequence across the count-in');
     // After the first line has sung (8s), its glyphs are
     // swept sung and stay; the pips are long gone — the
-    // frame's sung pixels are glyphs, and the top band
-    // (where the count-in sat) holds none of them.
+    // frame's sung pixels are glyphs, and the count-in's
+    // band (tile rows 7-8 since v0.8.35 centred the
+    // two-line page, y 84..107) holds none of them.
     const f9 = R.renderFrameAt(bytes, 9);
     let top = 0;
-    for (let y = 24; y < 48; y++) for (let x = 0; x < f9.width; x++) if (f9.pixels[y * f9.width + x] === 10) top++;
+    for (let y = 84; y < 108; y++) for (let x = 0; x < f9.width; x++) if (f9.pixels[y * f9.width + x] === 10) top++;
     assert.strictEqual(top, 0, 'no sung pixels left in the count-in band after it ran');
 });
 

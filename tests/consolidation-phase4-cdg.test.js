@@ -47,6 +47,25 @@
 // (the fixture's pages pack [3,4,1] -> [7,1]). The
 // writer.* hashes are untouched again: the legacy writer
 // keeps its own geometry and did not change.
+//
+// RE-BASELINED AGAIN for Creator v0.8.35 (Dec 27, 2026),
+// the approved format change that centres each page's
+// block of rows vertically (and adds hand-placed page
+// breaks, which no fixture here exercises): planPages
+// shifts a page's rows down by half the slack between
+// its block and the text area, so the render.* hashes
+// moved for the placement only. Confinement, proven
+// against the v0.8.34 encoder before re-baselining: all
+// three render fixtures keep their exact stream lengths
+// and differ only in tile-packet row bytes — 140 bytes
+// in full/noCard, 162 in variedRaster, every one at the
+// row offset of its packet and every one a +6 delta,
+// because the fixture's full seven-row page does not
+// move (no slack) and its closing one-line page centres
+// from tile row 2 to tile row 8. The render report is
+// byte-identical (its pageRows are per-page row counts,
+// which do not move), so render.reportJson keeps its
+// hash. The writer.* hashes are untouched a third time.
 'use strict';
 const test = require('node:test');
 const assert = require('node:assert');
@@ -168,16 +187,16 @@ function renderFixtures() {
 }
 
 // Golden hashes: writer.* from the pre-Phase-4 encoders,
-// render.* re-baselined at v0.8.34 (see header).
+// render.* re-baselined at v0.8.35 (see header).
 const GOLDEN = {
     'writer.defaultRaster': '0538df8edd63d64cb469a33f50ef20278356731f47140d063a77a9918d43d52b',
     'writer.variedRaster': 'a9320477aaba6dfda30467a83a344e876a2b91560a991632e9fe5e9c05cabd45',
     'writer.noTitle': 'c8207a4b9f16ca79e4365b1fba9a23a9aa73ebc169e1ce54c47cb17e76c5e026',
     'writer.empty': 'a7483cec3a6276ad92f87994fed387899426fee921be89b700f0d64a2068bfb1',
-    'render.full': 'bb92e59a54c70c3621d1d8edad4e7b4685fceedba6ea66b3215dec149d7abea1',
-    'render.variedRaster': '7815e7ce687c25fdf6419cd8280aba9cd8e42f94d8489e5792bbf2024c4a7496',
-    'render.noCard': '1c1aef4e3db19b4ae14e2e6f16256c28f46f5cb6c61161f626b91af654f7df46',
-    'render.withReport': 'bb92e59a54c70c3621d1d8edad4e7b4685fceedba6ea66b3215dec149d7abea1',
+    'render.full': '235937fc23e94cbadfa86142fbaa893e5e298c80db804d1ba8560e0b96ba6fc1',
+    'render.variedRaster': '869f1cc1236dc606180b8a14688dc32347091beddf8de72a7d1d1723ec828e71',
+    'render.noCard': 'bbeae9e3eb31d6e76fe0a62b314d48c89dd7de01c37cce1eec66bfa7bf5bd083',
+    'render.withReport': '235937fc23e94cbadfa86142fbaa893e5e298c80db804d1ba8560e0b96ba6fc1',
     'render.reportJson': '0c944d399e411dddb9866662d188ff96c4900fe73c3484f00bd5d7576f416685'
 };
 

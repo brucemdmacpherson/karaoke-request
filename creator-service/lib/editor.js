@@ -56,6 +56,38 @@
         return line.singer;
     }
 
+    // --- Page breaks (v0.8.35) ---------------------------------
+    // Bruce places page breaks by hand in the Sync Editor:
+    // a break BEFORE a line (line.pageBreak) makes the
+    // compiled CDG start a new page at that line however
+    // much room the current page has left; a break AFTER a
+    // line (line.pageBreakAfter) is the same gap seen from
+    // the line above, and is how the editor's Break below
+    // on the last line is stored (there is no next line to
+    // carry the before-flag). planPages honours both. The
+    // flags are presentation only: they never touch a word
+    // or line timing.
+    function setPageBreak(session, lineIdx, on) {
+        var line = session && session.lines[lineIdx];
+        if (!line) return false;
+        if (on) line.pageBreak = true; else delete line.pageBreak;
+        return true;
+    }
+
+    function setPageBreakAfter(session, lineIdx, on) {
+        var line = session && session.lines[lineIdx];
+        if (!line) return false;
+        if (on) line.pageBreakAfter = true; else delete line.pageBreakAfter;
+        return true;
+    }
+
+    // Is there a page break in the gap above lines[i]?
+    // Either side of the gap can carry it.
+    function pageBreakBefore(lines, i) {
+        if (!Array.isArray(lines) || !lines[i]) return false;
+        return !!lines[i].pageBreak || !!(i > 0 && lines[i - 1] && lines[i - 1].pageBreakAfter);
+    }
+
     // CDG colour pairs per singer (spec: "each singer's lines in
     // its own colour pair (unswept/swept) within the CDG
     // palette"). The palette indices are slots in the 16-colour
@@ -137,7 +169,18 @@
             if (!words.length && text) {
                 words = text.split(/\s+/).filter(Boolean).map(function (w) { return { text: w, start: null, end: null }; });
             }
-            return { text: text || words.map(function (w) { return w.text; }).join(' '), singer: singerTagOf(line), words: words };
+            var outLine = { text: text || words.map(function (w) { return w.text; }).join(' '), singer: singerTagOf(line), words: words };
+            // Page breaks (v0.8.35): a line may carry
+            // pageBreak (the compiled CDG starts a new page
+            // at this line) or pageBreakAfter (the break
+            // falls after this line; set by the editor's
+            // Break below on the last line). Every session
+            // path — load, save, package — passes through
+            // here, so the flags ride along explicitly or
+            // they would be silently dropped.
+            if (line && line.pageBreak) outLine.pageBreak = true;
+            if (line && line.pageBreakAfter) outLine.pageBreakAfter = true;
+            return outLine;
         });
         return out;
     }
@@ -643,6 +686,10 @@
             singer: singerTagOf(line),
             words: line.words.slice(at)
         };
+        // A break after the original line falls after BOTH
+        // halves now; it rides with the second half (the
+        // first half keeps any break before the line).
+        if (line.pageBreakAfter) { second.pageBreakAfter = true; delete line.pageBreakAfter; }
         line.words = line.words.slice(0, at);
         line.text = line.words.map(function (w) { return w.text; }).join(' ');
         session.lines.splice(lineIdx + 1, 0, second);
@@ -1332,6 +1379,9 @@
         normalizeSingerTag: normalizeSingerTag,
         singerTagOf: singerTagOf,
         setSingerTag: setSingerTag,
+        setPageBreak: setPageBreak,
+        setPageBreakAfter: setPageBreakAfter,
+        pageBreakBefore: pageBreakBefore,
         SINGER_COLOUR_PAIRS: SINGER_COLOUR_PAIRS,
         colourPairForTag: colourPairForTag,
         colourPairForLine: colourPairForLine,

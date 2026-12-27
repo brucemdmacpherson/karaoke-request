@@ -149,13 +149,18 @@ test('geometry: a shorter bitmap keeps the standing band — 16px geometry (19-r
 test('geometry: taller bands stride at their own tile rows — 28px (34-row bitmap, stride 3, capacity by fit)', () => {
     const pages = R.planPages(mkLines(9, 5), stubRaster(34), 6);
     assert.deepEqual(pages.map((p) => p.rows.length), [4, 4, 1], 'a 34-row band fits four rows a page (a fifth band would end past the canvas\'s last tile row)');
-    assert.deepEqual(pages[0].rows.map((r) => r.row), [2, 5, 8, 11], 'rows at a stride of 3 tiles: a 36px pitch, the band itself with no separator');
+    // v0.8.35 centres each page's block vertically: the
+    // four-row pages below span 12 of the text area's 15
+    // tile rows and drop one tile from the old top anchor
+    // (rows 2,5,8,11 before centering); the three-row
+    // 42px page spans 12 too and drops the same one tile.
+    assert.deepEqual(pages[0].rows.map((r) => r.row), [3, 6, 9, 12], 'rows at a stride of 3 tiles: a 36px pitch, the band itself with no separator');
     const mid = R.planPages(mkLines(9, 5), stubRaster(30), 6);
     assert.deepEqual(mid.map((p) => p.rows.length), [4, 4, 1], 'a 30-row bitmap takes the same 3-tile band');
-    assert.deepEqual(mid[0].rows.map((r) => r.row), [2, 5, 8, 11]);
+    assert.deepEqual(mid[0].rows.map((r) => r.row), [3, 6, 9, 12]);
     const tall = R.planPages(mkLines(9, 5), stubRaster(42), 6);
     assert.deepEqual(tall.map((p) => p.rows.length), [3, 3, 3], 'a 42-row band (4 tiles) fits three rows a page');
-    assert.deepEqual(tall[0].rows.map((r) => r.row), [2, 6, 10], 'rows at a stride of 4 tiles');
+    assert.deepEqual(tall[0].rows.map((r) => r.row), [3, 7, 11], 'rows at a stride of 4 tiles');
 });
 
 // --- The same geometry, browser way ----------------------
@@ -267,7 +272,7 @@ test('browser way: the real rasterizer pages at the SC pitch at the default, and
     assert.strictEqual(rast('M').rows.length, 34, 'explicit 28px rasterizes into 34 rows');
     const big = R2.planPages(mkLines(9, 5), rast, 6);
     assert.deepEqual(big.map((p) => p.rows.length), [4, 4, 1], '28px fits four lines a page by fit');
-    assert.deepEqual(big[0].rows.map((r) => r.row), [2, 5, 8, 11], '28px strides at its own 3-tile band (36px)');
+    assert.deepEqual(big[0].rows.map((r) => r.row), [3, 6, 9, 12], '28px strides at its own 3-tile band (36px), centred as a block (v0.8.35)');
 });
 
 // --- A compiled seven-row page stays inside the canvas ---
@@ -393,7 +398,7 @@ test('pips: at stride 2 a pip is born sung in its band and the touching band bel
     const lines = R.sessionToRenderLines(session, 16);
     const pages = R.planPages(lines);
     assert.strictEqual(pages.length, 1, 'both lines share the page');
-    assert.deepEqual(pages[0].rows.map((r) => r.row), [2, 4], 'the pip line and its follower sit in touching bands (tile rows 2 and 4)');
+    assert.deepEqual(pages[0].rows.map((r) => r.row), [7, 9], 'the pip line and its follower sit in touching bands (tile rows 7 and 9, centred as a two-row block since v0.8.35)');
     const row = pages[0].rows[0];
     const span = row.laid.spans.find((s) => s.pip);
     assert.ok(span, 'the dash planned as a pip');
@@ -418,10 +423,11 @@ test('pips: at stride 2 a pip is born sung in its band and the touching band bel
     // Drawn ahead at ~0.5s, the pip is born sung at 2s —
     // cap-height, in its own band, before any sweep.
     assert.strictEqual(rectCount(2, 10), (rect.x1 - rect.x0) * (rect.y1 - rect.y0), 'the pip block is solid sung colour before its window, at the new stride');
-    // The follower's band (tile row 4, y 48..71) touches
-    // the pip's band; drawn ahead by 8s it holds unsung
-    // glyphs and NO sung pixels — the pip's draw and
-    // disappearance never leaked across the shared edge.
-    assert.ok(countIn(8, 7, 48, 72) > 0, 'the next line is drawn in the touching band below');
-    assert.strictEqual(countIn(8, 10, 48, 72), 0, 'no sung pixels leaked into the touching band: adjacent draws stay in their own bands');
+    // The follower's band (tile rows 9-10, y 108..131)
+    // touches the pip's band; drawn ahead by 8s it holds
+    // unsung glyphs and NO sung pixels — the pip's draw
+    // and disappearance never leaked across the shared
+    // edge.
+    assert.ok(countIn(8, 7, 108, 132) > 0, 'the next line is drawn in the touching band below');
+    assert.strictEqual(countIn(8, 10, 108, 132), 0, 'no sung pixels leaked into the touching band: adjacent draws stay in their own bands');
 });
