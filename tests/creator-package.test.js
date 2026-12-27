@@ -221,10 +221,16 @@ function countColourBand(dec, colour, y0, y1) {
     }
     return n;
 }
-// Screen-row band (decoder y range) for display row k:
-// screen tile row FIRST_LINE_ROW + k * the band's tile
-// rows (2 since v0.8.34: the stride is the band itself).
-function rowBand(k) { const y = (2 + 2 * k) * 12; return [y, y + 23]; }
+// Screen-row band (decoder y range) for display row k
+// of a page holding pageRows display rows: the band is
+// 2 tile rows (the stride is the band itself since
+// v0.8.34), and since v0.8.35 the page's block is
+// centred vertically — the first row's tile row is
+// FIRST_LINE_ROW (2) plus half the slack between the
+// block ((pageRows - 1) * 2 + 2 tile rows) and the text
+// area's 15 tile rows, floored.
+function pageAnchor(pageRows) { return 2 + Math.floor((15 - ((pageRows - 1) * 2 + 2)) / 2); }
+function rowBand(k, pageRows) { const y = (pageAnchor(pageRows) + 2 * k) * 12; return [y, y + 23]; }
 
 test('package cdg: an over-wide line wraps at a word boundary, every row centred, nothing squeezed', () => {
     const palette = R.buildPalette({ bgHex: '#000000', titleHex: '#ffffff', logoColours: [] });
@@ -245,15 +251,15 @@ test('package cdg: an over-wide line wraps at a word boundary, every row centred
     assert.deepEqual(report.pageScales, [1], 'wrapping fits the page: no squeeze anywhere');
     assert.deepEqual(report.pageRows, [3], 'the page holds A row 1, A row 2, then B');
     const dec = decodeAt(cdg, 10);
-    const [a1y0, a1y1] = rowBand(0);
+    const [a1y0, a1y1] = rowBand(0, 3);
     const row1 = bandInk(dec, [7, 10], a1y0, a1y1);
     assert.equal(row1.width, 256, 'row 1 ends at the word boundary before WORST');
     assert.ok(Math.abs((row1.left + row1.right) / 2 - 150) <= 6, 'row 1 is centred on the canvas');
-    const [a2y0, a2y1] = rowBand(1);
+    const [a2y0, a2y1] = rowBand(1, 3);
     const row2 = bandInk(dec, [7, 10], a2y0, a2y1);
     assert.equal(row2.width, 60, 'row 2 is WORST alone at natural size');
     assert.ok(Math.abs((row2.left + row2.right) / 2 - 150) <= 6, 'row 2 is centred');
-    const [by0, by1] = rowBand(2);
+    const [by0, by1] = rowBand(2, 3);
     const rowB = bandInk(dec, [4, 12], by0, by1);
     assert.equal(rowB.width, 118, 'the short line renders at its exact natural width (no page-wide shrink)');
     assert.ok(Math.abs((rowB.left + rowB.right) / 2 - 150) <= 6, 'the short line is centred too');
@@ -271,7 +277,7 @@ test('package cdg: a normal-width page renders unscaled, centred, on its timing'
     const cdg = R.buildCdg({ lines: [line], durationSec: 8, palette, rasterizeWord: wideRaster, spacePx: 10, report });
     assert.deepEqual(report.pageScales, [1], 'no page is scaled');
     assert.deepEqual(report.pageRows, [1], 'one line, one row');
-    const [y0, y1] = rowBand(0);
+    const [y0, y1] = rowBand(0, 1);
     const early = decodeAt(cdg, 0.4);
     assert.equal(bandInk(early, [7, 10], y0, y1).width, 0, 'nothing draws before the page lead-in (timing unchanged)');
     const dec = decodeAt(cdg, 6);
@@ -301,7 +307,7 @@ test('package cdg: pages are packed by rows — a line never splits across pages
     assert.deepEqual(report.pageScales, [1, 1], 'no page needed the shrink backstop');
     const mid = decodeAt(cdg, 15);
     assert.equal(countColour(mid, 5) + countColour(mid, 13), 0, 'the third line is not on page 1');
-    const [r6y0, r6y1] = rowBand(5);
+    const [r6y0, r6y1] = rowBand(5, 6);
     assert.ok(bandInk(mid, [7, 10], r6y0, r6y1).width > 0, 'page 1 row 6 is the second line\'s last wrapped row (the line was not split)');
     const late = decodeAt(cdg, 21);
     assert.ok(countColour(late, 5) > 0, 'the third line appears on page 2 at its lead-in');
@@ -318,8 +324,8 @@ test('package cdg: the sweep follows words across wrapped rows', () => {
     const report = {};
     const cdg = R.buildCdg({ lines: [line], durationSec: 10, palette, rasterizeWord: wideRaster, spacePx: 10, report });
     assert.deepEqual(report.pageRows, [2], 'the line wrapped to two rows on one page');
-    const [r1y0, r1y1] = rowBand(0);
-    const [r2y0, r2y1] = rowBand(1);
+    const [r1y0, r1y1] = rowBand(0, 2);
+    const [r2y0, r2y1] = rowBand(1, 2);
     const before7 = decodeAt(cdg, 7.35);
     assert.ok(countColourBand(before7, 10, r1y0, r1y1) > 0, 'row 1 words have swept by their windows');
     assert.equal(countColourBand(before7, 10, r2y0, r2y1), 0, 'the row 2 word has not swept before its window');
@@ -337,7 +343,7 @@ test('package cdg: the shrink backstop still covers what wrapping cannot fit', (
     const reportA = {};
     const cdgA = R.buildCdg({ lines: [wide], durationSec: 10, palette, rasterizeWord: wideRaster, spacePx: 10, report: reportA });
     assert.ok(Math.abs(reportA.pageScales[0] - R.SAFE_TEXT_PX / 360) < 1e-9, 'the wide word sets the backstop scale');
-    const [wy0, wy1] = rowBand(0);
+    const [wy0, wy1] = rowBand(0, 2);
     const decA = decodeAt(cdgA, 8);
     const inkA = bandInk(decA, [7, 10], wy0, wy1);
     assert.ok(inkA.width <= R.SAFE_TEXT_PX && inkA.width >= R.SAFE_TEXT_PX - 6, 'the squeezed row fits the safe width, got ' + inkA.width);
@@ -381,10 +387,10 @@ test('package cdg: an over-wide count-in line wraps too', () => {
     assert.deepEqual(report.pageScales, [1], 'the count-in wrapped: no squeeze');
     assert.deepEqual(report.pageRows, [3], 'two count-in rows plus the sung line');
     const dec = decodeAt(cdg, 0.3);
-    const [c1y0, c1y1] = rowBand(0);
+    const [c1y0, c1y1] = rowBand(0, 3);
     const first = bandInk(dec, [7, 10], c1y0, c1y1);
     assert.equal(first.width, R.SAFE_TEXT_PX, 'the first count-in row fills the safe width exactly');
-    const [c2y0, c2y1] = rowBand(1);
+    const [c2y0, c2y1] = rowBand(1, 3);
     assert.equal(bandInk(dec, [7, 10], c2y0, c2y1).width, 56, 'the remaining dashes wrapped to the second row');
 });
 
@@ -537,16 +543,18 @@ test('package cdg: draw-ahead — no page draws before the previous page\'s last
 });
 
 // Slots of packets of one instruction within a tile-row
-// band (a display row's two tile rows: display row k sits
-// at tile rows 2 + 2k and 3 + 2k since v0.8.34), at or
-// after a starting slot — used to pin one line group's
-// draw and sweep packets in the stream.
+// band (a display row's two tile rows: display row k of
+// a pageRows-row page sits at tile rows anchor + 2k and
+// anchor + 2k + 1, the anchor being FIRST_LINE_ROW plus
+// the v0.8.35 centring shift for that page's row count),
+// at or after a starting slot — used to pin one line
+// group's draw and sweep packets in the stream.
 function bandSlots(slots, inst, tileRows, from) {
     const out = [];
     slots.forEach((s, i) => { if (i >= from && s && s.inst === inst && tileRows.indexOf(s.row) >= 0) out.push(i); });
     return out;
 }
-function displayTileRows(k) { return [2 + 2 * k, 3 + 2 * k]; }
+function displayTileRows(k, pageRows) { const a = pageAnchor(pageRows); return [a + 2 * k, a + 2 * k + 1]; }
 
 test('package cdg: staggered draw — later lines of a back-to-back page sweep on time in the stream', () => {
     // The same back-to-back timings as the residue
@@ -575,7 +583,7 @@ test('package cdg: staggered draw — later lines of a back-to-back page sweep o
     const presets = presetSlots(slots);
     assert.ok(report.pageLineSlips[1].every((s) => s < 0), 'every line of the back-to-back page is scheduled on time');
     [14.8, 16.8, 18.8].forEach((start, i) => {
-        const sweeps = bandSlots(slots, 38, displayTileRows(i + 1), presets[2]);
+        const sweeps = bandSlots(slots, 38, displayTileRows(i + 1, 7), presets[2]);
         assert.ok(sweeps.length > 0, 'line ' + (i + 2) + ' of page 2 has sweep packets');
         // First step of the first word's window: the word
         // spans 48px (4 chars x 12), the front steps 2px
@@ -593,8 +601,8 @@ test('package cdg: staggered draw — no sweep precedes its own group\'s last ti
     for (let i = 0; i < presets[2]; i++) if (slots[i] && slots[i].inst === 38) lastSweep1 = i;
     assert.ok(lastSweep1 > 0, 'page 1 has sweep packets');
     for (let k = 0; k < 4; k++) {
-        const tiles = bandSlots(slots, 6, displayTileRows(k), presets[2]);
-        const sweeps = bandSlots(slots, 38, displayTileRows(k), presets[2]);
+        const tiles = bandSlots(slots, 6, displayTileRows(k, 7), presets[2]);
+        const sweeps = bandSlots(slots, 38, displayTileRows(k, 7), presets[2]);
         assert.ok(tiles.length > 0 && sweeps.length > 0, 'page 2 row ' + k + ' has both draw and sweep packets');
         assert.ok(tiles[0] > lastSweep1, 'page 2 row ' + k + '\'s first tile comes after page 1\'s final sweep packet');
         assert.ok(tiles[tiles.length - 1] < sweeps[0],
@@ -624,8 +632,10 @@ test('package cdg: staggered draw — an easy page keeps the first group\'s 2.5s
 
 test('package cdg: staggered draw — a wrapped line\'s rows are one group, fully drawn before its first sweep', () => {
     const palette = R.buildPalette({ bgHex: '#000000', titleHex: '#ffffff', logoColours: [] });
-    // Line A wraps to rows 1-2 (tile rows {2,3} and {4,5});
-    // line B takes row 3 (tile rows {6,7}). A's sweep
+    // Line A wraps to rows 1-2 and line B takes row 3 of
+    // a three-row page; since v0.8.35 the block is centred
+    // (anchor tile row 6), so A's rows sit at tile rows
+    // {6,7} and {8,9} and B's at {10,11}. A's sweep
     // continues onto its second row, so both rows are due
     // at A's start: they must form ONE group.
     const lineA = { text: 'BEFORE I LEAD WITH THE WORST', start: 5, end: 7.6, unsung: 7, sung: 10, words: [
@@ -639,8 +649,8 @@ test('package cdg: staggered draw — a wrapped line\'s rows are one group, full
     assert.equal(report.pageLineDrawSeconds[0].length, 2, 'two source lines make two groups, however many rows A wraps into');
     const slots = packetSlots(cdg);
     const presets = presetSlots(slots);
-    const aTiles = bandSlots(slots, 6, [2, 3, 4, 5], presets[1]);
-    const aSweeps = bandSlots(slots, 38, [2, 3, 4, 5], presets[1]);
+    const aTiles = bandSlots(slots, 6, [6, 7, 8, 9], presets[1]);
+    const aSweeps = bandSlots(slots, 38, [6, 7, 8, 9], presets[1]);
     assert.ok(aTiles.length > 0 && aSweeps.length > 0, 'group A has draw and sweep packets across both its rows');
     assert.equal(report.pageLineDrawSeconds[0][0], Math.round((aTiles.length + 1) / R.PACKETS_PER_SECOND * 1000) / 1000,
         'group A\'s counted burst covers BOTH wrapped rows plus the preset');
@@ -690,8 +700,8 @@ test('package cdg: staggered draw — a count-in line is a group due at its firs
     assert.ok(report.pageLineSlips[0][0] <= 0, 'the count-in group is fully drawn before the first dash is due');
     const slots = packetSlots(cdg);
     const presets = presetSlots(slots);
-    const ciTiles = bandSlots(slots, 6, displayTileRows(0), presets[1]);
-    const ciSweeps = bandSlots(slots, 38, displayTileRows(0), presets[1]);
+    const ciTiles = bandSlots(slots, 6, displayTileRows(0, 3), presets[1]);
+    const ciSweeps = bandSlots(slots, 38, displayTileRows(0, 3), presets[1]);
     assert.ok(ciTiles.length > 0 && ciSweeps.length > 0, 'the count-in row has draw and sweep packets');
     assert.ok(ciTiles[ciTiles.length - 1] < ciSweeps[0], 'the dashes are painted before the first one lights');
     assert.ok(ciSweeps[0] >= Math.round(2 * R.PACKETS_PER_SECOND), 'the first dash lights no earlier than its 2s due time');

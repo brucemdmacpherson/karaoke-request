@@ -324,7 +324,11 @@ test('page geometry at the default: seven lines per page at the band\'s own 24px
     };
     const before = R.planPages(mkLines(9, 5), stub30, 6);
     assert.deepEqual(before.map((p) => p.rows.length), [4, 4, 1], 'a 30-row bitmap fits four lines per page by fit');
-    assert.deepEqual(before[0].rows.map((r) => r.row), [2, 5, 8, 11], 'a 30-row bitmap strides at its own 3-tile band (36px pitch)');
+    // v0.8.35 centres the page's block vertically: four
+    // rows at a 3-tile stride span 12 of the area's 15
+    // tile rows, so the block drops one tile from the old
+    // top anchor (rows 2,5,8,11 before centering).
+    assert.deepEqual(before[0].rows.map((r) => r.row), [3, 6, 9, 12], 'a 30-row bitmap strides at its own 3-tile band (36px pitch), centred as a block');
 });
 
 // --- No clip -------------------------------------------------

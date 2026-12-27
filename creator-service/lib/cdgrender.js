@@ -497,6 +497,16 @@
         return { unsung: p.paletteUnswept, sung: p.paletteSwept };
     }
 
+    // Page breaks (v0.8.35) ride from the session line to
+    // its render line: pageBreak starts a new page at this
+    // line in planPages, pageBreakAfter starts one at the
+    // next line. Presentation only — the copies below never
+    // touch a timing.
+    function carryPageBreak(srcLine, renderLine) {
+        if (srcLine && srcLine.pageBreak) renderLine.pageBreak = true;
+        if (srcLine && srcLine.pageBreakAfter) renderLine.pageBreakAfter = true;
+    }
+
     // Convert an editor session ({ lines: [{ text, singer,
     // words: [{ text, start, end }] }] }) into render lines.
     // Count-in lines without stamps get the standard window:
@@ -537,7 +547,9 @@
                         return { text: w.text, start: start + i * share, end: start + (i + 1) * share };
                     });
                 }
-                out.push({ text: line.text, start: start, end: end, unsung: pair.unsung, sung: pair.sung, words: dashes, countIn: true });
+                var ciLine = { text: line.text, start: start, end: end, unsung: pair.unsung, sung: pair.sung, words: dashes, countIn: true };
+                carryPageBreak(line, ciLine);
+                out.push(ciLine);
                 return;
             }
             var timed = words.filter(function (w) { return typeof w.start === 'number'; });
@@ -545,12 +557,14 @@
             var lstart = timed[0].start;
             var lend = timed[timed.length - 1].end;
             if (typeof lend !== 'number' || lend <= lstart) lend = lstart + 2.5;
-            out.push({
+            var rl = {
                 text: line.text, start: lstart, end: lend, unsung: pair.unsung, sung: pair.sung,
                 words: timed.map(function (w) {
                     return { text: w.text, start: w.start, end: (typeof w.end === 'number' && w.end > w.start) ? w.end : w.start + 0.4 };
                 })
-            });
+            };
+            carryPageBreak(line, rl);
+            out.push(rl);
         });
         return out;
     }
@@ -593,7 +607,16 @@
     // Group render lines into pages of display ROWS: pack
     // lines into a page until the next line's wrapped rows
     // would exceed the page's fit capacity, then start a
-    // new page. The showAt computed here is the starting
+    // new page. A hand-placed page break (v0.8.35: a line's
+    // pageBreak, or the previous line's pageBreakAfter)
+    // starts a new page at that line regardless of the
+    // room left. Once the pages are packed, each page's
+    // rows are centred vertically as a block (v0.8.35):
+    // the block of display rows sits in the middle of the
+    // same text area the fit rule measures, instead of
+    // always starting at FIRST_LINE_ROW — a full page
+    // barely moves, a two-line page floats to the middle.
+    // The showAt computed here is the starting
     // point (the old writer's rule: PAGE_LEAD_IN_S before
     // the first line sings, never before the previous
     // page's last line has ended); buildCdg re-schedules
@@ -642,9 +665,17 @@
         var capacity = Math.max(1, Math.min(ROWS_PER_PAGE, fit));
         var pages = [];
         var page = null;
+        var prevLine = null;
         timed.forEach(function (line) {
             var rows = wrapLineRows(line, rasterizeWord, spacePx, capacity);
-            if (!page || page.rows.length + rows.length > capacity) {
+            // A hand break forces a new page at this line
+            // however much room the current page has left
+            // (v0.8.35). Only a page already holding lines
+            // can be broken away from, so a break on the
+            // first line, or two breaks in a row, never
+            // mints an empty page.
+            var handBreak = !!(page && page.lines.length && (line.pageBreak || (prevLine && prevLine.pageBreakAfter)));
+            if (!page || handBreak || page.rows.length + rows.length > capacity) {
                 var prevEnd = pages.length ? pages[pages.length - 1].lines[pages[pages.length - 1].lines.length - 1].end : 0;
                 var showAt = Math.max(0, prevEnd + 0.05, line.start - PAGE_LEAD_IN_S);
                 if (pages.length && showAt < prevEnd) showAt = prevEnd;
@@ -658,6 +689,22 @@
                 });
             });
             page.lines.push(line);
+            prevLine = line;
+        });
+        // Centre each page's block of rows vertically
+        // (v0.8.35): the block spans (rows - 1) strides
+        // plus its last band; the text area spans
+        // FIRST_LINE_ROW through lastBandEnd. Half the
+        // slack (floored to whole tile rows) goes above
+        // the block, the rest below, so a page's rows keep
+        // their pitch and only their anchor moves. A page
+        // at full capacity has no slack worth moving for.
+        var areaSpan = lastBandEnd - FIRST_LINE_ROW + 1;
+        pages.forEach(function (p) {
+            if (!p.rows.length) return;
+            var blockSpan = (p.rows.length - 1) * stride + bandTiles;
+            var shift = Math.floor((areaSpan - blockSpan) / 2);
+            if (shift > 0) p.rows.forEach(function (r) { r.row += shift; });
         });
         return pages;
     }

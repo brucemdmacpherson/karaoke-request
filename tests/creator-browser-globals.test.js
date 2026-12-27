@@ -335,6 +335,11 @@ test('sync editor page: grabbing a stretched word\'s edge stamps its tiling grou
         if (vm.runInContext('session !== null && waveDuration > 0', sandbox)) break;
     }
     assert.ok(vm.runInContext('session !== null', sandbox), 'the page load() completed against the stub api');
+    // v0.8.35 opens the editor in Lines mode (Bruce's
+    // default); this grab exercises the Words-mode drag
+    // machinery, so switch the page's mode the way the
+    // toggle leaves it before framing the line.
+    vm.runInContext("mode = 'words';", sandbox);
     // Frame the line on screen: WELL, is drawn 28.8 to
     // 29.46, so at viewStart 20 and 100px/s its end edge
     // sits at clientX 946; the drag moves to 960 (29.6s).
@@ -441,6 +446,10 @@ test('sync editor page: grabbing a word on the line-44 pattern re-tiles the whol
     // shares of its drawn window (178.61 to 178.70), and
     // the drag then moves a real word.
     const { sandbox, fire } = await loadLine44Page();
+    // v0.8.35 opens the editor in Lines mode; this grab
+    // is the Words-mode one (its Lines-mode sibling below
+    // sets its own mode), so switch first.
+    vm.runInContext("mode = 'words';", sandbox);
     fire('pointerdown', { clientX: 875, pointerId: 1 });
     fire('pointermove', { clientX: 900, pointerId: 1 });
     fire('pointerup', { pointerId: 1 });
