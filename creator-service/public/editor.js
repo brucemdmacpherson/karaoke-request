@@ -975,6 +975,33 @@ async function load() {
                 $('zoomSlider').value = '100';
             }
         } catch (e) { /* blocks still draw without a waveform */ }
+        // Auto-seeded page breaks (v0.8.36): the page
+        // starts pagination chooses on its own are
+        // materialised as break markers in the session, so
+        // they are on screen — visible, movable, removable
+        // — from the first open, not invisible pagination
+        // Bruce has to guess at. The planner wired in is
+        // this page's own compile path (cdgrender plus the
+        // package rasterizer, at the font the card load
+        // above just applied), so the seeded starts are the
+        // compiled package's starts. Once per job:
+        // breaksSeeded rides the session through Save, and
+        // a job whose breaks were deleted by hand never
+        // grows them back. The seeded session becomes the
+        // history baseline, so an undo cannot un-seed it.
+        try {
+            if (E.seedPageBreaks(session, {
+                sessionToRenderLines: CdgRender.sessionToRenderLines,
+                planPages: CdgRender.planPages,
+                rasterizeWord: PkgBuild.rasterizeWordCanvas,
+                spacePx: 6,
+                durationSec: duration()
+            })) {
+                history.reset(session);
+                refreshEditButtons();
+                renderLineList();
+            }
+        } catch (e) { /* an unseeded open beats no open: the hand Break controls still work */ }
         drawWave();
     } catch (e) {
         $('loadError').textContent = e.message;

@@ -88,6 +88,87 @@
         return !!lines[i].pageBreak || !!(i > 0 && lines[i - 1] && lines[i - 1].pageBreakAfter);
     }
 
+    // --- Auto-seeded page breaks (v0.8.36) -------------------
+    // The other half of Bruce's v0.8.35 ask: the page breaks
+    // should be "added in the sync editor automatically".
+    // v0.8.35 shipped the hand controls only, so the breaks
+    // pagination places on its own stayed invisible in the
+    // editor — he opened it and found none there ("the auto
+    // placed page breaks were not included upon first open
+    // of sync editor"). seedPageBreaks closes that: called
+    // once from the editor's load path, with the compiler's
+    // own planner wired in by the caller, it materialises
+    // every page start the planner produces as a pageBreak
+    // flag on the session line that heads the page — the
+    // same marker the Break above button writes, so the
+    // seeded breaks show as the same dividers and move and
+    // remove with the same controls.
+    //
+    // Once per job: the pass sets session.breaksSeeded,
+    // which normalizeSession preserves, so the flag rides
+    // every save. A job saved under v0.8.35 (manual breaks,
+    // no flag) seeds once on its next open, honouring the
+    // breaks already there; a job whose breaks Bruce has
+    // since deleted by hand never grows them back.
+    //
+    // The seeded flags land exactly where planPages already
+    // broke on capacity or on a manual break, so a seeded
+    // session paginates page for page as it did unseeded,
+    // and — the flags being presentation only — no word or
+    // line timing moves. Seeding lives here and in the
+    // editor's load path only: the compiler never calls it,
+    // so a headless build of a job that was never opened in
+    // the editor behaves exactly as v0.8.35.
+    //
+    // Which session lines reach the planner: one render
+    // line per count-in line, and one per sung line with at
+    // least one timed word — cdgrender.sessionToRenderLines'
+    // inclusion rule, walked here so a planned page can be
+    // traced back to the session line that heads it.
+    function sessionLineRenders(line) {
+        if (!line) return false;
+        if (isCountInLine(line.text)) return true;
+        var words = Array.isArray(line.words) ? line.words : [];
+        return words.some(function (w) { return w && w.text !== undefined && typeof w.start === 'number'; });
+    }
+
+    // planner: { sessionToRenderLines, planPages,
+    // rasterizeWord, spacePx, durationSec } — the compiler's
+    // own pieces, supplied by the caller (the editor page
+    // wires cdgrender and the package rasterizer the build
+    // uses; the tests wire the node modules). Returns true
+    // when the seeding pass ran — the flag is set whether
+    // or not any break was needed — and false when the
+    // session was already seeded, no planner was supplied,
+    // or the planner's render lines cannot be traced back
+    // to session lines (in which case nothing is written:
+    // a partial seed would put breaks in the wrong gaps).
+    function seedPageBreaks(session, planner) {
+        if (!session || !Array.isArray(session.lines)) return false;
+        if (session.breaksSeeded) return false;
+        if (!planner || typeof planner.sessionToRenderLines !== 'function' || typeof planner.planPages !== 'function') return false;
+        var renderLines = planner.sessionToRenderLines(session, planner.durationSec);
+        var renderSessionIdx = [];
+        session.lines.forEach(function (line, i) { if (sessionLineRenders(line)) renderSessionIdx.push(i); });
+        if (!Array.isArray(renderLines) || renderSessionIdx.length !== renderLines.length) return false;
+        var pages = planner.planPages(renderLines, planner.rasterizeWord, planner.spacePx);
+        var starts = [];
+        pages.forEach(function (page, pi) {
+            if (pi === 0 || !page || !page.lines.length) return; // the first page's head is not a break
+            var ri = renderLines.indexOf(page.lines[0]);
+            if (ri < 0 || ri >= renderSessionIdx.length) return;
+            starts.push(renderSessionIdx[ri]);
+        });
+        starts.forEach(function (si) {
+            // A gap that already carries a break, on either
+            // side, is already materialised: leave the
+            // existing marker exactly where it sits.
+            if (!pageBreakBefore(session.lines, si)) session.lines[si].pageBreak = true;
+        });
+        session.breaksSeeded = true;
+        return true;
+    }
+
     // CDG colour pairs per singer (spec: "each singer's lines in
     // its own colour pair (unswept/swept) within the CDG
     // palette"). The palette indices are slots in the 16-colour
@@ -155,6 +236,14 @@
 
     function normalizeSession(session) {
         var out = { lines: [] };
+        // Auto-seeded page breaks (v0.8.36): breaksSeeded
+        // is the session-level marker that the editor's
+        // first-open seeding pass has run for this job. It
+        // rides here, beside the line-level break flags
+        // below, or a save/load round trip would drop it
+        // and the next open would seed all over again —
+        // resurrecting breaks Bruce deleted by hand.
+        if (session && session.breaksSeeded) out.breaksSeeded = true;
         var lines = (session && Array.isArray(session.lines)) ? session.lines : [];
         out.lines = lines.map(function (line) {
             var text = capsText((line && line.text) || '');
@@ -1382,6 +1471,7 @@
         setPageBreak: setPageBreak,
         setPageBreakAfter: setPageBreakAfter,
         pageBreakBefore: pageBreakBefore,
+        seedPageBreaks: seedPageBreaks,
         SINGER_COLOUR_PAIRS: SINGER_COLOUR_PAIRS,
         colourPairForTag: colourPairForTag,
         colourPairForLine: colourPairForLine,
