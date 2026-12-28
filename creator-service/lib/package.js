@@ -2,8 +2,11 @@
 // step 7): the title card step's storage (per-job card plus
 // the service-wide house preset and logo asset) and the
 // package build itself — the job's saved timings rendered to
-// a .cdg, the package audio re-encoded to 128 kbps MP3, the
-// two zipped as "Custom - Artist - Title" (disc ID "Custom"),
+// a .cdg (on the package timeline: buildCdg applies the
+// v0.8.37 timing transform), the package audio re-encoded
+// to 128 kbps MP3 with the title card buffer of silence at
+// its head, the two zipped as "Custom - Artist - Title"
+// (disc ID "Custom"),
 // and the finished package registered into the karaoke
 // install through the bridge.
 //
@@ -187,7 +190,17 @@ class Packager {
 
     async encodePackageMp3(jobDir, inPath, outPath) {
         if (this.ffmpegRunner) return this.ffmpegRunner(inPath, outPath);
-        await spawnCapture(this.ffmpegBin, ['-y', '-v', 'error', '-i', inPath, '-codec:a', 'libmp3lame', '-b:a', '128k', outPath]);
+        // Title card buffer (v0.8.37): TITLE_CARD_BUFFER_S
+        // seconds of silence go at the head of the package
+        // audio, so the baked-in title card plays over
+        // silence and the song starts after it. The delay
+        // is read from the renderer's own constant — the
+        // same one buildCdg shifts the lyric timings by —
+        // so the audio and the .cdg cannot drift apart.
+        // adelay pads every channel (all=1) with silence;
+        // the encode's own duration grows by the buffer.
+        const delayMs = Math.round(CdgRender.TITLE_CARD_BUFFER_S * 1000);
+        await spawnCapture(this.ffmpegBin, ['-y', '-v', 'error', '-i', inPath, '-codec:a', 'libmp3lame', '-b:a', '128k', '-af', 'adelay=' + delayMs + ':all=1', outPath]);
     }
 
     async packageJob(job, opts = {}) {

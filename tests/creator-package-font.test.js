@@ -126,7 +126,9 @@ test('renderer geometry: a tall package font widens the stride and fits fewer li
     // third line's band (tile rows 11-14, y 132+) carries
     // glyphs once its group has drawn.
     const bytes = R.buildCdg({ lines: mkLines(3, 5), durationSec: 30, palette: R.buildPalette({}), rasterizeWord: tallRasterizer, spacePx: 6 });
-    const f = R.renderFrameAt(bytes, 12);
+    // Sampled at authored 12s: on the package timeline
+    // (v0.8.37) that is 12 + TIMING_SHIFT_S.
+    const f = R.renderFrameAt(bytes, 12 + R.TIMING_SHIFT_S);
     let low = 0;
     for (let y = 132; y < 216; y++) for (let x = 0; x < 300; x++) if (f.pixels[y * 300 + x] === 7 || f.pixels[y * 300 + x] === 10) low++;
     assert.ok(low > 0, 'the third tall line paints in its own low band');

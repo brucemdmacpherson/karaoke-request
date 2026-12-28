@@ -200,27 +200,30 @@ function rectCount(bytes, t, rect, idx) {
 test('pips: a compiled pip is born sung, sweeps to the background, and is gone', () => {
     const { bytes, lines } = compileSc(PIP_SESSION);
     const rect = pipRect(lines);
+    // Sample instants are authored + TIMING_SHIFT_S (the
+    // v0.8.37 package timeline).
+    const S = R.TIMING_SHIFT_S;
     // Before the pip's window (its line drawn ahead, the
     // first word not yet sweeping): the ONLY sung-colour
     // pixels on the whole screen are the pip block.
-    assert.strictEqual(frameCount(bytes, 9, 10), 144, 'the pip alone wears the sung colour before any sweep');
-    assert.strictEqual(rectCount(bytes, 9, rect, 10), 144, 'the pip block is solid sung colour before its window');
-    assert.strictEqual(rectCount(bytes, 9, rect, 7), 0, 'the pip never wears the unsung colour');
+    assert.strictEqual(frameCount(bytes, 9 + S, 10), 144, 'the pip alone wears the sung colour before any sweep');
+    assert.strictEqual(rectCount(bytes, 9 + S, rect, 10), 144, 'the pip block is solid sung colour before its window');
+    assert.strictEqual(rectCount(bytes, 9 + S, rect, 7), 0, 'the pip never wears the unsung colour');
     // Mid-window the block is part gone.
-    const mid = rectCount(bytes, 11.5, rect, 10);
+    const mid = rectCount(bytes, 11.5 + S, rect, 10);
     assert.ok(mid > 0 && mid < 144, 'the pip is half swept away mid-window (got ' + mid + ')');
     // After the window the block has disappeared into the
     // background, while the line's glyphs remain on screen.
-    assert.strictEqual(rectCount(bytes, 12.5, rect, 10), 0, 'the pip is gone after its window');
-    assert.ok(frameCount(bytes, 12.5, 7) + frameCount(bytes, 12.5, 10) > 0, 'the lyric glyphs are still on screen');
-    // The plain line carries no pip: it draws ahead at
-    // ~17.5s on the same page's second row (tile rows
-    // 9-10 since v0.8.35 centred the two-line page, y
-    // 108..131) and its first sweep is at 20s, so at 19s
-    // its band holds unsung glyphs and NO sung pixels —
+    assert.strictEqual(rectCount(bytes, 12.5 + S, rect, 10), 0, 'the pip is gone after its window');
+    assert.ok(frameCount(bytes, 12.5 + S, 7) + frameCount(bytes, 12.5 + S, 10) > 0, 'the lyric glyphs are still on screen');
+    // The plain line carries no pip: it draws ahead of
+    // its authored 20s start on the same page's second
+    // row (tile rows 9-10 since v0.8.35 centred the
+    // two-line page, y 108..131), so at authored 19s its
+    // band holds unsung glyphs and NO sung pixels —
     // nothing wears the sung colour ahead of its sweep
     // where no "-" was typed.
-    const f19 = R.renderFrameAt(bytes, 19);
+    const f19 = R.renderFrameAt(bytes, 19 + S);
     let bandSung = 0, bandUnsung = 0;
     for (let y = 108; y < 132; y++) {
         for (let x = 0; x < f19.width; x++) {
@@ -239,22 +242,27 @@ test('pips: a count-in line disappears block by block, and only where dashes wer
             { text: 'FIRST', start: 6, end: 7 }, { text: 'LINE', start: 7, end: 8 }] }
     ] };
     const { bytes } = compileSc(session);
+    // Sample instants are authored + TIMING_SHIFT_S (the
+    // v0.8.37 package timeline).
+    const S = R.TIMING_SHIFT_S;
     // The count-in window derives to three dashes in
     // equal shares over the three seconds before the
     // first word (3, 4, 5), and the group draws ahead of
-    // that: at 1s the screen holds three solid blocks and
-    // nothing else sung.
-    assert.strictEqual(frameCount(bytes, 1, 10), 3 * 144, 'three pip blocks, all sung, before the count-in runs');
-    assert.strictEqual(frameCount(bytes, 1, 7), 0, 'no unsung pixels yet: the lyric line has not drawn');
-    // By 5.9s every dash window has passed or is passing:
-    // strictly fewer block pixels remain than at 1s.
-    assert.ok(frameCount(bytes, 5.9, 10) < 3 * 144, 'the blocks disappear in sequence across the count-in');
-    // After the first line has sung (8s), its glyphs are
-    // swept sung and stay; the pips are long gone — the
-    // frame's sung pixels are glyphs, and the count-in's
-    // band (tile rows 7-8 since v0.8.35 centred the
-    // two-line page, y 84..107) holds none of them.
-    const f9 = R.renderFrameAt(bytes, 9);
+    // that: at authored 1s the screen holds three solid
+    // blocks and nothing else sung.
+    assert.strictEqual(frameCount(bytes, 1 + S, 10), 3 * 144, 'three pip blocks, all sung, before the count-in runs');
+    assert.strictEqual(frameCount(bytes, 1 + S, 7), 0, 'no unsung pixels yet: the lyric line has not drawn');
+    // By authored 5.9s every dash window has passed or is
+    // passing: strictly fewer block pixels remain than at
+    // authored 1s.
+    assert.ok(frameCount(bytes, 5.9 + S, 10) < 3 * 144, 'the blocks disappear in sequence across the count-in');
+    // After the first line has sung (authored 8s), its
+    // glyphs are swept sung and stay; the pips are long
+    // gone — the frame's sung pixels are glyphs, and the
+    // count-in's band (tile rows 7-8 since v0.8.35
+    // centred the two-line page, y 84..107) holds none
+    // of them.
+    const f9 = R.renderFrameAt(bytes, 9 + S);
     let top = 0;
     for (let y = 84; y < 108; y++) for (let x = 0; x < f9.width; x++) if (f9.pixels[y * f9.width + x] === 10) top++;
     assert.strictEqual(top, 0, 'no sung pixels left in the count-in band after it ran');
@@ -263,10 +271,11 @@ test('pips: a count-in line disappears block by block, and only where dashes wer
 test('pips: with explicit colours the pip uses the job sung colour and disappears into the job background', () => {
     const { bytes, lines } = compileSc(PIP_SESSION, { bgHex: '#102030', titleHex: '#ffffff' });
     const rect = pipRect(lines);
-    const f = R.renderFrameAt(bytes, 9);
+    const S = R.TIMING_SHIFT_S; // package timeline (v0.8.37)
+    const f = R.renderFrameAt(bytes, 9 + S);
     assert.deepEqual(f.palette[0], [17, 34, 51], 'the job background #102030 sits at palette 0 (the decoder x17 expansion of [1, 2, 3])');
-    assert.strictEqual(rectCount(bytes, 9, rect, 10), 144, 'the pip is born in the job sung colour (palette 10)');
-    assert.strictEqual(rectCount(bytes, 12.5, rect, 10), 0, 'and sweeps away into the job background');
+    assert.strictEqual(rectCount(bytes, 9 + S, rect, 10), 144, 'the pip is born in the job sung colour (palette 10)');
+    assert.strictEqual(rectCount(bytes, 12.5 + S, rect, 10), 0, 'and sweeps away into the job background');
 });
 
 // --- The guide at the new default, browser way -------------------
