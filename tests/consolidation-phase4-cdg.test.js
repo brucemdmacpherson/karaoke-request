@@ -66,6 +66,32 @@
 // byte-identical (its pageRows are per-page row counts,
 // which do not move), so render.reportJson keeps its
 // hash. The writer.* hashes are untouched a third time.
+//
+// RE-BASELINED AGAIN for Creator v0.8.37 (Dec 27, 2026),
+// the approved format change that puts compiled packages
+// on the package timeline: buildCdg shifts every lyric
+// timing by TIMING_SHIFT_S (+2.912 s = the 3.0 s title
+// card buffer the package audio is padded with, minus
+// the 88 ms sync baseline from the Dec 27, 2026 BEEP SYNC
+// TEST measurement) and grows the duration by the buffer.
+// Confinement, proven against the v0.8.36 encoder before
+// re-baselining: all three render fixtures keep their
+// exact packet counts and their packet-payload MULTISETS
+// are byte-identical old vs new — the same packets, only
+// their slots move; the title card window (0.3–2.3 s)
+// decodes to identical frames at equal times, and lyric
+// frames decode identically at matched instants (old at
+// authored t, new at t + 2.912), with at most a one-packet
+// (3.3 ms) quantization phase on individual sweep steps,
+// the shift being 873.6 slots. The render report moves
+// only where the title card's 2.3 s first-page floor
+// chains into it (pageDrawLeads[0] and the first page's
+// pageLineSlips: the first page's draw stays floored at
+// 2.3 s while its lines move +2.912 s) and gains the three
+// transform fields (timingShiftSec, titleBufferSec,
+// baselineAdvanceMs), so render.reportJson's hash moves
+// for exactly those fields. The writer.* hashes are
+// untouched a fourth time.
 'use strict';
 const test = require('node:test');
 const assert = require('node:assert');
@@ -187,17 +213,17 @@ function renderFixtures() {
 }
 
 // Golden hashes: writer.* from the pre-Phase-4 encoders,
-// render.* re-baselined at v0.8.35 (see header).
+// render.* re-baselined at v0.8.37 (see header).
 const GOLDEN = {
     'writer.defaultRaster': '0538df8edd63d64cb469a33f50ef20278356731f47140d063a77a9918d43d52b',
     'writer.variedRaster': 'a9320477aaba6dfda30467a83a344e876a2b91560a991632e9fe5e9c05cabd45',
     'writer.noTitle': 'c8207a4b9f16ca79e4365b1fba9a23a9aa73ebc169e1ce54c47cb17e76c5e026',
     'writer.empty': 'a7483cec3a6276ad92f87994fed387899426fee921be89b700f0d64a2068bfb1',
-    'render.full': '235937fc23e94cbadfa86142fbaa893e5e298c80db804d1ba8560e0b96ba6fc1',
-    'render.variedRaster': '869f1cc1236dc606180b8a14688dc32347091beddf8de72a7d1d1723ec828e71',
-    'render.noCard': 'bbeae9e3eb31d6e76fe0a62b314d48c89dd7de01c37cce1eec66bfa7bf5bd083',
-    'render.withReport': '235937fc23e94cbadfa86142fbaa893e5e298c80db804d1ba8560e0b96ba6fc1',
-    'render.reportJson': '0c944d399e411dddb9866662d188ff96c4900fe73c3484f00bd5d7576f416685'
+    'render.full': '249862389e9c115e766c613c1a68d545f971b0d3ad9bd72521bd10d5ed8b8dc0',
+    'render.variedRaster': '3df749916a6c4b51835285571acaa6257dff798b12335a9000bb7ba4636abb74',
+    'render.noCard': '50a3e61f2d0b7271ce80409942e5e2c7d00ef1324bcbaf8efe434781507dae9b',
+    'render.withReport': '249862389e9c115e766c613c1a68d545f971b0d3ad9bd72521bd10d5ed8b8dc0',
+    'render.reportJson': '024086fc3aedb34617ea62f42271d3c9e12f54b6c24cb7c828dc59780e90b2ee'
 };
 
 test('cdg gate: the legacy writer output is byte-identical to the pre-Phase-4 encoder', () => {

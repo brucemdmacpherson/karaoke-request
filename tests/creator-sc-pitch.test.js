@@ -420,14 +420,19 @@ test('pips: at stride 2 a pip is born sung in its band and the touching band bel
         for (let y = rect.y0; y < rect.y1; y++) for (let x = rect.x0; x < rect.x1; x++) if (f.pixels[y * f.width + x] === idx) n++;
         return n;
     };
-    // Drawn ahead at ~0.5s, the pip is born sung at 2s —
-    // cap-height, in its own band, before any sweep.
-    assert.strictEqual(rectCount(2, 10), (rect.x1 - rect.x0) * (rect.y1 - rect.y0), 'the pip block is solid sung colour before its window, at the new stride');
+    // Sample instants are authored + TIMING_SHIFT_S (the
+    // v0.8.37 package timeline). Drawn ahead of its
+    // authored 3s line start, the pip is born sung at
+    // authored 2s — cap-height, in its own band, before
+    // any sweep.
+    const S = R.TIMING_SHIFT_S;
+    assert.strictEqual(rectCount(2 + S, 10), (rect.x1 - rect.x0) * (rect.y1 - rect.y0), 'the pip block is solid sung colour before its window, at the new stride');
     // The follower's band (tile rows 9-10, y 108..131)
-    // touches the pip's band; drawn ahead by 8s it holds
-    // unsung glyphs and NO sung pixels — the pip's draw
+    // touches the pip's band; drawn ahead of its
+    // authored 9s start it holds unsung glyphs at
+    // authored 8s and NO sung pixels — the pip's draw
     // and disappearance never leaked across the shared
     // edge.
-    assert.ok(countIn(8, 7, 108, 132) > 0, 'the next line is drawn in the touching band below');
-    assert.strictEqual(countIn(8, 10, 108, 132), 0, 'no sung pixels leaked into the touching band: adjacent draws stay in their own bands');
+    assert.ok(countIn(8 + S, 7, 108, 132) > 0, 'the next line is drawn in the touching band below');
+    assert.strictEqual(countIn(8 + S, 10, 108, 132), 0, 'no sung pixels leaked into the touching band: adjacent draws stay in their own bands');
 });

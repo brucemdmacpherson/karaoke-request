@@ -95,7 +95,13 @@ test('the preview is the CDG canvas at the graphics resolution, not word spans (
     assert.ok(m, 'the #preview rule exists');
     assert.ok(/image-rendering:\s*pixelated/.test(m[1]), 'the scaled frame renders pixelated, like the real output');
     assert.ok(!/column-gap/.test(m[1]), 'the flex word-gap mechanism is gone with the spans');
-    assert.ok(EDITOR_JS.includes('previewPlayer.renderTo(previewCtx, master.currentTime || 0)'), 'the pane paints the frame at the playhead');
+    // v0.8.37: the pane paints the frame at the playhead
+    // PLUS the build's timing shift — the compiled stream
+    // is on package time (buffer + baseline) while the
+    // editor's audio is the unpadded source, so the shift
+    // is what makes the preview show the frame the
+    // audience sees at the authored instant.
+    assert.ok(EDITOR_JS.includes('previewPlayer.renderTo(previewCtx, (master.currentTime || 0) + CdgRender.TIMING_SHIFT_S)'), 'the pane paints the frame at the playhead, shifted onto package time');
     assert.ok(EDITOR_JS.includes('PkgBuild.compileLines'), 'the preview compiles the live session through the package assembly');
     assert.ok(EDITOR_JS.includes('PkgBuild.loadCardRender'), 'the preview renders the job card through the shared card assembly');
     assert.ok(!EDITOR_JS.includes('span.textContent = word.text;'), 'no word spans are built for the preview');

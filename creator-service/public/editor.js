@@ -133,7 +133,16 @@ function renderPreview() {
     if (previewStale && Date.now() - previewStaleAt >= PREVIEW_RECOMPILE_MS) compilePreview();
     if (!previewPlayer) return;
     if (!previewCtx) previewCtx = $('preview').getContext('2d');
-    previewPlayer.renderTo(previewCtx, master.currentTime || 0);
+    // The compiled stream runs on PACKAGE time (v0.8.37:
+    // buildCdg shifts every timing by TIMING_SHIFT_S — the
+    // title card buffer minus the sync baseline), while the
+    // editor's audio is the unpadded source on authored
+    // time. Paint the package frame for the authored
+    // instant under the playhead: playhead + the same net
+    // shift, so the preview shows exactly the frame the
+    // audience sees when the padded package reaches the
+    // word being heard.
+    previewPlayer.renderTo(previewCtx, (master.currentTime || 0) + CdgRender.TIMING_SHIFT_S);
 }
 
 // --- Package font (v0.8.31) --------------------------------------

@@ -53,6 +53,54 @@
     // TITLE_AT_S and holds TITLE_HOLD_S seconds before the
     // first lyric page may draw over it.
     var TITLE_HOLD_S = 2;
+    // Package timing transform (v0.8.37). A compiled package
+    // does not run on the authored timeline: two shifts move
+    // every lyric timing between the session Bruce timed and
+    // the stream that ships, both applied here in buildCdg —
+    // the one compile the package build (server and page)
+    // and the Sync Editor preview share — and NEVER written
+    // back to the stored session, whose timings stay exactly
+    // as authored.
+    //
+    // TITLE_CARD_BUFFER_S: seconds of silence the package
+    // build prepends to the package audio (lib/package.js
+    // encodePackageMp3 delays by this same constant, so the
+    // two halves cannot drift apart). The card above owns
+    // the screen until TITLE_AT_S + TITLE_HOLD_S (2.3 s);
+    // with the audio padded by the buffer and the lyrics
+    // shifted by it too, the card plays over that inserted
+    // silence and the song proper starts after it, so no
+    // first word — however early Bruce timed it — can
+    // collide with the card's first-page floor and have its
+    // sweep clamped late (the beep test's first word slipped
+    // +527 ms that way under v0.8.36). Bruce chose this
+    // silence-buffer design over shortening the card on
+    // Dec 27, 2026.
+    var TITLE_CARD_BUFFER_S = 3.0;
+    // BASELINE_ADVANCE_MS: the sync baseline from the
+    // Dec 27, 2026 BEEP SYNC TEST measurement (phone
+    // recording of a compiled package playing in the karaoke
+    // player at zero track sync and zero device trim;
+    // ~/workspace/beep-sync-analysis/REPORT.md): graphics
+    // ran late by a consistent ~88 ms end to end — a median
+    // +70.9 ms of player-side lag across BEEP02-BEEP16 plus
+    // this renderer's own uniform +16.7 ms sweep constant,
+    // with zero drift. Advancing every lyric timing by this
+    // many milliseconds relative to the audio cancels the
+    // whole chain. It is deliberately ONE named constant:
+    // when a future measurement re-tunes the baseline, this
+    // is the only number that moves. (The renderer's +16.7
+    // ms sweep behaviour itself is unchanged; this advance
+    // covers it.)
+    var BASELINE_ADVANCE_MS = 88;
+    // The net shift buildCdg applies to lyric timings:
+    // +3.000 s of buffer, then -0.088 s of baseline, so a
+    // timing lands at authored + 2.912 s while the padded
+    // audio's content lands at authored + 3.000 s. The
+    // smallest authored start (0) still lands at 2.912 s,
+    // so the transform never makes a timing negative and
+    // nothing is clamped by it.
+    var TIMING_SHIFT_S = TITLE_CARD_BUFFER_S - BASELINE_ADVANCE_MS / 1000;
     // Lyric rows are fitted to this width: the 288px canvas
     // minus one tile (6px) of margin on each side. A source
     // line is word-wrapped at natural size into rows inside
@@ -709,13 +757,43 @@
         return pages;
     }
 
+    // Copy a render line with every timing (the line's own
+    // start/end and each word's) moved by dt seconds. The
+    // package timing transform works on copies: buildCdg
+    // never mutates the lines it is handed, so the session
+    // behind them keeps its authored timings untouched.
+    function shiftRenderLine(line, dt) {
+        var out = Object.assign({}, line);
+        if (typeof line.start === 'number') out.start = line.start + dt;
+        if (typeof line.end === 'number') out.end = line.end + dt;
+        if (Array.isArray(line.words)) {
+            out.words = line.words.map(function (w) {
+                var c = Object.assign({}, w);
+                if (typeof w.start === 'number') c.start = w.start + dt;
+                if (typeof w.end === 'number') c.end = w.end + dt;
+                return c;
+            });
+        }
+        return out;
+    }
+
     // Build the full .cdg stream.
     // input: { lines (render lines), durationSec, palette,
     //          titleTiles, rasterizeWord, spacePx }
+    // The lines arrive on the AUTHORED timeline and leave on
+    // the PACKAGE timeline: every timing shifts by
+    // TIMING_SHIFT_S (the v0.8.37 transform above) and the
+    // duration grows by the full TITLE_CARD_BUFFER_S, to
+    // match the padded package audio. The title card is not
+    // shifted — it still emits at TITLE_AT_S and holds
+    // TITLE_HOLD_S, now over the buffer's silence.
     function buildCdg(input) {
         input = input || {};
         var palette = input.palette || buildPalette({});
         var rasterize = input.rasterizeWord || defaultRasterizeWord;
+        var lines = (input.lines || []).map(function (l) { return shiftRenderLine(l, TIMING_SHIFT_S); });
+        var durationSec = (typeof input.durationSec === 'number' && input.durationSec > 0)
+            ? input.durationSec + TITLE_CARD_BUFFER_S : input.durationSec;
         var events = [];
         function emit(t, pkt) { events.push({ t: Math.max(0, t), packet: pkt, seq: events.length }); }
 
@@ -724,17 +802,20 @@
         emit(0, borderPresetPacket(0));
         emit(0, memoryPresetPacket(0));
 
-        var pages = planPages(input.lines, rasterize, input.spacePx);
+        var pages = planPages(lines, rasterize, input.spacePx);
 
         // A set title card ALWAYS opens the package: it emits
         // at TITLE_AT_S and holds for TITLE_HOLD_S seconds,
         // and the first lyric page's draw clamps to no
         // earlier than the card's end (the floor in the
-        // draw-ahead scheduling below; a page that sings
-        // during the card simply appears right after it, the
-        // standard CDG behaviour for instant-start songs).
-        // No first-page timing may silently drop a card that
-        // was set.
+        // draw-ahead scheduling below). Since v0.8.37 the
+        // lyric timings arrive here already shifted by the
+        // title card buffer, so the earliest possible first
+        // word (authored 0) sits at 2.912 s, past the card's
+        // 2.3 s end: the floor is now a backstop no real
+        // timing can reach, not the clamp that used to slip
+        // instant-start songs' first sweeps. No first-page
+        // timing may silently drop a card that was set.
         var hasCard = !!(input.titleTiles && input.titleTiles.length);
         if (hasCard) {
             input.titleTiles.forEach(function (tile) {
@@ -743,6 +824,14 @@
         }
         if (input.report) {
             input.report.titleCardIncluded = hasCard;
+            // The package timing transform this stream was
+            // compiled under (v0.8.37), recorded so a stored
+            // render report always says which timeline its
+            // page times are on: they are package times,
+            // authored + timingShiftSec.
+            input.report.timingShiftSec = TIMING_SHIFT_S;
+            input.report.titleBufferSec = TITLE_CARD_BUFFER_S;
+            input.report.baselineAdvanceMs = BASELINE_ADVANCE_MS;
             input.report.pageScales = [];
             input.report.pageRows = [];
             input.report.pageDrawSeconds = [];
@@ -952,7 +1041,7 @@
 
         events.sort(function (a, b) { return (a.t - b.t) || (a.seq - b.seq); });
         var lastEnd = pages.length ? pages[pages.length - 1].lines[pages[pages.length - 1].lines.length - 1].end : 0;
-        var totalPackets = Math.ceil(Math.max(input.durationSec || 0, lastEnd + 0.5) * PACKETS_PER_SECOND);
+        var totalPackets = Math.ceil(Math.max(durationSec || 0, lastEnd + 0.5) * PACKETS_PER_SECOND);
         // Pre-size for serialisation overflow too (v0.8.12,
         // review 1.5): bursts pushed past their timestamps can
         // carry the final index beyond the duration estimate,
@@ -1213,6 +1302,10 @@
         TITLE_COLOUR: TITLE_COLOUR,
         TITLE_AT_S: TITLE_AT_S,
         TITLE_HOLD_S: TITLE_HOLD_S,
+        TITLE_CARD_BUFFER_S: TITLE_CARD_BUFFER_S,
+        BASELINE_ADVANCE_MS: BASELINE_ADVANCE_MS,
+        TIMING_SHIFT_S: TIMING_SHIFT_S,
+        shiftRenderLine: shiftRenderLine,
         PAGE_LEAD_IN_S: PAGE_LEAD_IN_S,
         DRAW_AHEAD_MARGIN_S: DRAW_AHEAD_MARGIN_S,
         SAFE_TEXT_PX: SAFE_TEXT_PX,

@@ -143,6 +143,10 @@ test('frame player: renderTo paints only when the screen changed', () => {
 
 test('frame semantics: title card first, count-in markers in sequence, the sweep, the wrap, the next page', () => {
     const bytes = compileNode();
+    // Lyric instants below are authored + TIMING_SHIFT_S
+    // (the v0.8.37 package timeline); the card's own
+    // instants (1s) do not move.
+    const S = R.TIMING_SHIFT_S;
     // During the card's hold the screen is the card: title
     // colour present, no lyric colours yet (page 1's first
     // draw waits out the card).
@@ -154,40 +158,43 @@ test('frame semantics: title card first, count-in markers in sequence, the sweep
     // drawn in the SUNG colour (10) from the start, never
     // the unsung colour, and each block's sweep takes it
     // to the background, so the band empties in sequence:
-    // blocks are present at 2.5s (the first mid-disappear),
-    // fewer remain at 5.9s, and none are left once the
-    // count-in window has passed.
-    const early = bandCounts(R.renderFrameAt(bytes, 2.5), 24, 48);
-    assert.ok((early[10] || 0) > 0, 'the count-in pips are on screen in the sung colour at 2.5s');
+    // blocks are present at authored 2.5s (the first
+    // mid-disappear), fewer remain at authored 5.9s, and
+    // none are left once the count-in window has passed.
+    const early = bandCounts(R.renderFrameAt(bytes, 2.5 + S), 24, 48);
+    assert.ok((early[10] || 0) > 0, 'the count-in pips are on screen in the sung colour at authored 2.5s');
     assert.strictEqual(early[7] || 0, 0, 'no unsung-colour pixels in the pip band: pips are born sung');
-    const late = bandCounts(R.renderFrameAt(bytes, 5.9), 24, 48);
-    assert.ok((late[10] || 0) < (early[10] || 0), 'fewer pips remain at 5.9s: they disappear in sequence');
-    const gone = bandCounts(R.renderFrameAt(bytes, 6.5), 24, 48);
+    const late = bandCounts(R.renderFrameAt(bytes, 5.9 + S), 24, 48);
+    assert.ok((late[10] || 0) < (early[10] || 0), 'fewer pips remain at authored 5.9s: they disappear in sequence');
+    const gone = bandCounts(R.renderFrameAt(bytes, 6.5 + S), 24, 48);
     assert.strictEqual(gone[10] || 0, 0, 'every pip has swept away to the background after the count-in');
-    // Mid-word sweep on the singer1 line: at 6.25s "Hello"
-    // (6.0 to 6.5) is half swept, so its pair shows both
-    // the unswept (4) and swept (12) colours.
-    const mid = frameCounts(R.renderFrameAt(bytes, 6.25));
+    // Mid-word sweep on the singer1 line: at authored
+    // 6.25s "Hello" (6.0 to 6.5) is half swept, so its
+    // pair shows both the unswept (4) and swept (12)
+    // colours.
+    const mid = frameCounts(R.renderFrameAt(bytes, 6.25 + S));
     assert.ok((mid[4] || 0) > 0 && (mid[12] || 0) > 0, 'the singer1 pair shows both colours mid-word');
     // The wrapped line occupies two row bands of the page:
     // its rows sit at tile rows 4 and 6 (y 48..71 and
     // 72..95), directly below the count-in's band (the
     // stride is the band itself since v0.8.34).
-    const singing = R.renderFrameAt(bytes, 10);
+    const singing = R.renderFrameAt(bytes, 10 + S);
     const row1 = bandCounts(singing, 48, 72);
     const row2 = bandCounts(singing, 72, 96);
     assert.ok(((row1[4] || 0) + (row1[12] || 0)) > 0, 'the wrapped line has glyphs on its first row');
     assert.ok(((row2[4] || 0) + (row2[12] || 0)) > 0, 'the wrapped line has glyphs on its second row');
-    // After the line ends (11.2s) every glyph of it has
-    // swept: no singer1-unswept pixels remain anywhere.
-    const done = frameCounts(R.renderFrameAt(bytes, 11.3));
+    // After the line ends (authored 11.2s) every glyph of
+    // it has swept: no singer1-unswept pixels remain
+    // anywhere.
+    const done = frameCounts(R.renderFrameAt(bytes, 11.3 + S));
     assert.strictEqual(done[4] || 0, 0, 'no unswept singer1 pixels remain after the line');
     assert.ok((done[12] || 0) > 0, 'the swept singer1 pixels are on screen');
-    // The second page replaces the first: at 17.2s the
-    // final line is drawn (unswept "both", palette 7) and
-    // the first page's swept singer2 pixels are gone.
-    const page2 = frameCounts(R.renderFrameAt(bytes, 17.2));
-    assert.ok((page2[7] || 0) > 0, 'the second page line is drawn at 17.2s');
+    // The second page replaces the first: at authored
+    // 17.2s the final line is drawn (unswept "both",
+    // palette 7) and the first page's swept singer2
+    // pixels are gone.
+    const page2 = frameCounts(R.renderFrameAt(bytes, 17.2 + S));
+    assert.ok((page2[7] || 0) > 0, 'the second page line is drawn at authored 17.2s');
     assert.strictEqual(page2[13] || 0, 0, 'the first page was cleared by the second page preset');
 });
 
@@ -368,14 +375,17 @@ test('sync editor page, browser way: the preview compiles through PkgBuild and i
     // a mid-word sweep in the singer1 pair, the long line
     // wrapped over two rows.
     const frameAt = (t) => JSON.parse(vm.runInContext('__frameJson(' + t + ')', sandbox));
+    // Lyric instants are authored + TIMING_SHIFT_S (the
+    // v0.8.37 package timeline); the card's do not move.
+    const S = R.TIMING_SHIFT_S;
     const cardF = frameAt(1);
     assert.ok((frameCounts(cardF)[3] || 0) > 0, 'browser way: the title card is on screen at 1s');
-    const early = bandCounts(frameAt(2.5), 24, 48);
-    assert.ok((early[10] || 0) > 0, 'browser way: the count-in pips are on screen in the sung colour at 2.5s');
+    const early = bandCounts(frameAt(2.5 + S), 24, 48);
+    assert.ok((early[10] || 0) > 0, 'browser way: the count-in pips are on screen in the sung colour at authored 2.5s');
     assert.strictEqual(early[7] || 0, 0, 'browser way: no unsung-colour pixels in the pip band');
-    const mid = frameCounts(frameAt(6.25));
+    const mid = frameCounts(frameAt(6.25 + S));
     assert.ok((mid[4] || 0) > 0 && (mid[12] || 0) > 0, 'browser way: the singer1 pair shows both colours mid-word');
-    const singing = frameAt(10);
+    const singing = frameAt(10 + S);
     const row1 = bandCounts(singing, 48, 72);
     const row2 = bandCounts(singing, 72, 96);
     assert.ok(((row1[4] || 0) + (row1[12] || 0)) > 0, 'browser way: the wrapped line has glyphs on its first row');
