@@ -245,6 +245,13 @@ function ensureAudio() {
         analyserNode.connect(gainNode);
     }
     if (audioCtx.state === 'suspended') audioCtx.resume();
+    // v3.9.121 (Dec 27, 2026): sample the output-device latency
+    // term from the live context here too, not only when the
+    // device is applied. The browser reports outputLatency
+    // asynchronously as the output path settles, so a value
+    // frozen at warm-up can be the not-yet-settled sample for
+    // the whole session (see startAt for the full story).
+    refreshKaraokeDeviceLatency();
     return audioCtx;
 }
 
@@ -277,11 +284,23 @@ let karaokeDeviceList = []; // [{deviceId, label}] from the last enumeration
 let karaokeDeviceListKnown = false;
 // The chosen device's reported output latency, folded into
 // the lyric sync by effectiveSyncOffsetMs. Refreshed when
-// the context is built and whenever the device is applied.
+// the context is built and whenever the device is applied,
+// and (v3.9.121) re-sampled at every playback start and
+// periodically while a track plays, because the browser's
+// reported latency settles asynchronously after the context
+// is built and can change with the output path.
 let karaokeDeviceLatencyMs = 0;
+// v3.9.121: context-clock time of the last in-play latency
+// re-sample (see tick), so the refresh stays throttled.
+let lastLatencyRefreshCtxTime = 0;
 
 function refreshKaraokeDeviceLatency() {
-    const ms = AudioDeviceLib ? AudioDeviceLib.deviceLatencyMs(audioCtx) : 0;
+    // The fold-in exists to compensate for the chosen routed
+    // device; where the browser cannot route audio at all, no
+    // device latency is folded in and the sync stays the base
+    // alone (the pre-device-surface behaviour, pinned by
+    // tests/output-device.test.js).
+    const ms = (AudioDeviceLib && karaokeOutputSupported()) ? AudioDeviceLib.deviceLatencyMs(audioCtx) : 0;
     if (ms !== karaokeDeviceLatencyMs) {
         karaokeDeviceLatencyMs = ms;
         loadLog('output device latency', ms > 0
@@ -4290,6 +4309,24 @@ function onPlayNodeEnded(node) {
 
 function startAt(offset) {
     ensureAudio();
+    // v3.9.121 (Dec 27, 2026): re-sample the output-device
+    // latency term at every playback start. The beep-test
+    // investigation (~/workspace/beep-sync-analysis) proved the
+    // sync stack itself is invariant to a package's leading
+    // silence: decode, the detected audio start and the
+    // standing start all cancel exactly. The one term that can
+    // sit at one value for a whole session and a different
+    // value the next is this one: it used to be sampled only
+    // at warm-up and on a device change, while the browser
+    // settles the context's reported outputLatency
+    // asynchronously after the context is built, so an early
+    // sample froze a wrong compensation into every track of
+    // the session (the two beep recordings, same song and
+    // device, measured player chains ~87 ms apart). Sampling
+    // the live context at the moment the position clock starts
+    // makes the effective offset a function of the current
+    // output path only.
+    refreshKaraokeDeviceLatency();
     const c = state.current;
     if (!c || !c.audioBuffer) return;
     stopNode();
@@ -7236,6 +7273,18 @@ function tick() {
         // disarms the watch instead of reading as a stall when
         // playback resumes.
         samplePlaybackStall();
+        // v3.9.121: while a track plays, re-sample the output
+        // latency term about twice a second (see startAt), so
+        // a latency that settles after the start, or an output
+        // path that changes mid-session, is folded into the
+        // sync within a second instead of staying frozen. If
+        // the term moves, the graphics clock moves with it and
+        // the CDG branch below repaints through the same path
+        // a mid-song slider change already uses.
+        if (state.playing && audioCtx && audioCtx.currentTime - lastLatencyRefreshCtxTime >= 0.5) {
+            lastLatencyRefreshCtxTime = audioCtx.currentTime;
+            refreshKaraokeDeviceLatency();
+        }
         if (state.playing) {
             if (c.kind === 'cdg' && c.cdgData) {
                 const target = Math.floor(graphicsPositionSeconds(pos) * decoder.packetsPerSecond);
